@@ -12,6 +12,7 @@ class ForCounterBinding:
     schema: tuple
     path_root: bool
     private: bool
+    writable_formals: tuple[str, ...]
 
 
 class LoopAnalysis:
@@ -43,18 +44,25 @@ class LoopAnalysis:
                 self.error('E_FOR_COUNTER', 'PATH counter root may have a retained writable routine or dynamic alias', token)
             if local_owner is None and any(row[0] == root for row in self.program.imported_variables):
                 self.error('E_FOR_COUNTER', 'PATH counters require an owned declared root; imported roots remain excluded', token)
+        writable_formals = ()
         if not private and routine and routine.parameters and not declared_local:
-            formals = {parameter.value for parameter, _ in routine.parameters}
+            formals = {parameter.value: spec for parameter, spec in routine.parameters}
             if not path_root or root not in self.types or root in formals:
                 self.error('E_FOR_COUNTER', 'Parameterized routines require a fresh local FOR counter or an owned global PATH', token)
             if routine.parameter_writes:
-                writes = self.parameter_writes_in(routine, [statement])
-                writes.update(self.deferred_parameter_writes.get(routine.name, ()))
-                if writes:
-                    # A writable formal may refer to a field in the global PATH.
-                    names = ', '.join(sorted(writes))
+                entry = self.routine_effects_in(routine, statement.args[:3])
+                body = self.routine_effects_in(routine, statement.body)
+                blocked = entry.parameter_writes | body.timer_parameter_writes
+                blocked.update(self.deferred_parameter_writes.get(routine.name, ()))
+                blocked.update(name for name in body.parameter_writes if formals[name][0] not in INTEGRAL_TYPES)
+                if blocked:
+                    names = ', '.join(sorted(blocked))
                     self.error('E_FOR_COUNTER', 'Owned global PATH FOR may alias writable parameters: ' + names, token)
-                self.features.add('owned global PATH FOR with parameter writes outside the loop')
+                writable_formals = tuple(sorted(body.parameter_writes))
+                if writable_formals:
+                    self.features.add('owned global PATH FOR with checked disjoint integral parameters')
+                else:
+                    self.features.add('owned global PATH FOR with parameter writes outside the loop')
             else:
                 self.features.add('owned global PATH FOR with read-only parameters')
         if root in self.active_counters:
@@ -68,7 +76,7 @@ class LoopAnalysis:
                 self.error('E_POSITION_READ_ONLY', 'FOR counter storage is read-only', token)
         elif schema[0] != 'INTEGER':
             self.error('E_FOR_COUNTER', 'FOR counter must be an INTEGER variable', token)
-        return ForCounterBinding(root, schema, path_root, private)
+        return ForCounterBinding(root, schema, path_root, private, writable_formals)
 
     def check_for_reference_schema(self, spec, token):
         if spec[0] not in INTEGRAL_TYPES:

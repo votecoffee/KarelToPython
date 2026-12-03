@@ -1864,8 +1864,8 @@ def path_counter_root(spec):
     return collection_type(spec) and spec[0]=='PATH' or path_array_io_type(spec)
 
 
-def path_for_reference(root,spec,target,line=None,*,state=None):
-    """Preflight bounded owned logical storage and live timer aliases."""
+def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=()):
+    """Preflight owned logical storage, live timers, and writable formal aliases."""
     from .variable_archives import ordinary
     if (not _pythonic() or not path_counter_root(spec) or not ordinary(root) or root.spec!=spec
             or not ordinary(target) or target.spec not in (('INTEGER',),('BYTE',),('SHORT',))):
@@ -1873,9 +1873,16 @@ def path_for_reference(root,spec,target,line=None,*,state=None):
     if spec[0]=='PATH':collection_source_value(spec,root.raw(),line,source_spec=spec)
     else:collection_array_source_value(spec,root.raw(),line,source_spec=spec)
     claims = state.execution._timer_claims if state is not None else ()
+    forbidden = {}
+    for name, formal in writable_formals:
+        if not ordinary(formal) or formal.spec not in (('INTEGER',),('BYTE',),('SHORT',)):
+            raise KarelRuntimeError(f'PATH FOR writable parameter {name} requires ordinary integral storage', line)
+        forbidden[(id(formal.storage), formal.key)] = name
     found=False
-    def visit(schema,value,storage=None,key=None):
+    def visit(schema,value,storage,key):
         nonlocal found
+        if forbidden and (name := forbidden.get((id(storage), key))) is not None:
+            raise KarelRuntimeError(f'PATH FOR root overlaps writable parameter {name}', line)
         if schema in (('INTEGER',),('BYTE',),('SHORT',)):
             if claims and schema == ('INTEGER',) and (id(storage), key) in claims:
                 raise KarelRuntimeError('PATH FOR root overlaps a connected timer', line)
@@ -1888,7 +1895,7 @@ def path_for_reference(root,spec,target,line=None,*,state=None):
             for index,child in enumerate(value.values):visit(schema[2],child,value.values,index)
         elif schema[0] in RECORD_TYPES and schema[0] not in ('CONFIG',*ASSOCIATION_TYPES):
             for name,field in record_fields(schema):visit(field,value.values[name],value.values,name)
-    visit(spec,root.raw())
+    visit(spec,root.raw(),root.storage,root.key)
     if not found:raise KarelRuntimeError('PATH FOR requires a matching integral cell in its current owned root',line)
     return target
 

@@ -90,9 +90,10 @@ Global aggregate counter roots additionally reject direct or transitive external
 routine calls whose global writes are unknown at translation time. Fresh local
 roots are isolated from no-argument external globals; passing them as writable
 references remains blocked. Parameterized routines can use fresh local or
-isolated private counter roots. They can also use owned global PATH roots when
-parameter writes are outside the loop and satisfy the
-[PATH counter proof](path-for-counters.md#whole-root-and-alias-proof).
+isolated private counter roots. The
+[PATH counter proof](path-for-counters.md#whole-root-and-alias-proof)
+also covers owned global PATHs in parameterized routines. A loop body can write
+integral parameters whose actual cells are outside that PATH root.
 PATH entry checks live timer claims on the full root. A timer on a parameter
 can be disconnected before entering the loop. A source helper's timer on a
 borrowed parameter expires with the helper's frame.

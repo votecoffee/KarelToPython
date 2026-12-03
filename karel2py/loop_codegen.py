@@ -29,8 +29,11 @@ class LoopLowering(LoopAnalysis):
         reference, spec = self.reference(counter)
         self.check_for_reference_schema(spec, token)
         if binding.path_root:
+            outputs = ''.join(f'({name!r},self._state.reference({name!r},{token.line})),'
+                              for name in binding.writable_formals)
+            option = f',writable_formals=({outputs})' if outputs else ''
             reference = (f'_rt.path_for_reference(self._state.reference({binding.root!r},{token.line}),'
-                         f'{binding.schema!r},{reference},{token.line},state=self._state)')
+                         f'{binding.schema!r},{reference},{token.line},state=self._state{option})')
             self.features.add('captured PATH integral FOR counter')
         usage = dict(body=self.current_routine.name if self.current_routine else self.program.name,
                      line=token.line, column=token.column, selector=counter_text(counter), root=binding.root,
@@ -38,6 +41,8 @@ class LoopLowering(LoopAnalysis):
         self.reference_for_uses.append(usage)
         if binding.path_root:
             usage.update(path_counter=True, root_type_spec=binding.schema, root_ownership='owned_declared_storage')
+        if binding.writable_formals:
+            usage['disjoint_writable_formals'] = list(binding.writable_formals)
         if binding.private:
             usage.update(root=None, protection_root=binding.root, provenance='private_temporary')
             self.features.add('private USING '+spec[0]+' FOR counter')

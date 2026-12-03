@@ -240,22 +240,73 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
         values = p.run()
         self.assertEqual((values['RESULT'], values['SOURCE']['data']['COUNT']), (42, U))
 
-    def test_direct_and_indirect_parameter_writes_in_the_loop_are_rejected(self):
+    def test_disjoint_integral_parameters_accept_direct_helper_and_file_writes(self):
         cases = (
-            ('', 'v=7'),
-            ('ROUTINE write_value(n:INTEGER) BEGIN n=7 END write_value ', 'write_value(v)'),
-            ('', "OPEN FILE stream('R','input') READ stream(v) CLOSE FILE stream"),
-            ('', 'CONNECT TIMER TO v'),
+            ('', 'v=7', 7),
+            ('ROUTINE write_value(n:INTEGER) BEGIN n=7 END write_value ', 'write_value(v)', 7),
+            ('', "OPEN FILE stream('RB','input') READ stream(v::2) CLOSE FILE stream", 42),
         )
-        for prefix, body in cases:
+        for prefix, body, expected in cases:
             with self.subTest(body=body):
-                with self.assertRaises(TranslationError) as error:
-                    build('work(total)', decl=DECL+' stream:FILE', routines=(
-                        prefix+'ROUTINE work(v:INTEGER) BEGIN '
-                        'FOR source.count=1 TO 2 DO '+body+' ENDFOR END work'
-                    ))
-                self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
-                self.assertIn('may alias writable parameters: V', str(error.exception))
+                routines = (prefix+'ROUTINE work(v:INTEGER) BEGIN '
+                            'FOR source.count=1 TO 2 DO '+body+' ENDFOR END work')
+                context = rt.ExecutionContext(files=rt.MemoryFiles({'input': b'\x2a\x00'}))
+                p, translation = build('work(result)', decl=DECL+' stream:FILE',
+                                       routines=routines, context=context)
+                values = p.run()
+                self.assertEqual((values['RESULT'], values['SOURCE']['data']['COUNT']), (expected, U))
+                use = translation.report['reference_for_counters'][0]
+                self.assertEqual(use['disjoint_writable_formals'], ['V'])
+
+    def test_parameter_alias_to_sibling_header_field_rejects_before_bound(self):
+        p, _ = build('work(source.other)', routines=(
+            'ROUTINE first_value:INTEGER BEGIN visits=1 RETURN 1 END first_value '
+            'ROUTINE work(v:INTEGER) BEGIN '
+            'FOR source.count=first_value() TO 2 DO v=7 ENDFOR END work'
+        ))
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+            p.run()
+        values = p.snapshot()
+        self.assertEqual((values['VISITS'], values['SOURCE']['data']['COUNT'],
+                          values['SOURCE']['data']['OTHER']), (0, 17, 9))
+
+    def test_parameter_alias_to_another_path_array_cell_rejects(self):
+        p, _ = build('APPEND_NODE(bank[2],status) bank[2,1].other=8 work(bank[2,1].other)',
+                     routines=('ROUTINE work(v:INTEGER) BEGIN '
+                               'FOR bank[1].count=1 TO 3 DO v=7 ENDFOR END work'))
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+            p.run()
+        values = p.snapshot()
+        self.assertEqual(values['BANK'][0]['data']['COUNT'], U)
+        self.assertEqual(values['BANK'][1]['nodes'][0]['OTHER'], 8)
+
+    def test_two_disjoint_narrow_formals_survive_pause_and_label_exit(self):
+        p, _ = build(
+            'work(other.small,other.narrow)',
+            routines=('ROUTINE work(b:BYTE; s:SHORT) BEGIN b=0 s=0 '
+                      'FOR source.count=1 TO 3 DO b=b+1 s=s+source.count '
+                      'IF source.count=1 THEN PAUSE ENDIF '
+                      'IF source.count=2 THEN GO TO done ENDIF ENDFOR done:: END work'),
+            cooperative=True,
+        )
+        with self.assertRaises(rt.KarelPause):
+            p.run()
+        self.assertEqual(p.snapshot()['OTHER']['data']['SMALL'], 1)
+        p.resume()
+        values = p.snapshot()
+        self.assertEqual((values['OTHER']['data']['SMALL'], values['OTHER']['data']['NARROW']), (2, 3))
+        self.assertEqual(values['SOURCE']['data']['COUNT'], U)
+
+    def test_nonintegral_formal_writes_and_timer_operations_in_the_loop_stay_blocked(self):
+        cases = (
+            ('v:REAL', 'v=7.0', 'work(result)'),
+            ('v:route_t', 'v.other=7', 'work(other)'),
+            ('v:INTEGER', 'CONNECT TIMER TO v', 'work(result)'),
+        )
+        for formal, body, call in cases:
+            with self.subTest(body=body), self.assertRaises(TranslationError) as error:
+                build(call, routines=f'ROUTINE work({formal}) BEGIN FOR source.count=1 TO 2 DO {body} ENDFOR END work')
+            self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
 
     def test_parameter_write_during_final_bound_evaluation_is_rejected(self):
         with self.assertRaises(TranslationError) as error:

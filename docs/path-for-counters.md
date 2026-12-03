@@ -28,10 +28,12 @@ PATH/collection cells, keeping the existing 32,767 logical-leaf/collection-unit
 and 64-level data-schema limits. The selected reference must identify a matching
 integral leaf in that current root. Unrelated, forged-domain, readonly and
 previously detached leaves cannot claim its ownership. Loop entry checks the
-whole PATH or PATH ARRAY for live timer claims in the shared execution context.
-A timer on any cell in that root blocks entry before the initial bound runs,
-including a claim held through another active routine or linked program.
-Retranslate existing Python modules to add this entry check.
+whole PATH or PATH ARRAY for live timer claims in the shared execution context
+and for writable integral arguments used by the loop body. Any overlap blocks
+entry before the initial bound runs. This includes a timer claim held by
+another active frame or linked program, and an argument that aliases any
+sibling field, node or array cell. Retranslate existing Python modules to pick
+up the entry checks.
 
 Capture precedes initial expression evaluation and assignment. Evaluate the final
 expression once after successful initial assignment; it can observe or update the
@@ -67,10 +69,13 @@ handler writes keep existing root protection.
 A parameterized routine can use its module's own global PATH or PATH ARRAY.
 Parameters may be written before the loop or after its cleanup, including
 through a routine call or FILE input. A parameter can observe the counter
-through another reference to the same PATH. The compiler checks the selector,
-bounds and body for direct and transitive writes to parameters. It also rejects
-parameter writes that can run later through a condition handler, a NOWAIT
-motion clause or a writable reference passed to an external routine. A routine
+through another reference to the same PATH. The body may write an INTEGER,
+BYTE or SHORT parameter when its actual argument is an ordinary cell outside
+the protected PATH root. Direct assignments, checked routine calls and FILE
+input use this same rule. Parameter writes in the selector or bounds,
+nonintegral writes in the body, timer operations in the body on parameters,
+and deferred writes through handlers, NOWAIT motion or external bindings
+remain blocked. A routine
 can connect or disconnect a timer on a parameter outside the loop. When that
 parameter aliases the PATH root, disconnecting it before entry lets the loop
 run. A conditional disconnect is checked against the live claim on the path
@@ -109,5 +114,7 @@ are not persisted. Authored examples use DONE guards for exact value replay.
 
 `path_for_policy` records the extension. `reference_for_counters` adds
 `path_counter`, `root_type_spec` and `root_ownership`; USING capture rows add
-`path_node` for frozen node selectors. The [semantics ledger](semantics/path_for_semantics.json)
+`path_node` for frozen node selectors. For an owned global PATH loop with
+writable integral arguments, `disjoint_writable_formals` names the arguments
+checked at entry. The [semantics ledger](semantics/path_for_semantics.json)
 links authored offline evidence separately from native acceptance.

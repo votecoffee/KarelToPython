@@ -54,13 +54,13 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
         self.deferred_parameter_writes = self._deferred_parameter_effects(calls) if self.mode == 'pythonic' else {}
         self.current_routine = None
 
-    def parameter_writes_in(self, routine, body):
+    def routine_effects_in(self, routine, body):
         """Use the established routine effect rules without changing its summary."""
         effects = replace(routine, body=body, parameter_writes=set(), timer_parameter_writes=set(),
                           global_writes=set())
         calls = self._collect_direct_effects(effects)
         self._inherit_write_effects(effects, calls)
-        return effects.parameter_writes
+        return effects
 
     def _deferred_parameter_effects(self, calls):
         """Map writable aliases that can outlive the statement that acquires them."""
@@ -74,7 +74,7 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
             deferred = [node for node in self.walk_nodes(routine.body) if isinstance(node, Statement) and
                         (node.kind == 'condition' or node.kind == 'motion' and node.args[2] and node.body)]
             effects[routine.name] = (set(routine.parameter_writes) if routine.external
-                                     else self.parameter_writes_in(routine, deferred))
+                                     else self.routine_effects_in(routine, deferred).parameter_writes)
             forwarding[routine.name] = [(call.value, formal, root)
                                         for call in calls[routine.name]
                                         for formal, root in self._writable_actuals(call)
