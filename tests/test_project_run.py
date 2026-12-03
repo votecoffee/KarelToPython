@@ -656,6 +656,93 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual((values['COUNT'], values['RESULT'], values['COPIED']), (count, count + 1, copied))
                 self.assertEqual(values['QUEUE']['entries'], [[1, 10], [2, 20], [3, 30]])
 
+    def test_linked_queue_copy_follows_editable_byte_controls(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(10,queue,backing,entry,status) '
+                    'APPEND_QUEUE(20,queue,backing,entry,status) APPEND_QUEUE(30,queue,backing,entry,status) '
+                    'copied[1]=101 copied[2]=102 copied[3]=103 '
+                    'COPY_QUEUE(queue,backing,selector,skip,copied,count,status) '
+                    'IF UNINIT(copied[3]) THEN result=unused ELSE result=copied[3] ENDIF '
+                    'IF status=0 THEN result=result+hit ELSE result=result+miss ENDIF',
+            'VAR queue:QUEUE_TYPE backing,copied:ARRAY[3] OF INTEGER '
+            'entry,status,count,result,unused,hit,miss:INTEGER selector,skip:BYTE',
+        )
+        for selector, skip, count, status, copied in (
+            (0, 0, 3, 0, [10, 20, 30]),
+            (2, 0, 2, 0, [20, 30, 103]),
+            (3, 255, 0, 0, [101, 102, 103]),
+            (255, 255, 0, 1, [101, 102, 103]),
+        ):
+            with self.subTest(selector=selector, skip=skip):
+                context = dict(variables=[dict(program='MAIN', path=path, type=schema, value=value)
+                                          for path, schema, value in [('SELECTOR', 'BYTE', selector),
+                                                                      ('SKIP', 'BYTE', skip),
+                                                                      ('HIT', 'INTEGER', 100),
+                                                                      ('MISS', 'INTEGER', 200)]])
+                doc = self.folder / (f'{selector}-{skip}.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('HIT', 'conditional'), ('MISS', 'conditional'),
+                                  ('SELECTOR', 'required'), ('SKIP', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['COUNT'], values['STATUS'], values['COPIED']), (count, status, copied))
+                self.assertEqual(values['RESULT'], copied[-1] + (100 if status == 0 else 200))
+
+    def test_linked_queue_narrow_edits_cannot_select_ids_above_type_limit(self):
+        lib = self.module('LIB', declarations='VAR queue:QUEUE_TYPE')
+        for kind, limit in (('BYTE', 255), ('SHORT', 32766)):
+            with self.subTest(kind=kind):
+                unreachable = limit + 1
+                main = self.module(
+                    'MAIN', 'INSERT_QUEUE(19,selector,queue,backing,ins) MODIFY_QUEUE(29,selector,queue,backing,changed) '
+                            'DELETE_QUEUE(selector,queue,backing,removed) '
+                            'IF (ins=1) AND (changed=1) AND (removed=1) THEN '
+                            'GET_QUEUE(queue,backing,val,key,status) ELSE val=unused ENDIF '
+                            f'IF (key={unreachable}) AND (status=0) THEN result=val ELSE result=unused ENDIF '
+                            'APPEND_QUEUE(57,queue,backing,next_id,status)',
+                    f'VAR queue FROM LIB:QUEUE_TYPE backing:ARRAY[2] OF INTEGER selector:{kind} '
+                    'ins,changed,removed,val,key,next_id,status,result,unused:INTEGER',
+                )
+                initial = dict(initialized=True, sequence=unreachable, entries=[[unreachable, 43]])
+                context = dict(variables=[dict(program='LIB', path='QUEUE', type='QUEUE_TYPE', value=initial),
+                                          dict(program='MAIN', path='SELECTOR', type=kind, value=limit)])
+                doc = self.folder / (kind+'.run.json')
+                prepared = create_project_document([main, lib], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('SELECTOR', 'required')])
+                self.assertEqual(report['binding_storage'],
+                                 [dict(program='LIB', path='QUEUE', type=['QUEUE_TYPE'])])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['INS'], values['CHANGED'], values['REMOVED'], values['RESULT']), (1, 1, 1, 43))
+                self.assertEqual(values['NEXT_ID'], unreachable + 1)
+                queue = results['programs']['LIB']['values']['QUEUE']
+                self.assertEqual(queue['entries'], [[unreachable + 1, 57]])
+
+    def test_linked_queue_copy_requires_nonnegative_controls(self):
+        for control in ('selector', 'skip'):
+            with self.subTest(control=control):
+                operands = 'selector,0' if control == 'selector' else '0,skip'
+                main = self.module(
+                    'MAIN', 'INIT_QUEUE(queue) '
+                            f'COPY_QUEUE(queue,backing,{operands},copied,count,status)',
+                    'VAR queue:QUEUE_TYPE backing,copied:ARRAY[1] OF INTEGER selector,skip,count,status:INTEGER',
+                )
+                context = dict(variables=[dict(program='MAIN', path=control.upper(), type='INTEGER', value=-1)])
+                doc = self.folder / (control+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'failed')
+                self.assertIn('must be nonnegative', results['error']['message'])
+
     def test_linked_queue_selection_with_diverging_entry_ids_stays_partial(self):
         main = self.module(
             'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(10,queue,backing,first,status) '

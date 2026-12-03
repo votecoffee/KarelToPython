@@ -1013,8 +1013,9 @@ reads and writes. Later queue operations can bind a different backing ARRAY.
 Values read from saved files stay editable through queue copies and removals.
 
 Initialization can come from the source or a matching typed queue in the run
-context. Discovery uses saved entry IDs, order, and sequence for queue
-operations and keeps entry values editable. Project refresh retains the
+context. A synchronous linked entry can restore an imported queue from its
+pinned owner's context. Discovery uses saved entry IDs, order, and sequence
+for queue operations and keeps entry values editable. Project refresh retains the
 compatible queue or bank root when discovery uses that saved state.
 
 Linked entries and checked child segments follow queue edits with editable
@@ -1026,10 +1027,14 @@ still returns its capacity status and preserves the entry output.
 Programs can use these checks without a FILE backend. For an editable
 `MODIFY_QUEUE` selector on a small queue, discovery follows every possible
 match and the miss. It retains the ordered IDs and merges the possible values
-and statuses. `COPY_QUEUE` follows a bounded set of known entry ID and skip
-combinations, retaining each destination cell on paths that leave it untouched.
-An unrestricted copy control, differing queue IDs or order after an edit, and
-unproven storage or capacity still yield partial reports.
+and statuses. Edits with BYTE or SHORT selectors exclude IDs outside the
+selector's initialized type range. An edit that can only miss preserves the
+original entries and reports a miss. `COPY_QUEUE` follows known alternatives and
+editable BYTE controls. It groups combinations that start at the same entry,
+and retains each destination cell on paths that leave it untouched.
+Copy controls that could be negative, too many distinct copy starts,
+differing queue IDs or order after an edit, and unproven storage or capacity
+still yield partial reports.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1203.192810**.
+offline inspection and execution. The current build is **26.1203.193404**.
 
 ## Table of Contents
 
@@ -110,11 +110,11 @@ queue contents in `WAIT FOR` and `REPEAT UNTIL`. It also captures live FILE
 descriptors, banks, and selected rows. Linked discovery follows these `REPEAT` captures across pauses and
 iterations when it can track the FILE state in memory.
 Linked discovery follows edits and copies of queues initialized in the
-source or restored from the saved run context. An editable INTEGER payload
-can flow through append, insert, modify, copy, and retrieval while discovery
-tracks entry IDs, ordering, and status. It also follows editable selectors
-for small queue modifications and bounded combinations of copy controls.
-PATH and queue arguments
+source or restored from the saved context of a pinned program. An editable
+INTEGER payload can flow through append, insert, modify, copy, and retrieval
+while discovery tracks entry IDs, ordering, and status. It also follows
+editable selectors for small queue modifications and bounded copy controls,
+including editable BYTE entry IDs and skip counts. PATH and queue arguments
 keep their borrowed cells or private values across pauses in pinned routines.
 Whole PATH record parameters retain their slots, and field parameters keep
 their selected records through known edits. PATH assignment and same-schema

@@ -6006,25 +6006,60 @@ class _Analyzer(TeachDiscovery):
         if not choices and self.editable_queue_integer(selector):
             # Zero is the common miss case for edits. A full insert and an
             # edit on an empty queue do not depend on the selected ID.
+            highest_entry = {'BYTE': 255, 'SHORT': 32766}.get(selector.spec[0])
             if not entries or (name == 'INSERT_QUEUE' and len(entries) == capacity):
                 choices = (0,)
-            elif name == 'MODIFY_QUEUE' and len(entries) < MAX_SERVICE_CASES:
-                choices = (0, *(entry for entry, _ in entries))
+            elif name == 'MODIFY_QUEUE' or highest_entry is not None:
+                self.tick(len(entries))
+                hits = tuple(entry for entry, _ in entries if highest_entry is None or entry <= highest_entry)
+                if not hits or (name == 'MODIFY_QUEUE' and len(hits) < MAX_SERVICE_CASES):
+                    choices = (0, *hits)
         if not choices:
             raise _TaskOrderUnknown()
         return tuple((*payload, rt.integer(choice, line)) for choice in choices)
 
-    def task_queue_copy_cases(self, operands, line):
-        choices = operand_cases(operands, (0, 1)) or [[value.constant for value in operands]]
-        cases = tuple(tuple(rt.integer(value, line) for value in row) for row in choices)
-        if any(entry < 0 or skip < 0 for entry, skip in cases):
+    def task_queue_copy_options(self, value, line):
+        choices = scalar_options(value)
+        if not choices and self.editable_queue_integer(value) and value.spec == ['BYTE']:
+            return range(256)
+        controls = sorted(rt.integer(item, line) for item in choices or (value.constant,))
+        if controls[0] < 0:
             raise _TaskOrderUnknown()
-        return cases
+        return controls
+
+    def task_queue_copy_cases(self, operands, entries, line):
+        entry, skip = operands
+        selectors = self.task_queue_copy_options(entry, line)
+        skips = self.task_queue_copy_options(skip, line)
+        if len(selectors) == len(skips) == 1:
+            return ((selectors[0], skips[0]),)
+        stop = len(entries)
+        self.tick(stop)
+        positions = {entry_id: index for index, (entry_id, _) in enumerate(entries)}
+        cases = {}
+        for selector in selectors:
+            first = 0 if selector == 0 else positions.get(selector)
+            if first is None:
+                # All missing IDs have the same status and leave the target alone.
+                cases.setdefault(None, (selector, skips[0]))
+            else:
+                for offset in skips:
+                    # A valid selection is equivalent to copying from the head
+                    # with the absolute skip. Skips past the tail are equivalent.
+                    start = min(first + offset, stop)
+                    cases.setdefault(start, (0, start))
+                    if len(cases) > MAX_SERVICE_CASES:
+                        raise _TaskOrderUnknown()
+                    if start == stop:
+                        break
+            if len(cases) > MAX_SERVICE_CASES:
+                raise _TaskOrderUnknown()
+        return tuple(cases.values())
 
     def task_queue_edit_plans(self, name, actuals, previous, capacity, line):
         entries, sequence = previous.entries, previous.sequence
         if name == 'COPY_QUEUE':
-            cases = self.task_queue_copy_cases(actuals[2:4], line)
+            cases = self.task_queue_copy_cases(actuals[2:4], entries, line)
             target, *outputs = actuals[4:]
             output_capacity = self.task_queue_array_capacity(target)
         else:
@@ -6228,9 +6263,10 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             return queue
         load = getattr(self.saved_bindings, 'queue_topology', None)
+        linked_entry = self.checked_entry_segment and len(self.task_roots) == 1 and loc.owner in self.linked_plans
         if loc.kind == 'local':
             topology = None
-        elif loc.kind == 'variable' and loc.owner == self.task_roots[-1] and load is not None:
+        elif loc.kind == 'variable' and load is not None and (loc.owner == self.task_roots[-1] or linked_entry):
             topology = load(loc.owner, loc.root, loc.root_spec, loc.parts, tick=self.tick)
             if topology is not None:
                 self.binding_storage[loc.owner, loc.root] = loc.root_spec
