@@ -567,13 +567,45 @@ class FormalForStorageTests(unittest.TestCase):
         values = p.snapshot()
         self.assertEqual((values['N'], values['RESULT'], values['TOTAL']), (UNKNOWN, 5, 3))
 
-    def test_selector_cannot_write_a_global_before_formal_root_check(self):
-        with self.assertRaises(TranslationError) as error:
-            program('work(counters)', routines=('ROUTINE pick:INTEGER BEGIN n=9 RETURN 1 END pick '
-                                               'ROUTINE work(v:ARRAY[*] OF INTEGER) BEGIN '
-                                               'FOR v[pick()]=1 TO 2 DO ENDFOR END work'))
-        self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
-        self.assertIn('selector cannot write', str(error.exception))
+    def test_formal_array_selector_checks_named_global_before_call(self):
+        for output in ('n', 'counters[2]'):
+            with self.subTest(output=output):
+                p, translated = program('n=0 visits=0 counters[1]=17 counters[2]=18 work(counters)', routines=(
+                    f'ROUTINE pick:INTEGER BEGIN visits=visits+1 {output}=9 RETURN 1 END pick '
+                    'ROUTINE work(v:ARRAY[*] OF INTEGER) BEGIN FOR v[pick()]=1 TO 2 DO ENDFOR END work'
+                ))
+                row, = translated.report['reference_for_counters']
+                expected = 'N' if output == 'n' else 'COUNTERS'
+                self.assertEqual(row['selector_writable_globals'], [expected, 'VISITS'])
+                if output == 'n':
+                    values = p.run()
+                    self.assertEqual((values['N'], values['VISITS'], values['COUNTERS'][:2]), (9, 1, [UNKNOWN, 18]))
+                else:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'Formal FOR root overlaps writable global COUNTERS'):
+                        p.run()
+                    values = p.snapshot()
+                    self.assertEqual((values['N'], values['VISITS'], values['COUNTERS'][:2]), (0, 0, [17, 18]))
+
+    def test_dispatcher_resumes_selector_once_before_initializing_counter(self):
+        p, translated = program(
+            'counters[1]=17 counters[2]=18 result=0 visits=0 total=0 work(counters,result)',
+            routines=('ROUTINE pick(out:INTEGER):INTEGER BEGIN out=7 visits=visits+1 PAUSE RETURN 2 END pick '
+                      'ROUTINE work(v:ARRAY[*] OF INTEGER; output:INTEGER) BEGIN '
+                      'unused:: FOR v[pick(output)]=1 TO 2 DO total=total+v[2] ENDFOR END work'),
+            cooperative=True,
+        )
+        row, = translated.report['reference_for_counters']
+        self.assertEqual(row['selector_writable_formals'], ['OUTPUT'])
+        self.assertEqual(row['selector_writable_globals'], ['VISITS'])
+        with self.assertRaises(rt.KarelPause):
+            p.run()
+        values = p.snapshot()
+        self.assertEqual((values['RESULT'], values['VISITS'], values['TOTAL'], values['COUNTERS'][:2]),
+                         (7, 1, 0, [17, 18]))
+        p.resume()
+        values = p.snapshot()
+        self.assertEqual((values['RESULT'], values['VISITS'], values['TOTAL'], values['COUNTERS'][:2]),
+                         (7, 1, 3, [17, UNKNOWN]))
 
 
 class ReferenceForLifetimeTests(unittest.TestCase):

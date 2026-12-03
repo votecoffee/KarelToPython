@@ -242,6 +242,27 @@ class SavedProjectTests(unittest.TestCase):
         owner = result['programs']['LIB']['values']['ROUTE']['data']
         self.assertEqual(owner, {'COUNT': MISSING, 'OTHER': 9})
 
+    def test_imported_bank_counter_replays_disjoint_selector_outputs(self):
+        types = ('TYPE row_t=STRUCTURE count:INTEGER other:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')
+        lib = self.module('LIB', declarations=types+' VAR routes:ARRAY[2] OF route_t')
+        main = self.module(
+            'MAIN', 'routes[1].count=17 routes[2].count=23 decision=0 visits=0 total=0 '
+                    'work(decision) WRITE(total,decision,visits,CR)',
+            types+' VAR routes FROM LIB:ARRAY[2] OF route_t decision,visits,total:INTEGER',
+            'ROUTINE pick(v:INTEGER):INTEGER BEGIN v=7 visits=visits+1 RETURN 2 END pick '
+            'ROUTINE work(out:INTEGER) BEGIN '
+            'FOR routes[pick(out)].count=1 TO 2 DO '
+            'total=total+routes[2].count ENDFOR END work',
+        )
+        prepared = self.create(main, lib, discover=True)
+        self.assertTrue(prepared['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['text_output'].splitlines(), [' 3 7 1'])
+        owner = result['programs']['LIB']['values']['ROUTES']
+        self.assertEqual([cell['data']['COUNT'] for cell in owner], [17, MISSING])
+
     def test_imported_node_counter_discovers_owner_and_replays_edited_sibling(self):
         types = ('TYPE row_t=STRUCTURE count:INTEGER weight:INTEGER ENDSTRUCTURE '
                  'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')

@@ -17,6 +17,8 @@ class ForCounterBinding:
     private: bool
     writable_formals: tuple[str, ...]
     written_globals: tuple[str, ...]
+    selector_formals: tuple[str, ...]
+    selector_globals: tuple[str, ...]
 
 
 class LoopAnalysis:
@@ -56,19 +58,19 @@ class LoopAnalysis:
         if self.cooperative and not shared_root and self.implicit_counter_write(root, opaque_global=owned_data_root):
             self.error('E_FOR_COUNTER', 'Condition action or connected timer may modify this FOR counter root', token)
 
-        writable_formals = written_globals = ()
+        writes = ((), (), (), ())
         if shared_root:
             label = 'Formal FOR' if formal_root else 'Imported FOR'
             if not (path_root or rt.data_counter_root(schema)):
                 self.error('E_FOR_COUNTER', f'{label} requires integral data or PATH storage', token)
             scope = routine if routine is not None else Routine(self.program.name, token, None, [])
-            writable_formals, written_globals = self._check_shared_for_effects(
+            writes = self._check_shared_for_effects(
                 statement, scope, root, formals, token, label=label, formal_root=formal_root,
             )
         elif parameterized_outer:
             if not (path_root or owned_data_root) or root not in self.types or root in formals:
                 self.error('E_FOR_COUNTER', 'Parameterized routines require a fresh local FOR counter or an owned global root', token)
-            writable_formals = self._check_owned_for_formals(statement, routine, formals, token, path_root)
+            writes = self._check_owned_for_formals(statement, routine, formals, token, path_root)
         if root in self.active_counters:
             self.error('E_FOR_COUNTER', 'Nested loops cannot reuse an active FOR counter root', token)
 
@@ -81,57 +83,68 @@ class LoopAnalysis:
         elif schema[0] != 'INTEGER':
             self.error('E_FOR_COUNTER', 'FOR counter must be an INTEGER variable', token)
         return ForCounterBinding(root, schema, path_root, owned_data_root, formal_root, import_binding, private,
-                                 writable_formals, written_globals)
+                                 *writes)
 
     def _check_shared_for_effects(self, statement, scope, root, formals, token, *, label, formal_root):
         if self.has_unproved_shared_for_effect(statement):
             self.error('E_FOR_COUNTER', f'{label} cannot prove external, indirect or deferred writes disjoint', token)
         selector = self.routine_effects_in(scope, statement.args[0])
-        if selector.global_writes or selector.parameter_writes:
-            self.error('E_FOR_COUNTER', f'{label} selector cannot write global or parameter storage', token)
         bounds = self.routine_effects_in(scope, statement.args[1:3])
         body = self.routine_effects_in(scope, statement.body)
         root_writes = body.parameter_writes if formal_root else body.global_writes
         if root in root_writes:
             self.error('E_FOR_COUNTER', f'{label} body may write the counter root', token)
-        if bounds.timer_parameter_writes or body.timer_parameter_writes:
-            self.error('E_FOR_COUNTER', f'{label} bounds and body cannot change timer claims through parameters', token)
+        if selector.timer_parameter_writes or bounds.timer_parameter_writes or body.timer_parameter_writes:
+            self.error('E_FOR_COUNTER', f'{label} cannot change timer claims through parameters', token)
         writable_formals = bounds.parameter_writes | body.parameter_writes
         written_globals = bounds.global_writes | body.global_writes
-        if (any(not rt.for_output_type(formals[name]) for name in writable_formals)
-                or any(not rt.for_output_type(self.types[name]) for name in written_globals)):
+        all_formals = selector.parameter_writes | writable_formals
+        all_globals = selector.global_writes | written_globals
+        if (any(not rt.for_output_type(formals[name]) for name in all_formals)
+                or any(not rt.for_output_type(self.types[name]) for name in all_globals)):
             self.error('E_FOR_COUNTER', f'{label} cannot validate writable output storage', token)
+        if selector.parameter_writes or selector.global_writes:
+            self.features.add('FOR selectors with checked disjoint outputs')
         if bounds.parameter_writes or bounds.global_writes:
             self.features.add('FOR bounds with checked disjoint outputs')
         storage = 'formal' if formal_root else 'imported'
         self.features.add(f'FOR counter through checked {storage} storage')
-        return tuple(sorted(writable_formals)), tuple(sorted(written_globals))
+        return (tuple(sorted(writable_formals)), tuple(sorted(written_globals)),
+                tuple(sorted(selector.parameter_writes)), tuple(sorted(selector.global_writes)))
 
     def _check_owned_for_formals(self, statement, routine, formals, token, path_root):
         storage = 'PATH' if path_root else 'data'
         label = f'owned global {storage} FOR'
         if not routine.parameter_writes:
             self.features.add(label + ' with read-only parameters')
-            return ()
+            return (), (), (), ()
         selector = self.routine_effects_in(routine, statement.args[0])
         bounds = self.routine_effects_in(routine, statement.args[1:3])
         body = self.routine_effects_in(routine, statement.body)
         writable_formals = bounds.parameter_writes | body.parameter_writes
-        blocked = selector.parameter_writes | bounds.timer_parameter_writes | body.timer_parameter_writes
+        selector_formals = selector.parameter_writes
+        checked_formals = writable_formals | selector_formals
+        blocked = selector.timer_parameter_writes | bounds.timer_parameter_writes | body.timer_parameter_writes
         blocked.update(self.deferred_parameter_writes.get(routine.name, ()))
-        blocked.update(name for name in writable_formals if not rt.for_output_type(formals[name]))
+        blocked.update(name for name in checked_formals if not rt.for_output_type(formals[name]))
         if blocked:
             names = ', '.join(sorted(blocked))
             self.error('E_FOR_COUNTER', f'Owned global {storage} FOR may alias writable parameters: {names}', token)
+        selector_globals = ()
+        if selector_formals:
+            if (self.has_unproved_shared_for_effect(statement.args[0])
+                    or any(not rt.for_output_type(self.types[name]) for name in selector.global_writes)):
+                self.error('E_FOR_COUNTER', f'Owned global {storage} FOR cannot prove selector effects disjoint', token)
+            selector_globals = tuple(sorted(selector.global_writes))
+            self.features.add('FOR selectors with checked disjoint outputs')
         if bounds.parameter_writes:
             if self.has_unproved_shared_for_effect(statement.args[1:3]):
                 self.error('E_FOR_COUNTER', f'Owned global {storage} FOR cannot prove bound effects disjoint', token)
             self.features.add('FOR bounds with checked disjoint outputs')
-        if not writable_formals:
+        if not checked_formals:
             self.features.add(label + ' with parameter writes outside the loop')
-            return ()
-        outputs = tuple(sorted(writable_formals))
-        output_types = [formals[name] for name in outputs]
+            return (), (), (), ()
+        output_types = [formals[name] for name in checked_formals]
         has_path_output = any(rt.path_counter_root(spec) for spec in output_types)
         has_queue_output = any(rt.queue_io_type(spec) for spec in output_types)
         if has_path_output:
@@ -140,7 +153,7 @@ class LoopAnalysis:
             self.features.add(label + ' with checked disjoint queue parameters')
         if not (has_path_output or has_queue_output):
             self.features.add(label + ' with checked disjoint data parameters')
-        return outputs
+        return tuple(sorted(writable_formals)), (), tuple(sorted(selector_formals)), selector_globals
 
     def check_for_reference_schema(self, spec, token):
         if spec[0] not in INTEGRAL_TYPES:

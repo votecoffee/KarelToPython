@@ -100,13 +100,18 @@ collection arrays, when their actual storage is disjoint from the entire
 counter root. Entry checks include writable argument slots, descendant cells,
 live queue backing cells, and timers claimed anywhere in the same root.
 
-The owned-global guard runs after the counter selector and before either bound.
-It checks all writable destinations together, so an alias in the final bound
-also prevents the initial bound from running. Retained writable aliases,
-unproved effects, writes through parameters in selectors or deferred actions,
-and timer operations through parameters in the bounds or body remain excluded.
-A timer on a parameter can be disconnected before entry, and a source helper's
-timer on a borrowed parameter expires when that helper returns.
+A selector can write an eligible parameter if its actual storage is disjoint
+from the counter root. When a selector writes through a parameter, the guard
+checks that parameter and every named global the selector can write before
+running the selector. The selector runs once. The runtime then verifies that
+the selected cell belongs to the same root and checks destinations used by
+either bound or the body. An alias in the final bound prevents the initial
+bound from running. Effects from the completed selector are retained.
+
+Retained writable aliases, unproved effects, deferred parameter writes, and
+timer changes through parameters in the selector, bounds, or body remain
+excluded. A timer on a parameter can be disconnected before entry, and a
+source helper's timer on a borrowed parameter expires when that helper returns.
 
 ### Counters in formal arguments
 
@@ -117,12 +122,13 @@ retains its private argument storage. Ordinary cleanup clears the captured
 cell in either case.
 
 The compiler tracks writes through built-ins and transitive routine calls.
-The selector can write fresh local storage. Either bound and the loop body can
-write other parameters and named globals. Before the initial bound, the runtime
-checks all those destinations and live timers against the whole formal root. Enabled condition handlers in the current task's
-call chain and pending local motion callbacks block entry. External, indirect
-and deferred effects reachable from the selector, bounds or body remain
-outside this proof.
+The selector, either bound, and the body can write other parameters and named
+globals when those outputs are disjoint from the whole formal root. The runtime
+checks tracked selector outputs before evaluating the selector. It checks
+bound and body outputs after cell selection and before the initial bound.
+Live timers on the root, enabled condition handlers in the current task's
+call chain, and pending local motion callbacks block entry. Unproved
+external, indirect, and deferred effects remain outside this proof.
 
 ### Counters in imported variables
 
@@ -171,6 +177,8 @@ routine stack or paused dispatcher as an executable checkpoint.
 
 `reference_for_counters` records each counter's selector text, declared root,
 source line/column, selector kind and capture/cleanup/root-protection policy.
+The optional fields `selector_writable_formals` and `selector_writable_globals`
+identify outputs checked before selector evaluation.
 Dispatcher `for_scopes.counter` retains the full selector description rather than
 only its final field name. Pure type inspection does not duplicate selector calls.
 `reference_for_counter_policy` describes the accepted domains and remaining

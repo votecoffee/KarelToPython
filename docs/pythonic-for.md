@@ -60,13 +60,12 @@ translated KAREL calls; host callbacks retain their ordinary external side effec
 
 ## Bounds and cleanup
 
-Bounds retain the chosen [evaluation order](evaluation-order.md): evaluate the
-counter selector first for reference counters under their capture contract, then the
-initial expression once, store it in the counter, then evaluate the final
-expression once. Checked loops can call a bound function that writes a
-[disjoint output](reference-for-counters.md#conservative-write-proof). The
-runtime checks outputs from both bounds before evaluating the initial one. Capture the resulting counter/start and inclusive stop for
-Python range iteration. A final-bound function may read or change the newly
+For reference counters, check any tracked selector outputs and evaluate
+the selector once. Verify the captured cell and check outputs from both
+bounds and the body. The [evaluation order](evaluation-order.md) then stores
+the initial expression's value in the counter before evaluating the final
+expression, once each. The loop captures the resulting start and inclusive
+stop for Python range iteration. A final-bound function may read or change the newly
 initialized counter; this affects the captured start. Nested bounds may not
 write an already active outer counter.
 

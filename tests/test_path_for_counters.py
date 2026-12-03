@@ -682,14 +682,42 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
                     self.assertEqual((values['SOURCE']['data']['COUNT'], values['QUEUE']['entries']), (U, []))
                     self.assertEqual(values['ENTRIES'], [9, 0])
 
-    def test_counter_selector_cannot_write_through_a_parameter(self):
-        with self.assertRaises(TranslationError) as error:
-            build('work(result)', routines=(
-                'ROUTINE pick(v:INTEGER):INTEGER BEGIN v=7 RETURN 1 END pick '
-                'ROUTINE work(v:INTEGER) BEGIN FOR bank[pick(v)].count=1 TO 2 DO ENDFOR END work'
-            ))
-        self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
-        self.assertIn('may alias writable parameters: V', str(error.exception))
+    def test_selector_checks_both_output_kinds_before_mutating_owned_path(self):
+        routines = ('ROUTINE pick(v:INTEGER):INTEGER BEGIN v=7 visits=visits+1 RETURN 1 END pick '
+                    'ROUTINE work(v:INTEGER) BEGIN FOR bank[pick(v)].count=1 TO 2 DO '
+                    'total=total+bank[1].count ENDFOR END work')
+        for argument in ('result', 'bank[2].other'):
+            with self.subTest(argument=argument):
+                p, translated = build(f'bank[1].count=17 bank[2].other=9 total=0 result=0 work({argument})',
+                                      routines=routines)
+                row, = translated.report['reference_for_counters']
+                self.assertEqual(row['selector_writable_formals'], ['V'])
+                self.assertEqual(row['selector_writable_globals'], ['VISITS'])
+                if argument == 'result':
+                    values = p.run()
+                    self.assertEqual((values['RESULT'], values['VISITS'], values['TOTAL']), (7, 1, 3))
+                    self.assertEqual(values['BANK'][0]['data']['COUNT'], U)
+                else:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+                        p.run()
+                    values = p.snapshot()
+                    self.assertEqual((values['RESULT'], values['VISITS'], values['TOTAL']), (0, 0, 0))
+                    self.assertEqual(values['BANK'][0]['data']['COUNT'], 17)
+                self.assertEqual(values['BANK'][1]['data']['OTHER'], 9)
+
+    def test_bound_alias_is_checked_after_disjoint_selector_and_before_initial_value(self):
+        p, _ = build('bank[1].count=17 bank[2].other=9 work(result,bank[2].other)', routines=(
+            'ROUTINE pick(v:INTEGER):INTEGER BEGIN v=7 RETURN 1 END pick '
+            'ROUTINE first_value:INTEGER BEGIN visits=visits+1 RETURN 1 END first_value '
+            'ROUTINE last_value(v:INTEGER):INTEGER BEGIN v=4 RETURN 2 END last_value '
+            'ROUTINE work(selected:INTEGER; bound:INTEGER) BEGIN '
+            'FOR bank[pick(selected)].count=first_value() TO last_value(bound) DO ENDFOR END work'
+        ))
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter BOUND'):
+            p.run()
+        values = p.snapshot()
+        self.assertEqual((values['RESULT'], values['VISITS']), (7, 0))
+        self.assertEqual((values['BANK'][0]['data']['COUNT'], values['BANK'][1]['data']['OTHER']), (17, 9))
 
     def test_parameter_writes_that_can_run_during_the_loop_are_rejected(self):
         cases = (

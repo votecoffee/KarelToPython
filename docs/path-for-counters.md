@@ -89,12 +89,14 @@ through the usual checked routine argument or source reference. Direct
 assignments and queue operations preserve their normal borrowing and copy
 rules, including private flat slices and explicitly borrowed BYNAME prefixes.
 
-The disjoint-output check covers direct assignments, checked routine calls
-and FILE input into eligible parameters. FILE outputs remain outside this check.
-Parameter writes in the selector, timer operations on parameters in the bounds
-or body, and unproved external, indirect or deferred effects remain outside
-the bound-output proof. A routine can connect or disconnect a timer on a
-parameter outside the loop. When that parameter aliases the PATH root,
+The disjoint-output check covers direct assignments, checked routine calls,
+and FILE input into eligible parameters. If an owned PATH selector writes
+through a parameter, the runtime checks its parameter and named global
+destinations against the whole root before evaluating the selector.
+The selector runs once and the selected cell is verified before either bound.
+FILE outputs, timer changes through parameters, and unproved external,
+indirect, or deferred effects remain outside this proof. A routine can
+connect or disconnect a timer on a parameter outside the loop. When that parameter aliases the PATH root,
 disconnecting it before entry lets the loop run. A conditional disconnect is
 checked against the live claim on the path actually taken. An unrelated live timer can continue running. A source helper's
 frame-scoped timer is released when the helper returns. These rules also apply
@@ -136,5 +138,6 @@ are not persisted. Authored examples use DONE guards for exact value replay.
 `path_counter`, `root_type_spec` and `root_ownership`; USING capture rows add
 `path_node` for frozen node selectors. For an owned global PATH loop with
 writable arguments, `disjoint_writable_formals` names the arguments checked
-at entry. The [semantics ledger](semantics/path_for_semantics.json)
+at entry. The optional `selector_writable_formals` and `selector_writable_globals`
+fields identify outputs checked before the selector runs. The [semantics ledger](semantics/path_for_semantics.json)
 links authored offline evidence separately from native acceptance.

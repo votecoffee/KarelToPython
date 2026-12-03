@@ -75,30 +75,36 @@ def _queue_overlaps(value, root_cells, line):
     return False
 
 
-def path_for_reference(root, spec, target, line=None, *, state=None, writable_formals=()):
+def path_for_reference(root, spec, target, line=None, *, state=None, writable_formals=(),
+                       written_globals=(), before_selector=False):
     """Check an owned PATH counter or a leaf of its bank."""
     return _checked_reference(root, spec, target, line, state, writable_formals,
-                              label='PATH FOR', path_root=True)
+                              label='PATH FOR', path_root=True, written_globals=written_globals,
+                              before_selector=before_selector)
 
 
-def data_for_reference(root, spec, target, line=None, *, state=None, writable_formals=()):
+def data_for_reference(root, spec, target, line=None, *, state=None, writable_formals=(),
+                       written_globals=(), before_selector=False):
     """Check an owned data counter used by a parameterized routine."""
     return _checked_reference(root, spec, target, line, state, writable_formals,
-                              label='Global FOR', path_root=False)
+                              label='Global FOR', path_root=False, written_globals=written_globals,
+                              before_selector=before_selector)
 
 
-def formal_for_reference(root, formal_spec, target, line=None, *, state, writable_formals=(), written_globals=()):
+def formal_for_reference(root, formal_spec, target, line=None, *, state, writable_formals=(),
+                         written_globals=(), before_selector=False):
     """Check the actual caller storage and the current task's deferred callbacks."""
     from . import runtime as rt
 
     if not ordinary(root) or not rt.parameter_accepts(formal_spec, root.spec):
         raise rt.KarelRuntimeError('Formal FOR requires an ordinary matching argument reference', line)
-    return _shared_reference(root, root.spec, target, line, state, writable_formals, written_globals,
-                             label='Formal FOR', ownership='argument')
+    return _checked_reference(root, root.spec, target, line, state, writable_formals,
+                              label='Formal FOR', path_root=path_counter_root(root.spec), ownership='argument',
+                              written_globals=written_globals, before_selector=before_selector)
 
 
 def imported_for_reference(root, spec, target, line=None, *, state, import_binding,
-                           writable_formals=(), written_globals=()):
+                           writable_formals=(), written_globals=(), before_selector=False):
     """Verify the linked owner of an imported counter before evaluating its bounds."""
     from . import runtime as rt
 
@@ -110,11 +116,12 @@ def imported_for_reference(root, spec, target, line=None, *, state, import_bindi
     origin = source.reference(foreign, line, global_only=True)
     if not ordinary(origin) or origin.spec != spec or origin.storage is not root.storage or origin.key != root.key:
         raise rt.KarelRuntimeError(error, line)
-    return _shared_reference(root, spec, target, line, state, writable_formals, written_globals,
-                             label='Imported FOR', ownership='linked')
+    return _checked_reference(root, spec, target, line, state, writable_formals,
+                              label='Imported FOR', path_root=path_counter_root(spec), ownership='linked',
+                              written_globals=written_globals, before_selector=before_selector)
 
 
-def _shared_reference(root, spec, target, line, state, writable_formals, written_globals, *, label, ownership):
+def _check_callbacks(state, line, label):
     from . import runtime as rt
 
     current = state
@@ -125,20 +132,18 @@ def _shared_reference(root, spec, target, line, state, writable_formals, written
     motion = state.execution.motion
     if motion is not None and motion.has_pending_callbacks(state):
         raise rt.KarelRuntimeError(f'{label} cannot verify pending motion callbacks in this task', line)
-    globals_ = tuple((name, state.reference(name, line, global_only=True)) for name in written_globals)
-    return _checked_reference(root, spec, target, line, state, writable_formals,
-                              label=label, path_root=path_counter_root(spec),
-                              writable_globals=globals_, ownership=ownership)
 
 
-def _checked_reference(root, spec, target, line, state, writable_formals, *,
-                       label, path_root, writable_globals=(), ownership='owned'):
+def _checked_reference(root, spec, target, line, state, writable_formals, *, label, path_root,
+                       written_globals=(), ownership='owned', before_selector=False):
     from . import runtime as rt
 
     eligible = path_counter_root(spec) if path_root else data_counter_root(spec)
-    if (not rt._pythonic() or not eligible or not ordinary(root) or root.spec != spec
-            or not ordinary(target) or target.spec not in INTEGRAL_COUNTERS):
+    valid_target = target is None if before_selector else ordinary(target) and target.spec in INTEGRAL_COUNTERS
+    if not rt._pythonic() or not eligible or not ordinary(root) or root.spec != spec or not valid_target:
         raise rt.KarelRuntimeError(f'{label} requires {ownership} storage and an ordinary integral leaf', line)
+    if before_selector or ownership != 'owned':
+        _check_callbacks(state, line, label)
     root_value = root.raw()
     if path_root:
         _validate_collection(spec, root_value, line)
@@ -146,9 +151,10 @@ def _checked_reference(root, spec, target, line, state, writable_formals, *,
         rt._aggregate_value(spec, root_value, line, allow_partial=True)
 
     claims = state.execution._timer_claims if state is not None else ()
-    check_aliases = bool(writable_formals or writable_globals)
+    check_aliases = bool(writable_formals or written_globals)
     root_cells = set()
-    found = False
+    # The early check protects selector effects before a target cell exists.
+    found = before_selector
 
     def visit(schema, value, storage, key, *, ordinary_leaf=True):
         nonlocal found
@@ -184,6 +190,7 @@ def _checked_reference(root, spec, target, line, state, writable_formals, *,
     visit(spec, root_value, root.storage, root.key)
     if not found:
         raise rt.KarelRuntimeError(f'{label} requires a matching integral cell in its current {ownership} root', line)
+    writable_globals = tuple((name, state.reference(name, line, global_only=True)) for name in written_globals)
     for kind, outputs in (('parameter', writable_formals), ('global', writable_globals)):
         for name, output in outputs:
             if not ordinary(output) or not for_output_type(output.spec):
