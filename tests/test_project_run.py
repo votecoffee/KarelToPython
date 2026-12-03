@@ -328,6 +328,85 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'seed'}])
         self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('BIAS', 'required')])
 
+    def test_linked_entry_discovers_file_work_reached_through_imported_function(self):
+        main = self.module(
+            'MAIN', 'IF TRUE THEN result=process(streams[2])+bias ENDIF',
+            'VAR streams FROM LIB:ARRAY[2,2] OF FILE bias,result:INTEGER',
+            'ROUTINE process(row:ARRAY[*] OF FILE):INTEGER FROM LIB',
+        )
+        lib = self.module(
+            'LIB', declarations='VAR streams:ARRAY[2,2] OF FILE',
+            routines=("ROUTINE exchange(stream:FILE; value:INTEGER) BEGIN OPEN FILE stream('WB','result') "
+                      "WRITE stream(41) CLOSE FILE stream OPEN FILE stream('RB','result') READ stream(value) "
+                      'CLOSE FILE stream END exchange ROUTINE process(row:ARRAY[*] OF FILE):INTEGER '
+                      'VAR n:INTEGER BEGIN exchange(row[1],n) RETURN n END process'),
+        )
+        prepared = self.create(main, lib, context={'files': {}}, discover=True)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['program'], row['path'], row['certainty']) for row in report['inputs']],
+                         [('MAIN', 'BIAS', 'required')])
+        runner.save_input_value(self.document, ('variable', 'MAIN', 'BIAS'), 'INTEGER', '1',
+                                expected=self.document.read_bytes())
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 42)
+        self.assertEqual(results['context']['files'], {'result': {'hex': '29000000'}})
+        streams = results['programs']['LIB']['values']['STREAMS']
+        self.assertEqual((streams[0][0]['file'], streams[1][0]['position']), (None, 4))
+
+    def test_linked_default_file_read_keeps_dependency_when_selector_is_editable(self):
+        lib = self.module('LIB', declarations='\n%CRTDEVICE\nVAR status:INTEGER',
+                          routines='ROUTINE receive(v:INTEGER) BEGIN READ(v) END receive')
+        for case, expression in (('scalar', 'n+bias'), ('index', 'choices[n]+bias')):
+            with self.subTest(case=case):
+                main = self.module('MAIN', f'receive(n) result={expression}',
+                                   'VAR n,bias,result:INTEGER choices:ARRAY[2] OF INTEGER',
+                                   'ROUTINE receive(v:INTEGER) FROM LIB')
+                context = dict(files={'seed': '1'},
+                               predefined_files={'INPUT': {'name': 'seed', 'mode': 'RO'}})
+                document = self.folder / (case+'.run.json')
+                prepared = create_project_document([main, lib], document, entry='MAIN',
+                                                   context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertEqual(report['context_requirements'],
+                                 [{'service': 'predefined_files', 'address': 'INPUT'},
+                                  {'service': 'files', 'address': 'seed'}])
+                self.assertEqual(report['complete'], case == 'scalar')
+                if case == 'scalar':
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('BIAS', 'required')])
+                else:
+                    self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+
+    def test_linked_entry_tracks_named_file_operations_without_open(self):
+        main = self.module('MAIN', 'copy_seed(code) IF code=0 THEN result=bias ELSE result=99 ENDIF',
+                           'VAR code,bias,result:INTEGER', 'ROUTINE copy_seed(status:INTEGER) FROM LIB')
+        lib = self.module('LIB', routines="ROUTINE copy_seed(status:INTEGER) BEGIN "
+                                         "COPY_FILE('seed','output',FALSE,FALSE,status) END copy_seed")
+        context = dict(files={'seed': '41'}, variables=[dict(program='MAIN', path='BIAS', type='INTEGER', value=1)])
+        prepared = self.create(main, lib, context=context, discover=True)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'seed'}])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('BIAS', 'required')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 1)
+        self.assertEqual(results['context']['files'], {'seed': {'hex': '3431'}, 'output': {'hex': '3431'}})
+
+    def test_linked_entry_tracks_query_on_configured_file_without_open(self):
+        main = self.module('MAIN', 'cursor=GET_FILE_POS(INPUT) IF cursor=0 THEN result=bias ELSE result=99 ENDIF',
+                           'VAR cursor,result,bias:INTEGER')
+        prepared = self.create(main, discover=True, context={
+            'files': {'seed': '41'},
+            'predefined_files': {'INPUT': {'name': 'seed', 'mode': 'RO'}},
+        })
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual(report['context_requirements'], [{'service': 'predefined_files', 'address': 'INPUT'}])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('BIAS', 'required')])
+
     def test_imported_node_counter_discovers_owner_and_replays_edited_sibling(self):
         types = ('TYPE row_t=STRUCTURE count:INTEGER weight:INTEGER ENDSTRUCTURE '
                  'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')

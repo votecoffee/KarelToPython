@@ -8136,13 +8136,19 @@ def _analyze_plan(plan, target, *, linked_plans, track_handlers, track_tasks, sa
     modeled_entry = False
     if (track_handlers and track_tasks and plan.get('status') == 'available'
             and getattr(saved_bindings, 'memory_files', None) is not None):
-        rules = memory_entry_rules(plan, analyzer.tick, predefined_files=saved_bindings.predefined_files)
+        try:
+            rules = memory_entry_rules(plan, linked_plans, analyzer.tick,
+                                       predefined_files=saved_bindings.predefined_files)
+        except _Limit:
+            rules = None
         if rules is not None:
             modeled_entry = analyzer.discover_memory_entry(_Flow(), rules)
-            if not modeled_entry:
-                file_context = {key: row for key, row in analyzer.contexts.items() if row['service'] == 'files'}
-                analyzer = _Analyzer(plan, **options)
-                analyzer.contexts.update(file_context)
+        if not modeled_entry:
+            # Discard speculative variable facts and keep verified FILE dependencies.
+            file_context = {key: row for key, row in analyzer.contexts.items()
+                            if row['service'] in ('files', 'predefined_files')}
+            analyzer = _Analyzer(plan, **options)
+            analyzer.contexts.update(file_context)
     modules = linked_plans.values() if linked_plans is not None else (plan,)
     for module in modules:
         if module.get('status') != 'available':

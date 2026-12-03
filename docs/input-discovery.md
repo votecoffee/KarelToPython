@@ -45,14 +45,20 @@ signatures. It tracks reference arguments and resolves imported globals to the
 program that owns their storage. A candidate's `program` gives that owner.
 Each source location's `program` identifies the module containing the read.
 
-With a configured memory backend, discovery can follow explicit FILE
-operations in the entry and its checked synchronous routines. It tracks
-scalar descriptors and borrowed FILE rows by their original cells, including
-rows imported from another module. Reads can fill PATHs and PATH banks with
-known topology. Reads can also consume source-written bytes for selectors
-and preserve cursor state across routine calls. Reads of
-saved bytes record the file dependency and leave the value editable. If that
-value selects a counter or another address, the report remains partial.
+With a configured memory backend, discovery follows checked FILE operations
+in the entry and its reachable synchronous routines, including routines
+defined in another pinned module. The entry can delegate all its FILE work.
+Supported operations include explicit transfers, configured default
+`READ`/`WRITE`, descriptor queries and file-name operations such as `COPY_FILE`.
+Default routes follow the settings of the module that issues the I/O. The analyzer
+tracks scalar descriptors and borrowed FILE rows by their original cells,
+including rows imported from another module.
+
+Reads can fill PATHs and PATH banks with known topology, consume
+source-written bytes for selectors, and preserve cursor state across calls.
+Reads of saved bytes record the file dependency and leave the value editable.
+If that value selects a counter or another address, the report remains
+partial and identifies the known file and configured alias.
 
 The entry model follows the emitted output checks on guarded ordinary
 `FOR` counters. Selector outputs are checked before selection and bound and

@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1203.184318**.
+offline inspection and execution. The current build is **26.1203.185222**.
 
 ## Table of Contents
 
@@ -121,11 +121,11 @@ Direct subscripts retain a PATH already selected before a pausing index.
 The analyzer also preserves captured records and entries while format
 routines run.
 Linked discovery follows text and binary `READ` and `WRITE` on memory files
-in checked entry programs and child task segments. It
-tracks predefined routes and source-declared FILE cells through attributes,
-open, seek, availability queries, idle cancellation, close, and reopen.
-Direct FILE arguments retain their original descriptors across calls to pinned
-routines. Reads retain selected destinations across pauses, including PATH
+in checked entry programs, their linked routines, and child task segments.
+It tracks predefined routes, including default input and output, and
+source-declared FILE cells through attributes, open, seek, availability
+queries, idle cancellation, close, and reopen. Direct FILE arguments retain
+their original descriptors across calls to pinned routines. Reads retain selected destinations across pauses, including PATH
 headers, nodes, ranges, and bank selections. Discovery checks CONFIG turn
 limits and whole POSITION orientation before publishing any field or cursor
 facts. Reads also cover existing entries in initialized queues and queue banks.

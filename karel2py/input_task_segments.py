@@ -532,11 +532,46 @@ class _SegmentRules:
         return kind in ('write_items', 'signal_event') and all(self.operand(arg) for arg in args)
 
 
-def memory_entry_rules(plan, tick, *, predefined_files=()):
-    """Use the staged model for an entry with explicit memory FILE operations."""
-    if any(node['kind'] in ('file_open', 'file_read', 'file_write', 'file_close', 'file_cancel')
-           for node in plan['body']):
-        return _SegmentRules(plan, tick, structured=True, predefined_files=predefined_files)
+def _memory_file_operation(plan, node, predefined_files):
+    kind = node['kind']
+    if kind in ('file_open', 'file_read', 'file_write', 'file_close', 'file_cancel'):
+        return True
+    alias = plan.get('default_write_file')
+    if kind == 'read' and alias == 'OUTPUT':
+        alias = 'INPUT'
+    if kind in ('read', 'write_items'):
+        return alias in predefined_files
+    name = node.get('value') if kind == 'call' else None
+    if name is None or name in plan['routines']:
+        return False
+    return (
+        name in FILE_TASK_QUERIES or file_task_procedure(plan, node) or named_file_task_procedure(plan, node)
+    )
+
+
+def memory_entry_rules(plan, linked_plans, tick, *, predefined_files=()):
+    """Select the staged model when reachable source may use memory FILEs."""
+    pending = [(plan, plan['body'])]
+    visited_routines = set()
+    while pending:
+        owner, node = pending.pop()
+        tick()
+        if type(node) is list:
+            pending.extend((owner, item) for item in reversed(node))
+            continue
+        if type(node) is not dict or 'kind' not in node:
+            continue
+        if _memory_file_operation(owner, node, predefined_files):
+            return _SegmentRules(plan, tick, structured=True, predefined_files=predefined_files)
+        pending.extend((owner, node[field]) for field in ('alternate', 'body', 'args') if node.get(field))
+        name = node.get('value') if node['kind'] == 'call' else None
+        if name in owner['routines']:
+            target, routine = resolve_routine(owner, linked_plans, name, owner['routines'][name])
+            if routine is not None:
+                key = target['program'], name
+                if key not in visited_routines:
+                    visited_routines.add(key)
+                    pending.append((target, routine['body']))
     return None
 
 
