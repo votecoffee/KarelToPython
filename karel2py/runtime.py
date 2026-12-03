@@ -1743,13 +1743,10 @@ def same_array_storage(first,second):
     return left is right and li==ri
 
 
-def resource_array_prefix_reference(array,index,expected,line=None,*,check=None):
-    """Borrow original resource cells; no descriptor/collection allocation or copy."""
-    if not _pythonic():raise KarelRuntimeError('Resource ARRAY prefixes require Pythonic mode',line)
-    indexes=index if type(index) is tuple else (index,)
-    if (type(array) is not Array or array_prefix_type(expected,len(indexes)) is None
-            or not resource_array_type(expected)):
-        raise KarelRuntimeError('Resource ARRAY prefix requires matching incomplete ARRAY storage',line)
+def _validate_resource_array_storage(array, expected, line, *, check=None):
+    """Validate a concrete resource bank without copying its cells."""
+    if type(array) is not Array:
+        raise KarelRuntimeError('Resource ARRAY requires matching concrete storage', line)
     from .dynamic import creation_cost
     from .storage import _collection_array_units,collection_payload
     try:
@@ -1783,6 +1780,16 @@ def resource_array_prefix_reference(array,index,expected,line=None,*,check=None)
                 collection_payload(schema,current)
             except (ValueError,KarelRuntimeError) as exc:raise KarelRuntimeError('Resource ARRAY prefix contents: '+str(exc),line) from exc
         if units>32767:raise KarelRuntimeError('Resource ARRAY prefix exceeds 32767 content units',line)
+
+
+def resource_array_prefix_reference(array,index,expected,line=None,*,check=None):
+    """Borrow original resource cells; no descriptor/collection allocation or copy."""
+    if not _pythonic():raise KarelRuntimeError('Resource ARRAY prefixes require Pythonic mode',line)
+    indexes=index if type(index) is tuple else (index,)
+    if (type(array) is not Array or array_prefix_type(expected,len(indexes)) is None
+            or not resource_array_type(expected)):
+        raise KarelRuntimeError('Resource ARRAY prefix requires matching incomplete ARRAY storage',line)
+    _validate_resource_array_storage(array, expected, line, check=check)
     current=array
     while True:
         width=len(current.shape)

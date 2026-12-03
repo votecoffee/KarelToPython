@@ -96,8 +96,10 @@ destinations against the whole root before evaluating the selector.
 The selector runs once and the selected cell is verified before either bound.
 CONNECT and DISCONNECT through a parameter follow the same output checks.
 A timer already connected on the PATH root must be disconnected before entry.
-FILE outputs and unproved external, indirect, or deferred effects remain
-outside this proof. A conditional disconnect is
+Explicit FILE handles and live FILE ARRAY arguments, including borrowed rows
+and planes, also use the disjoint-output check. FILE input destinations have
+their own overlap check. Unproved external, indirect, or deferred effects
+remain outside this proof. A conditional disconnect is
 checked against the live claim on the path actually taken. An unrelated live timer can continue running. A source helper's
 frame-scoped timer is released when the helper returns. These rules also apply
 to compiled linked routines. Named timer operations that directly target the

@@ -145,11 +145,14 @@ class LoopAnalysis:
         output_types = [formals[name] for name in checked_formals]
         has_path_output = any(rt.path_counter_root(spec) for spec in output_types)
         has_queue_output = any(rt.queue_io_type(spec) for spec in output_types)
+        has_file_output = any(rt.file_storage_type(spec) for spec in output_types)
+        if has_file_output:
+            self.features.add(label + ' with checked disjoint FILE parameters')
         if has_path_output:
             self.features.add(label + ' with checked disjoint PATH parameters')
         if has_queue_output:
             self.features.add(label + ' with checked disjoint queue parameters')
-        if not (has_path_output or has_queue_output):
+        if not (has_path_output or has_queue_output or has_file_output):
             self.features.add(label + ' with checked disjoint data parameters')
         return tuple(sorted(writable_formals)), (), tuple(sorted(selector_formals)), selector_globals
 

@@ -405,6 +405,25 @@ class ImportedDataForTests(unittest.TestCase):
         self.assertEqual(observed['MAIN']['values']['TOTAL'], 5)
         self.assertEqual(observed['LIB']['values']['N'], UNKNOWN)
 
+    def test_imported_final_bound_tracks_named_file_service_effect(self):
+        sources = {
+            'main': ('PROGRAM MAIN VAR n FROM LIB:INTEGER log_file FROM LIB:FILE total:INTEGER '
+                     'ROUTINE finish:INTEGER BEGIN CLR_IO_STAT(log_file) RETURN 2 END finish '
+                     'ROUTINE work(seed:INTEGER) BEGIN '
+                     'FOR n=seed TO finish() DO total=total+n ENDFOR END work '
+                     'BEGIN total=0 work(1) END MAIN'),
+            'lib': 'PROGRAM LIB VAR n:INTEGER log_file:FILE BEGIN END LIB',
+        }
+        linked = translate_project(sources)
+        row, = linked.translations['MAIN'].report['reference_for_counters']
+        self.assertEqual(row['disjoint_writable_globals'], ['LOG_FILE', 'TOTAL'])
+        project = linked.instantiate()
+        handle = project.programs['LIB']._state.reference('LOG_FILE').raw()
+        handle.status = 4
+        observed = project.run('MAIN')
+        self.assertEqual((observed['MAIN']['values']['TOTAL'], observed['LIB']['values']['N']), (3, UNKNOWN))
+        self.assertEqual(handle.status, 0)
+
     def test_imported_final_bound_can_disconnect_independent_caller_timer(self):
         sources = {
             'main': ('PROGRAM MAIN VAR n FROM LIB:INTEGER elapsed,total:INTEGER '
@@ -600,6 +619,24 @@ class FormalForStorageTests(unittest.TestCase):
                         p.run()
                     values = p.snapshot()
                     self.assertEqual((values['N'], values['VISITS'], values['COUNTERS'][:2]), (0, 0, [17, 18]))
+
+    def test_formal_counter_selector_can_read_index_using_borrowed_file(self):
+        files = rt.MemoryFiles({'input': b'2\n'})
+        p, translated = program(
+            "counters[1]=17 counters[2]=23 total=0 OPEN FILE stream('RO','input') "
+            'work(counters,stream) CLOSE FILE stream',
+            decl=DECL+' stream:FILE',
+            routines=('ROUTINE pick(v:FILE):INTEGER VAR idx,code:INTEGER BEGIN '
+                      'SET_FILE_POS(v,0,code) READ v(idx) RETURN idx END pick '
+                      'ROUTINE work(items:ARRAY[*] OF INTEGER; input:FILE) BEGIN '
+                      'FOR items[pick(input)]=1 TO 2 DO total=total+items[2] ENDFOR END work'),
+            context=rt.ExecutionContext(files=files),
+        )
+        values = p.run()
+        self.assertEqual((values['TOTAL'], values['COUNTERS'][:2]), (3, [17, UNKNOWN]))
+        self.assertEqual((values['STREAM']['position'], values['STREAM']['open']), (1, False))
+        row, = translated.report['reference_for_counters']
+        self.assertEqual(row['selector_writable_formals'], ['INPUT'])
 
     def test_formal_counter_selector_can_run_transitive_scoped_timer(self):
         routines = ('ROUTINE tick(v:INTEGER) BEGIN CONNECT TIMER TO v END tick '

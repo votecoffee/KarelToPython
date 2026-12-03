@@ -612,6 +612,43 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
             p.run()
         self.assertEqual((count(p), raw(p).nodes), (17, []))
 
+    def test_disjoint_file_row_can_write_through_forwarded_descriptor(self):
+        files = rt.MemoryFiles()
+        p, translated = build(
+            "OPEN FILE items[2,1]('WO','out') work(items[2]) CLOSE FILE items[2,1]",
+            decl=DECL+' items:ARRAY[2,2] OF FILE',
+            routines=('ROUTINE emit(v:FILE; value:INTEGER) BEGIN WRITE v(value) END emit '
+                      'ROUTINE work(out:ARRAY[*] OF FILE) BEGIN '
+                      'FOR source.count=1 TO 2 DO emit(out[1],source.count) ENDFOR END work'),
+            context=rt.ExecutionContext(files=files),
+        )
+        selected = raw(p, 'ITEMS').values[2]
+        values = p.run()
+        self.assertEqual(files.snapshot(), {'out': b' 1 2'})
+        self.assertEqual(values['SOURCE']['data']['COUNT'], U)
+        self.assertIs(raw(p, 'ITEMS').values[2], selected)
+        self.assertIsNone(raw(p, 'ITEMS').values[0].name)
+        row, = translated.report['reference_for_counters']
+        self.assertEqual(row['disjoint_writable_formals'], ['OUT'])
+        self.assertEqual(translated.report['routine_effects']['EMIT']['potential_parameter_writes'], ['V'])
+
+    def test_malformed_writable_file_bank_fails_before_either_bound(self):
+        files = rt.MemoryFiles()
+        p, _ = build(
+            'work(items)',
+            decl=DECL+' items:ARRAY[2] OF FILE',
+            routines=('ROUTINE start_value:INTEGER BEGIN visits=1 RETURN 1 END start_value '
+                      'ROUTINE work(out:ARRAY[*] OF FILE) BEGIN '
+                      "FOR source.count=start_value() TO 2 DO OPEN FILE out[1]('WO','out') "
+                      'CLOSE FILE out[1] ENDFOR END work'),
+            context=rt.ExecutionContext(files=files),
+        )
+        descriptors = raw(p, 'ITEMS').values
+        descriptors[1] = descriptors[0]
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'cells must own distinct resources'):
+            p.run()
+        self.assertEqual((count(p), p.snapshot()['VISITS'], files.snapshot()), (17, 0, {}))
+
     def test_disjoint_body_timer_retains_its_claim_across_pause(self):
         routines = ('ROUTINE work(v:INTEGER) BEGIN '
                     'FOR source.count=1 TO 1 DO CONNECT TIMER TO v PAUSE '

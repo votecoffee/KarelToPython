@@ -265,8 +265,15 @@ class ResourcePrefixLinkedTests(unittest.TestCase):
 
 
 class ResourcePrefixAdditionalGuards(unittest.TestCase):
-    def test_path_header_integer_cannot_act_as_for_counter(self):
-        with self.assertRaises(TranslationError):build('route_t',routines='ROUTINE work(row:ARRAY OF route_t) BEGIN FOR row[1].count=1 TO 2 DO n=1 ENDFOR END work')
+    def test_borrowed_path_header_counter_clears_only_selected_leaf(self):
+        values = run(
+            'route_t', body='items[2,1].count=17 items[2,2].count=9 n=0 '+CALL,
+            routines=('ROUTINE work(row:ARRAY OF route_t) BEGIN '
+                      'FOR row[1].count=1 TO 2 DO n=n+row[1].count ENDFOR END work'),
+        )
+        selected, sibling = values['ITEMS'][1]
+        self.assertEqual((values['N'], selected['data']['COUNT'], sibling['data']['COUNT']),
+                         (3, {'uninitialized': True}, 9))
     def test_named_inner_array_identity_mismatch_is_rejected(self):
         p,_=build(kind='first_t',prefix='TYPE first_t=ARRAY[2]OF FILE second_t=ARRAY[2]OF FILE',routines='ROUTINE work(row:ARRAY OF second_t) BEGIN END work')
         with self.assertRaises(rt.KarelRuntimeError):p.run()

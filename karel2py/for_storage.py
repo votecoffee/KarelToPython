@@ -33,7 +33,9 @@ def for_output_type(spec):
     """Check which writable formal types have a bounded storage proof."""
     from . import runtime as rt
 
-    return path_counter_root(spec) or rt.queue_io_type(spec) or _ordinary_output_type(spec)
+    if type(spec) is not tuple or not spec:
+        return False
+    return rt.file_storage_type(spec) or path_counter_root(spec) or rt.queue_io_type(spec) or _ordinary_output_type(spec)
 
 
 def _validate_collection(spec, value, line):
@@ -194,7 +196,7 @@ def _checked_reference(root, spec, target, line, state, writable_formals, *, lab
     for kind, outputs in (('parameter', writable_formals), ('global', writable_globals)):
         for name, output in outputs:
             if not ordinary(output) or not for_output_type(output.spec):
-                raise rt.KarelRuntimeError(f'{label} writable {kind} {name} requires ordinary data or collection storage', line)
+                raise rt.KarelRuntimeError(f'{label} writable {kind} {name} requires ordinary data, collection or FILE storage', line)
             if _storage_overlaps(output, root_cells, line):
                 raise rt.KarelRuntimeError(f'{label} root overlaps writable {kind} {name}', line)
     return target
@@ -205,7 +207,13 @@ def _storage_overlaps(output, root_cells, line):
 
     spec, value = output.spec, output.raw()
     queue_output = rt.queue_io_type(spec)
-    if path_counter_root(spec) or queue_output:
+    if spec == ('FILE',):
+        if type(value) is not rt.FileHandle:
+            raise rt.KarelRuntimeError('FOR writable FILE requires an exact descriptor', line)
+        return (id(output.storage), output.key) in root_cells
+    if rt.file_storage_type(spec):
+        rt._validate_resource_array_storage(value, spec, line)
+    elif path_counter_root(spec) or queue_output:
         _validate_collection(spec, value, line)
         if queue_output and _queue_overlaps(value, root_cells, line):
             return True

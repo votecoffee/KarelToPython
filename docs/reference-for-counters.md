@@ -95,10 +95,11 @@ global INTEGER, BYTE, SHORT, data ARRAY, or STRUCTURE with an integral counter
 leaf. The same whole-root protection applies to
 [global PATH counters](path-for-counters.md#whole-root-and-alias-proof).
 A read-only parameter can observe the counter through an alias. The bounds and
-loop body can write ordinary data, PATH, and QUEUE_TYPE parameters, including
-collection arrays, when their actual storage is disjoint from the entire
-counter root. Entry checks include writable argument slots, descendant cells,
-live queue backing cells, and timers claimed anywhere in the same root.
+loop body can write ordinary data, PATH, QUEUE_TYPE, and FILE parameters,
+including eligible arrays, when their actual storage is disjoint from the
+entire counter root. Entry checks include writable argument slots,
+descendant cells, live queue backing cells, and timers claimed anywhere in
+the same root.
 
 A selector can write an eligible parameter if its actual storage is disjoint
 from the counter root. When a selector writes through a parameter, the guard
@@ -114,6 +115,14 @@ target must be disjoint from the full root. A timer on the protected root
 must be disconnected before entry. A helper's timer on a borrowed parameter
 expires on return. Retained writable aliases, unproved effects, and deferred
 parameter writes remain excluded.
+
+Explicit FILE operations and descriptor-mutating services count as writes to
+the named handle. A writable FILE output can be a scalar descriptor or an
+exact FILE ARRAY, including an existing borrowed row or plane. The guard
+validates the selected bank and checks its original cells without copying or
+opening the descriptors. FILE input destinations such as scalar or PATH
+fields are checked separately from the cursor. Typed FILE I/O then follows
+its usual backend, cursor, and format rules.
 
 ### Counters in formal arguments
 

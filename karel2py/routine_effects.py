@@ -152,6 +152,10 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
             routine.may_delay = True
         if kind in ('write', 'write_items'):
             routine.may_write = True
+        if self.mode == 'pythonic' and kind in ('file_open', 'file_close', 'file_cancel', 'file_read', 'file_write'):
+            routine.may_services = True
+            if node.args[0] is not None:
+                self._record_routine_write(routine, self.root_name(node.args[0]), local_names, parameter_names)
         if kind == 'read':
             routine.may_read = True
             for target in node.args:
@@ -187,8 +191,10 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
         routine.may_services = True
         if name == 'PRINT_FILE':
             routine.may_write = True
-        for argument, (mode, _) in zip(node.args, ex.signature_for(name, len(node.args))):
-            if mode in ('o', 'r', 'm'):
+        for argument, (mode, kind) in zip(node.args, ex.signature_for(name, len(node.args))):
+            # FILE arguments pass the handle itself. Even cursor queries can
+            # advance a serial transport, while IO_STATUS only reads a field.
+            if mode in ('o', 'r', 'm') or (kind == 'FILE' and name != 'IO_STATUS'):
                 self._record_routine_write(routine, self.root_name(argument), local_names, parameter_names)
         if ex.variable_write_call(name, node.args):
             routine.global_writes.update(self.types)

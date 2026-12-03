@@ -147,8 +147,10 @@ not enter global type declarations, routine interfaces or caller/sibling scopes.
   are checked before selection. Tracked bound and body outputs are checked
   before initialization. An overlapping destination blocks its phase.
   Timer operations through parameters use the same disjoint output checks.
-  Live timer claims on the protected root block entry. FILE outputs and
-  unproved external, indirect, or deferred effects remain outside these checks.
+  Tracked FILE descriptor outputs and borrowed FILE ARRAY rows or planes
+  also use the disjoint-output checks. Live timer claims on the protected
+  root block entry. Unproved external, indirect, or deferred effects remain
+  outside these checks.
   [Captured USING selectors](using-selectors.md)
   now accept indexed/grouped record storage and built-in records; calls inside
   indexes use the one-time entry capture policy. [Scalar SELECT](scalar-select.md)
