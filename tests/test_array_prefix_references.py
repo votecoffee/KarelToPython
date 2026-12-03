@@ -90,9 +90,11 @@ class LivePrefixAliasTests(unittest.TestCase):
         self.assertEqual(p.snapshot()['M'][0],[7,U]);self.assertEqual(p.resume()['M'][0],[7,9])
     def test_connected_timer_claim_is_underlying_cell(self):
         p,_=program(routines='ROUTINE put(x:ARRAY OF INTEGER) BEGIN CONNECT TIMER TO x[1] n=m[1,1] DISCONNECT TIMER x[1] END put',clock_us=lambda:0);v=p.run();self.assertEqual((v['M'][0][0],v['N'],p._state.execution._timer_claims),(0,0,{}))
-    def test_formal_counter_remains_rejected(self):
-        with self.assertRaises(TranslationError) as caught:program(routines='ROUTINE put(x:ARRAY OF INTEGER) BEGIN FOR x[1]=1 TO 2 DO n=1 ENDFOR END put')
-        self.assertEqual(caught.exception.code,'E_FOR_COUNTER')
+    def test_formal_counter_captures_the_original_borrowed_row(self):
+        values = execute('m[1,2]=8 '+CALL, routines=(
+            'ROUTINE put(x:ARRAY OF INTEGER) BEGIN n=0 '
+            'FOR x[1]=1 TO 2 DO n=n+x[1] ENDFOR END put'))
+        self.assertEqual((values['M'], values['N']), ([[U, 8], [U, U]], 3))
     def test_queue_repeated_capture_keeps_same_backing_cells(self):
         v=execute('INIT_QUEUE(q) '+CALL+' '+CALL,decl=DECL+' q:QUEUE_TYPE seq:INTEGER',routines='ROUTINE put(x:ARRAY OF INTEGER) BEGIN APPEND_QUEUE(7,q,x,seq,s) END put');self.assertEqual((v['M'][0],v['S']),([7,7],0))
     def test_queue_different_row_rejected(self):

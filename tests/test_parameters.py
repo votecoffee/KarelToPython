@@ -221,7 +221,10 @@ class ParameterRejectionTests(unittest.TestCase):
         self.assertEqual(p._state.local_frames, [])
 
     def test_formal_for_counter_alias_effects_blocked(self):
-        self.rejected('x = 1 r(x,x)', 'ROUTINE r(p,q: INTEGER) BEGIN FOR p = 1 TO 2 DO q = 9 ENDFOR END r', 'E_FOR_COUNTER')
+        program, _ = compile_program('x = 1 r(x,x)', 'ROUTINE r(p,q: INTEGER) BEGIN FOR p = 1 TO 2 DO q = 9 ENDFOR END r')
+        with self.assertRaisesRegex(KarelRuntimeError, 'Formal FOR root overlaps writable parameter Q'):
+            program.run()
+        self.assertEqual(program.snapshot()['X'], 1)
 
     def test_global_for_counter_rejects_a_writable_alias_at_entry(self):
         program, _ = compile_program('x = 1 r(x)', 'ROUTINE r(p: INTEGER) BEGIN FOR x = 1 TO 2 DO p = 9 ENDFOR END r')

@@ -61,8 +61,8 @@ class RoutineLowering:
             if self.mode == 'strict' and not self.has_fresh_active_counters():
                 self.error('E_FOR_COUNTER', 'Routine calls inside FOR require every active counter to be a fresh routine-local variable', token)
             if self.mode == 'pythonic' and routine is not None:
-                locals_only = {t.value for t, _ in self.current_routine.declarations} if self.current_routine else set()
-                global_roots = self.named_active_counters() - locals_only
+                routine_locals = self.current_routine.local_types.keys() if self.current_routine else ()
+                global_roots = self.named_active_counters() - set(routine_locals)
                 conflict = global_roots & routine.global_writes
                 if conflict:
                     self.error('E_FOR_COUNTER', 'Routine may write active global FOR counter(s): ' + ', '.join(sorted(conflict)), token)

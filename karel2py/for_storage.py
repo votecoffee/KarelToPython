@@ -1,4 +1,4 @@
-"""Capture owned FOR storage and check live aliases before evaluating bounds."""
+"""Capture FOR storage and check live aliases before evaluating bounds."""
 
 from bisect import bisect_left
 
@@ -77,22 +77,44 @@ def _queue_overlaps(value, root_cells, line):
 
 def path_for_reference(root, spec, target, line=None, *, state=None, writable_formals=()):
     """Check an owned PATH counter or a leaf of its bank."""
-    return _owned_reference(root, spec, target, line, state, writable_formals, path_root=True)
+    return _checked_reference(root, spec, target, line, state, writable_formals,
+                              label='PATH FOR', path_root=True)
 
 
 def data_for_reference(root, spec, target, line=None, *, state=None, writable_formals=()):
     """Check an owned data counter used by a parameterized routine."""
-    return _owned_reference(root, spec, target, line, state, writable_formals, path_root=False)
+    return _checked_reference(root, spec, target, line, state, writable_formals,
+                              label='Global FOR', path_root=False)
 
 
-def _owned_reference(root, spec, target, line, state, writable_formals, *, path_root):
+def formal_for_reference(root, formal_spec, target, line=None, *, state, writable_formals=(), written_globals=()):
+    """Check the actual caller storage and the current task's deferred callbacks."""
     from . import runtime as rt
 
-    label = 'PATH FOR' if path_root else 'Global FOR'
+    if not ordinary(root) or not rt.parameter_accepts(formal_spec, root.spec):
+        raise rt.KarelRuntimeError('Formal FOR requires an ordinary matching argument reference', line)
+    current = state
+    while current is not None:
+        if any(handler['enabled'] for handler in current._handlers.values()):
+            raise rt.KarelRuntimeError('Formal FOR cannot verify an enabled condition handler in this task', line)
+        current = current._budget_parent
+    motion = state.execution.motion
+    if motion is not None and motion.has_pending_callbacks(state):
+        raise rt.KarelRuntimeError('Formal FOR cannot verify pending motion callbacks in this task', line)
+    globals_ = tuple((name, state.reference(name, line, global_only=True)) for name in written_globals)
+    return _checked_reference(root, root.spec, target, line, state, writable_formals,
+                              label='Formal FOR', path_root=path_counter_root(root.spec),
+                              writable_globals=globals_, ownership='argument')
+
+
+def _checked_reference(root, spec, target, line, state, writable_formals, *,
+                       label, path_root, writable_globals=(), ownership='owned'):
+    from . import runtime as rt
+
     eligible = path_counter_root(spec) if path_root else data_counter_root(spec)
     if (not rt._pythonic() or not eligible or not ordinary(root) or root.spec != spec
             or not ordinary(target) or target.spec not in INTEGRAL_COUNTERS):
-        raise rt.KarelRuntimeError(f'{label} requires owned storage and an ordinary integral leaf', line)
+        raise rt.KarelRuntimeError(f'{label} requires {ownership} storage and an ordinary integral leaf', line)
     root_value = root.raw()
     if path_root:
         _validate_collection(spec, root_value, line)
@@ -100,13 +122,14 @@ def _owned_reference(root, spec, target, line, state, writable_formals, *, path_
         rt._aggregate_value(spec, root_value, line, allow_partial=True)
 
     claims = state.execution._timer_claims if state is not None else ()
+    check_aliases = bool(writable_formals or writable_globals)
     root_cells = set()
     found = False
 
     def visit(schema, value, storage, key, *, ordinary_leaf=True):
         nonlocal found
         cell = (id(storage), key)
-        if writable_formals:
+        if check_aliases:
             root_cells.add(cell)
         if ordinary_leaf and schema in INTEGRAL_COUNTERS:
             if schema == rt.INTEGER and cell in claims:
@@ -115,7 +138,7 @@ def _owned_reference(root, spec, target, line, state, writable_formals, *, path_
         elif value is rt.UNINITIALIZED or value is rt.UNKNOWN_BYTE:
             return
         elif schema[0] == 'PATH':
-            if writable_formals:
+            if check_aliases:
                 root_cells.update(((id(value), 'aggregate'), (id(value.nodes), 'path_nodes')))
             if schema[2] is not None:
                 visit(schema[2], value.data, vars(value), 'data')
@@ -126,32 +149,37 @@ def _owned_reference(root, spec, target, line, state, writable_formals, *, path_
             for index, child in enumerate(values):
                 backing, member = values.location(index) if type(values) is rt._ArrayWindow else (values, index)
                 visit(schema[2], child, backing, member, ordinary_leaf=ordinary_leaf)
-        elif schema[0] == 'JOINTPOS' and writable_formals:
+        elif schema[0] == 'JOINTPOS' and check_aliases:
             root_cells.update((id(value.values), index) for index in range(len(value.values)))
         elif schema[0] in rt.RECORD_TYPES:
             ordinary_fields = ordinary_leaf and schema[0] not in ('CONFIG', *rt.ASSOCIATION_TYPES)
-            if ordinary_fields or writable_formals:
+            if ordinary_fields or check_aliases:
                 for name, field in rt.record_fields(schema):
                     visit(field, value.values[name], value.values, name, ordinary_leaf=ordinary_fields)
 
     visit(spec, root_value, root.storage, root.key)
     if not found:
-        raise rt.KarelRuntimeError(f'{label} requires a matching integral cell in its current owned root', line)
-    for name, formal in writable_formals:
-        if not ordinary(formal) or not for_output_type(formal.spec):
-            raise rt.KarelRuntimeError(f'{label} writable parameter {name} requires ordinary data or collection storage', line)
-        queue_output = rt.queue_io_type(formal.spec)
-        queue_overlap = False
-        if path_counter_root(formal.spec) or queue_output:
-            value = formal.raw()
-            _validate_collection(formal.spec, value, line)
-            queue_overlap = queue_output and _queue_overlaps(value, root_cells, line)
-            touched = cells(formal)
-        elif formal.spec[0] in ('ARRAY', 'JOINTPOS', *rt.RECORD_TYPES):
-            rt._aggregate_value(formal.spec, formal.raw(), line, allow_partial=True)
-            touched = cells(formal)
-        else:
-            touched = ((id(formal.storage), formal.key),)
-        if queue_overlap or not root_cells.isdisjoint(touched):
-            raise rt.KarelRuntimeError(f'{label} root overlaps writable parameter {name}', line)
+        raise rt.KarelRuntimeError(f'{label} requires a matching integral cell in its current {ownership} root', line)
+    for kind, outputs in (('parameter', writable_formals), ('global', writable_globals)):
+        for name, output in outputs:
+            if not ordinary(output) or not for_output_type(output.spec):
+                raise rt.KarelRuntimeError(f'{label} writable {kind} {name} requires ordinary data or collection storage', line)
+            if _storage_overlaps(output, root_cells, line):
+                raise rt.KarelRuntimeError(f'{label} root overlaps writable {kind} {name}', line)
     return target
+
+
+def _storage_overlaps(output, root_cells, line):
+    from . import runtime as rt
+
+    spec, value = output.spec, output.raw()
+    queue_output = rt.queue_io_type(spec)
+    if path_counter_root(spec) or queue_output:
+        _validate_collection(spec, value, line)
+        if queue_output and _queue_overlaps(value, root_cells, line):
+            return True
+    elif spec[0] in ('ARRAY', 'JOINTPOS', *rt.RECORD_TYPES):
+        rt._aggregate_value(spec, value, line, allow_partial=True)
+    else:
+        return (id(output.storage), output.key) in root_cells
+    return not root_cells.isdisjoint(cells(output))

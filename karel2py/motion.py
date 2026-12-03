@@ -900,6 +900,12 @@ class MotionRequests:
     def _scopes(self):
         return [*self._active.values(), *(scope for queue in self._queued.values() for scope in queue)]
 
+    def has_pending_callbacks(self, state):
+        """Check active and queued local callbacks owned by this task."""
+        root = rt().task_root(state)
+        return any(scope.get('background') and scope.get('clauses') and scope['root'] is root
+                   for scope in self._scopes())
+
     def release_frame(self,state,frame):
         """Local NOWAIT callbacks cannot outlive their actual defining frame."""
         for scope in self._scopes():

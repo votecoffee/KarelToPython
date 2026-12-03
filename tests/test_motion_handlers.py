@@ -148,6 +148,16 @@ BEGIN local=value MOVE AWAY 1, WHEN local=value DO local=local+1 ENDMOVE RETURN 
 
 
 class ScriptedMotionProgressTests(unittest.TestCase):
+    def test_pending_motion_callback_blocks_borrowed_for_counter_entry(self):
+        p, _, _, _ = program(
+            'n=17 ATTACH MOVE AWAY 1 NOWAIT, WHEN FALSE DO n=7 ENDMOVE work(n)',
+            ctx=scripted(200), clock_us=lambda: 0,
+            routines='ROUTINE work(v:INTEGER) BEGIN FOR v=1 TO 2 DO ENDFOR END work',
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'Formal FOR cannot verify pending motion callbacks'):
+            p.run()
+        self.assertEqual(p.snapshot()['N'], 17)
+
     def test_timed_hold_splits_active_interval_before_progress_freezes(self):
         ctx=scripted(delay=25)
         body=(SETUP+' n=0 s=77 '

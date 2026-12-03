@@ -101,11 +101,29 @@ Entry checks include writable argument slots, descendant cells, live queue
 backing cells, and timers claimed anywhere in the same root.
 
 The guard runs after the counter selector and before the initial bound.
-Writes through parameters in selectors, bounds, or deferred actions remain
-blocked. Imported and borrowed formal roots, retained writable aliases,
-and unproved external calls are excluded from this extension. A timer on a
-parameter can be disconnected before entry, and a source helper's timer on a
-borrowed parameter expires when that helper returns.
+The owned-global extension excludes directly imported roots, retained writable
+aliases, unproved external calls, and writes through parameters in selectors,
+bounds, or deferred actions. A timer on a parameter can be disconnected before
+entry, and a source helper's timer on a borrowed parameter expires when that
+helper returns.
+
+### Counters in formal arguments
+
+A routine can use an INTEGER, BYTE or SHORT formal, or an integral leaf of
+formal ARRAY, STRUCTURE, PATH or PATH ARRAY storage. A bare reference captures
+the caller's cell, including across a linked source call. A grouped value
+retains its private argument storage. Ordinary cleanup clears the captured
+cell in either case.
+
+The compiler tracks writes through built-ins and transitive routine calls.
+The selector and bounds of a formal counter can write fresh local storage.
+They cannot write globals or formals because those may alias the counter.
+A loop body can write other parameters and named globals. Before the initial
+bound, the runtime checks their actual storage and live timers against the
+whole formal root. Enabled condition handlers in the current task's
+call chain and pending local motion callbacks block entry. External, indirect
+and deferred effects reachable from the selector, bounds or body remain
+outside this proof.
 
 Condition actions and connected timers that can write any part of the root also
 block the counter. These are conservative source proofs, without a claim that

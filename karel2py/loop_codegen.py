@@ -28,11 +28,16 @@ class LoopLowering(LoopAnalysis):
         token = counter.token
         reference, spec = self.reference(counter)
         self.check_for_reference_schema(spec, token)
-        if binding.path_root or binding.owned_data_root:
-            guard = 'path_for_reference' if binding.path_root else 'data_for_reference'
+        if binding.formal_root or binding.path_root or binding.owned_data_root:
+            if binding.formal_root:
+                guard = 'formal_for_reference'
+            else:
+                guard = 'path_for_reference' if binding.path_root else 'data_for_reference'
             outputs = ''.join(f'({name!r},self._state.reference({name!r},{token.line})),'
                               for name in binding.writable_formals)
             option = f',writable_formals=({outputs})' if outputs else ''
+            if binding.written_globals:
+                option += f',written_globals={binding.written_globals!r}'
             reference = (f'_rt.{guard}(self._state.reference({binding.root!r},{token.line}),'
                          f'{binding.schema!r},{reference},{token.line},state=self._state{option})')
             if binding.path_root:
@@ -42,9 +47,13 @@ class LoopLowering(LoopAnalysis):
                      kind=counter.kind, captured_once=True, cleanup='selected_scalar', write_protection='whole_root')
         self.reference_for_uses.append(usage)
         if binding.path_root:
-            usage.update(path_counter=True, root_type_spec=binding.schema, root_ownership='owned_declared_storage')
-        elif binding.owned_data_root:
+            usage['path_counter'] = True
+        if binding.formal_root:
+            usage.update(root_type_spec=binding.schema, root_ownership='formal_argument_storage')
+        elif binding.path_root or binding.owned_data_root:
             usage.update(root_type_spec=binding.schema, root_ownership='owned_declared_storage')
+        if binding.written_globals:
+            usage['disjoint_writable_globals'] = list(binding.written_globals)
         if binding.writable_formals:
             usage['disjoint_writable_formals'] = list(binding.writable_formals)
         if binding.private:

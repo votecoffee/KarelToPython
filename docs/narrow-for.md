@@ -70,14 +70,16 @@ Aggregate roots containing narrow fields and elements retain the guard against
 unknown external writes. Parameterized routines can use owned global scalars
 or narrow leaves in global data and PATH aggregates under the
 [whole-root and parameter checks](reference-for-counters.md#conservative-write-proof).
-An active writable formal must be disjoint from the protected root.
+A BYTE or SHORT formal can serve as the counter under the
+[formal argument proof](reference-for-counters.md#counters-in-formal-arguments).
+Cleanup updates the captured cell to the usual BYTE or SHORT missing marker.
 
 Handler writes and retained writable private aliases keep their existing guards.
 Connected timers still require ordinary declared INTEGER storage; narrow
 counters do not widen timer or other INTEGER output-reference interfaces.
 [Owned PATH counters](path-for-counters.md) now share these narrow domains and
 cleanup rules. CONFIG-domain fields, readonly POSITION descendants, FILE/queue
-roots, imported/borrowed PATH roots and direct function-result counter syntax
+roots, direct imported PATH roots and direct function-result counter syntax
 remain excluded.
 
 ## Jumps, suspension and failures

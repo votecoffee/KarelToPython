@@ -57,10 +57,9 @@ checked numeric value conversions use detached cells and can be edited there.
 
 ## Calls, handlers and escaped references
 
-A computed capture is fresh storage inside a parameterized routine. It may own
-a counter even where the routine's formal or nonlocal declared roots remain
-restricted. Unknown external calls without writable private actuals cannot name
-these captures. Declared variables follow the
+A computed capture is fresh storage inside a parameterized routine. It can own
+a counter independently of the routine's global and formal roots. Unknown
+external calls without writable private actuals cannot name these captures. Declared variables follow the
 [ordinary FOR storage rules](reference-for-counters.md).
 
 Private storage can escape through a routine argument. A source routine that

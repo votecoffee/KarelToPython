@@ -250,8 +250,10 @@ class NarrowForProtectionTests(unittest.TestCase):
         routines='ROUTINE make:row_t BEGIN RETURN row END make ROUTINE retain(p:BYTE) BEGIN CONDITION[1]: WHEN EVENT[1] DO p=99 ENDCONDITION END retain'
         self.reject('USING make() DO retain(code) FOR code=1 TO 2 DO ENDFOR ENDUSING',routines=routines)
 
-    def test_parameterized_formal_root_remains_rejected(self):
-        self.reject('work(b)',routines='ROUTINE work(p:BYTE) BEGIN FOR p=1 TO 2 DO ENDFOR END work')
+    def test_byte_formal_counter_clears_caller_to_unknown_byte(self):
+        state = execute('b=17 total=0 work(b)', routines=(
+            'ROUTINE work(p:BYTE) BEGIN FOR p=254 TO 255 DO total=total+p ENDFOR END work'))
+        self.assertEqual((state['TOTAL'], state['B']), (509, B))
 
     def test_owned_global_byte_root_keeps_inclusive_range_and_cleanup(self):
         state = execute('b=17 total=0 work(254)', routines=(

@@ -175,8 +175,7 @@ class ReferenceForGuardTests(unittest.TestCase):
         execute('work',routines=routines,context=context)
         self.assertEqual(calls,[1,1])
 
-    def test_formal_and_imported_parameterized_counter_roots_are_blocked(self):
-        self.reject('work(box)',routines='ROUTINE work(value:row_t) BEGIN FOR value.count=1 TO 2 DO ENDFOR END work')
+    def test_imported_parameterized_counter_roots_are_blocked(self):
         self.reject('work(1)', decl='box FROM LIB:row_t',
                     routines='ROUTINE work(value:INTEGER) BEGIN FOR box.count=1 TO 2 DO ENDFOR END work')
 
@@ -359,6 +358,108 @@ class OwnedGlobalDataForTests(unittest.TestCase):
                                   'ROUTINE work(last:INTEGER) BEGIN FOR box.count=1 TO last DO ENDFOR END work'))
             self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
             self.assertIn('retained writable', str(error.exception))
+
+
+class FormalForStorageTests(unittest.TestCase):
+    def test_reference_counter_and_separate_output_update_caller_storage(self):
+        p, translated = program(
+            'n=17 result=0 work(n,result)',
+            routines=('ROUTINE accumulate(view:INTEGER; output:INTEGER) BEGIN output=output+view END accumulate '
+                      'ROUTINE work(counter:INTEGER; output:INTEGER) BEGIN '
+                      'FOR counter=1 TO 3 DO accumulate(counter,output) ENDFOR END work'),
+        )
+        values = p.run()
+        self.assertEqual((values['N'], values['RESULT']), (UNKNOWN, 6))
+        row, = translated.report['reference_for_counters']
+        self.assertEqual(row['root_ownership'], 'formal_argument_storage')
+        self.assertEqual(row['disjoint_writable_formals'], ['OUTPUT'])
+
+    def test_named_global_write_checks_real_slot_even_when_shadowed_in_the_loop_routine(self):
+        routines = ('ROUTINE step BEGIN n=n+1 END step '
+                    'ROUTINE work(v:INTEGER) VAR n:INTEGER BEGIN '
+                    'n=4 FOR v=1 TO 3 DO step ENDFOR END work')
+        for actual, aliases in (('n', True), ('slot', False)):
+            with self.subTest(actual=actual):
+                p, translated = program('n=17 slot=9 work('+actual+')', routines=routines)
+                row, = translated.report['reference_for_counters']
+                self.assertEqual(row['disjoint_writable_globals'], ['N'])
+                if aliases:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'Formal FOR root overlaps writable global N'):
+                        p.run()
+                    self.assertEqual((p.snapshot()['N'], p.snapshot()['SLOT']), (17, 9))
+                else:
+                    values = p.run()
+                    self.assertEqual((values['N'], values['SLOT']), (20, UNKNOWN))
+
+    def test_second_formal_writable_sibling_alias_in_record_blocks_before_bound(self):
+        p, _ = program(
+            'box.count=17 box.other=8 work(box,box.other)',
+            routines=('ROUTINE work(value:row_t; output:INTEGER) BEGIN '
+                      'FOR value.count=1 TO 3 DO output=value.count ENDFOR END work'),
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'Formal FOR root overlaps writable parameter OUTPUT'):
+            p.run()
+        self.assertEqual(p.snapshot()['BOX'], {'COUNT': 17, 'OTHER': 8})
+
+    def test_borrowed_array_cells_pause_and_stop_with_their_original_storage(self):
+        p, _ = program(
+            'counters[1]=19 counters[2]=8 work(counters)',
+            routines=('ROUTINE work(items:ARRAY[*] OF INTEGER) BEGIN '
+                      'FOR items[1]=1 TO 3 DO PAUSE ENDFOR END work'),
+            cooperative=True,
+        )
+        with self.assertRaises(rt.KarelPause):
+            p.run()
+        self.assertEqual(p.snapshot()['COUNTERS'], [1, 8, UNKNOWN])
+        p.stop()
+        self.assertEqual(p.snapshot()['COUNTERS'], [UNKNOWN, 8, UNKNOWN])
+
+    def test_live_timer_claim_on_sibling_of_a_borrowed_root_is_rejected(self):
+        p, _ = program(
+            'box.count=17 box.other=9 wrapper(box,box.other)',
+            routines=('ROUTINE iterate(v:row_t) BEGIN FOR v.count=1 TO 2 DO ENDFOR END iterate '
+                      'ROUTINE wrapper(v:row_t; sibling:INTEGER) BEGIN '
+                      'CONNECT TIMER TO sibling iterate(v) END wrapper'),
+            clock_us=lambda: 0,
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'Formal FOR root overlaps a connected timer'):
+            p.run()
+        self.assertEqual(p.snapshot()['BOX']['COUNT'], 17)
+        self.assertFalse(p._state.execution._timer_claims)
+
+    def test_enabled_condition_blocks_entry_but_disabled_one_can_remain_defined(self):
+        setup = ('n=17 CONDITION[1]: WHEN EVENT[1] DO n=42 ENDCONDITION '
+                 'ENABLE CONDITION[1] ')
+        routines = 'ROUTINE work(v:INTEGER) BEGIN FOR v=1 TO 2 DO ENDFOR END work'
+        for control, enabled in (('', True), ('DISABLE CONDITION[1] ', False)):
+            with self.subTest(enabled=enabled):
+                p, _ = program(setup+control+'work(n)', routines=routines, cooperative=True)
+                if enabled:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'Formal FOR cannot verify an enabled condition handler'):
+                        p.run()
+                    self.assertEqual(p.snapshot()['N'], 17)
+                else:
+                    self.assertEqual(p.run()['N'], UNKNOWN)
+
+    def test_external_indirect_and_deferred_effects_in_called_helpers_block_translation(self):
+        for helper in (
+            'ROUTINE effect FROM LIB',
+            "ROUTINE effect BEGIN SET_VAR(n,'','N',7,status) END effect",
+            'ROUTINE effect BEGIN ENABLE CONDITION[1] END effect',
+            'ROUTINE effect BEGIN MOVE AWAY 1 NOWAIT, WHEN TRUE DO n=7 ENDMOVE END effect',
+        ):
+            with self.subTest(helper=helper), self.assertRaises(TranslationError) as error:
+                program('work(n)', cooperative=True,
+                        routines=helper+' ROUTINE work(v:INTEGER) BEGIN FOR v=1 TO 2 DO effect ENDFOR END work')
+            self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
+            self.assertIn('cannot prove external, indirect or deferred writes disjoint', str(error.exception))
+
+    def test_bound_cannot_write_a_global_that_may_alias_the_formal(self):
+        with self.assertRaises(TranslationError) as error:
+            program('work(n)', routines=('ROUTINE limit:INTEGER BEGIN n=9 RETURN 2 END limit '
+                                        'ROUTINE work(v:INTEGER) BEGIN FOR v=1 TO limit() DO ENDFOR END work'))
+        self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
+        self.assertIn('selector and bounds cannot write', str(error.exception))
 
 
 class ReferenceForLifetimeTests(unittest.TestCase):

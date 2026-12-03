@@ -215,8 +215,9 @@ class ForSafetyBoundaryTests(unittest.TestCase):
     def test_nonparameter_routine_global_counter_return_blocked(self):
         self.rejected('result = work()', 'ROUTINE work: INTEGER BEGIN FOR i = 1 TO 3 DO RETURN i ENDFOR RETURN 0 END work', _translator=legacy_translate)
 
-    def test_parameter_counter_still_cannot_own_for(self):
-        self.rejected('work(i)', 'ROUTINE work(p: INTEGER) BEGIN FOR p = 1 TO 3 DO RETURN ENDFOR END work')
+    def test_borrowed_for_counter_cannot_write_an_already_active_outer_counter(self):
+        self.rejected('FOR i=1 TO 2 DO work(i) ENDFOR',
+                      'ROUTINE work(p: INTEGER) BEGIN FOR p=1 TO 3 DO RETURN ENDFOR END work')
 
     def test_direct_counter_reference_blocked_even_readonly_helper(self):
         self.rejected('work', 'ROUTINE inspect(p: INTEGER) BEGIN seen = p END inspect\nROUTINE work VAR k: INTEGER BEGIN FOR k = 1 TO 3 DO inspect(k) ENDFOR END work', _translator=legacy_translate)

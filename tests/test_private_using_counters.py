@@ -208,8 +208,13 @@ class PrivateUsingCounterProtectionTests(unittest.TestCase):
 
     def test_exact_integer_domain_still_required(self):self.reject('USING VEC(1,2,3) DO FOR x=1 TO 2 DO ENDFOR ENDUSING')
 
-    def test_direct_formal_still_cannot_own_a_counter(self):
-        self.reject('work(1)',routines=MAKE+' ROUTINE work(p:INTEGER) BEGIN FOR p=1 TO 2 DO ENDFOR END work')
+    def test_formal_with_a_clashing_private_field_name_updates_its_own_argument(self):
+        values = execute('i=17 seed.slot=9 work(i)', routines=MAKE+(
+            ' ROUTINE work(slot:INTEGER) BEGIN total=0 '
+            'FOR slot=1 TO 2 DO USING make() DO slot=slot+1 result=slot ENDUSING '
+            'total=total+slot ENDFOR END work'))
+        self.assertEqual((values['TOTAL'], values['RESULT'], values['I']), (3, 10, U))
+        self.assertEqual((values['SEED']['SLOT'], values['CALLS']), (9, 2))
 
 
 class PrivateUsingCounterLifetimeTests(unittest.TestCase):

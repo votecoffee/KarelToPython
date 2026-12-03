@@ -1,10 +1,10 @@
-# Integral FOR counters in owned PATH data
+# Integral FOR counters in PATH data
 
-Pythonic mode accepts INTEGER, BYTE and SHORT counter leaves in owned declared
-PATH headers/nodes and PATH ARRAY cells. Fresh routine-local storage and existing
-USING aliases use the same rules. Parameterized routines can use an owned global
-PATH with checked parameter effects. This is an authored offline source extension
-without native FOR/compiler/controller, counter ABI or strict-mode equivalence.
+Pythonic mode accepts INTEGER, BYTE and SHORT counter leaves in PATH headers,
+nodes and PATH ARRAY cells. Global, routine-local and USING selectors retain
+their storage. Parameterized routines can use an owned global PATH or a
+[checked formal PATH or bank](reference-for-counters.md#counters-in-formal-arguments).
+These are offline Pythonic rules.
 
 ```karel
 TYPE data_t=STRUCTURE count:INTEGER other:INTEGER ENDSTRUCTURE
@@ -22,9 +22,9 @@ runtime never appends a node or invents missing container storage for a counter.
 
 ## Capture, domains and cleanup
 
-Evaluate the scalar selector once, then preflight the exact owned logical root
-before initial-bound effects. Validate known data, schemas, capacities and owned
-PATH/collection cells, keeping the existing 32,767 logical-leaf/collection-unit
+Evaluate the scalar selector once, then preflight the exact logical root
+before initial-bound effects. Validate known data, schemas, capacities and
+PATH or collection cells, keeping the existing 32,767 logical-leaf/collection-unit
 and 64-level data-schema limits. The selected reference must identify a matching
 integral leaf in that current root. Unrelated, forged-domain, readonly and
 previously detached leaves cannot claim its ownership. Loop entry checks the
@@ -99,8 +99,10 @@ checked against the live claim on the path actually taken. An unrelated live tim
 frame-scoped timer is released when the helper returns. These rules also apply
 to compiled linked routines. Named timer operations that directly target the
 PATH root still follow the compiler's whole-root effect checks.
-Imported PATHs and borrowed parameter roots remain excluded as counter targets.
-Global aggregate counters retain the guard against unknown external effects.
+Direct imported PATH counter targets remain excluded. A PATH supplied through
+a formal follows the additional checks for writable globals, selector and bound
+effects, and pending callbacks. Global aggregate counters retain the guard
+against unknown external effects.
 FILE/QUEUE descriptors, CONFIG/association domains, readonly POSITION descendants,
 REAL/BOOLEAN counters and direct computed counter roots remain excluded. Explicit
 host mutation and independently driven program interference are outside this

@@ -142,7 +142,16 @@ class PathForProofTests(unittest.TestCase):
     def test_mutable_path_argument_rejects(self):self.assertEqual(reject('FOR source.count=1 TO 2 DO change(source) ENDFOR',routines='ROUTINE change(v:route_t) BEGIN v.other=9 END change'),'E_FOR_COUNTER')
     def test_transitive_global_root_write_rejects(self):self.assertEqual(reject('FOR source.count=1 TO 2 DO relay ENDFOR',routines='ROUTINE change BEGIN source.other=9 END change ROUTINE relay BEGIN change END relay'),'E_FOR_COUNTER')
     def test_unknown_external_effects_reject_for_global_path(self):self.assertEqual(reject('FOR source.count=1 TO 2 DO opaque ENDFOR',routines='ROUTINE opaque FROM LIB'),'E_FOR_COUNTER')
-    def test_borrowed_formal_root_rejects(self):self.assertEqual(reject('work(source)',routines='ROUTINE work(v:route_t) BEGIN FOR v.count=1 TO 2 DO ENDFOR END work'),'E_FOR_COUNTER')
+    def test_borrowed_path_bank_formal_captures_a_node_counter(self):
+        p, _ = build(
+            'APPEND_NODE(bank[2],status) bank[2,1].other=8 work(bank)',
+            routines=('ROUTINE work(v:ARRAY[*] OF route_t) BEGIN total=0 '
+                      'FOR v[2,1].count=1 TO 3 DO total=total+v[2,1].count ENDFOR END work'),
+        )
+        values = p.run()
+        self.assertEqual(values['TOTAL'], 6)
+        self.assertEqual(values['BANK'][1]['nodes'][0]['COUNT'], U)
+        self.assertEqual(values['BANK'][1]['nodes'][0]['OTHER'], 8)
     def test_imported_root_rejects(self):
         source=f'PROGRAM MAIN {PREFIX} VAR alias FROM LIB:route_t BEGIN FOR alias.count=1 TO 2 DO ENDFOR END MAIN'
         from karel2py import translate

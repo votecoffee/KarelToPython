@@ -17,7 +17,8 @@ import struct
 import time
 
 from .for_storage import (
-    data_counter_root, data_for_reference, for_output_type, path_counter_root, path_for_reference,
+    data_counter_root, data_for_reference, for_output_type, formal_for_reference,
+    path_counter_root, path_for_reference,
 )
 
 
@@ -4767,10 +4768,11 @@ class State:
         value=self.constants[name] if name in self.constants else self.values[name]
         return value.raw() if isinstance(value,Reference) else value
 
-    def reference(self, name, line=None):
+    def reference(self, name, line=None, *, global_only=False):
         if name in self.constants:
             raise KarelRuntimeError('CONST cannot be bound by reference', line)
-        declarations, values = self.local_frames[-1] if self.local_frames and name in self.local_frames[-1][0] else (self.types, self.values)
+        local = not global_only and self.local_frames and name in self.local_frames[-1][0]
+        declarations, values = self.local_frames[-1] if local else (self.types, self.values)
         if name not in declarations:
             raise KarelRuntimeError('Unknown reference variable', line)
         value = values[name]

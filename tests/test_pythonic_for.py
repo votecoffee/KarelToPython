@@ -183,8 +183,10 @@ class CounterWriteProofTests(unittest.TestCase):
     def test_builtin_direct_counter_output_still_blocked(self):
         self.reject("FOR i=1 TO 3 DO CNV_STR_INT('2',i) ENDFOR")
 
-    def test_formal_counter_still_blocked(self):
-        self.reject('work(i)', 'ROUTINE work(p: INTEGER) BEGIN FOR p=1 TO 3 DO ENDFOR END work')
+    def test_grouped_formal_counter_uses_private_argument_storage(self):
+        state = execute('i=17 work((i))',
+                        'ROUTINE work(p: INTEGER) BEGIN FOR p=1 TO 3 DO total=p ENDFOR END work')
+        self.assertEqual((state['TOTAL'], state['I']), (3, 17))
 
     def test_parameterized_routine_with_owned_global_counter_and_disjoint_output(self):
         state = execute('total=0 work(total)', 'ROUTINE work(p: INTEGER) BEGIN FOR i=1 TO 3 DO p=p+i ENDFOR END work')

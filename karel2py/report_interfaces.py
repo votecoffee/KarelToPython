@@ -577,20 +577,21 @@ def add_policies(report, *, expansion, filename):
         boundary='Authored offline Pythonic extension; no native queue I/O/compiler/controller/packed layout/strict equivalence',
         guide='docs/queue-io.md',controller_validated=False)
     report['path_for_policy']=dict(
-        source='Pythonic INTEGER/BYTE/SHORT counters in owned declared PATH headers/nodes and PATH ARRAY cells, including USING aliases, fresh locals and guarded owned globals in parameterized routines',
+        source='Pythonic INTEGER/BYTE/SHORT counters in PATH headers, nodes and PATH ARRAY cells, including USING aliases, fresh locals, guarded globals and checked formal arguments',
         capture='Evaluate the scalar selector once and preflight bounded logical data. Before the initial bound, reject overlap with live timer claims or writable argument storage, including PATH descriptors, node lists, descendant cells and live queue backing cells. Retain the selected scalar through cleanup.',
         proof='Protect the entire PATH or bank root from source writes, reuse, variable services and unknown external effects. Reject retained writable aliases and unknown retained BYNAME roots. Admit body writes to disjoint ordinary data, PATH and QUEUE_TYPE arguments, including collection arrays. Retain the selector, bound, timer and deferred-write guards.',
         ranges='Existing integral bound domains, inclusive TO/DOWNTO, zero-iteration and selected-scalar cleanup rules; BYTE restores unknown-byte marker and INTEGER/SHORT uninitialized state',
         lifetime='Normal counter frames preserve pause/resume, same-loop jumps and exits; return/stop/abort/failure clear only initialized captured counters while retaining earlier outside effects',
         bounds='Existing 32767 logical PATH/collection-unit and 64-level data-schema limits; partial known data remains checked and no node/container is inferred or allocated',
-        exact='Reject imported/borrowed formal roots, global PATHs with unproven writable formal aliases, FILE/queue descriptors, CONFIG domains, readonly POSITION fields, REAL/BOOLEAN counters and direct computed roots',
+        exact='Reject direct imported roots and unproved writable aliases, FILE/queue descriptors, CONFIG domains, readonly POSITION fields, REAL/BOOLEAN counters and direct computed roots',
         boundary='Authored offline Pythonic extension; no native FOR/compiler/controller/strict equivalence or prevention of arbitrary host/independently driven program writes',
         guide='docs/path-for-counters.md',controller_validated=False)
     report['reference_for_counter_policy']['path_roots']='Owned PATH header, node and bank leaves follow path_for_policy'
     report['reference_for_counter_policy']['owned_global_capture']='Parameterized owned global data roots validate the selected integral cell and its containing aggregate. Before the initial bound, reject live timer claims, retained writable aliases and overlap with body-writable formal slots, descendants and queue backing storage.'
-    report['reference_for_counter_policy']['boundary']='No CONFIG domains, FILE or queue roots, imported or formal roots in parameterized routines, readonly POSITION descendants, direct computed roots, new FOR/USING scope entry, arbitrary host-write prevention or native counter ABI claim'
+    report['reference_for_counter_policy']['formal_capture']='Check the concrete actual argument and its captured cell before evaluating the initial bound. Guard body-writable parameters and globals, live timers, enabled task handlers and pending motion callbacks. Reject unproved external, indirect and deferred effects.'
+    report['reference_for_counter_policy']['boundary']='No CONFIG domains, FILE or queue roots, direct imported PATH or parameterized global roots, readonly POSITION descendants, direct computed roots, new FOR/USING scope entry, arbitrary host-write prevention or native counter ABI claim'
     report['narrow_for_policy']['path_roots']='Owned PATH integral leaves follow path_for_policy under the same domains and cleanup markers'
-    report['narrow_for_policy']['boundary']='No REAL/BOOLEAN, FILE/queue/imported/borrowed roots or CONFIG counters, BYTE UNINIT, retained writable aliases or native counter/storage equivalence'
+    report['narrow_for_policy']['boundary']='No REAL/BOOLEAN, FILE/queue roots, direct imported PATH counters or CONFIG counters, BYTE UNINIT, retained writable aliases or native counter/storage equivalence'
     report['using_policy']['path_nodes']='Storage selectors freeze the selected node object once; later deletion/replacement cannot retarget captured fields; path_node metadata records this choice'
     report['path_header_using_policy']=dict(
         source='Pythonic USING over PATH values with explicit PATHHEADER; named/grouped/indexed storage and internal/compiled linked computed results',
@@ -599,7 +600,7 @@ def add_policies(report, *, expansion, filename):
         lifetime='Retained handlers and pause/resume keep selected headers; source root/cell replacement cannot retarget old captures; no private copy-back',
         effects='Named captures preserve PATH/global/formal root effects; computed captures use isolated header protection identities with normal private-counter/escape and timer ownership checks',
         bounds='Existing 32767 PATH scalar-leaf and 64-level data-schema limits; partial scalar markers preserved; malformed known data, shared owned PATH data and missing headers reject',
-        exact='Owned PATH counters follow path_for_policy; imported/borrowed roots, readonly POSITION descendants, CONFIG domains, exact linked types and scalar timer requirements retain guards; headerless PATH, whole ARRAY/FILE/QUEUE_TYPE/JOINTPOS selectors remain excluded',
+        exact='PATH counters follow path_for_policy; direct imported roots, readonly POSITION descendants, CONFIG domains, exact linked types and scalar timer requirements retain guards; headerless PATH, whole ARRAY/FILE/QUEUE_TYPE/JOINTPOS selectors remain excluded',
         persistence='Existing logical header/PATH JSON and archives only; captured references, retained handlers, private temporaries and suspended frames are not persisted',
         boundary='Authored offline Pythonic extension; no native USING/compiler/controller/strict equivalence or implicit header allocation',
         guide='docs/path-header-using.md',controller_validated=False)

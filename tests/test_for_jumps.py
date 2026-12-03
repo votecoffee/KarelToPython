@@ -263,9 +263,11 @@ class ForJumpProofTests(unittest.TestCase):
         values=execute('total=0 FOR i=1 TO 2 DO suffix:: observe(i) ENDFOR',routines='ROUTINE observe(value:INTEGER) BEGIN total=total+value END observe')
         self.assertEqual(values['TOTAL'],3)
 
-    def test_formal_counter_remains_rejected_in_label_dispatch(self):
-        self.reject('work(1)', 'E_FOR_COUNTER', routines=(
-            'ROUTINE work(i:INTEGER) BEGIN FOR i=1 TO 2 DO suffix:: total=i ENDFOR END work'))
+    def test_borrowed_formal_counter_can_exit_through_a_label(self):
+        values = execute('i=17 work(i)', routines=(
+            'ROUTINE work(v:INTEGER) BEGIN '
+            'FOR v=1 TO 2 DO total=v GOTO done ENDFOR done:: END work'))
+        self.assertEqual((values['TOTAL'], values['I']), (1, {'uninitialized': True}))
 
     def test_owned_global_counter_can_exit_a_parameterized_labelled_loop(self):
         values = execute('i=17 work(2)', routines=(
