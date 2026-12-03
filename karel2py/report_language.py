@@ -64,7 +64,7 @@ def add_policies(report, *, expansion, filename, mode):
         bounds='Capture selector/reference before initial evaluation; assign initial and evaluate final once; capture resulting start and inclusive final without retargeting after index changes',
         cleanup='After successful initial assignment, finally clear only captured scalar on normal/empty completion, RETURN, ABORT, final-bound failure, body/callback errors, interruption and step/call-depth exhaustion',
         initial_failure='If the initial expression or checked initial assignment fails, do not clear that counter; previous storage and earlier effects remain',
-        global_or_formal_counter_calls_and_returns='Global counters follow write proof and cleanup; owned global PATHs accept checked disjoint data body writes through formals; formal counter roots remain blocked',
+        global_or_formal_counter_calls_and_returns='Global counters follow write proof and cleanup; owned global PATHs accept checked writes through disjoint ordinary data, PATH and PATH ARRAY formals; formal counter roots remain blocked',
         jumps_and_labels_inside_for='Pythonic labels, same-active-loop transfers and checked exits with cleanup; entry to new FOR scopes blocked', controller_validated=False)
     report['abort_policy']['for_boundary'] = 'Pythonic FOR scopes clear initialized counters during ABORT unwinding; prior non-counter effects remain'
     report['using_policy'] = dict(

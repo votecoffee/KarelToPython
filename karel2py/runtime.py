@@ -1865,9 +1865,18 @@ def path_counter_root(spec):
 
 
 def path_for_output_type(spec):
-    """Data-only scalar or aggregate outputs with ordinary storage semantics."""
-    return (type(spec) is tuple and bool(spec) and spec[0] not in ('FILE','PATH','QUEUE_TYPE')
-            and not resource_array_type(spec) and aggregate_write_type(spec))
+    """Ordinary data and logical PATH outputs eligible for the overlap check."""
+    return path_counter_root(spec) or (
+        type(spec) is tuple and bool(spec) and spec[0] not in ('FILE', 'PATH', 'QUEUE_TYPE')
+        and not resource_array_type(spec) and aggregate_write_type(spec)
+    )
+
+
+def _validate_path_for_storage(spec, value, line):
+    if spec[0] == 'PATH':
+        collection_source_value(spec, value, line, source_spec=spec)
+    else:
+        collection_array_source_value(spec, value, line, source_spec=spec)
 
 
 def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=()):
@@ -1876,8 +1885,7 @@ def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=
     if (not _pythonic() or not path_counter_root(spec) or not ordinary(root) or root.spec!=spec
             or not ordinary(target) or target.spec not in (('INTEGER',),('BYTE',),('SHORT',))):
         raise KarelRuntimeError('PATH FOR requires owned storage and an ordinary integral leaf',line)
-    if spec[0]=='PATH':collection_source_value(spec,root.raw(),line,source_spec=spec)
-    else:collection_array_source_value(spec,root.raw(),line,source_spec=spec)
+    _validate_path_for_storage(spec, root.raw(), line)
     claims = state.execution._timer_claims if state is not None else ()
     root_cells = set()
     found=False
@@ -1891,6 +1899,8 @@ def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=
             found=found or storage is target.storage and key==target.key and schema==target.spec
         elif value is UNINITIALIZED or value is UNKNOWN_BYTE:return
         elif schema[0]=='PATH':
+            if writable_formals:
+                root_cells.update(((id(value), 'aggregate'), (id(value.nodes), 'path_nodes')))
             if schema[2] is not None:visit(schema[2],value.data,vars(value),'data')
             for index,node in enumerate(value.nodes):visit(value.node_spec,node,value.nodes,index)
         elif schema[0]=='ARRAY':
@@ -1909,11 +1919,15 @@ def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=
     if not found:raise KarelRuntimeError('PATH FOR requires a matching integral cell in its current owned root',line)
     for name, formal in writable_formals:
         if not ordinary(formal) or not path_for_output_type(formal.spec):
-            raise KarelRuntimeError(f'PATH FOR writable parameter {name} requires ordinary data storage', line)
-        touched = ((id(formal.storage), formal.key),)
-        if formal.spec[0] in ('ARRAY','JOINTPOS',*RECORD_TYPES):
+            raise KarelRuntimeError(f'PATH FOR writable parameter {name} requires ordinary data or PATH storage', line)
+        if path_counter_root(formal.spec):
+            _validate_path_for_storage(formal.spec, formal.raw(), line)
+            touched = cells(formal)
+        elif formal.spec[0] in ('ARRAY', 'JOINTPOS', *RECORD_TYPES):
             _aggregate_value(formal.spec, formal.raw(), line, allow_partial=True)
             touched = cells(formal)
+        else:
+            touched = ((id(formal.storage), formal.key),)
         if not root_cells.isdisjoint(touched):
             raise KarelRuntimeError(f'PATH FOR root overlaps writable parameter {name}', line)
     return target

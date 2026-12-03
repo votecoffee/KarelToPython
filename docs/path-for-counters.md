@@ -71,17 +71,22 @@ A parameterized routine can use its module's own global PATH or PATH ARRAY.
 Parameters may be written before the loop or after its cleanup, including
 through a routine call or FILE input. A parameter can observe the counter
 through another reference to the same PATH. The body may write ordinary scalar
-parameters, including REAL, BOOLEAN and STRING, or data-only ARRAY, STRUCTURE,
-built-in record and JOINTPOS parameters when their actual storage lies outside
-the protected PATH. The aggregate check uses the concrete argument schema,
-including when the formal has open ARRAY dimensions. Direct assignments,
-checked routine calls and FILE input use the same rule. Parameter writes in the
-selector or bounds, resource outputs, timer operations on parameters in the
-body, and deferred writes through handlers, NOWAIT motion or external bindings
-remain blocked. A routine
-can connect or disconnect a timer on a parameter outside the loop. When that
-parameter aliases the PATH root, disconnecting it before entry lets the loop
-run. A conditional disconnect is checked against the live claim on the path
+and data-only aggregate parameters, as well as logical PATH and PATH ARRAY
+parameters, when their storage is disjoint from the full protected root. The
+entry check uses the concrete argument schema, including when the formal has
+open ARRAY dimensions. It checks argument slots and descendant cells, including
+PATH descriptors and node lists, before the initial bound runs. An independent
+PATH parameter can receive `APPEND_NODE` updates. Passing another element of
+the protected PATH bank as that parameter fails the entry check.
+
+The disjoint-output check covers direct assignments, checked routine calls
+and FILE input into eligible parameters. FILE and QUEUE_TYPE outputs are
+outside this check. Parameter writes in the selector or bounds, timer operations
+on parameters in the body, and deferred writes through handlers, NOWAIT motion
+or external bindings remain blocked. A routine can connect or disconnect a
+timer on a parameter outside the loop. When that parameter aliases the PATH
+root, disconnecting it before entry lets the loop run. A conditional disconnect
+is checked against the live claim on the path
 actually taken. An unrelated live timer can continue running. A source helper's
 frame-scoped timer is released when the helper returns. These rules also apply
 to compiled linked routines. Named timer operations that directly target the
@@ -118,6 +123,6 @@ are not persisted. Authored examples use DONE guards for exact value replay.
 `path_for_policy` records the extension. `reference_for_counters` adds
 `path_counter`, `root_type_spec` and `root_ownership`; USING capture rows add
 `path_node` for frozen node selectors. For an owned global PATH loop with
-writable data arguments, `disjoint_writable_formals` names the arguments
-checked at entry. The [semantics ledger](semantics/path_for_semantics.json)
+writable arguments, `disjoint_writable_formals` names the arguments checked
+at entry. The [semantics ledger](semantics/path_for_semantics.json)
 links authored offline evidence separately from native acceptance.

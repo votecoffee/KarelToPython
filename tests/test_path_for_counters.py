@@ -324,6 +324,69 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
         use = translation.report['reference_for_counters'][0]
         self.assertEqual(use['disjoint_writable_formals'], ['A', 'D', 'J'])
 
+    def test_disjoint_path_outputs_can_copy_and_append_inside_for(self):
+        p, translation = build(
+            'APPEND_NODE(source,status) source[1].count=99 work(other,copy)',
+            decl=DECL+' copy:route_t',
+            routines=('ROUTINE work(v:route_t; destination:route_t) BEGIN '
+                      'FOR source.count=1 TO 3 DO APPEND_NODE(v,status) '
+                      'v[PATH_LEN(v)].count=source.count '
+                      'COPY_PATH(source,0,0,destination,status) ENDFOR END work'),
+        )
+        values = p.run()
+        self.assertEqual([node['COUNT'] for node in values['OTHER']['nodes']], [1, 2, 3])
+        self.assertEqual(values['COPY']['nodes'][0]['COUNT'], 99)
+        self.assertEqual(values['SOURCE']['data']['COUNT'], U)
+        use = translation.report['reference_for_counters'][0]
+        self.assertEqual(use['disjoint_writable_formals'], ['DESTINATION', 'V'])
+
+    def test_disjoint_open_path_bank_accepts_writes_across_pause(self):
+        p, _ = build(
+            'work(bank)',
+            routines=('ROUTINE work(v:ARRAY[*] OF route_t) BEGIN '
+                      'FOR source.count=1 TO 2 DO APPEND_NODE(v[source.count],status) '
+                      'v[source.count,1].other=source.count '
+                      'IF source.count=1 THEN PAUSE ENDIF ENDFOR END work'),
+            cooperative=True,
+        )
+        with self.assertRaises(rt.KarelPause):
+            p.run()
+        self.assertEqual(p.snapshot()['BANK'][0]['nodes'][0]['OTHER'], 1)
+        p.resume()
+        values = p.snapshot()
+        self.assertEqual([path['nodes'][0]['OTHER'] for path in values['BANK']], [1, 2])
+        self.assertEqual(values['SOURCE']['data']['COUNT'], U)
+
+    def test_writable_path_and_bank_aliases_reject_before_initial_bound(self):
+        for formal, call, counter, destination in (
+            ('v:route_t', 'work(source)', 'source.count', 'v'),
+            ('v:route_t', 'work(bank[2])', 'bank[1].count', 'v'),
+            ('v:ARRAY[*] OF route_t', 'work(bank)', 'bank[1].count', 'v[2]'),
+        ):
+            with self.subTest(call=call, formal=formal):
+                p, _ = build(
+                    call,
+                    routines=('ROUTINE begin_value:INTEGER BEGIN visits=1 RETURN 1 END begin_value '
+                              f'ROUTINE work({formal}) BEGIN '
+                              f'FOR {counter}=begin_value() TO 2 DO '
+                              f'APPEND_NODE({destination},status) ENDFOR END work'),
+                )
+                with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+                    p.run()
+                self.assertEqual((p.snapshot()['VISITS'], count(p)), (0, 17))
+                self.assertEqual(p.snapshot()['BANK'][1]['nodes'], [])
+
+    def test_distinct_path_descriptors_sharing_empty_node_storage_reject(self):
+        p, _ = build(
+            'work(other)',
+            routines=('ROUTINE work(v:route_t) BEGIN FOR source.count=1 TO 2 DO '
+                      'APPEND_NODE(v,status) ENDFOR END work'),
+        )
+        raw(p, 'OTHER').nodes = raw(p).nodes
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+            p.run()
+        self.assertEqual((count(p), raw(p).nodes), (17, []))
+
     def test_borrowed_nested_record_within_path_rejects_before_initial_bound(self):
         p, _ = build(
             'work(source.child)',
@@ -372,14 +435,15 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
             p.run()
         self.assertEqual(count(p), 17)
 
-    def test_resource_writes_and_timer_operations_in_the_loop_stay_blocked(self):
+    def test_queue_outputs_and_timer_operations_in_the_loop_stay_blocked(self):
         cases = (
-            ('v:route_t', 'v.other=7', 'work(other)'),
+            ('v:QUEUE_TYPE', 'APPEND_QUEUE(1,v,entries,result,status)', 'work(queue)'),
             ('v:INTEGER', 'CONNECT TIMER TO v', 'work(result)'),
         )
         for formal, body, call in cases:
             with self.subTest(body=body), self.assertRaises(TranslationError) as error:
-                build(call, routines=f'ROUTINE work({formal}) BEGIN FOR source.count=1 TO 2 DO {body} ENDFOR END work')
+                build(call, decl=DECL+' queue:QUEUE_TYPE entries:ARRAY[4] OF INTEGER',
+                      routines=f'ROUTINE work({formal}) BEGIN FOR source.count=1 TO 2 DO {body} ENDFOR END work')
             self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
 
     def test_parameter_write_during_final_bound_evaluation_is_rejected(self):
