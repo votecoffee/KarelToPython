@@ -203,8 +203,9 @@ def build(program, emitter):
                 if value.kind == 'index':
                     if emitter.path_header_index(value.args[-1]):
                         row['static_zero_subscript'] = True
-                    if id(value) in emitter.shared_path_field_indexes:
-                        row['shared_path_field'] = emitter.shared_path_field_indexes[id(value)]
+                    fields = emitter.shared_path_field_indexes.get(id(value))
+                    if fields:
+                        row['shared_path_field'] = encode(fields, depth + 1)
                 if value.kind=='binary' and value.value in ('AND','OR'):
                     row['evaluation']=encode('short-circuit' if id(value) in emitter.short_circuit_expressions else 'eager',depth+1)
                 if value.kind == 'call' and value.value in emitter.routines:

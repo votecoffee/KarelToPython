@@ -25,8 +25,9 @@ Changing `slot` after capture leaves the selected record in place.
 
 With different header and node types, `USING route[slot].detail` can select a
 common `detail` record field when both records declare it with the same type.
-Written fields update the captured storage or private value under the existing
-USING ownership rules.
+A longer selector such as `USING route[slot].detail.payload` can capture a common
+PAYLOAD type through differing DETAIL STRUCTURE types. Written fields update
+the captured storage or private value under the existing USING ownership rules.
 
 ## Storage and computed values
 

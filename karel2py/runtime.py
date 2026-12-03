@@ -1374,14 +1374,25 @@ def path_header_reference(path, spec, line=None):
     return Reference(header, vars(path), 'data')
 
 
-def shared_path_field_type(spec, field):
-    """Return the field schema when both PATH record declarations agree."""
+def shared_path_field_type(spec, fields):
+    """Check the terminal schema of a field path through both PATH record types."""
     header = spec[2]
-    if header is None or field is None:
+    if header is None or not fields:
         return None
     node = spec[1] or PREDEFINED_STRUCTURES['STD_PTH_NODE']
-    selected = dict(record_fields(node)).get(field)
-    return selected if selected == dict(record_fields(header)).get(field) else None
+    names = (fields,) if type(fields) is str else fields
+    for name in names:
+        # Distinct STRUCTUREs have ordinary field references. Built-in records
+        # can impose protections that a same-named field in a STRUCTURE lacks.
+        if node != header and (node[0], header[0]) != ('STRUCTURE', 'STRUCTURE'):
+            return None
+        if node[0] not in RECORD_TYPES:
+            return None
+        node = dict(record_fields(node)).get(name)
+        header = dict(record_fields(header)).get(name)
+        if node is None or header is None:
+            return None
+    return node if node == header else None
 
 
 def path_record_reference(path, index, spec, line=None, *, shared_field=None):
@@ -1399,8 +1410,9 @@ def path_record_reference(path, index, spec, line=None, *, shared_field=None):
     reference = index_reference(path, index, line)
     if field_spec is not None:
         record = reference.raw()
+        first = shared_field if type(shared_field) is str else shared_field[0]
         if (type(record) is not Structure or record.spec != reference.spec
-                or record.types.get(shared_field) != field_spec):
+                or record.types.get(first) != dict(record_fields(reference.spec)).get(first)):
             raise KarelRuntimeError('PATH node lookup found mismatched field storage', line)
     return reference
 

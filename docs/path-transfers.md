@@ -61,10 +61,14 @@ and `edit(routes[1,slot])` can borrow either through an exact routine formal.
 When NODEDATA and PATHHEADER have different record types, a runtime subscript
 can still select a field with the same name and declared type in both records.
 For example, `route[slot].count` can read or write the common INTEGER field.
-A common record or ARRAY field can be qualified further. Fields that occur only
-on the header or have a different declared type require a static zero for
-header access. Selecting the whole header also requires a static zero when
-the record types differ.
+A dotted path can pass through differently declared STRUCTURE fields. For
+example, `route[slot].detail.count` can select the header at zero when both
+`detail` records contain a COUNT of the same type. A matching record or ARRAY
+at the end of the path supports its ordinary field access or subscripts.
+Built-in records along the path must have the same type on both sides, so
+POSITION and CONFIG field protection follows the normal rules. Selecting the
+whole header, or a field path without a matching declared type, requires a
+static zero.
 
 Comma-separated and chained PATH ARRAY indexes follow the same rules. The
 receiver and indexes keep their normal evaluation order. PATH I/O retains its

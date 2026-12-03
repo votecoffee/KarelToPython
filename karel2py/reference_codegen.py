@@ -58,24 +58,35 @@ class ReferenceLowering:
 
     def _field_receiver(self, expr):
         receiver = expr.args[0]
-        while receiver.kind == 'group':
+        if self.mode != 'pythonic':
+            return self.expression(receiver, raw=True)
+        path = [expr]
+        while receiver.kind in ('group', 'field'):
+            if receiver.kind == 'field':
+                path.append(receiver)
             receiver = receiver.args[0]
-        if receiver.kind == 'index':
-            return self._lower_index_read(receiver, raw=True, collection_io=False,
-                                          borrow_file_prefix=False, path_field=expr.value)
-        return self.expression(receiver, raw=True)
+        if receiver.kind != 'index':
+            return self.expression(expr.args[0], raw=True)
 
-    def _path_index_kind(self, expr, spec, field=None):
-        kind = self.path_record_index_kind(spec, expr.args[-1], field=field)
+        fields = tuple(selector.value for selector in reversed(path))
+        base, spec = self._lower_index_read(receiver, raw=True, collection_io=False,
+                                            borrow_file_prefix=False, path_fields=fields)
+        for selector in reversed(path[1:]):
+            spec = self.member_type(spec, selector)
+            base = f'_rt.raw_field({base}, {selector.value!r}, {selector.token.line})'
+        return base, spec
+
+    def _path_index_kind(self, expr, spec, fields=None):
+        kind = self.path_record_index_kind(spec, expr.args[-1], fields=fields)
         if kind == 'path_record':
             self.features.add('shared schema PATH record index')
         elif kind == 'path_shared_field':
             self.features.add('shared PATH header and node fields')
-            self.shared_path_field_indexes[id(expr)] = field
+            self.shared_path_field_indexes[id(expr)] = fields
         return kind
 
-    def _path_array_header_option(self, expr, spec, field=None):
-        kind = self._path_index_kind(expr, rt.array_leaf_spec(spec), field)
+    def _path_array_header_option(self, expr, spec, fields=None):
+        kind = self._path_index_kind(expr, rt.array_leaf_spec(spec), fields)
         return ',allow_header=True' if kind != 'path_node' else ''
 
     def _check_indexable_schema(self, expr, spec):
@@ -169,7 +180,7 @@ class ReferenceLowering:
         return self._lower_index_read(expr, raw=raw, collection_io=collection_io,
                                       borrow_file_prefix=borrow_file_prefix)
 
-    def _lower_index_read(self, expr, *, raw, collection_io, borrow_file_prefix, path_field=None):
+    def _lower_index_read(self, expr, *, raw, collection_io, borrow_file_prefix, path_fields=None):
         line = expr.token.line
         receiver = expr.args[0]
         pythonic = self.mode == 'pythonic'
@@ -182,13 +193,13 @@ class ReferenceLowering:
         base, spec = self.expression(receiver, raw=True, borrow_file_prefix=borrow_file_prefix)
         if spec[0] == 'PATH':
             index, selected = self._path_node_index(expr, spec)
-            kind = self._path_index_kind(expr, spec, path_field)
+            kind = self._path_index_kind(expr, spec, path_fields)
             if kind == 'path_node':
                 return f'{base}.node({index},{line})', selected
             if kind == 'path_header':
                 reference = f'_rt.path_header_reference({base},{spec!r},{line})'
             else:
-                option = f',shared_field={path_field!r}' if kind == 'path_shared_field' else ''
+                option = f',shared_field={path_fields!r}' if kind == 'path_shared_field' else ''
                 reference = f'_rt.path_record_reference({base},{index},{spec!r},{line}{option})'
             value = reference + '.raw()'
             return (value if raw else f'_rt.require({value},{line})'), selected
@@ -200,7 +211,7 @@ class ReferenceLowering:
         resource = pythonic and rt.collection_array_type(spec)
         index, selected = self.index_code(expr, spec, allow_prefix=True, collection_prefix=resource)
         if pythonic and rt.collection_array_node_type(spec, count) is not None:
-            header = self._path_array_header_option(expr, spec, path_field)
+            header = self._path_array_header_option(expr, spec, path_fields)
             reference = f'_rt.collection_path_reference({base},{index},{spec!r},{line}{header})'
             return (reference + '.raw()' if raw else f'_rt.require({reference}.raw(),{line})'), selected
         if prefix is not None:

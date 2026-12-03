@@ -325,6 +325,96 @@ class MixedPathRecordFieldTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 'E_POSITION_READ_ONLY')
 
 
+class NestedPathFieldTests(unittest.TestCase):
+    types = (
+        'TYPE shared_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+        'detail_node_t=STRUCTURE amount:INTEGER samples:ARRAY[2] OF INTEGER '
+        'payload:shared_t pose:POSITION node_only:INTEGER ENDSTRUCTURE '
+        'detail_header_t=STRUCTURE amount:INTEGER samples:ARRAY[2] OF INTEGER '
+        'payload:shared_t pose:POSITION tag:STRING[6] ENDSTRUCTURE '
+        'node_t=STRUCTURE detail:detail_node_t ENDSTRUCTURE '
+        'header_t=STRUCTURE detail:detail_header_t ENDSTRUCTURE '
+        'route_t=PATH NODEDATA=node_t PATHHEADER=header_t'
+    )
+    declarations = 'route:route_t bank:ARRAY[1,2] OF route_t slot,status,visits,n,m:INTEGER'
+
+    def compile(self, body, **options):
+        return compile_program(body, prefix=self.types, decl=self.declarations, **options)
+
+    def test_shared_leaf_after_different_record_types_for_reads_assignments_and_references(self):
+        program, _ = self.compile(
+            'slot=0 visits=0 route[pick()].detail.amount=7 APPEND_NODE(route,status) '
+            'route[1].detail.amount=9 adjust(route[pick()].detail.amount) '
+            'n=((route[pick()]).detail).amount slot=1 m=route[pick()].detail.amount',
+            routines=('ROUTINE pick:INTEGER BEGIN visits=visits+1 RETURN slot END pick '
+                      'ROUTINE adjust(v:INTEGER) BEGIN v=v+5 END adjust'),
+        )
+        values = program.run()
+        self.assertEqual((values['N'], values['M'], values['VISITS']), (12, 9, 4))
+        self.assertEqual(values['ROUTE']['data']['DETAIL']['AMOUNT'], 12)
+        self.assertEqual(values['ROUTE']['nodes'][0]['DETAIL']['AMOUNT'], 9)
+
+    def test_shared_nested_array_through_combined_and_chained_path_bank_selections(self):
+        program, _ = self.compile(
+            'slot=0 bank[1,2,slot].detail.samples[2]=42 '
+            'APPEND_NODE(bank[1,2],status) bank[1][2][1].detail.samples[2]=9 '
+            'n=bank[1][2][slot].detail.samples[2] slot=1 m=bank[1,2,slot].detail.samples[2]',
+        )
+        values = program.run()
+        self.assertEqual((values['N'], values['M']), (42, 9))
+
+    def test_shared_nested_record_can_be_captured_from_a_result_or_across_a_pause(self):
+        program, _ = self.compile(
+            'slot=0 route.detail.payload.amount=7 APPEND_NODE(route,status) '
+            'route[1].detail.payload.amount=9 '
+            'USING make()[slot].detail.payload DO amount=amount+3 n=amount ENDUSING '
+            'USING route[slot].detail.payload DO slot=1 PAUSE amount=amount+1 ENDUSING '
+            'm=route[slot].detail.payload.amount',
+            routines='ROUTINE make:route_t BEGIN RETURN route END make',
+            cooperative=True,
+        )
+        with self.assertRaises(rt.KarelPause):
+            program.run()
+        self.assertEqual(program.snapshot()['ROUTE']['data']['DETAIL']['PAYLOAD']['AMOUNT'], 7)
+        program.resume()
+        values = program.snapshot()
+        self.assertEqual((values['N'], values['M']), (10, 9))
+        self.assertEqual(values['ROUTE']['data']['DETAIL']['PAYLOAD']['AMOUNT'], 8)
+
+    def test_nested_position_keeps_protected_orientation(self):
+        with self.assertRaises(TranslationError) as error:
+            self.compile('slot=0 route[slot].detail.pose.normal.x=1')
+        self.assertEqual(error.exception.code, 'E_POSITION_READ_ONLY')
+
+    def test_dotted_projection_does_not_cross_different_config_reference_policies(self):
+        program, _ = compile_program(
+            'slot=1 APPEND_NODE(route,status) route[slot].detail.cfg_flip=TRUE '
+            'seen=route[slot].detail.cfg_flip slot=0 route[slot].detail.cfg_flip=TRUE',
+            prefix=(
+                'TYPE config_like=STRUCTURE cfg_flip:BOOLEAN ENDSTRUCTURE '
+                'node_t=STRUCTURE detail:config_like ENDSTRUCTURE '
+                'header_t=STRUCTURE detail:CONFIG ENDSTRUCTURE '
+                'route_t=PATH NODEDATA=node_t PATHHEADER=header_t'
+            ),
+            decl='route:route_t slot,status:INTEGER seen:BOOLEAN',
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH node index out of range'):
+            program.run()
+        self.assertTrue(program.snapshot()['SEEN'])
+
+    def test_different_nested_leaf_types_keep_the_node_only_dynamic_selector(self):
+        program, _ = compile_program(
+            'slot=1 APPEND_NODE(route,status) route[slot].detail.amount=6 '
+            'n=route[slot].detail.amount slot=0 m=route[slot].detail.amount',
+            prefix=self.types.replace('detail_header_t=STRUCTURE amount:INTEGER',
+                                      'detail_header_t=STRUCTURE amount:REAL'),
+            decl=self.declarations,
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH node index out of range'):
+            program.run()
+        self.assertEqual(program.snapshot()['N'], 6)
+
+
 class PathCopyValueTests(unittest.TestCase):
     def test_get_and_set_copy_all_nodes_and_header(self):
         for action in ('GET_VAR','SET_VAR'):

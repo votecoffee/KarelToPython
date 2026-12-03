@@ -384,6 +384,19 @@ class InputDiscoveryTests(unittest.TestCase):
         self.assertEqual(names(report), {('variable', 'ROUTES[1][0].AMOUNT'): 'required'})
         self.assertEqual(report['unresolved'], [])
 
+    def test_nested_path_field_finds_header_input_through_different_structures(self):
+        report, _ = scan(
+            'i=0 n=routes[1][i].detail.amount '
+            'routes[1,i].detail.amount=7 m=routes[1,i].detail.amount',
+            decl='routes:ARRAY[1] OF PATH NODEDATA=node_t PATHHEADER=header_t i,n,m:INTEGER',
+            prefix=('TYPE node_detail=STRUCTURE amount:INTEGER order_no:INTEGER ENDSTRUCTURE '
+                    'head_detail=STRUCTURE amount:INTEGER label:STRING[8] ENDSTRUCTURE '
+                    'node_t=STRUCTURE detail:node_detail ENDSTRUCTURE '
+                    'header_t=STRUCTURE detail:head_detail ENDSTRUCTURE'),
+        )
+        self.assertEqual(names(report), {('variable', 'ROUTES[1][0].DETAIL.AMOUNT'): 'required'})
+        self.assertEqual(report['unresolved'], [])
+
     def test_computed_ordinary_zero_keeps_its_unresolved_node_selection(self):
         report, _ = scan(
             'i=0 n=route[i].amount',
