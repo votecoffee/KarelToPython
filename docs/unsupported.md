@@ -138,7 +138,9 @@ not enter global type declarations, routine interfaces or caller/sibling scopes.
   cover header/node fields and bank elements with complete-root write and
   retained-alias checks. Parameterized routines can use owned global PATH roots
   when parameter writes stay outside the loop and no deferred write can alias
-  the counter. [Captured USING selectors](using-selectors.md)
+  the counter. Returned timer helpers are allowed once their frame releases
+  the claim. Live timer claims on the PATH root block loop entry.
+  [Captured USING selectors](using-selectors.md)
   now accept indexed/grouped record storage and built-in records; calls inside
   indexes use the one-time entry capture policy. [Scalar SELECT](scalar-select.md)
   now accepts finite numeric, BOOLEAN and ASCII STRING categories, with

@@ -1864,18 +1864,21 @@ def path_counter_root(spec):
     return collection_type(spec) and spec[0]=='PATH' or path_array_io_type(spec)
 
 
-def path_for_reference(root,spec,target,line=None):
-    """Preflight bounded owned logical storage before initial-bound effects."""
+def path_for_reference(root,spec,target,line=None,*,state=None):
+    """Preflight bounded owned logical storage and live timer aliases."""
     from .variable_archives import ordinary
     if (not _pythonic() or not path_counter_root(spec) or not ordinary(root) or root.spec!=spec
             or not ordinary(target) or target.spec not in (('INTEGER',),('BYTE',),('SHORT',))):
         raise KarelRuntimeError('PATH FOR requires owned storage and an ordinary integral leaf',line)
     if spec[0]=='PATH':collection_source_value(spec,root.raw(),line,source_spec=spec)
     else:collection_array_source_value(spec,root.raw(),line,source_spec=spec)
+    claims = state.execution._timer_claims if state is not None else ()
     found=False
     def visit(schema,value,storage=None,key=None):
         nonlocal found
         if schema in (('INTEGER',),('BYTE',),('SHORT',)):
+            if claims and schema == ('INTEGER',) and (id(storage), key) in claims:
+                raise KarelRuntimeError('PATH FOR root overlaps a connected timer', line)
             found=found or storage is target.storage and key==target.key and schema==target.spec
         elif value is UNINITIALIZED or value is UNKNOWN_BYTE:return
         elif schema[0]=='PATH':

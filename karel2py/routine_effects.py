@@ -64,14 +64,19 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
 
     def _deferred_parameter_effects(self, calls):
         """Map writable aliases that can outlive the statement that acquires them."""
-        effects, forwarding = {}, {}
+        effects, forwarding, frame_timers = {}, {}, {}
         for routine in self.program.routines:
             if not routine.parameter_writes:
                 continue
             self.current_routine = routine
-            deferred = [node for node in self.walk_nodes(routine.body) if isinstance(node, Statement) and
-                        (node.kind in ('condition', 'timer_connect')
-                         or node.kind == 'motion' and node.args[2] and node.body)]
+            statements = [node for node in self.walk_nodes(routine.body) if isinstance(node, Statement)]
+            deferred = [node for node in statements if node.kind == 'condition'
+                        or node.kind == 'motion' and node.args[2] and node.body]
+            # Timers on formals belong to the frame that connects them. A timer
+            # attached by a returned helper is no longer live in its caller.
+            frame_timers[routine.name] = {
+                self.root_name(node.args[0]) for node in statements if node.kind == 'timer_connect'
+            } & routine.parameter_writes
             effects[routine.name] = (set(routine.parameter_writes) if routine.external
                                      else self.parameter_writes_in(routine, deferred))
             forwarding[routine.name] = [(call.value, formal, root)
@@ -87,7 +92,7 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
                 if not inherited <= effects[name]:
                     effects[name].update(inherited)
                     changed = True
-        return effects
+        return {name: retained | frame_timers[name] for name, retained in effects.items()}
 
     def _record_routine_write(self, routine, root, local_names, parameter_names):
         if root is not None and root not in local_names:

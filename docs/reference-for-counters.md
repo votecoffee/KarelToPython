@@ -93,6 +93,8 @@ references remains blocked. Parameterized routines can use fresh local or
 isolated private counter roots. They can also use owned global PATH roots when
 parameter writes are outside the loop and satisfy the
 [PATH counter proof](path-for-counters.md#whole-root-and-alias-proof).
+PATH entry checks live timer claims on the full root. A source helper's timer
+on a borrowed parameter expires with the helper's frame.
 Borrowed formal roots remain excluded.
 
 Condition actions and connected timers that can write any part of the root also

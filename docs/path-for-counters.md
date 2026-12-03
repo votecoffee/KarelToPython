@@ -27,7 +27,11 @@ before initial-bound effects. Validate known data, schemas, capacities and owned
 PATH/collection cells, keeping the existing 32,767 logical-leaf/collection-unit
 and 64-level data-schema limits. The selected reference must identify a matching
 integral leaf in that current root. Unrelated, forged-domain, readonly and
-previously detached leaves cannot claim its ownership.
+previously detached leaves cannot claim its ownership. Loop entry checks the
+whole PATH or PATH ARRAY for live timer claims in the shared execution context.
+A timer on any cell in that root blocks entry before the initial bound runs,
+including a claim held through another active routine or linked program.
+Retranslate existing Python modules to add this entry check.
 
 Capture precedes initial expression evaluation and assignment. Evaluate the final
 expression once after successful initial assignment; it can observe or update the
@@ -66,8 +70,11 @@ through a routine call or FILE input. A parameter can observe the counter
 through another reference to the same PATH. The compiler checks the selector,
 bounds and body for direct and transitive writes to parameters. It also rejects
 parameter writes that can run later through a condition handler, a NOWAIT
-motion clause, a connected timer or a writable reference passed to an external
-routine. This rule also applies when a compiled linked module calls the routine.
+motion clause, a timer connected in the loop owner's frame, or a writable
+reference passed to an external routine. A completed source helper can connect
+a frame-scoped timer on a parameter before the loop. The connection is released
+when the helper returns, so its timer alone does not block the caller's loop.
+These rules also apply to compiled linked routines.
 Imported PATHs and borrowed parameter roots remain excluded as counter targets.
 Global aggregate counters retain the guard against unknown external effects.
 FILE/QUEUE descriptors, CONFIG/association domains, readonly POSITION descendants,

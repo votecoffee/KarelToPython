@@ -319,6 +319,76 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
         self.assertEqual(result['LIB']['values']['SOURCE']['data']['COUNT'], U)
 
 
+class PathForTimerLifetimeTests(unittest.TestCase):
+    def test_returned_helper_timer_can_use_a_parameter_aliasing_the_counter(self):
+        p, _ = build(
+            'work(source.count)',
+            routines=('ROUTINE sample(n:INTEGER) BEGIN CONNECT TIMER TO n END sample '
+                      'ROUTINE relay(n:INTEGER) BEGIN sample(n) END relay '
+                      'ROUTINE work(v:INTEGER) BEGIN relay(v) total=0 '
+                      'FOR source.count=1 TO 3 DO total=total+v ENDFOR v=total END work'),
+            clock_us=lambda: 0,
+        )
+        values = p.run()
+        self.assertEqual((values['TOTAL'], values['SOURCE']['data']['COUNT']), (6, 6))
+        self.assertEqual(p._state.execution._timer_claims, {})
+
+    def test_live_caller_timer_on_a_sibling_field_blocks_for_before_the_bound(self):
+        p, _ = build(
+            'with_timer(source.other)',
+            routines=('ROUTINE begin_value:INTEGER BEGIN visits=1 RETURN 1 END begin_value '
+                      'ROUTINE iterate(last:INTEGER) BEGIN '
+                      'FOR source.count=begin_value() TO last DO ENDFOR END iterate '
+                      'ROUTINE with_timer(v:INTEGER) BEGIN CONNECT TIMER TO v iterate(3) END with_timer'),
+            clock_us=lambda: 0,
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps a connected timer'):
+            p.run()
+        values = p.snapshot()
+        self.assertEqual((values['VISITS'], values['SOURCE']['data']['COUNT']), (0, 17))
+        self.assertEqual(p._state.execution._timer_claims, {})
+
+    def test_live_timer_on_an_unrelated_path_does_not_block_the_loop(self):
+        p, _ = build(
+            'with_timer(other.count)',
+            routines=('ROUTINE iterate(last:INTEGER) BEGIN total=0 '
+                      'FOR source.count=1 TO last DO total=total+source.count ENDFOR END iterate '
+                      'ROUTINE with_timer(v:INTEGER) BEGIN CONNECT TIMER TO v iterate(3) END with_timer'),
+            clock_us=lambda: 0,
+        )
+        values = p.run()
+        self.assertEqual((values['TOTAL'], values['OTHER']['data']['COUNT']), (6, 88))
+        self.assertEqual(p._state.execution._timer_claims, {})
+
+    def test_live_timer_on_another_cell_of_the_same_path_array_blocks_for(self):
+        p, _ = build(
+            'APPEND_NODE(bank[1],status) with_timer(bank[2].other)',
+            routines=('ROUTINE iterate(last:INTEGER) BEGIN '
+                      'FOR bank[1,1].small=1 TO last DO ENDFOR END iterate '
+                      'ROUTINE with_timer(v:INTEGER) BEGIN CONNECT TIMER TO v iterate(3) END with_timer'),
+            clock_us=lambda: 0,
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps a connected timer'):
+            p.run()
+        self.assertEqual(p.snapshot()['BANK'][0]['nodes'][0]['SMALL'], B)
+        self.assertEqual(p._state.execution._timer_claims, {})
+
+    def test_foreign_linked_frame_alias_uses_the_same_context_claims(self):
+        sources = {
+            'main': f'PROGRAM MAIN {PREFIX} VAR source FROM LIB:route_t '
+                    'ROUTINE iterate(last:INTEGER) FROM LIB '
+                    'ROUTINE with_timer(v:INTEGER) BEGIN CONNECT TIMER TO v iterate(3) END with_timer '
+                    'BEGIN with_timer(source.other) END MAIN',
+            'lib': f'PROGRAM LIB {PREFIX} VAR source:route_t '
+                   'ROUTINE iterate(last:INTEGER) BEGIN '
+                   'FOR source.count=1 TO last DO ENDFOR END iterate BEGIN END LIB',
+        }
+        project = translate_project(sources).instantiate()
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps a connected timer'):
+            project.run('MAIN')
+        self.assertEqual(project.context._timer_claims, {})
+
+
 class PathForRetainedAliasTests(unittest.TestCase):
     RETAIN='ROUTINE retain(v:route_t) BEGIN CONDITION[1]: WHEN EVENT[1] DO v.other=42 ENDCONDITION END retain'
     def test_retained_writable_root_alias_rejects(self):self.assertEqual(reject('retain(source) FOR source.count=1 TO 2 DO ENDFOR',routines=self.RETAIN),'E_FOR_COUNTER')

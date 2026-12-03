@@ -30,7 +30,7 @@ class LoopLowering(LoopAnalysis):
         self.check_for_reference_schema(spec, token)
         if binding.path_root:
             reference = (f'_rt.path_for_reference(self._state.reference({binding.root!r},{token.line}),'
-                         f'{binding.schema!r},{reference},{token.line})')
+                         f'{binding.schema!r},{reference},{token.line},state=self._state)')
             self.features.add('captured PATH integral FOR counter')
         usage = dict(body=self.current_routine.name if self.current_routine else self.program.name,
                      line=token.line, column=token.column, selector=counter_text(counter), root=binding.root,

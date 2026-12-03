@@ -578,8 +578,8 @@ def add_policies(report, *, expansion, filename):
         guide='docs/queue-io.md',controller_validated=False)
     report['path_for_policy']=dict(
         source='Pythonic INTEGER/BYTE/SHORT counters in owned declared PATH headers/nodes and PATH ARRAY cells, including USING aliases, fresh locals and guarded owned globals in parameterized routines',
-        capture='Evaluate the original scalar selector once, then validate exact bounded logical root data before initial-bound effects; preserve the captured scalar across index/node changes and cleanup',
-        proof='Protect the whole PATH/bank root against source writes, reuse, variable services and unknown external effects; reject retained writable aliases and unknown retained BYNAME roots; owned global PATHs also check direct, transitive and deferred parameter writes during the FOR',
+        capture='Evaluate the scalar selector once; preflight exact bounded logical root data and reject live timer claims within the root before initial-bound effects; retain the selected scalar across index/node changes and cleanup',
+        proof='Protect the whole PATH/bank root against source writes, reuse, variable services and unknown external effects; reject retained writable aliases and unknown retained BYNAME roots; check direct, transitive and deferred parameter writes during the FOR; returned source helpers release frame-scoped timer claims',
         ranges='Existing integral bound domains, inclusive TO/DOWNTO, zero-iteration and selected-scalar cleanup rules; BYTE restores unknown-byte marker and INTEGER/SHORT uninitialized state',
         lifetime='Normal counter frames preserve pause/resume, same-loop jumps and exits; return/stop/abort/failure clear only initialized captured counters while retaining earlier outside effects',
         bounds='Existing 32767 logical PATH/collection-unit and 64-level data-schema limits; partial known data remains checked and no node/container is inferred or allocated',
