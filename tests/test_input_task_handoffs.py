@@ -7186,6 +7186,106 @@ END CHILD
         self.assertEqual(result['text_output'],' 1')
         self.assertEqual(len(bytes.fromhex(result['context']['files']['frame.dat']['hex'])),200)
 
+    def test_binary_saved_comparison_tracks_fixed_offsets_after_copy(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child=f"""PROGRAM CHILD
+VAR f:FILE n,s,unused:INTEGER header:STRING[8] valid:BOOLEAN
+BEGIN
+  OPEN FILE f('RWB','report')
+  WRITE f('X')
+  COMPARE_FILE('left','right',f,FALSE,n,s)
+  CLOSE FILE f
+  COPY_FILE('report','copy',FALSE,FALSE,s)
+  OPEN FILE f('RWB','copy')
+  PAUSE
+  SET_FILE_POS(f,1000,s)
+  valid=(s=2) AND (GET_FILE_POS(f)=0)
+  READ f(header::8)
+  valid=valid AND (header='X{{"mode"')
+  SET_FILE_POS(f,1,s)
+  WRITE f('AB')
+  valid=valid AND (s=0) AND (GET_FILE_POS(f)=3)
+  SET_FILE_POS(f,0,s)
+  READ f(header::8)
+  WRITE f('{'x'*120}')
+  SET_FILE_POS(f,-1,s)
+  IF valid AND (header='XABmode"') AND (GET_FILE_POS(f)=128) THEN WRITE(header) ELSE WRITE(unused) ENDIF
+  CLOSE FILE f
+END CHILD
+"""
+        report,result=self.prepare([('MAIN',main),('CHILD',child)],files={'left':'a','right':'b'})
+        self.assert_inputs(report,[])
+        self.assert_task_gaps(report,['task-scheduling','task-wait','task-continuation'])
+        self.assertEqual(result['status'],'completed',result['error'])
+        self.assertEqual(result['text_output'],'XABmode"')
+        original=bytes.fromhex(result['context']['files']['report']['hex'])
+        copied=bytes.fromhex(result['context']['files']['copy']['hex'])
+        self.assertEqual(copied,original[:1]+b'AB'+original[3:8]+b'x'*120)
+
+    def test_binary_saved_comparison_retains_outer_ranges_for_update_reads(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child=f"""PROGRAM CHILD
+VAR f:FILE n,s,unused:INTEGER head,tail:STRING[4] avail:INTEGER
+BEGIN
+  OPEN FILE f('WO','report')
+  WRITE f('HEAD', '{'x'*192}', 'TAIL')
+  CLOSE FILE f
+  OPEN FILE f('UDB','report')
+  SET_FILE_POS(f,4,s)
+  COMPARE_FILE('left','right',f,FALSE,n,s)
+  PAUSE
+  SET_FILE_POS(f,0,s)
+  READ f(head::4)
+  SET_FILE_POS(f,196,s)
+  BYTES_AHEAD(f,avail,s)
+  READ f(tail::4)
+  IF (head='HEAD') AND (avail=4) AND (tail='TAIL') THEN WRITE(tail) ELSE WRITE(unused) ENDIF
+  CLOSE FILE f
+END CHILD
+"""
+        report,result=self.prepare([('MAIN',main),('CHILD',child)],files={'left':'a','right':'b'})
+        self.assert_inputs(report,[])
+        self.assert_task_gaps(report,['task-scheduling','task-wait','task-continuation'])
+        self.assertEqual(result['status'],'completed',result['error'])
+        self.assertEqual(result['text_output'],'TAIL')
+
+    def test_binary_saved_comparison_leaves_payload_dependent_bytes_unresolved(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR f:FILE n,s:INTEGER digit:STRING[1]
+BEGIN
+  OPEN FILE f('RWB','report')
+  COMPARE_FILE('left','right',f,FALSE,n,s)
+  SET_FILE_POS(f,66,s)
+  READ f(digit::1)
+  IF digit='1' THEN PAUSE ENDIF
+END CHILD
+"""
+        report,result=self.prepare([('MAIN',main),('CHILD',child)],files={'left':'a','right':'b'})
+        self.assertIn('condition-source',[row['code'] for row in report['unresolved']])
+        self.assertEqual(result['status'],'paused',result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['DIGIT'],'1')
+
     def test_binary_saved_comparison_does_not_promote_difference_count_to_constant(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

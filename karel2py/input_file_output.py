@@ -6,7 +6,7 @@ from . import runtime as rt
 from .communications import message_address
 from .extended import MemoryFiles
 from .file_io import FileHandle, binary_read_fields, set_file_attribute
-from .fileops import binary_comparison_max_size, comparison_report, memory_file_list_page, memory_move_plan
+from .fileops import binary_comparison_bounds, comparison_report, memory_file_list_page, memory_move_plan
 from .input_file_patterns import memory_wildcard_plan
 from .input_value_conversions import UNKNOWN
 from .serial_io import serial_address
@@ -85,38 +85,57 @@ class _MemoryImage:
     saved_size: int | None = None
     spans: tuple[_ByteSpan, ...] = ()
     saved_available: bool = True
+    uncertain_extent: tuple[int, int] = (0, 0)
+
+    def extent(self, size):
+        return self.uncertain_extent if size is UNKNOWN else (size, size)
 
     @property
     def retained_bytes(self):
         return sum(len(span.data) for span in self.spans if span.data is not None)
 
-    def overwrite(self, start, payload, handle, byte_budget, span_budget, *, tick):
-        end = start + payload.size
+    def _outside(self, start, end, *, tick):
         before, after = [], []
         for span in self.spans:
             if span.start < start:
                 before.append(span.clip(span.start, min(span.end, start), tick=tick))
             if span.end > end:
                 after.append(span.clip(max(span.start, end), span.end, tick=tick))
+        return before, after
+
+    def _replace_spans(self, before, changes, after, span_budget, *, tick):
+        spans = before
+        for span in (*changes, *after):
+            if spans and (joined := spans[-1].join(span, tick=tick)) is not None:
+                spans[-1] = joined
+            else:
+                spans.append(span)
+        if len(spans) > span_budget:
+            # A discarded write must not reveal the original saved bytes.
+            recent = tuple(span for span in changes if span.data is not None)[:span_budget]
+            return replace(self, spans=recent, saved_available=False)
+        return replace(self, spans=tuple(spans))
+
+    def overwrite(self, start, payload, handle, byte_budget, span_budget, *, tick):
+        end = start + payload.size
+        before, after = self._outside(start, end, tick=tick)
         retained = sum(len(span.data) for span in (*before, *after) if span.data is not None)
         data = None
         if retained + payload.size <= byte_budget and span_budget:
             tick((payload.size + 255) // 256)
             data = payload.to_bytes(handle)
-        current = _ByteSpan(start, end, data)
-        if before and (joined := before[-1].join(current, tick=tick)) is not None:
-            before.pop()
-            current = joined
-        if after and (joined := current.join(after[0], tick=tick)) is not None:
-            after.pop(0)
-            current = joined
-        spans = (*before, current, *after)
-        if len(spans) > span_budget:
-            # A discarded range can have overwritten saved bytes. Drop the saved
-            # fallback for this file so those original bytes cannot resurface.
-            recent = (_ByteSpan(start, end, data),) if data is not None and span_budget else ()
-            return replace(self, spans=recent, saved_available=False)
-        return replace(self, spans=spans)
+        return self._replace_spans(before, (_ByteSpan(start, end, data),), after, span_budget, tick=tick)
+
+    def overwrite_comparison(self, start, prefix, end, byte_budget, span_budget, *, tick):
+        before, after = self._outside(start, end, tick=tick)
+        retained = sum(len(span.data) for span in (*before, *after) if span.data is not None)
+        if retained + len(prefix) <= byte_budget and span_budget:
+            tick((len(prefix) + 255) // 256)
+            split = start + len(prefix)
+            changes = (_ByteSpan(start, split, prefix), _ByteSpan(split, end, None))
+        else:
+            changes = (_ByteSpan(start, end, None),)
+        return self._replace_spans(before, changes, after, span_budget, tick=tick)
 
     def read_range(self, saved, start, end, *, tick):
         if start == end:
@@ -334,9 +353,11 @@ class MemoryOutputs:
             sources.append((size, image))
         dependencies = tuple(sorted({image.saved_name for _, image in sources if image.saved_name is not None}))
         size = self.sizes[output.name]
+        image = self.images[output.name]
+        min_extent, max_extent = image.extent(size)
         start = size if output.appends_at_end else output.position
-        limit = size if output.mode == 'UD' else backend.limit
-        if start is UNKNOWN or limit is UNKNOWN:
+        limit = min_extent if output.mode == 'UD' else backend.limit
+        if start is UNKNOWN:
             return None
         eol = output.format_handle().eol
         if left == right and not ascii_flag:
@@ -349,17 +370,20 @@ class MemoryOutputs:
         if None in data:
             # Editable data can invalidate ASCII decoding or the start/capacity
             # derived from a seeded destination's cursor and length.
-            image = self.images[output.name]
             if ascii_flag or image.saved_name is not None:
                 return None
-            max_offset = max(backend.limit if length is UNKNOWN or image.saved_name is not None else length
-                             for length, image in sources)
-            max_size = binary_comparison_max_size(left, right, max_offset, eol)
+            max_offset = max(backend.limit if source.saved_name is not None else source.extent(length)[1]
+                             for length, source in sources)
+            prefix, min_size, max_size = binary_comparison_bounds(left, right, max_offset, eol)
             if max_size > limit - start:
                 return None
             end = start + max_size
-            size = size if size is not UNKNOWN and end <= size else UNKNOWN
-            image = replace(image, spans=(), saved_available=False)
+            extent = max(min_extent, start + min_size), max(max_extent, end)
+            size = extent[0] if extent[0] == extent[1] else UNKNOWN
+            byte_budget, span_budget = self.image_budget(output.name, tick=tick)
+            tick(len(image.spans))
+            image = image.overwrite_comparison(start, prefix, end, byte_budget, span_budget, tick=tick)
+            image = replace(image, uncertain_extent=extent)
             handle = replace(output, position=UNKNOWN, append_ready=output.mode == 'AP' or output.append_ready)
             updated = replace(self, handles=self.handles | {file_key: handle}, sizes=self.sizes | {output.name: size},
                               images=self.images | {output.name: image})
@@ -427,18 +451,22 @@ class MemoryOutputs:
         payload = rt._FileWritePayload(pieces, line)
         name = output.name
         prior_size = self.sizes[name]
-        if prior_size is UNKNOWN or output.position is UNKNOWN:
+        if output.position is UNKNOWN or (prior_size is UNKNOWN and output.appends_at_end):
             return None
-        start = backend._write_start(output, prior_size, payload.size, line)
+        image = self.images[name]
+        minimum, maximum = image.extent(prior_size)
+        if prior_size is UNKNOWN and output.mode == 'UD' and output.position + payload.size > minimum:
+            return None
+        start = backend._write_start(output, minimum, payload.size, line)
         end = start + payload.size
-        size = max(prior_size, end)
+        extent = max(minimum, end), max(maximum, end)
+        size = extent[0] if extent[0] == extent[1] else UNKNOWN
         images = self.images
         if payload.size:
-            image = images[name]
             byte_budget, span_budget = self.image_budget(name, tick=tick)
             tick(len(image.spans))
             modified = image.overwrite(start, payload, output.format_handle(), byte_budget, span_budget, tick=tick)
-            images = images | {name: modified}
+            images = images | {name: replace(modified, uncertain_extent=extent)}
         handle = replace(output, position=end, append_ready=output.append_ready or (output.mode == 'AP' and payload.size > 0))
         return MemoryOutputs(self.handles | {key: handle}, self.sizes | {name: size}, images)
 
@@ -453,14 +481,14 @@ class MemoryOutputs:
         size = self.sizes[output.name]
         rt._read_line_breaks(len(targets), breaks, line)
         start = output.position
-        if size is UNKNOWN or start is UNKNOWN:
+        if start is UNKNOWN:
             return None
         if output.binary:
             if breaks:
                 return None
             fields = binary_read_fields(targets, formats, line)
             end = start + sum(width for width, _ in fields)
-            if end > size:
+            if end > image.extent(size)[0]:
                 return None
             data = image.read_range(saved, start, end, tick=tick)
             if data is None:
@@ -474,6 +502,8 @@ class MemoryOutputs:
                     code = '>' + code[1:]
                 values.append(raw.decode('ascii') if code is None else struct.unpack(code, raw)[0])
         else:
+            if size is UNKNOWN:
+                return None
             data = image.read_range(saved, start, size, tick=tick)
             if data is None:
                 return None
@@ -509,11 +539,11 @@ class MemoryOutputs:
         position = length if requested == -1 else requested
         if requested < -1:
             return self, 2
-        if length is UNKNOWN:
-            if requested not in (-1, 0):
-                return None
-        elif not 0 <= position <= length:
+        minimum, maximum = self.images[output.name].extent(length)
+        if requested > maximum:
             return self, 2
+        if requested > minimum:
+            return None
         return replace(self, handles=self.handles | {key: replace(output, position=position)}), 0
 
     def query(self, key, name):

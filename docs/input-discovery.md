@@ -891,13 +891,16 @@ busy source updates only status.
 
 For binary comparisons of editable or untracked bytes, discovery can
 establish success when the largest possible report fits at a known cursor
-in a program-controlled destination. The difference count, report contents,
-and cursor remain unknown. Discovery can follow closes, moves, copies,
-name-only listings, and a later truncate. When the report fits entirely
-inside the existing file, the file size stays known. A binary comparison of
-one closed file with itself has a known zero difference and a known report.
-ASCII comparisons that depend on editable bytes and binary reports that
-require unknown size or contents still use conservative discovery.
+in a program-controlled destination. The fixed JSON header and ranges
+outside the possible overwrite stay available to binary reads. Discovery
+retains file size bounds through closes, moves, and copies. These bounds
+support fixed-offset seeks and writes, including updates within the minimum
+file length. The size becomes exact when a write reaches the upper bound.
+A binary comparison of one closed file with itself has a known zero
+difference and a known report. For comparisons of distinct editable files,
+the difference count, variable report fields, and resulting cursor remain
+unknown. ASCII comparisons that depend on editable bytes still use
+conservative discovery.
 
 A checked routine can borrow a scalar FILE, a whole FILE bank, or a selected
 row or plane, including through pinned source linkage. Argument selection

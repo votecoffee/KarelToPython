@@ -1230,8 +1230,12 @@ def _plan_snapshot(files,name,*,plain_pipe_only=False):
     return 0,len(data),lambda:(0,data)
 
 
+def _binary_comparison_identity(left, right):
+    return dict(mode='binary', left=left, right=right)
+
+
 def _binary_comparison_summary(left, right, offset, left_byte, right_byte):
-    return dict(mode='binary', left=left, right=right, first_difference=offset,
+    return dict(_binary_comparison_identity(left, right), first_difference=offset,
                 left_byte=left_byte, right_byte=right_byte)
 
 
@@ -1239,10 +1243,16 @@ def _comparison_line(value, eol):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('ascii') + eol
 
 
-def binary_comparison_max_size(left, right, max_offset, eol):
-    # The longest byte field is null, and source lengths cap the first offset.
-    summary = _binary_comparison_summary(left, right, max_offset, None, None)
-    return len(_comparison_line(summary, bytes((eol,))))
+def binary_comparison_bounds(left, right, max_offset, eol):
+    """Return invariant leading bytes and lower/upper report sizes."""
+    prefix = _comparison_line(_binary_comparison_identity(left, right), b'')[:-1]
+    prefix += b',"first_difference":'
+    # A one-digit mismatch with one-digit bytes attains the smallest record.
+    # Null fields and the longest possible offset bound the record from above.
+    shortest = _binary_comparison_summary(left, right, 1, 0, 1)
+    longest = _binary_comparison_summary(left, right, max_offset, None, None)
+    ending = bytes((eol,))
+    return prefix, len(_comparison_line(shortest, ending)), len(_comparison_line(longest, ending))
 
 
 def comparison_report(left_name, right_name, left, right, ascii_flag, capacity, eol, line, *, check):

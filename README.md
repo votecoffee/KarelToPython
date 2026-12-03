@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1203.130559**.
+offline inspection and execution. The current build is **26.1203.131445**.
 
 ## Table of Contents
 
@@ -134,9 +134,9 @@ track exact names and wildcard batches on in-memory files across pauses.
 returned cells of the selected array row. Discovery follows `MOVE_FILE`
 between in-memory RD and FR names, `PRINT_FILE` on readable ASCII snapshots,
 and `COMPARE_FILE` reports from known program-written bytes. Bounded binary
-comparisons can also follow status and file names when the input bytes remain
-editable. Copied, renamed, and moved saved files retain their original input
-address.
+comparisons of editable inputs can retain the fixed report header, unaffected
+bytes, and enough size information for fixed-offset reads and writes. Copied,
+renamed, and moved saved files retain their original input address.
 Input discovery also tracks the status and handle for each possible TP open
 outcome. Inputs and results share one JSON file.
 Use `runner refresh` to carry compatible inputs to a new translation.

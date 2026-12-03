@@ -100,9 +100,10 @@ uses the live namespace for pages in formats 0 through 4, preserving
 unused output cells and captured ARRAY rows across pauses. RD/FR moves and
 ASCII `PRINT_FILE` use the current memory namespace. `COMPARE_FILE` tracks
 the report, count, and cursor for known program-written sources. For
-editable binary sources, a capacity proof can establish status and later
-namespace changes while the report and byte-dependent results remain
-unknown.
+editable binary sources, discovery uses a capacity proof, retains the fixed
+report header and unaffected ranges, and tracks file size bounds for later
+seeks, fixed-width reads, and writes. Editable report fields and end-relative
+operations with uncertain offsets remain open.
 PATH reads cover whole PATHs, headers, nodes, ordered ranges, and bank
 selections with scalar, vector, joint, configuration, and pose fields.
 Checked memory FILE reads share execution's CONFIG and POSITION validation,
