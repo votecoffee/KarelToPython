@@ -46,7 +46,7 @@ class LoopLowering(LoopAnalysis):
 
     def for_operands(self, stmt):
         counter, initial, final, direction = stmt.args
-        binding = self.check_for_counter(counter)
+        binding = self.check_for_counter(stmt)
         reference, spec = self._for_reference(counter, binding) if self.mode == 'pythonic' else (None, binding.schema)
         first = self.require_type(initial, 'INTEGER')
         last = self.require_type(final, 'INTEGER')

@@ -91,7 +91,8 @@ routine calls whose global writes are unknown at translation time. Fresh local
 roots are isolated from no-argument external globals; passing them as writable
 references remains blocked. Parameterized routines can use fresh local or
 isolated private counter roots. They can also use owned global PATH roots when
-all formal parameters are read-only under the [PATH counter proof](path-for-counters.md#whole-root-and-alias-proof).
+parameter writes are outside the loop and satisfy the
+[PATH counter proof](path-for-counters.md#whole-root-and-alias-proof).
 Borrowed formal roots remain excluded.
 
 Condition actions and connected timers that can write any part of the root also

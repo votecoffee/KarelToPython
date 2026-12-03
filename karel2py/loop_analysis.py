@@ -17,7 +17,8 @@ class ForCounterBinding:
 class LoopAnalysis:
     """Check counter ownership before lowering its selector and bounds."""
 
-    def check_for_counter(self, counter):
+    def check_for_counter(self, statement):
+        counter = statement.args[0]
         token = counter.token if isinstance(counter, Expr) else counter
         root = self.protection_root(counter)
         private = root in self.private_using_roots
@@ -47,10 +48,15 @@ class LoopAnalysis:
             if not path_root or root not in self.types or root in formals:
                 self.error('E_FOR_COUNTER', 'Parameterized routines require a fresh local FOR counter or an owned global PATH', token)
             if routine.parameter_writes:
-                # A writable formal may refer to a field in the global PATH.
-                names = ', '.join(sorted(routine.parameter_writes))
-                self.error('E_FOR_COUNTER', 'Owned global PATH FOR requires read-only parameters: ' + names, token)
-            self.features.add('owned global PATH FOR with read-only parameters')
+                writes = self.parameter_writes_in(routine, [statement])
+                writes.update(self.deferred_parameter_writes.get(routine.name, ()))
+                if writes:
+                    # A writable formal may refer to a field in the global PATH.
+                    names = ', '.join(sorted(writes))
+                    self.error('E_FOR_COUNTER', 'Owned global PATH FOR may alias writable parameters: ' + names, token)
+                self.features.add('owned global PATH FOR with parameter writes outside the loop')
+            else:
+                self.features.add('owned global PATH FOR with read-only parameters')
         if root in self.active_counters:
             self.error('E_FOR_COUNTER', 'Nested loops cannot reuse an active FOR counter root', token)
 

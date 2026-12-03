@@ -196,21 +196,101 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
         values = p.run()
         self.assertEqual((values['FLAG'], values['RESULT'], values['SOURCE']['data']['OTHER']), (True, 1, 9))
 
-    def test_potential_writable_formals_reject_even_when_writes_are_indirect(self):
-        header = 'ROUTINE work(v:INTEGER) BEGIN '
-        loop = ' FOR source.count=1 TO 2 DO ENDFOR END work'
+    def test_formal_alias_can_write_before_the_loop_and_after_cleanup(self):
+        p, translation = build(
+            'work(source.count)',
+            routines=('ROUTINE store(n:INTEGER) BEGIN n=total END store '
+                      'ROUTINE work(v:INTEGER) BEGIN v=100 total=0 '
+                      'FOR source.count=1 TO 3 DO total=total+v ENDFOR store(v) END work'),
+        )
+        values = p.run()
+        self.assertEqual((values['TOTAL'], values['SOURCE']['data']['COUNT']), (6, 6))
+        self.assertIn('owned global PATH FOR with parameter writes outside the loop',
+                      translation.report['features'])
+
+    def test_file_input_to_a_parameter_after_the_loop_is_allowed(self):
+        p, _ = build(
+            'work(source.count)',
+            decl=DECL+' stream:FILE',
+            context=rt.ExecutionContext(files=rt.MemoryFiles({'data': b'\x2a\x00'})),
+            routines=('ROUTINE work(v:INTEGER) BEGIN total=0 '
+                      'FOR source.count=1 TO 3 DO total=total+v ENDFOR '
+                      "OPEN FILE stream('RB','data') READ stream(v::2) CLOSE FILE stream END work"),
+        )
+        values = p.run()
+        self.assertEqual((values['TOTAL'], values['SOURCE']['data']['COUNT']), (6, 42))
+
+    def test_parameter_write_after_a_labeled_loop_exit_sees_the_counter_cleared(self):
+        p, _ = build(
+            'work(source.count)',
+            routines=('ROUTINE work(v:INTEGER) BEGIN '
+                      'FOR source.count=1 TO 2 DO GO TO done ENDFOR '
+                      'done:: flag=UNINIT(v) v=42 END work'),
+        )
+        values = p.run()
+        self.assertEqual((values['FLAG'], values['SOURCE']['data']['COUNT']), (True, 42))
+
+    def test_unrelated_deferred_handler_keeps_the_output_parameter_usable(self):
+        p, _ = build(
+            'work(result)',
+            routines=('ROUTINE work(v:INTEGER) BEGIN '
+                      'CONDITION[1]: WHEN EVENT[1] DO status=7 ENDCONDITION '
+                      'FOR source.count=1 TO 2 DO ENDFOR v=42 END work'),
+        )
+        values = p.run()
+        self.assertEqual((values['RESULT'], values['SOURCE']['data']['COUNT']), (42, U))
+
+    def test_direct_and_indirect_parameter_writes_in_the_loop_are_rejected(self):
         cases = (
             ('', 'v=7'),
             ('ROUTINE write_value(n:INTEGER) BEGIN n=7 END write_value ', 'write_value(v)'),
             ('', "OPEN FILE stream('R','input') READ stream(v) CLOSE FILE stream"),
-            ('', 'CONDITION[1]: WHEN EVENT[1] DO v=7 ENDCONDITION'),
         )
         for prefix, body in cases:
             with self.subTest(body=body):
                 with self.assertRaises(TranslationError) as error:
-                    build('work(total)', decl=DECL+' stream:FILE', routines=prefix+header+body+loop)
+                    build('work(total)', decl=DECL+' stream:FILE', routines=(
+                        prefix+'ROUTINE work(v:INTEGER) BEGIN '
+                        'FOR source.count=1 TO 2 DO '+body+' ENDFOR END work'
+                    ))
                 self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
-                self.assertIn('read-only parameters: V', str(error.exception))
+                self.assertIn('may alias writable parameters: V', str(error.exception))
+
+    def test_parameter_write_during_final_bound_evaluation_is_rejected(self):
+        with self.assertRaises(TranslationError) as error:
+            build('work(total)', routines=(
+                'ROUTINE finish(n:INTEGER):INTEGER BEGIN n=7 RETURN 2 END finish '
+                'ROUTINE work(v:INTEGER) BEGIN FOR source.count=1 TO finish(v) DO ENDFOR END work'
+            ))
+        self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
+        self.assertIn('may alias writable parameters: V', str(error.exception))
+
+    def test_parameter_writes_that_can_run_during_the_loop_are_rejected(self):
+        cases = (
+            ('', 'CONDITION[1]: WHEN EVENT[1] DO v=7 ENDCONDITION'),
+            ('', 'CONNECT TIMER TO v'),
+            ('', 'MOVE AWAY 1 NOWAIT, WHEN TRUE DO v=7 ENDMOVE'),
+            ('ROUTINE register_write(n:INTEGER) BEGIN '
+             'CONDITION[1]: WHEN EVENT[1] DO n=7 ENDCONDITION END register_write '
+             'ROUTINE relay(m:INTEGER) BEGIN register_write(m) END relay ', 'relay(v)'),
+            ('ROUTINE opaque(n:INTEGER) FROM LIB ', 'opaque(v)'),
+        )
+        for prefix, setup in cases:
+            with self.subTest(setup=setup):
+                with self.assertRaises(TranslationError) as error:
+                    build('work(total)', routines=(
+                        prefix+'ROUTINE work(v:INTEGER) BEGIN '
+                        +setup+' FOR source.count=1 TO 2 DO ENDFOR END work'
+                    ))
+                self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
+                self.assertIn('may alias writable parameters: V', str(error.exception))
+
+    def test_output_effect_is_still_visible_to_an_enclosing_counter(self):
+        self.assertEqual(reject(
+            'FOR other.count=1 TO 2 DO work(other.other) ENDFOR',
+            routines=('ROUTINE work(v:INTEGER) BEGIN '
+                      'FOR source.count=1 TO 3 DO ENDFOR v=42 END work'),
+        ), 'E_FOR_COUNTER')
 
     def test_retained_alias_still_blocks_owned_root_with_read_only_parameters(self):
         self.assertEqual(reject('retain(source.other) work(2)', routines=(

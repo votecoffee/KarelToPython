@@ -1,4 +1,6 @@
 """Collect direct routine effects and propagate them through the checked call graph."""
+from dataclasses import replace
+
 from . import extended as ex
 from . import runtime as rt
 from .compiler_language import (
@@ -49,7 +51,43 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
         handler_retainers = _callers_reaching(edges, handlers)
         path_retainers = _callers_reaching(edges, handler_retainers | external)
         self.analyze_retained_aliases(private_retainers, handler_retainers, path_retainers)
+        self.deferred_parameter_writes = self._deferred_parameter_effects(calls) if self.mode == 'pythonic' else {}
         self.current_routine = None
+
+    def parameter_writes_in(self, routine, body):
+        """Use the established routine effect rules without changing its summary."""
+        effects = replace(routine, body=body, parameter_writes=set(), timer_parameter_writes=set(),
+                          global_writes=set())
+        calls = self._collect_direct_effects(effects)
+        self._inherit_write_effects(effects, calls)
+        return effects.parameter_writes
+
+    def _deferred_parameter_effects(self, calls):
+        """Map writable aliases that can outlive the statement that acquires them."""
+        effects, forwarding = {}, {}
+        for routine in self.program.routines:
+            if not routine.parameter_writes:
+                continue
+            self.current_routine = routine
+            deferred = [node for node in self.walk_nodes(routine.body) if isinstance(node, Statement) and
+                        (node.kind in ('condition', 'timer_connect')
+                         or node.kind == 'motion' and node.args[2] and node.body)]
+            effects[routine.name] = (set(routine.parameter_writes) if routine.external
+                                     else self.parameter_writes_in(routine, deferred))
+            forwarding[routine.name] = [(call.value, formal, root)
+                                        for call in calls[routine.name]
+                                        for formal, root in self._writable_actuals(call)
+                                        if root in routine.parameter_writes]
+
+        changed = True
+        while changed:
+            changed = False
+            for name, bindings in forwarding.items():
+                inherited = {root for callee, formal, root in bindings if formal in effects[callee]}
+                if not inherited <= effects[name]:
+                    effects[name].update(inherited)
+                    changed = True
+        return effects
 
     def _record_routine_write(self, routine, root, local_names, parameter_names):
         if root is not None and root not in local_names:
@@ -172,6 +210,14 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
                 changed = True
         return changed
 
+    def _writable_actuals(self, call):
+        callee = self.routines[call.value]
+        for argument, (formal, expected) in zip(call.args, callee.parameters):
+            # Grouped and converted arguments use independent temporary storage.
+            if (formal.value in callee.parameter_writes and argument.kind in ('name', 'index', 'field')
+                    and self.argument_is_reference(argument, expected)):
+                yield formal.value, self.root_name(argument)
+
     def _inherit_write_effects(self, routine, calls):
         changed = False
         parameter_names = {token.value for token, _ in routine.parameters}
@@ -182,15 +228,9 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
             if inherited:
                 routine.global_writes.update(inherited)
                 changed = True
-            for argument, (formal, expected) in zip(call.args, callee.parameters):
-                # Grouped and converted arguments use independent temporary storage.
-                if formal.value not in callee.parameter_writes or argument.kind not in ('name', 'index', 'field'):
-                    continue
-                root = self.root_name(argument)
-                if not self.argument_is_reference(argument, expected):
-                    continue
+            for formal, root in self._writable_actuals(call):
                 if root in parameter_names:
-                    if formal.value in callee.timer_parameter_writes and root not in routine.timer_parameter_writes:
+                    if formal in callee.timer_parameter_writes and root not in routine.timer_parameter_writes:
                         routine.timer_parameter_writes.add(root)
                         changed = True
                     if root not in routine.parameter_writes:

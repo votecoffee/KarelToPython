@@ -577,13 +577,13 @@ def add_policies(report, *, expansion, filename):
         boundary='Authored offline Pythonic extension; no native queue I/O/compiler/controller/packed layout/strict equivalence',
         guide='docs/queue-io.md',controller_validated=False)
     report['path_for_policy']=dict(
-        source='Pythonic INTEGER/BYTE/SHORT counters in owned declared PATH headers/nodes and PATH ARRAY cells, including USING aliases, fresh locals and owned globals in routines with read-only parameters',
+        source='Pythonic INTEGER/BYTE/SHORT counters in owned declared PATH headers/nodes and PATH ARRAY cells, including USING aliases, fresh locals and guarded owned globals in parameterized routines',
         capture='Evaluate the original scalar selector once, then validate exact bounded logical root data before initial-bound effects; preserve the captured scalar across index/node changes and cleanup',
-        proof='Protect the whole PATH/bank root against source writes, reuse, mutable routine arguments, variable services, handlers/timers and unknown external effects; reject retained writable aliases and unknown retained BYNAME roots',
+        proof='Protect the whole PATH/bank root against source writes, reuse, variable services and unknown external effects; reject retained writable aliases and unknown retained BYNAME roots; owned global PATHs also check direct, transitive and deferred parameter writes during the FOR',
         ranges='Existing integral bound domains, inclusive TO/DOWNTO, zero-iteration and selected-scalar cleanup rules; BYTE restores unknown-byte marker and INTEGER/SHORT uninitialized state',
         lifetime='Normal counter frames preserve pause/resume, same-loop jumps and exits; return/stop/abort/failure clear only initialized captured counters while retaining earlier outside effects',
         bounds='Existing 32767 logical PATH/collection-unit and 64-level data-schema limits; partial known data remains checked and no node/container is inferred or allocated',
-        exact='Reject imported/borrowed formal roots, global PATHs in routines with potential parameter writes, FILE/queue descriptors, CONFIG domains, readonly POSITION fields, REAL/BOOLEAN counters and direct computed roots',
+        exact='Reject imported/borrowed formal roots, global PATHs with potential parameter writes during the loop, FILE/queue descriptors, CONFIG domains, readonly POSITION fields, REAL/BOOLEAN counters and direct computed roots',
         boundary='Authored offline Pythonic extension; no native FOR/compiler/controller/strict equivalence or prevention of arbitrary host/independently driven program writes',
         guide='docs/path-for-counters.md',controller_validated=False)
     report['reference_for_counter_policy']['path_roots']='Owned PATH header/node/bank leaves follow path_for_policy; normal data roots retain their existing contracts'

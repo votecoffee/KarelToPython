@@ -2,8 +2,8 @@
 
 Pythonic mode accepts INTEGER, BYTE and SHORT counter leaves in owned declared
 PATH headers/nodes and PATH ARRAY cells. Fresh routine-local storage and existing
-USING aliases use the same rules. Routines with read-only parameters can use an
-owned global PATH as a counter root. This is an authored offline source extension
+USING aliases use the same rules. Parameterized routines can use an owned global
+PATH with checked parameter effects. This is an authored offline source extension
 without native FOR/compiler/controller, counter ABI or strict-mode equivalence.
 
 ```karel
@@ -61,13 +61,15 @@ alias. Ordinary frame-scoped timers still clean up at return; retained timer and
 handler writes keep existing root protection.
 
 A parameterized routine can use its module's own global PATH or PATH ARRAY.
-The compiler requires every parameter to be read-only under its direct and
-transitive write analysis, including assignments, FILE input, handlers and
-calls with writable arguments. A read-only argument can observe the counter
-through another reference to the same PATH. This rule also applies when a
-compiled linked module calls the routine. Imported PATHs and borrowed parameter
-roots remain excluded as counter targets. Global aggregate counters retain
-the guard against unknown external effects.
+Parameters may be written before the loop or after its cleanup, including
+through a routine call or FILE input. A parameter can observe the counter
+through another reference to the same PATH. The compiler checks the selector,
+bounds and body for direct and transitive writes to parameters. It also rejects
+parameter writes that can run later through a condition handler, a NOWAIT
+motion clause, a connected timer or a writable reference passed to an external
+routine. This rule also applies when a compiled linked module calls the routine.
+Imported PATHs and borrowed parameter roots remain excluded as counter targets.
+Global aggregate counters retain the guard against unknown external effects.
 FILE/QUEUE descriptors, CONFIG/association domains, readonly POSITION descendants,
 REAL/BOOLEAN counters and direct computed counter roots remain excluded. Explicit
 host mutation and independently driven program interference are outside this
