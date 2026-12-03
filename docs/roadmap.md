@@ -87,6 +87,9 @@ bounded PATH transfers and source-initialized queue entries. PATH and queue
 ARRAY selectors and PATH bounds can pause before the output captures its
 records or entries. Queue calls retain evaluated operands through pauses and
 track edits, removals, and copies, including entry IDs and partial output writes.
+Linked entries also follow checked queue operations without a FILE backend.
+Editable INTEGER payloads retain their positions and queue IDs through
+insertion, modification, copy, and retrieval.
 Predefined memory FILE aliases and declared FILE cells support text and binary
 output in checked child slices. Declaration-based OPEN captures the receiver
 before its mode and name. Attribute, seek, and availability calls retain

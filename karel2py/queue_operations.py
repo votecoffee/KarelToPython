@@ -9,13 +9,22 @@ QUEUE_EDIT_INPUTS = {
 }
 
 
+QUEUE_VALUE_EDITS = frozenset(('APPEND_QUEUE', 'INSERT_QUEUE', 'MODIFY_QUEUE'))
+
+
 def _entry_index(entries, entry_id):
     return next((index for index, (number, _) in enumerate(entries) if number == entry_id), None)
 
 
-def plan_queue_edit(name, snapshot, sequence, capacity, inputs, line=None):
+def plan_queue_edit(name, snapshot, sequence, capacity, inputs, line=None, *, editable_payload=None):
     """Return entries, sequence, and writes relative to the output arguments."""
     from . import runtime as rt
+
+    def payload():
+        value = inputs[0]
+        if editable_payload is not None and value is editable_payload:
+            return value
+        return rt.integer(value, line)
 
     entries = list(snapshot)
     outputs = []
@@ -29,7 +38,7 @@ def plan_queue_edit(name, snapshot, sequence, capacity, inputs, line=None):
                 status = 1
             else:
                 sequence = rt.checked(('INTEGER',), sequence + 1, line)
-                entries.insert(index, (sequence, rt.integer(inputs[0], line)))
+                entries.insert(index, (sequence, payload()))
                 if name == 'APPEND_QUEUE':
                     outputs.append((0, sequence))
     elif name == 'GET_QUEUE':
@@ -46,7 +55,7 @@ def plan_queue_edit(name, snapshot, sequence, capacity, inputs, line=None):
         elif name == 'DELETE_QUEUE':
             del entries[index]
         else:
-            entries[index] = (entry_id, rt.integer(inputs[0], line))
+            entries[index] = (entry_id, payload())
     outputs.append((-1, status))
     return tuple(entries), sequence, outputs
 

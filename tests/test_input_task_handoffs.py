@@ -7614,6 +7614,48 @@ END CHILD
         values=result['programs']['CHILD']['values']
         self.assertEqual((values['FIRST'],values['SECOND']),(17,29))
 
+    def test_editable_queue_edits_feed_binary_file_across_pause(self):
+        main = """PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR queue:QUEUE_TYPE backing:ARRAY[2] OF INTEGER
+    stream:FILE supplied,updated,entry,status,first,last,unused:INTEGER
+BEGIN
+  INIT_QUEUE(queue)
+  APPEND_QUEUE(supplied,queue,backing,entry,status)
+  PAUSE
+  INSERT_QUEUE(11,entry,queue,backing,status)
+  MODIFY_QUEUE(updated,entry,queue,backing,status)
+  OPEN FILE stream('WB','out')
+  WRITE stream(queue)
+  CLOSE FILE stream
+  OPEN FILE stream('RB','out')
+  READ stream(first,last)
+  IF (entry=1) AND (first=11) AND (GET_FILE_POS(stream)=8) AND (NOT UNINIT(last)) THEN
+    CLOSE FILE stream
+  ELSE
+    WRITE(unused)
+  ENDIF
+END CHILD
+"""
+        variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=7),
+                     dict(program='CHILD', path='UPDATED', type='INTEGER', value=21)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', child)], files={}, variables=variables)
+        self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                    ('variable', 'CHILD', 'UPDATED', 'conditional')])
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['CHILD']['values']
+        self.assertEqual(values['QUEUE']['entries'], [[2, 11], [1, 21]])
+        self.assertEqual((values['FIRST'], values['LAST']), (11, 21))
+        self.assertEqual(result['context']['files'], {'out': {'hex': '0b00000015000000'}})
+
     def test_queue_file_read_keeps_ids_and_allows_rebinding_after_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

@@ -1017,6 +1017,15 @@ context. Discovery uses saved entry IDs, order, and sequence for queue
 operations and keeps entry values editable. Project refresh retains the
 compatible queue or bank root when discovery uses that saved state.
 
+Linked entries and checked child segments follow queue edits with editable
+initialized INTEGER payloads. With known storage and entry IDs,
+`APPEND_QUEUE`, `INSERT_QUEUE`, and `MODIFY_QUEUE` keep the value editable
+while tracking ordering, IDs, status, and the backing ARRAY. A full queue
+still returns its capacity status and preserves the entry output.
+`COPY_QUEUE` and `GET_QUEUE` carry editable values to their output cells.
+Programs can use these checks without a FILE backend. Editable entry IDs,
+skip counts, and unproven storage or capacity still yield partial reports.
+
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named
 ARRAY components passed by reference keep their caller's cells. Grouped

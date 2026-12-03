@@ -545,6 +545,74 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertIn(error, results['error']['message'])
                 self.assertEqual(results['context']['files'], {'out': {'hex': ''}})
 
+    def test_linked_queue_edits_keep_editable_payloads_and_known_ids_without_files(self):
+        main = self.module(
+            'MAIN', 'build_queue(queue,backing,tail,first_id,status) INSERT_QUEUE(head,first_id,queue,backing,status) '
+                    'MODIFY_QUEUE(replacement,first_id,queue,backing,status) APPEND_QUEUE(41,queue,backing,new_id,status) '
+                    'COPY_QUEUE(queue,backing,0,0,copied,copied_count,status) GET_QUEUE(queue,backing,item,item_id,status) '
+                    'IF (item_id=2) AND (first_id=1) AND (new_id=3) AND (copied_count=3) AND (status=0) '
+                    'AND (NOT UNINIT(backing[1])) THEN result=item+bias ELSE result=unused ENDIF',
+            'VAR queue FROM LIB:QUEUE_TYPE backing,copied:ARRAY[3] OF INTEGER '
+            'tail,head,replacement,first_id,new_id,item,item_id,copied_count,status,bias,result,unused:INTEGER',
+            'ROUTINE build_queue(q:QUEUE_TYPE; buffer:ARRAY[*] OF INTEGER; v,key,status:INTEGER) FROM LIB',
+        )
+        lib = self.module(
+            'LIB', declarations='VAR queue:QUEUE_TYPE',
+            routines=('ROUTINE build_queue(q:QUEUE_TYPE; buffer:ARRAY[*] OF INTEGER; v,key,status:INTEGER) '
+                      'BEGIN INIT_QUEUE(q) APPEND_QUEUE(v,q,buffer,key,status) END build_queue'),
+        )
+        context = dict(variables=[dict(program='MAIN', path=path, type='INTEGER', value=value)
+                                  for path, value in [('TAIL', 7), ('HEAD', 19), ('REPLACEMENT', 29), ('BIAS', 1)]])
+        prepared = self.create(main, lib, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('BIAS', 'required'), ('HEAD', 'required'), ('REPLACEMENT', 'required'), ('TAIL', 'required')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        values = results['programs']['MAIN']['values']
+        self.assertEqual((values['RESULT'], values['BACKING'], values['COPIED']), (20, [29, 41, 0], [19, 29, 41]))
+        self.assertEqual(results['programs']['LIB']['values']['QUEUE']['entries'], [[1, 29], [3, 41]])
+
+    def test_linked_full_queue_does_not_invent_an_entry_id_for_editable_payload(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(17,queue,backing,entry,status) attempted=61 '
+                    'APPEND_QUEUE(supplied,queue,backing,attempted,status) '
+                    'IF (status=2) AND (attempted=61) AND (backing[1]=17) THEN result=22 ELSE result=unused ENDIF',
+            'VAR queue:QUEUE_TYPE backing:ARRAY[1] OF INTEGER supplied,entry,status,attempted,result,unused:INTEGER',
+        )
+        context = dict(variables=[dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=99)])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('SUPPLIED', 'required')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        values = results['programs']['MAIN']['values']
+        self.assertEqual((values['RESULT'], values['ATTEMPTED'], values['STATUS']), (22, 61, 2))
+        self.assertEqual(values['QUEUE']['entries'], [[1, 17]])
+
+    def test_linked_queue_edit_keeps_unknown_entry_selection_open(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(7,queue,backing,entry,status) '
+                    'MODIFY_QUEUE(supplied,selector,queue,backing,status) '
+                    'IF status=0 THEN result=changed ELSE result=missing ENDIF',
+            'VAR queue:QUEUE_TYPE backing:ARRAY[2] OF INTEGER supplied,selector,entry,status,result,changed,missing:INTEGER',
+        )
+        for selector, expected in ((1, 17), (2, 91)):
+            with self.subTest(selector=selector):
+                context = dict(variables=[dict(program='MAIN', path=path, type='INTEGER', value=value)
+                                          for path, value in [('SUPPLIED', 73), ('SELECTOR', selector),
+                                                              ('CHANGED', 17), ('MISSING', 91)]])
+                doc = self.folder / (str(selector)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertTrue({'CHANGED', 'MISSING', 'SELECTOR', 'SUPPLIED'} <= {row['path'] for row in report['inputs']})
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_entry_discovers_file_work_reached_through_imported_function(self):
         main = self.module(
             'MAIN', 'IF TRUE THEN result=process(streams[2])+bias ENDIF',

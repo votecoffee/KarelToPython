@@ -549,8 +549,20 @@ def _memory_file_operation(plan, node, predefined_files):
     )
 
 
-def memory_entry_rules(plan, linked_plans, tick, *, predefined_files=()):
-    """Select the staged model when reachable source may use memory FILEs."""
+def _has_queue_storage(linked_plans, tick):
+    for plan in linked_plans.values():
+        for scope in (plan, *plan.get('routines', {}).values()):
+            declarations = scope.get('types', {})
+            tick(1 + len(declarations))
+            if any(queue_task_storage(spec) for spec in declarations.values()):
+                return True
+    return False
+
+
+def staged_entry_rules(plan, linked_plans, tick, *, memory_files, predefined_files=()):
+    """Select the staged entry model for reachable QUEUE or memory FILE operations."""
+    if not memory_files and not _has_queue_storage(linked_plans, tick):
+        return None
     pending = [(plan, plan['body'])]
     visited_routines = set()
     while pending:
@@ -561,10 +573,11 @@ def memory_entry_rules(plan, linked_plans, tick, *, predefined_files=()):
             continue
         if type(node) is not dict or 'kind' not in node:
             continue
-        if _memory_file_operation(owner, node, predefined_files):
+        name = node.get('value') if node['kind'] == 'call' else None
+        if (name in QUEUE_TASK_EDITS and queue_task_call(owner, node)
+                or memory_files and _memory_file_operation(owner, node, predefined_files)):
             return _SegmentRules(plan, tick, structured=True, predefined_files=predefined_files)
         pending.extend((owner, node[field]) for field in ('alternate', 'body', 'args') if node.get(field))
-        name = node.get('value') if node['kind'] == 'call' else None
         if name in owner['routines']:
             target, routine = resolve_routine(owner, linked_plans, name, owner['routines'][name])
             if routine is not None:

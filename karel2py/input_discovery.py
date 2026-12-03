@@ -27,8 +27,8 @@ from .input_position_values import (
 )
 from .input_task_segments import (
     FILE_TASK_QUERIES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, bind_repeat_samples, bounded_child,
-    explicit_pause, file_task_procedure, memory_entry_rules, named_file_task_procedure, path_copy_task_call, path_task_storage,
-    queue_task_call, queue_task_storage,
+    explicit_pause, file_task_procedure, named_file_task_procedure, path_copy_task_call, path_task_storage,
+    queue_task_call, queue_task_storage, staged_entry_rules,
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
     select_case_labels,
@@ -40,7 +40,7 @@ from .input_teach_discovery import (
     TEACH_SCALAR_GETTERS, TEACH_SCALAR_SECTIONS, TEACH_SCALAR_SETTERS, TeachDiscovery, TeachFacts,
 )
 from .position_register_models import register_description
-from .queue_operations import QUEUE_EDIT_INPUTS, plan_queue_copy, plan_queue_edit
+from .queue_operations import QUEUE_EDIT_INPUTS, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit
 from .input_robot_tables import RobotTableFacts
 from .input_robot_transfers import inspect_robot_variable, transfer_robot_variable
 from .input_robot_values import (
@@ -717,7 +717,7 @@ class _Analyzer(TeachDiscovery):
         self.task_roots = (plan['program'],)
         self.suspended_depth = 0
         self.checked_child_segment = False
-        self.checked_file_entry = False
+        self.checked_entry_segment = False
         self.task_blocks = ()
         self.capture_values = {}
         self.track_handlers = track_handlers
@@ -5210,11 +5210,11 @@ class _Analyzer(TeachDiscovery):
             self.frames, self.exits, self.capture_values = caller_frames, caller_exits, caller_values
             self.checked_child_segment, self.task_blocks = caller_checked_segment, caller_blocks
 
-    def discover_memory_entry(self, flow, rules):
-        """Attempt a synchronous entry with the checked memory FILE model."""
+    def discover_staged_entry(self, flow, rules):
+        """Attempt a synchronous entry with checked collection operations."""
         plan = self.plan
         blocks = [(plan['body'], 0)]
-        self.checked_file_entry = True
+        self.checked_entry_segment = True
         self.task_blocks = blocks
         try:
             suspension = self.scheduled_segment(blocks, flow, rules)
@@ -5225,7 +5225,7 @@ class _Analyzer(TeachDiscovery):
             self.plan = plan
             self.frames.clear()
             self.task_blocks = ()
-            self.checked_file_entry = False
+            self.checked_entry_segment = False
 
     def task_frame_plan(self):
         owner = self.frames[-1]['key'][0] if self.frames else self.task_roots[-1]
@@ -5305,7 +5305,7 @@ class _Analyzer(TeachDiscovery):
                 self.tick()
                 return _Suspension(tuple(blocks), child.copy())
             if scope is None or scope.statement(node):
-                self.statement(node, child, not self.checked_file_entry)
+                self.statement(node, child, not self.checked_entry_segment)
                 continue
             self.start_task_statement(blocks, child, scope, node)
         return None
@@ -5362,7 +5362,7 @@ class _Analyzer(TeachDiscovery):
             return
         if kind in STRUCTURED_LOOPS and scope.loop(node):
             if kind == 'for':
-                if self.checked_file_entry and not self.check_entry_for_guard(node, flow):
+                if self.checked_entry_segment and not self.check_entry_for_guard(node, flow):
                     return
                 self.start_task_selection(blocks, flow, args[0], node)
             else:
@@ -5980,6 +5980,16 @@ class _Analyzer(TeachDiscovery):
             cell = self.child(loc, 'index', index, node)
             self.write(cell, _Value(value, spec=cell.spec), flow, node)
 
+    def task_queue_edit_inputs(self, name, operands, line):
+        inputs = []
+        for index, value in enumerate(operands):
+            if (index == 0 and name in QUEUE_VALUE_EDITS and value.constant is UNKNOWN
+                    and value.complete and not value.uninitialized and value.spec and value.spec[0] in INTEGRAL_TYPES):
+                inputs.append(UNKNOWN)
+            else:
+                inputs.append(rt.integer(value.constant, line))
+        return inputs
+
     def apply_task_queue_call(self, node, actuals, flow):
         name = node['value']
         offset = QUEUE_EDIT_INPUTS.get(name, 0)
@@ -6013,9 +6023,10 @@ class _Analyzer(TeachDiscovery):
                     copied, status = plan_queue_copy(entries, entry_id, skip, self.task_queue_array_capacity(target))
                     writes = [(0, len(copied)), (1, status)]
                 else:
-                    inputs = [rt.integer(value.constant, line) for value in actuals[:offset]]
+                    inputs = self.task_queue_edit_inputs(name, actuals[:offset], line)
                     outputs = actuals[offset + 2:]
-                    entries, sequence, writes = plan_queue_edit(name, entries, sequence, capacity, inputs, line)
+                    entries, sequence, writes = plan_queue_edit(name, entries, sequence, capacity, inputs, line,
+                                                               editable_payload=UNKNOWN)
                 if any(loc.spec != ['INTEGER'] for loc in outputs):
                     raise _TaskOrderUnknown()
                 self.tick(len(entries))
@@ -6087,7 +6098,7 @@ class _Analyzer(TeachDiscovery):
                         if loc is None or self.variable_path_storage(loc, flow, False, archived=archived) is not True:
                             raise _TaskOrderUnknown()
                         self.retain_selected_path_storage(loc, flow, False)
-                        value = self.read(loc, operand, flow, not self.checked_file_entry)
+                        value = self.read(loc, operand, flow, not self.checked_entry_segment)
                         self.collect_task_path_write_fields(value, operand, fields, allow_editable=allow_editable)
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
@@ -6503,7 +6514,7 @@ class _Analyzer(TeachDiscovery):
             loc = self.slot(node['value'], node, flow)
             if loc is not None:
                 return self.read_task_scalar(loc, node, flow)
-        return self.expr(node, flow, not self.checked_file_entry)
+        return self.expr(node, flow, not self.checked_entry_segment)
 
     def task_data_operand(self, node, flow, scope, blocks, consumer):
         while node['kind'] == 'group':
@@ -6532,7 +6543,7 @@ class _Analyzer(TeachDiscovery):
                         and (key in flow.assigned or loc.kind == 'local' and key not in flow.maybe))
         if missing_byte or self.leaf_uninitialized(loc, flow):
             raise _TaskOrderUnknown()
-        return self.read(loc, node, flow, not self.checked_file_entry)
+        return self.read(loc, node, flow, not self.checked_entry_segment)
 
     def start_task_selection(self, blocks, flow, node, consumer, *, reading=False, assignment=None):
         root, selectors = node, []
@@ -6648,7 +6659,7 @@ class _Analyzer(TeachDiscovery):
             elif loc.spec[0] in TASK_DATA_AGGREGATES:
                 writing = isinstance(consumer, _TaskWrite)
                 self.task_data_schema(loc.spec, max_leaves=1024 if writing else MAX_FACTS)
-                value = self.read(loc, selection.node, flow, not self.checked_file_entry, partial=not writing)
+                value = self.read(loc, selection.node, flow, not self.checked_entry_segment, partial=not writing)
             else:
                 value = self.read_task_scalar(loc, selection.node, flow)
             self.consume_task_value(blocks, flow, consumer, value)
@@ -6766,7 +6777,7 @@ class _Analyzer(TeachDiscovery):
             owned = (('variable', self.program), ('local', local_owner))
             if loc.spec[0] not in INTEGRAL_TYPES:
                 raise _TaskOrderUnknown()
-            if self.checked_file_entry and consumer['for_guard'] is not None:
+            if self.checked_entry_segment and consumer['for_guard'] is not None:
                 if not self.check_entry_for_guard(consumer, flow, selected=loc):
                     return
             elif (loc.kind, loc.owner) not in owned and not (
@@ -8167,15 +8178,15 @@ def _analyze_plan(plan, target, *, linked_plans, track_handlers, track_tasks, sa
                    saved_path_count=saved_path_count, saved_bindings=saved_bindings)
     analyzer = _Analyzer(plan, **options)
     modeled_entry = False
-    if (track_handlers and track_tasks and plan.get('status') == 'available'
-            and getattr(saved_bindings, 'memory_files', None) is not None):
+    if track_handlers and track_tasks and saved_bindings is not None and plan.get('status') == 'available':
         try:
-            rules = memory_entry_rules(plan, linked_plans, analyzer.tick,
-                                       predefined_files=saved_bindings.predefined_files)
+            rules = staged_entry_rules(plan, linked_plans, analyzer.tick,
+                                       memory_files=getattr(saved_bindings, 'memory_files', None) is not None,
+                                       predefined_files=getattr(saved_bindings, 'predefined_files', ()))
         except _Limit:
             rules = None
         if rules is not None:
-            modeled_entry = analyzer.discover_memory_entry(_Flow(), rules)
+            modeled_entry = analyzer.discover_staged_entry(_Flow(), rules)
         if not modeled_entry:
             # Discard speculative variable facts and keep verified FILE dependencies.
             file_context = {key: row for key, row in analyzer.contexts.items()
