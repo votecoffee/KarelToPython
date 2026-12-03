@@ -466,6 +466,85 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertIn(expected, results['error']['message'])
                 self.assertEqual(results['context']['files'], {'out': {'hex': ''}})
 
+    def test_linked_binary_aggregate_write_keeps_checked_record_and_array_order(self):
+        types = 'TYPE packet_t=STRUCTURE head:INTEGER slots:ARRAY[2] OF INTEGER label:STRING[4] ENDSTRUCTURE '
+        main = self.module(
+            'MAIN', "packet.head=11 packet.slots[1]=supplied packet.slots[2]=41 packet.label=tag "
+                    "OPEN FILE stream('WB','out') WRITE stream(packet) CLOSE FILE stream "
+                    "OPEN FILE stream('RB','out') READ stream(copied) pos=GET_FILE_POS(stream) CLOSE FILE stream "
+                    'IF (copied.head=11) AND (copied.slots[2]=41) AND (pos=16) AND (NOT UNINIT(copied.slots[1])) '
+                    'THEN result=copied.slots[1]+bias ELSE result=unused ENDIF',
+            types+'VAR stream:FILE packet,copied:packet_t supplied,bias,result,pos,unused:INTEGER tag:STRING[8]',
+        )
+        context = dict(files={}, variables=[
+            dict(program='MAIN', path=path, type=schema, value=value)
+            for path, schema, value in [('SUPPLIED', 'INTEGER', 21), ('BIAS', 'INTEGER', 1), ('TAG', ['STRING', 8], 'XY')]
+        ])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('BIAS', 'required'), ('SUPPLIED', 'required'), ('TAG', 'required')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        values = results['programs']['MAIN']['values']
+        self.assertEqual((values['POS'], values['RESULT']), (16, 22))
+        self.assertEqual(values['COPIED'], {'HEAD': 11, 'SLOTS': [21, 41], 'LABEL': 'XY\0\0'})
+        self.assertEqual(results['context']['files'], {'out': {'hex': '0b000000150000002900000058590000'}})
+
+    def test_linked_binary_path_and_queue_write_reuses_initialized_editable_fields(self):
+        types = 'TYPE row_t=STRUCTURE mark:INTEGER amount:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+        declarations = (types+'VAR stream:FILE route,receiver:route_t source_queue,receiver_queue:QUEUE_TYPE '
+                        'data,other:ARRAY[2] OF INTEGER supplied,result,bias,unused,entry,status,read_value:INTEGER')
+        main = self.module(
+            'MAIN', 'APPEND_NODE(route,status) APPEND_NODE(receiver,status) '
+                    'route[1].mark=11 route[1].amount=supplied INIT_QUEUE(source_queue) INIT_QUEUE(receiver_queue) '
+                    'APPEND_QUEUE(0,source_queue,data,entry,status) APPEND_QUEUE(0,receiver_queue,other,entry,status) '
+                    "OPEN FILE stream('RB','seed') READ stream(source_queue) CLOSE FILE stream "
+                    "OPEN FILE stream('WB','out') WRITE stream(route,source_queue) CLOSE FILE stream "
+                    "OPEN FILE stream('RB','out') READ stream(receiver,receiver_queue) CLOSE FILE stream "
+                    'GET_QUEUE(receiver_queue,other,read_value,entry,status) '
+                    'IF (receiver[1].mark=11) AND (entry=1) AND (NOT UNINIT(receiver[1].amount)) '
+                    'THEN result=read_value+bias ELSE result=unused ENDIF',
+            declarations,
+        )
+        context = dict(files={'seed': {'hex': '1d000000'}}, variables=[
+            dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=21),
+            dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+        ])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'seed'}])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('BIAS', 'required'), ('SUPPLIED', 'required')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        values = results['programs']['MAIN']['values']
+        self.assertEqual((values['RESULT'], values['ENTRY'], values['READ_VALUE']), (30, 1, 29))
+        self.assertEqual(values['RECEIVER']['nodes'], [{'MARK': 11, 'AMOUNT': 21}])
+        self.assertEqual(results['context']['files']['out'], {'hex': '0b000000150000001d000000'})
+
+    def test_linked_binary_aggregate_rejects_missing_and_unbounded_editable_fields(self):
+        for case, body, declarations, context, error in (
+            ('missing', 'items[1]=11 WRITE stream(items)',
+             'items:ARRAY[2] OF INTEGER', {'files': {}}, 'uninitialized'),
+            ('real', 'items[1]=11 items[2]=supplied WRITE stream(items)',
+             'items:ARRAY[2] OF REAL supplied:REAL',
+             {'files': {}, 'variables': [dict(program='MAIN', path='SUPPLIED', type='REAL', value=1e100)]},
+             'cannot represent supplied value'),
+        ):
+            with self.subTest(case=case):
+                main = self.module('MAIN', "OPEN FILE stream('WB','out') "+body+' CLOSE FILE stream',
+                                   'VAR stream:FILE '+declarations)
+                doc = self.folder / (case+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'failed')
+                self.assertIn(error, results['error']['message'])
+                self.assertEqual(results['context']['files'], {'out': {'hex': ''}})
+
     def test_linked_entry_discovers_file_work_reached_through_imported_function(self):
         main = self.module(
             'MAIN', 'IF TRUE THEN result=process(streams[2])+bias ENDIF',

@@ -19,7 +19,7 @@ from .extended import (
 from .file_io import MAX_PATH_IO_FIELDS, path_io_field_count, path_io_indexes
 from .fileops import check_name
 from .input_contract import extract, InputContractError
-from .input_file_output import FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
+from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
     POSITION_CLEARED, POSITION_GETTERS, POSITION_MODIFIED, POSITION_SERVICES, POSITION_SETTERS,
@@ -58,7 +58,7 @@ from .inspection import (
 )
 from .input_value_conversions import (
     MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value, array_dimensions as _array_dimensions,
-    array_prefix_addresses, array_prefix_values, convert_value_facts, detached_facts,
+    array_prefix_addresses, array_prefix_values, convert_value_facts, detached_facts, editable_aggregate_fields,
     materialized_value, merge_scalar_choices, operand_cases, scalar_options, stored_value as _stored_value,
     variable_array_prefix_size, variable_transfer_policy,
 )
@@ -311,7 +311,7 @@ class _TaskWrite:
     file_key: FileKey | None = None
     index: int = 0
     values: tuple[_Value, ...] = ()
-    aggregate: rt._AggregateWriteValue | None = None
+    aggregate: rt._AggregateWriteValue | EditableAggregateWrite | None = None
     rendered_pieces: int = 0
     rendered_length: int = 0
     file_pieces: tuple[str | bytes | UnknownFileBytes, ...] = ()
@@ -6069,36 +6069,36 @@ class _Analyzer(TeachDiscovery):
 
         spec = tuple_spec(pending.schema)
         operand, location = pending.operand, pending.location
+        write = blocks[-2]
+        allow_editable = write.file_key is not None
         fields = []
         try:
             with rt._numeric_scope('pythonic'):
                 if rt.queue_io_type(spec):
                     queues = ((queue for _, queue in pending.snapshot.cells) if pending.snapshot is not None
                               else (queue for _, queue in self.task_queue_cells(location, operand, flow)))
-                    self.collect_task_queue_fields(queues, fields)
+                    self.collect_task_queue_fields(queues, fields, allow_editable=allow_editable)
                 elif pending.snapshot is not None:
                     for value in self.task_path_result_records(pending):
-                        self.collect_task_path_write_fields(value, operand, fields)
+                        self.collect_task_path_write_fields(value, operand, fields, allow_editable=allow_editable)
                 else:
                     records, archived = self.task_collection_path_records(pending, flow)
                     for loc in records:
                         if loc is None or self.variable_path_storage(loc, flow, False, archived=archived) is not True:
                             raise _TaskOrderUnknown()
                         self.retain_selected_path_storage(loc, flow, False)
-                        self.collect_task_path_write_fields(self.read(loc, operand, flow, True), operand, fields)
+                        value = self.read(loc, operand, flow, not self.checked_file_entry)
+                        self.collect_task_path_write_fields(value, operand, fields, allow_editable=allow_editable)
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
         if flow.opaque or flow.stopped:
             raise _TaskOrderUnknown()
         blocks.pop()
-        blocks[-1] = replace(blocks[-1], aggregate=rt._AggregateWriteValue(spec, fields))
+        blocks[-1] = replace(write, aggregate=self.task_write_capture(spec, fields))
 
-    def collect_task_path_write_fields(self, value, node, fields):
+    def collect_task_path_write_fields(self, value, node, fields, *, allow_editable):
         schema = self.task_data_schema(value.spec, max_leaves=1024 - len(fields))
-        raw = materialized_value(value)
-        if raw is UNKNOWN:
-            raise _TaskOrderUnknown()
-        fields.extend(rt.capture_aggregate_write(schema, raw, node.get('line')).fields)
+        fields.extend(self.capture_task_write_fields(value, schema, node.get('line'), allow_editable=allow_editable))
 
     def task_path_result_records(self, pending):
         value, bounds = pending.snapshot, pending.values
@@ -6187,10 +6187,10 @@ class _Analyzer(TeachDiscovery):
                 self.tick(len(queue.entries))
             yield loc, queue
 
-    def collect_task_queue_fields(self, queues, fields):
+    def collect_task_queue_fields(self, queues, fields, *, allow_editable):
         for queue in queues:
             if (queue is None or len(fields) + len(queue.entries) > 1024
-                    or any(value is UNKNOWN for _, value in queue.entries)):
+                    or not allow_editable and any(value is UNKNOWN for _, value in queue.entries)):
                 raise _TaskOrderUnknown()
             fields.extend((('INTEGER',), value) for _, value in queue.entries)
 
@@ -6332,6 +6332,22 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown() from None
         return spec
 
+    @staticmethod
+    def task_write_capture(spec, fields):
+        if any(value is UNKNOWN for _, value in fields):
+            return EditableAggregateWrite(tuple(fields))
+        return rt._AggregateWriteValue(spec, fields)
+
+    def capture_task_write_fields(self, value, spec, line, *, allow_editable):
+        raw = materialized_value(value)
+        if raw is not UNKNOWN:
+            return rt.capture_aggregate_write(spec, raw, line).fields
+        if allow_editable:
+            fields = editable_aggregate_fields(value, spec, line, tick=self.tick)
+            if fields is not None:
+                return fields
+        raise _TaskOrderUnknown()
+
     def capture_task_write_aggregate(self, blocks, write, value):
         item = write.node['args'][write.index]
         spec = self.task_data_schema(value.spec, max_leaves=1024)
@@ -6339,13 +6355,11 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         try:
             with rt._numeric_scope('pythonic'):
-                raw = materialized_value(value)
-                if raw is UNKNOWN:
-                    raise _TaskOrderUnknown()
-                captured = rt.capture_aggregate_write(spec, raw, item.get('line'))
+                fields = self.capture_task_write_fields(value, spec, item.get('line'),
+                                                        allow_editable=write.file_key is not None)
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
-        blocks[-1] = replace(write, aggregate=captured)
+        blocks[-1] = replace(write, aggregate=self.task_write_capture(spec, fields))
 
     def render_task_write_item(self, item, write, output):
         line = item.get('line')
@@ -6355,6 +6369,11 @@ class _Analyzer(TeachDiscovery):
                     if any(slot.constant is UNKNOWN or slot.uninitialized for slot in write.values):
                         raise _TaskOrderUnknown()
                     formats = [slot.constant for slot in write.values]
+                    if isinstance(write.aggregate, EditableAggregateWrite):
+                        pieces = write.aggregate.render(output, formats, line)
+                        if pieces is None:
+                            raise _TaskOrderUnknown()
+                        return pieces
                     return rt.format_aggregate_write(write.aggregate, formats, line, file=output)
                 value, *controls = write.values
                 if value.uninitialized or any(slot.constant is UNKNOWN or slot.uninitialized for slot in controls):

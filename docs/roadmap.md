@@ -98,6 +98,8 @@ aggregate destinations and update the cursor across pauses. Bounded byte
 ranges track published bytes through overwrites, truncation, and reopen.
 Fixed-width binary writes from editable scalars retain cursor and size
 facts, mask the affected bytes, and preserve neighboring known ranges.
+Checked aggregate writes also capture fixed-width editable fields in ordinary
+arrays, records, PATH records, and queue entries before format calls.
 Reads with a matching scalar format can initialize their destinations from
 intact editable fields and continue tracking the cursor. Reads can also use
 a known range in a large file or recover a range after a later overwrite. Memory file copies, renames and deletions track status and update

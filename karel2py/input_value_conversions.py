@@ -135,6 +135,36 @@ def _leaf_specs(spec, path):
         yield from _leaf_specs(child, path + parts)
 
 
+def _ordinary_write_schema(spec):
+    kind = spec[0]
+    if kind == 'ARRAY':
+        return _ordinary_write_schema(spec[2])
+    if kind == 'STRUCTURE':
+        return all(_ordinary_write_schema(field) for _, field in rt.record_fields(spec))
+    return kind in ('BYTE', 'SHORT', 'BOOLEAN', 'INTEGER', 'REAL', 'STRING', 'VECTOR', 'JOINTPOS')
+
+
+def editable_aggregate_fields(value, spec, line, *, tick):
+    """Capture initialized leaves in the runtime's aggregate field order."""
+    if (not value.complete or value.whole_record_missing or value.facts is None
+            or not _ordinary_write_schema(spec)):
+        return None
+    fields = []
+    for address, schema in _leaf_specs(spec, ()):
+        tick()
+        fact = value.facts.get(address)
+        if (fact is None or not fact.complete or fact.uninitialized or fact.spec is None
+                or tuple_spec(fact.spec) != schema):
+            return None
+        item = fact.constant
+        if item is not UNKNOWN:
+            if schema[0] == 'STRING' and len(rt.ascii_string(item, line)) > schema[1]:
+                raise rt.KarelRuntimeError('Aggregate value STRING exceeds its declared capacity', line)
+            item = rt.require(rt.checked(schema, item, line), line)
+        fields.append((schema, item))
+    return tuple(fields)
+
+
 def _materialize(spec, path, fact_at):
     if spec[0] in SCALARS:
         fact = fact_at(path, spec)

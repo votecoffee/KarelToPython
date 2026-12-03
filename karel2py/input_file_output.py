@@ -53,6 +53,29 @@ def editable_binary_piece(kind, formats, line, *, reverse, checked):
     return UnknownFileBytes(width, kind, _binary_code(code, width, reverse)) if checked else UnknownFileBytes(width)
 
 
+@dataclass(frozen=True)
+class EditableAggregateWrite:
+    """Captured scalar leaves of an aggregate containing editable values."""
+
+    fields: tuple[tuple[tuple, object], ...]
+
+    def render(self, output, formats, line):
+        if output is None or not output.binary or any(type(value) is not int for value in formats):
+            return None
+        pieces = []
+        for schema, value in self.fields:
+            kind = schema[0]
+            controls = (schema[1],) if kind == 'STRING' and not formats else formats
+            if value is UNKNOWN:
+                piece = editable_binary_piece(kind, controls, line, reverse=output.reverse, checked=True)
+                if piece is None:
+                    return None
+            else:
+                piece = rt.optional_file_piece(output, kind, value, controls, line)
+            pieces.append(piece)
+        return pieces
+
+
 def _write_payloads(pieces, line):
     if type(pieces) not in (list, tuple) or not 1 <= len(pieces) <= 1024:
         raise rt.KarelRuntimeError('WRITE requires 1..1024 rendered items', line)

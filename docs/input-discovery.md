@@ -1046,10 +1046,21 @@ remains editable. This also applies when a read combines known fields and
 intact editable fields, or follows a memory file copy. Unknown byte ranges
 with no matching field, clipped fields, and destinations with extra domain
 checks such as CONFIG turn numbers remain unresolved. A later overwrite can
-make such a range readable again. Variable-width strings, editable text
-output, and narrower numeric encodings still use conservative analysis. Binary reads need the requested
-byte range. Text reads need the remaining suffix because the runtime decodes
-it as a unit. Values from a file seeded by the run context remain editable,
+make such a range readable again.
+
+A binary aggregate `WRITE` can capture known and editable initialized
+fields in ordinary arrays and records, including checked PATH headers and
+nodes. It can also capture editable values in existing queue entries.
+Discovery preserves declaration, array, and entry order and captures the
+fields before any format routine runs. An unformatted STRING field inside
+an aggregate uses its declared capacity. The capture needs a proven shape
+and a supported binary width for every editable field. Editable records
+that need additional layout checks, such as CONFIG and POSITION, remain
+outside the partial capture.
+
+Variable-width strings, editable text output, and narrower numeric encodings
+still use conservative analysis. Binary reads need the requested byte range.
+Text reads need the remaining suffix because the runtime decodes it as a unit. Values from a file seeded by the run context remain editable,
 including when a read overlaps a program overwrite.
 Reads that reach an untracked range, unresolved PATH shapes, queues without
 proven initialization, other backends, and FILE arguments obtained through

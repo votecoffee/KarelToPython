@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1203.190619**.
+offline inspection and execution. The current build is **26.1203.191345**.
 
 ## Table of Contents
 
@@ -132,7 +132,9 @@ facts. Reads also cover existing entries in initialized queues and queue banks.
 Discovery retains modified byte ranges so bounded reads can use known
 bytes in large files. An intact editable binary field can be read with its
 matching format. Discovery tracks the cursor and initialized destination
-while leaving the value editable. `COPY_FILE`, `RENAME_FILE`, and `DELETE_FILE`
+while leaving the value editable. Binary writes can capture checked arrays,
+records, PATH records, and queue entries with a mix of known and editable
+values. `COPY_FILE`, `RENAME_FILE`, and `DELETE_FILE`
 track exact names and wildcard batches on in-memory files across pauses.
 `FILE_LIST` follows the current file names and sizes and fills only the
 returned cells of the selected array row. Discovery follows `MOVE_FILE`

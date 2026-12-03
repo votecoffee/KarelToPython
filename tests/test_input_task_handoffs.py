@@ -5871,6 +5871,47 @@ END CHILD
         self.assertEqual(result['context']['files'],
                          {'out': {'hex': '4d000000c9feff01000000000000f83f5859000029000000'}})
 
+    def test_editable_binary_file_array_is_captured_before_pausing_format(self):
+        main = """PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR stream:FILE samples,received:ARRAY[3] OF INTEGER supplied,pos,unused:INTEGER
+ROUTINE field_width:INTEGER
+BEGIN
+  PAUSE
+  samples[1]=99 samples[2]=100
+  RETURN 4
+END field_width
+BEGIN
+  samples[1]=11 samples[2]=supplied samples[3]=41
+  OPEN FILE stream('WB','out')
+  WRITE stream(samples::field_width())
+  CLOSE FILE stream
+  OPEN FILE stream('RB','out')
+  READ stream(received)
+  pos=GET_FILE_POS(stream)
+  IF (received[1]=11) AND (received[3]=41) AND (NOT UNINIT(received[2])) AND (pos=12) THEN
+    CLOSE FILE stream
+  ELSE
+    WRITE(unused)
+  ENDIF
+END CHILD
+"""
+        variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=21)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', child)], files={}, variables=variables)
+        self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+        self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['CHILD']['values']
+        self.assertEqual((values['SAMPLES'], values['RECEIVED'], values['POS']), ([99, 100, 41], [11, 21, 41], 12))
+        self.assertEqual(result['context']['files'], {'out': {'hex': '0b0000001500000029000000'}})
+
     def test_partial_overwrite_preserves_saved_bytes_without_folding_the_value(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
