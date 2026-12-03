@@ -60,9 +60,14 @@ class LoopAnalysis:
                     self.error('E_FOR_COUNTER', 'Owned global PATH FOR may alias writable parameters: ' + names, token)
                 writable_formals = tuple(sorted(body.parameter_writes))
                 if writable_formals:
-                    if any(rt.path_counter_root(formals[name]) for name in writable_formals):
+                    output_types = [formals[name] for name in writable_formals]
+                    has_path_output = any(rt.path_counter_root(spec) for spec in output_types)
+                    has_queue_output = any(rt.queue_io_type(spec) for spec in output_types)
+                    if has_path_output:
                         self.features.add('owned global PATH FOR with checked disjoint PATH parameters')
-                    else:
+                    if has_queue_output:
+                        self.features.add('owned global PATH FOR with checked disjoint queue parameters')
+                    if not (has_path_output or has_queue_output):
                         self.features.add('owned global PATH FOR with checked disjoint data parameters')
                 else:
                     self.features.add('owned global PATH FOR with parameter writes outside the loop')

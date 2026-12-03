@@ -150,6 +150,8 @@ document and reports changed, omitted and unresolved inputs.
    resource arguments and selectors, model-backed or unproven aggregate
    conversions, FILE reads of untracked data, wildcard file management on
    additional backends, additional FILE transports, and unresolved FILE capture
+   selectors. Generate editable context for multidimensional ARRAY fields in
+   PATH headers using the persisted field layout and preserve coordinate-based
    selectors.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model

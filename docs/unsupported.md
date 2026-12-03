@@ -138,10 +138,11 @@ not enter global type declarations, routine interfaces or caller/sibling scopes.
   cover header/node fields and bank elements with complete-root write and
   retained-alias checks. Parameterized routines can use owned global PATH roots
   when parameter writes are outside the loop or use ordinary data, PATH or
-  PATH ARRAY storage proved disjoint at entry. FILE and QUEUE_TYPE outputs
-  remain outside the disjoint-output proof. Writes through parameters in bounds
-  and deferred writes remain excluded. Timers on parameters can be
-  disconnected before loop entry or released by a returning helper. Live timer
+  queue storage proved disjoint at entry. This includes collection arrays and
+  live queue backing cells. FILE outputs remain outside the disjoint-output
+  proof. Writes through parameters in bounds and deferred writes remain
+  excluded. Timers on parameters can be disconnected before loop entry or
+  released by a returning helper. Live timer
   claims on the PATH root block entry.
   [Captured USING selectors](using-selectors.md)
   now accept indexed/grouped record storage and built-in records; calls inside

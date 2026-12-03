@@ -1865,18 +1865,48 @@ def path_counter_root(spec):
 
 
 def path_for_output_type(spec):
-    """Ordinary data and logical PATH outputs eligible for the overlap check."""
-    return path_counter_root(spec) or (
+    """Ordinary data and logical collection outputs eligible for the overlap check."""
+    return path_counter_root(spec) or queue_io_type(spec) or (
         type(spec) is tuple and bool(spec) and spec[0] not in ('FILE', 'PATH', 'QUEUE_TYPE')
         and not resource_array_type(spec) and aggregate_write_type(spec)
     )
 
 
-def _validate_path_for_storage(spec, value, line):
-    if spec[0] == 'PATH':
-        collection_source_value(spec, value, line, source_spec=spec)
-    else:
+def _validate_for_collection_storage(spec, value, line):
+    if spec[0] == 'ARRAY':
         collection_array_source_value(spec, value, line, source_spec=spec)
+    else:
+        collection_source_value(spec, value, line, source_spec=spec)
+
+
+def _path_for_queue_overlap(value, root_cells, line):
+    """Check existing queue backing windows against protected physical cells."""
+    from bisect import bisect_left
+
+    root_indexes = {}
+    for storage, key in root_cells:
+        if type(key) is int:
+            root_indexes.setdefault(storage, []).append(key)
+    for indexes in root_indexes.values():
+        indexes.sort()
+
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if type(item) is Array:
+            pending.extend(item.values)
+            continue
+        # Distinct descriptors can share an empty list in host-supplied storage.
+        if (id(item.entries), 'path_nodes') in root_cells:
+            return True
+        witness = _queue_buffer_witness(item.buffer, line)
+        if witness is not None:
+            _, _, storage, start, size, _ = witness
+            indexes = root_indexes.get(storage, ())
+            first = bisect_left(indexes, start)
+            if first < len(indexes) and indexes[first] < start + size:
+                return True
+    return False
 
 
 def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=()):
@@ -1885,7 +1915,7 @@ def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=
     if (not _pythonic() or not path_counter_root(spec) or not ordinary(root) or root.spec!=spec
             or not ordinary(target) or target.spec not in (('INTEGER',),('BYTE',),('SHORT',))):
         raise KarelRuntimeError('PATH FOR requires owned storage and an ordinary integral leaf',line)
-    _validate_path_for_storage(spec, root.raw(), line)
+    _validate_for_collection_storage(spec, root.raw(), line)
     claims = state.execution._timer_claims if state is not None else ()
     root_cells = set()
     found=False
@@ -1919,9 +1949,13 @@ def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=
     if not found:raise KarelRuntimeError('PATH FOR requires a matching integral cell in its current owned root',line)
     for name, formal in writable_formals:
         if not ordinary(formal) or not path_for_output_type(formal.spec):
-            raise KarelRuntimeError(f'PATH FOR writable parameter {name} requires ordinary data or PATH storage', line)
-        if path_counter_root(formal.spec):
-            _validate_path_for_storage(formal.spec, formal.raw(), line)
+            raise KarelRuntimeError(f'PATH FOR writable parameter {name} requires ordinary data or collection storage', line)
+        queue_output = queue_io_type(formal.spec)
+        if path_counter_root(formal.spec) or queue_output:
+            value = formal.raw()
+            _validate_for_collection_storage(formal.spec, value, line)
+            if queue_output and _path_for_queue_overlap(value, root_cells, line):
+                raise KarelRuntimeError(f'PATH FOR root overlaps writable parameter {name}', line)
             touched = cells(formal)
         elif formal.spec[0] in ('ARRAY', 'JOINTPOS', *RECORD_TYPES):
             _aggregate_value(formal.spec, formal.raw(), line, allow_partial=True)

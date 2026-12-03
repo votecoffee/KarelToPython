@@ -93,9 +93,9 @@ references remains blocked. Parameterized routines can use fresh local or
 isolated private counter roots. The
 [PATH counter proof](path-for-counters.md#whole-root-and-alias-proof)
 also covers owned global PATHs in parameterized routines. A loop body can write
-ordinary scalar, data-only aggregate, PATH and PATH ARRAY parameters whose
-actual slots and nested storage are disjoint from the entire PATH or bank
-root.
+ordinary data, PATH and QUEUE_TYPE parameters, including collection arrays.
+Their actual slots, nested storage and live queue backing cells must be
+disjoint from the entire PATH or bank root.
 PATH entry checks live timer claims on the full root. A timer on a parameter
 can be disconnected before entering the loop. A source helper's timer on a
 borrowed parameter expires with the helper's frame.

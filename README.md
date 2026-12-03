@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1203.171715**.
+offline inspection and execution. The current build is **26.1203.172348**.
 
 ## Table of Contents
 
@@ -159,8 +159,8 @@ See [linked project runs](docs/run-documents.md#linked-project-runs).
   [PATH record indexing](docs/path-transfers.md#selecting-a-header-node-or-field)
   supports runtime selection of records or nested fields with the same declared type.
   [PATH counters](docs/path-for-counters.md) can use owned global fields in
-  parameterized routines and write scalar, data-only aggregate, PATH and PATH
-  ARRAY parameters whose storage is disjoint from the protected PATH or bank.
+  parameterized routines and write independent data, PATH and queue parameters,
+  including PATH and queue arrays. Entry checks include live queue backing arrays.
 - Position and joint operations with explicit models for kinematics.
 
 Pythonic mode uses practical Python numeric behavior. The [feature guide](docs/feature-guide.md)

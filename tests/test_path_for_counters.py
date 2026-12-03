@@ -435,16 +435,115 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
             p.run()
         self.assertEqual(count(p), 17)
 
-    def test_queue_outputs_and_timer_operations_in_the_loop_stay_blocked(self):
-        cases = (
-            ('v:QUEUE_TYPE', 'APPEND_QUEUE(1,v,entries,result,status)', 'work(queue)'),
-            ('v:INTEGER', 'CONNECT TIMER TO v', 'work(result)'),
+    def test_disjoint_queue_and_backing_formals_remain_live_across_pause(self):
+        p, translation = build(
+            'INIT_QUEUE(queue) APPEND_QUEUE(9,queue,entries,result,status) work(queue,entries)',
+            decl=DECL+' queue:QUEUE_TYPE entries:ARRAY[4] OF INTEGER',
+            routines=('ROUTINE work(q:QUEUE_TYPE; backing:ARRAY[*] OF INTEGER) BEGIN '
+                      'FOR source.count=1 TO 3 DO APPEND_QUEUE(source.count,q,backing,result,status) '
+                      'IF source.count=1 THEN PAUSE ENDIF ENDFOR END work'),
+            cooperative=True,
         )
-        for formal, body, call in cases:
-            with self.subTest(body=body), self.assertRaises(TranslationError) as error:
-                build(call, decl=DECL+' queue:QUEUE_TYPE entries:ARRAY[4] OF INTEGER',
-                      routines=f'ROUTINE work({formal}) BEGIN FOR source.count=1 TO 2 DO {body} ENDFOR END work')
-            self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
+        with self.assertRaises(rt.KarelPause):
+            p.run()
+        self.assertEqual(p.snapshot()['ENTRIES'], [9, 1, 0, 0])
+        p.resume()
+        values = p.snapshot()
+        self.assertEqual(values['QUEUE']['entries'], [[1, 9], [2, 1], [3, 2], [4, 3]])
+        self.assertEqual(values['ENTRIES'], [9, 1, 2, 3])
+        self.assertEqual(values['SOURCE']['data']['COUNT'], U)
+        self.assertEqual(translation.report['reference_for_counters'][0]['disjoint_writable_formals'],
+                         ['BACKING', 'Q'])
+
+    def test_open_queue_bank_preserves_private_and_borrowed_row_arguments(self):
+        p, _ = build(
+            "total=0 work(queues[1]) work(BYNAME('','QUEUES[2]',result))",
+            decl=DECL+' queues:ARRAY[2,3] OF QUEUE_TYPE',
+            routines=('ROUTINE work(q:ARRAY[*] OF QUEUE_TYPE) BEGIN '
+                      'FOR source.count=1 TO 3 DO INIT_QUEUE(q[source.count]) '
+                      'total=total+1 ENDFOR END work'),
+        )
+        values = p.run()
+        self.assertEqual(values['TOTAL'], 6)
+        self.assertEqual([[cell['initialized'] for cell in row] for row in values['QUEUES']],
+                         [[False, False, False], [True, True, True]])
+
+    def test_file_read_into_disjoint_queue_keeps_backing_values(self):
+        p, _ = build(
+            'INIT_QUEUE(queue) APPEND_QUEUE(9,queue,entries,result,status) work(queue)',
+            decl=DECL+' queue:QUEUE_TYPE entries:ARRAY[2] OF INTEGER stream:FILE',
+            context=rt.ExecutionContext(files=rt.MemoryFiles({'input': b' 12 34'})),
+            routines=("ROUTINE work(q:QUEUE_TYPE) BEGIN OPEN FILE stream('RO','input') "
+                      "FOR source.count=1 TO 2 DO READ stream(q::3) ENDFOR "
+                      "CLOSE FILE stream END work"),
+        )
+        values = p.run()
+        self.assertEqual(values['QUEUE']['entries'], [[1, 34]])
+        self.assertEqual(values['ENTRIES'], [9, 0])
+        self.assertIsNone(raw(p, 'QUEUE').buffer)
+        self.assertEqual(values['SOURCE']['data']['COUNT'], U)
+
+    def test_queue_already_backed_by_a_path_array_field_rejects_before_bound(self):
+        p, _ = build(
+            'INIT_QUEUE(queue) APPEND_QUEUE(9,queue,source.values,result,status) work(queue)',
+            decl=DECL+' queue:QUEUE_TYPE',
+            routines=('ROUTINE begin_value:INTEGER BEGIN visits=1 RETURN 1 END begin_value '
+                      'ROUTINE work(q:QUEUE_TYPE) BEGIN FOR source.count=begin_value() TO 2 DO '
+                      'INIT_QUEUE(q) ENDFOR END work'),
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter Q'):
+            p.run()
+        values = p.snapshot()
+        self.assertEqual((values['VISITS'], count(p), values['SOURCE']['data']['VALUES']), (0, 17, [9, 0]))
+        self.assertEqual(values['QUEUE']['entries'], [[1, 9]])
+
+    def test_queue_bank_cell_backed_by_a_path_array_row_rejects(self):
+        p, _ = build(
+            'INIT_QUEUE(queues[2]) APPEND_QUEUE(9,queues[2],source.values[2],result,status) work(queues)',
+            decl=DECL+' queues:ARRAY[2] OF QUEUE_TYPE',
+            prefix=PREFIX.replace('values:ARRAY[2]OF INTEGER', 'values:ARRAY[2,2]OF INTEGER'),
+            routines=('ROUTINE work(q:ARRAY[*] OF QUEUE_TYPE) BEGIN '
+                      'FOR source.count=1 TO 2 DO INIT_QUEUE(q[source.count]) ENDFOR END work'),
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter Q'):
+            p.run()
+        values = p.snapshot()
+        self.assertFalse(values['QUEUES'][0]['initialized'])
+        self.assertEqual(values['QUEUES'][1]['entries'], [[1, 9]])
+        self.assertEqual((count(p), values['SOURCE']['data']['VALUES'][1]), (17, [9, 0]))
+
+    def test_unbound_queue_cannot_borrow_protected_backing_through_a_formal(self):
+        p, _ = build(
+            'INIT_QUEUE(queue) work(queue,source.values)',
+            decl=DECL+' queue:QUEUE_TYPE',
+            routines=('ROUTINE work(q:QUEUE_TYPE; backing:ARRAY[*] OF INTEGER) BEGIN '
+                      'FOR source.count=1 TO 2 DO APPEND_QUEUE(source.count,q,backing,result,status) '
+                      'ENDFOR END work'),
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter BACKING'):
+            p.run()
+        self.assertEqual((count(p), p.snapshot()['QUEUE']['entries']), (17, []))
+
+    def test_queue_and_path_sharing_empty_entries_storage_reject(self):
+        p, _ = build(
+            'work(queue)',
+            decl=DECL+' queue:QUEUE_TYPE entries:ARRAY[4] OF INTEGER',
+            routines=('ROUTINE work(q:QUEUE_TYPE) BEGIN '
+                      'FOR source.count=1 TO 2 DO APPEND_QUEUE(source.count,q,entries,result,status) '
+                      'ENDFOR END work'),
+        )
+        queue = raw(p, 'QUEUE')
+        queue.initialized = True
+        queue.entries = raw(p).nodes
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter Q'):
+            p.run()
+        self.assertEqual((count(p), raw(p).nodes), (17, []))
+
+    def test_timer_operations_on_parameters_inside_the_loop_stay_blocked(self):
+        with self.assertRaises(TranslationError) as error:
+            build('work(result)', routines=('ROUTINE work(v:INTEGER) BEGIN '
+                  'FOR source.count=1 TO 2 DO CONNECT TIMER TO v ENDFOR END work'))
+        self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
 
     def test_parameter_write_during_final_bound_evaluation_is_rejected(self):
         with self.assertRaises(TranslationError) as error:

@@ -29,11 +29,11 @@ and 64-level data-schema limits. The selected reference must identify a matching
 integral leaf in that current root. Unrelated, forged-domain, readonly and
 previously detached leaves cannot claim its ownership. Loop entry checks the
 whole PATH or PATH ARRAY for live timer claims in the shared execution context
-and for writable data arguments used by the loop body. The overlap check covers
-actual argument slots and aggregate descendants, including ARRAY elements and
-joint axes. Any overlap blocks entry before the initial bound runs. This
-includes timer claims held by another active frame or linked program and
-arguments that share a sibling field, node or array cell. Retranslate existing
+and for writable arguments used by the loop body. The overlap check covers
+argument slots and aggregate descendants, including ARRAY elements, joint
+axes and live queue backing cells. Any overlap blocks entry before the initial
+bound runs. This includes timer claims held by another active frame or linked
+program and arguments that share a sibling field, node or array cell. Retranslate existing
 Python modules to pick up the entry checks.
 
 Capture precedes initial expression evaluation and assignment. Evaluate the final
@@ -71,23 +71,31 @@ A parameterized routine can use its module's own global PATH or PATH ARRAY.
 Parameters may be written before the loop or after its cleanup, including
 through a routine call or FILE input. A parameter can observe the counter
 through another reference to the same PATH. The body may write ordinary scalar
-and data-only aggregate parameters, as well as logical PATH and PATH ARRAY
-parameters, when their storage is disjoint from the full protected root. The
-entry check uses the concrete argument schema, including when the formal has
-open ARRAY dimensions. It checks argument slots and descendant cells, including
+and data-only aggregate parameters, as well as logical PATH and QUEUE_TYPE
+parameters and their arrays, when their storage is disjoint from the full
+protected root. The entry check uses the concrete argument schema, including
+when the formal has open ARRAY dimensions. It checks argument slots and
+descendant cells, including
 PATH descriptors and node lists, before the initial bound runs. An independent
 PATH parameter can receive `APPEND_NODE` updates. Passing another element of
 the protected PATH bank as that parameter fails the entry check.
 
+A queue can receive `APPEND_QUEUE` updates or FILE input inside the loop.
+The entry check follows each existing queue buffer to its actual INTEGER ARRAY
+cells, including a row selected from a multidimensional array. A queue backed
+by a field of the protected root blocks entry. An unbound queue can acquire a new backing array
+through the usual checked routine argument or source reference. Direct
+assignments and queue operations preserve their normal borrowing and copy
+rules, including private flat slices and explicitly borrowed BYNAME prefixes.
+
 The disjoint-output check covers direct assignments, checked routine calls
-and FILE input into eligible parameters. FILE and QUEUE_TYPE outputs are
-outside this check. Parameter writes in the selector or bounds, timer operations
-on parameters in the body, and deferred writes through handlers, NOWAIT motion
-or external bindings remain blocked. A routine can connect or disconnect a
-timer on a parameter outside the loop. When that parameter aliases the PATH
-root, disconnecting it before entry lets the loop run. A conditional disconnect
-is checked against the live claim on the path
-actually taken. An unrelated live timer can continue running. A source helper's
+and FILE input into eligible parameters. FILE outputs remain outside this check.
+Parameter writes in the selector or bounds, timer operations on parameters in
+the body, and deferred writes through handlers, NOWAIT motion or external
+bindings remain blocked. A routine can connect or disconnect a timer on a
+parameter outside the loop. When that parameter aliases the PATH root,
+disconnecting it before entry lets the loop run. A conditional disconnect is
+checked against the live claim on the path actually taken. An unrelated live timer can continue running. A source helper's
 frame-scoped timer is released when the helper returns. These rules also apply
 to compiled linked routines. Named timer operations that directly target the
 PATH root still follow the compiler's whole-root effect checks.
