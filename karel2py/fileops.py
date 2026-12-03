@@ -925,6 +925,8 @@ def memory_file_list_page(namespace, pattern, skip, form, capacity, member, *, c
         matches = list(_matching_directory_entries(candidates, folder, matcher, check))
     else:
         matches = sorted(name for name in _listing_entries(namespace, check) if fnmatch.fnmatchcase(name, pattern))
+    if form == 4 and any(type(namespace[name]) is not int for name in matches[skip:skip + capacity]):
+        return None
     return _file_list_page(matches, skip, form, capacity, member, lambda name: (0, namespace[name], ' '*15),
                            check=check, line=line)
 
@@ -1228,11 +1230,26 @@ def _plan_snapshot(files,name,*,plain_pipe_only=False):
     return 0,len(data),lambda:(0,data)
 
 
+def _binary_comparison_summary(left, right, offset, left_byte, right_byte):
+    return dict(mode='binary', left=left, right=right, first_difference=offset,
+                left_byte=left_byte, right_byte=right_byte)
+
+
+def _comparison_line(value, eol):
+    return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('ascii') + eol
+
+
+def binary_comparison_max_size(left, right, max_offset, eol):
+    # The longest byte field is null, and source lengths cap the first offset.
+    summary = _binary_comparison_summary(left, right, max_offset, None, None)
+    return len(_comparison_line(summary, bytes((eol,))))
+
+
 def comparison_report(left_name, right_name, left, right, ascii_flag, capacity, eol, line, *, check):
     """Render the portable comparison report before any destination changes."""
     records=bytearray();eol=bytes((eol,))
     def record(value):
-        data=json.dumps(value,ensure_ascii=True,separators=(',',':')).encode('ascii')+eol
+        data=_comparison_line(value,eol)
         if len(records)+len(data)>capacity: raise rt().KarelRuntimeError('Comparison report exceeds remaining FILE capacity',line)
         return data
     if ascii_flag:
@@ -1251,7 +1268,7 @@ def comparison_report(left_name, right_name, left, right, ascii_flag, capacity, 
                 index=offset+local;count=index+1
                 a=left[index] if index<len(left) else None;b=right[index] if index<len(right) else None
                 break
-        summary=dict(mode='binary',left=left_name,right=right_name,first_difference=count,left_byte=a,right_byte=b)
+        summary=_binary_comparison_summary(left_name,right_name,count,a,b)
     header=record(summary)
     count=rt().checked(('INTEGER',),count,line)
     return count, header+records

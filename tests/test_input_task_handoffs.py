@@ -7105,6 +7105,169 @@ END CHILD
         self.assertEqual(data,b'{"mode":"binary","left":"source","right":"copy","first_difference":0,'
                               b'"left_byte":null,"right_byte":null}\n')
 
+    def test_binary_saved_comparison_keeps_lifecycle_and_name_facts_across_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR f:FILE names:ARRAY[2] OF STRING[40]
+    n,s,avail,cursor,listed,unused:INTEGER valid:BOOLEAN
+BEGIN
+  OPEN FILE f('WO','RD:diff.log')
+  COMPARE_FILE('left','right',f,FALSE,n,s)
+  cursor=GET_FILE_POS(f)
+  valid=(s=0) AND NOT UNINIT(n) AND NOT UNINIT(cursor)
+  BYTES_AHEAD(f,avail,s)
+  valid=valid AND (s=0) AND NOT UNINIT(avail)
+  CLOSE FILE f
+  MOVE_FILE('RD:diff.log',s)
+  valid=valid AND (s=0)
+  COPY_FILE('FR:diff.log','copy.log',FALSE,FALSE,s)
+  valid=valid AND (s=0)
+  PAUSE
+  FILE_LIST('*.log',0,0,names,listed,s)
+  valid=valid AND (s=0) AND (listed=2) AND (names[1]='FR:diff.log')
+  OPEN FILE f('RO','copy.log')
+  SET_FILE_POS(f,-1,s)
+  valid=valid AND (s=0)
+  SET_FILE_POS(f,0,s)
+  valid=valid AND (s=0) AND (GET_FILE_POS(f)=0)
+  CLOSE FILE f
+  OPEN FILE f('WO','copy.log')
+  WRITE f('new')
+  IF valid AND (GET_FILE_POS(f)=3) THEN WRITE(listed) ELSE WRITE(unused) ENDIF
+  CLOSE FILE f
+END CHILD
+"""
+        seed={'left':{'hex':'0102'},'right':{'hex':'0103'}}
+        report,result=self.prepare([('MAIN',main),('CHILD',child)],files=seed)
+        self.assert_inputs(report,[])
+        self.assert_task_gaps(report,['task-scheduling','task-wait','task-continuation'])
+        self.assertIn({'service':'files','address':'left'},report['context_requirements'])
+        self.assertIn({'service':'files','address':'right'},report['context_requirements'])
+        self.assertEqual(result['status'],'completed',result['error'])
+        self.assertEqual(result['text_output'],' 2')
+        self.assertEqual(result['context']['files']['copy.log'],{'hex':'6e6577'})
+
+    def test_binary_saved_comparison_preserves_size_for_bounded_update(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        row='frame   .dat        200                 '
+        child=f"""PROGRAM CHILD
+VAR f:FILE names:ARRAY[1] OF STRING[40] n,s,listed,unused:INTEGER valid:BOOLEAN
+BEGIN
+  OPEN FILE f('WO','frame.dat')
+  WRITE f('{'x'*200}')
+  CLOSE FILE f
+  OPEN FILE f('UD','frame.dat')
+  COMPARE_FILE('left','right',f,FALSE,n,s)
+  valid=(s=0) AND NOT UNINIT(n)
+  CLOSE FILE f
+  PAUSE
+  FILE_LIST('frame.dat',0,4,names,listed,s)
+  IF valid AND (s=0) AND (listed=1) AND (names[1]='{row}') THEN WRITE(listed) ELSE WRITE(unused) ENDIF
+END CHILD
+"""
+        report,result=self.prepare([('MAIN',main),('CHILD',child)],files={'left':'a','right':'b'})
+        self.assert_inputs(report,[])
+        self.assert_task_gaps(report,['task-scheduling','task-wait','task-continuation'])
+        self.assertEqual(result['status'],'completed',result['error'])
+        self.assertEqual(result['text_output'],' 1')
+        self.assertEqual(len(bytes.fromhex(result['context']['files']['frame.dat']['hex'])),200)
+
+    def test_binary_saved_comparison_does_not_promote_difference_count_to_constant(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR f:FILE n,s:INTEGER
+BEGIN
+  OPEN FILE f('WO','report')
+  COMPARE_FILE('left','right',f,FALSE,n,s)
+  CLOSE FILE f
+  IF n=1 THEN PAUSE ENDIF
+END CHILD
+"""
+        report,result=self.prepare([('MAIN',main),('CHILD',child)],files={'left':'a','right':'b'})
+        self.assertIn('condition-source',[row['code'] for row in report['unresolved']])
+        self.assertEqual(result['status'],'paused',result['error'])
+
+    def test_binary_saved_self_comparison_keeps_report_content_and_exact_cursor(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR f:FILE n,s,unused:INTEGER header:STRING[7]
+BEGIN
+  OPEN FILE f('RW','report')
+  COMPARE_FILE('seed','seed',f,FALSE,n,s)
+  PAUSE
+  IF (n=0) AND (s=0) AND (GET_FILE_POS(f)>0) THEN
+    SET_FILE_POS(f,0,s)
+    READ f(header::7)
+    IF header='{"mode"' THEN WRITE(n) ELSE WRITE(unused) ENDIF
+    CLOSE FILE f
+  ELSE
+    WRITE(unused)
+  ENDIF
+END CHILD
+"""
+        report,result=self.prepare([('MAIN',main),('CHILD',child)],files={'seed':{'hex':'00fffe'}})
+        self.assert_inputs(report,[])
+        self.assert_task_gaps(report,['task-scheduling','task-wait','task-continuation'])
+        self.assertIn({'service':'files','address':'seed'},report['context_requirements'])
+        self.assertEqual(result['status'],'completed',result['error'])
+        self.assertEqual(result['text_output'],' 0')
+
+    def test_binary_saved_comparison_rejects_insufficient_report_space(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR f:FILE n,s:INTEGER
+BEGIN
+  OPEN FILE f('WO','report')
+  WRITE f('tiny')
+  CLOSE FILE f
+  OPEN FILE f('UD','report')
+  n=77
+  s=66
+  COMPARE_FILE('left','right',f,FALSE,n,s)
+  PAUSE
+END CHILD
+"""
+        report,result=self.prepare([('MAIN',main),('CHILD',child)],files={'left':'a','right':'b'})
+        self.assertIn('condition-source',[row['code'] for row in report['unresolved']])
+        self.assertEqual(result['status'],'failed')
+        self.assertIn('capacity',result['error']['message'])
+        values=result['programs']['CHILD']['values']
+        self.assertEqual((values['N'],values['S']),(77,66))
+        self.assertEqual(result['context']['files']['report'],{'hex':'74696e79'})
+
     def test_compare_file_with_saved_content_keeps_following_pause_unresolved(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

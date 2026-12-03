@@ -6,8 +6,9 @@ from . import runtime as rt
 from .communications import message_address
 from .extended import MemoryFiles
 from .file_io import FileHandle, binary_read_fields, set_file_attribute
-from .fileops import comparison_report, memory_file_list_page, memory_move_plan
+from .fileops import binary_comparison_max_size, comparison_report, memory_file_list_page, memory_move_plan
 from .input_file_patterns import memory_wildcard_plan
+from .input_value_conversions import UNKNOWN
 from .serial_io import serial_address
 
 
@@ -29,7 +30,7 @@ class _MemoryOutput:
     mode: str
     binary: bool
     reverse: bool
-    position: int
+    position: int | object
     closed: bool = False
     append_ready: bool = False
     attributes: tuple[tuple[str, int | bool | None], ...] = ()
@@ -153,7 +154,8 @@ class MemoryOutputs:
     """Keep descriptor lifetimes and bounded file images across synchronized slices."""
 
     handles: dict[FileKey, _MemoryOutput] = field(default_factory=dict)
-    sizes: dict[str, int | None] = field(default_factory=dict)  # None masks a deleted saved name.
+    # None masks a deleted name. UNKNOWN preserves a live name with an unknown size.
+    sizes: dict[str, int | object | None] = field(default_factory=dict)
     # Unchanged offsets can use the saved bytes. An explicit span with no
     # payload shadows those bytes when a write exceeds the retention budget.
     images: dict[str, _MemoryImage] = field(default_factory=dict)
@@ -255,7 +257,9 @@ class MemoryOutputs:
         tick(len(self.handles))
         namespace = self.namespace(backend, tick=tick)
         busy = {handle.name.casefold() for handle in self.handles.values() if not handle.closed}
-        plan = memory_wildcard_plan(operation, operands, namespace, busy, tick=tick)
+        # The wildcard copy byte cap needs an upper bound even for unknown sizes.
+        bounded_sizes = {name: backend.limit if size is UNKNOWN else size for name, size in namespace.items()}
+        plan = memory_wildcard_plan(operation, operands, bounded_sizes, busy, tick=tick)
         if plan is None:
             return None
         status, changes = plan
@@ -303,6 +307,8 @@ class MemoryOutputs:
         code, size, image = snapshot
         if code:
             return self, code, ()
+        if size is UNKNOWN:
+            return None
         data = image.read_range(backend.files.get(image.saved_name), 0, size, tick=tick)
         if data is None or not data.isascii():
             return None
@@ -324,24 +330,43 @@ class MemoryOutputs:
                 return None
             code, size, image = snapshot
             if code:
-                return self, code, None
+                return self, code, None, ()
             sources.append((size, image))
-        data = []
-        for size, image in sources:
-            # An editable saved input can change the report length and cursor.
-            if image.saved_name is not None:
-                return None
-            snapshot = image.read_range(None, 0, size, tick=tick)
-            if snapshot is None:
-                return None
-            data.append(snapshot)
+        dependencies = tuple(sorted({image.saved_name for _, image in sources if image.saved_name is not None}))
         size = self.sizes[output.name]
         start = size if output.appends_at_end else output.position
         limit = size if output.mode == 'UD' else backend.limit
-        count, report = comparison_report(left, right, *data, ascii_flag, limit - start,
-                                          output.format_handle().eol, line, check=tick)
+        if start is UNKNOWN or limit is UNKNOWN:
+            return None
+        eol = output.format_handle().eol
+        if left == right and not ascii_flag:
+            # A closed file compared with itself is equal for any input bytes.
+            data = (b'', b'')
+        else:
+            data = tuple(image.read_range(None, 0, length, tick=tick)
+                         if length is not UNKNOWN and image.saved_name is None else None
+                         for length, image in sources)
+        if None in data:
+            # Editable data can invalidate ASCII decoding or the start/capacity
+            # derived from a seeded destination's cursor and length.
+            image = self.images[output.name]
+            if ascii_flag or image.saved_name is not None:
+                return None
+            max_offset = max(backend.limit if length is UNKNOWN or image.saved_name is not None else length
+                             for length, image in sources)
+            max_size = binary_comparison_max_size(left, right, max_offset, eol)
+            if max_size > limit - start:
+                return None
+            end = start + max_size
+            size = size if size is not UNKNOWN and end <= size else UNKNOWN
+            image = replace(image, spans=(), saved_available=False)
+            handle = replace(output, position=UNKNOWN, append_ready=output.mode == 'AP' or output.append_ready)
+            updated = replace(self, handles=self.handles | {file_key: handle}, sizes=self.sizes | {output.name: size},
+                              images=self.images | {output.name: image})
+            return updated, 0, UNKNOWN, dependencies
+        count, report = comparison_report(left, right, *data, ascii_flag, limit - start, eol, line, check=tick)
         updated = self.write(file_key, backend, [report], line, tick=tick)
-        return updated, 0, count
+        return None if updated is None else (updated, 0, count, dependencies)
 
     def saved_dependencies(self, backend, names):
         # A copy or rename keeps the original saved input address.
@@ -402,6 +427,8 @@ class MemoryOutputs:
         payload = rt._FileWritePayload(pieces, line)
         name = output.name
         prior_size = self.sizes[name]
+        if prior_size is UNKNOWN or output.position is UNKNOWN:
+            return None
         start = backend._write_start(output, prior_size, payload.size, line)
         end = start + payload.size
         size = max(prior_size, end)
@@ -426,6 +453,8 @@ class MemoryOutputs:
         size = self.sizes[output.name]
         rt._read_line_breaks(len(targets), breaks, line)
         start = output.position
+        if size is UNKNOWN or start is UNKNOWN:
+            return None
         if output.binary:
             if breaks:
                 return None
@@ -478,7 +507,12 @@ class MemoryOutputs:
             return None
         length = self.sizes[output.name]
         position = length if requested == -1 else requested
-        if not 0 <= position <= length:
+        if requested < -1:
+            return self, 2
+        if length is UNKNOWN:
+            if requested not in (-1, 0):
+                return None
+        elif not 0 <= position <= length:
             return self, 2
         return replace(self, handles=self.handles | {key: replace(output, position=position)}), 0
 
@@ -489,4 +523,9 @@ class MemoryOutputs:
         output = self.descriptor(key)
         if output.closed:
             return None
-        return output.position if name == 'GET_FILE_POS' else self.sizes[output.name] - output.position
+        if name == 'GET_FILE_POS':
+            return output.position
+        size = self.sizes[output.name]
+        if size is UNKNOWN or output.position is UNKNOWN:
+            return UNKNOWN
+        return size - output.position

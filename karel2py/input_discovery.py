@@ -5559,7 +5559,9 @@ class _Analyzer(TeachDiscovery):
         result = outputs.compare(backend, left, right, handle, ascii_flag, node.get('line'), tick=self.tick)
         if result is None:
             raise _TaskOrderUnknown()
-        flow.task_file_outputs, code, differences = result
+        flow.task_file_outputs, code, differences, dependencies = result
+        for address in dependencies:
+            self.context('files', address)
         if code == 0:
             self.write(count, _Value(differences, spec=['INTEGER']), flow, node)
         return code
