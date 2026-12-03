@@ -297,9 +297,83 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
         self.assertEqual((values['OTHER']['data']['SMALL'], values['OTHER']['data']['NARROW']), (2, 3))
         self.assertEqual(values['SOURCE']['data']['COUNT'], U)
 
-    def test_nonintegral_formal_writes_and_timer_operations_in_the_loop_stay_blocked(self):
+    def test_disjoint_real_boolean_and_string_outputs_can_be_updated_inside_for(self):
+        p, _ = build(
+            'number=0.0 bit_value=FALSE text_value=\'\' work(number,bit_value,text_value)',
+            decl=DECL+' number:REAL bit_value:BOOLEAN text_value:STRING[6]',
+            routines=("ROUTINE work(r:REAL; f:BOOLEAN; t:STRING) BEGIN "
+                      "FOR source.count=1 TO 3 DO r=r+0.5 f=NOT f t=t+'x' ENDFOR END work"),
+        )
+        values = p.run()
+        self.assertEqual((values['NUMBER'], values['BIT_VALUE'], values['TEXT_VALUE']), (1.5, True, 'xxx'))
+        self.assertEqual(values['SOURCE']['data']['COUNT'], U)
+
+    def test_disjoint_arrays_records_and_joints_can_be_written_inside_for(self):
+        p, translation = build(
+            'work(numbers,detail,axes)',
+            decl=DECL+' numbers:ARRAY[3] OF INTEGER detail:child_t axes:JOINTPOS2',
+            routines=('ROUTINE work(a:ARRAY[*] OF INTEGER; d:child_t; j:JOINTPOS2) BEGIN '
+                      'FOR source.count=1 TO 3 DO a[source.count]=source.count '
+                      'd.value=source.count j[2]=source.count ENDFOR END work'),
+        )
+        values = p.run()
+        self.assertEqual(values['NUMBERS'], [1, 2, 3])
+        self.assertEqual(values['DETAIL'], {'VALUE': 3})
+        self.assertEqual(values['AXES']['axes'][1], 3.0)
+        self.assertEqual(values['SOURCE']['data']['COUNT'], U)
+        use = translation.report['reference_for_counters'][0]
+        self.assertEqual(use['disjoint_writable_formals'], ['A', 'D', 'J'])
+
+    def test_borrowed_nested_record_within_path_rejects_before_initial_bound(self):
+        p, _ = build(
+            'work(source.child)',
+            routines=('ROUTINE begin_value:INTEGER BEGIN visits=1 RETURN 1 END begin_value '
+                      'ROUTINE work(v:child_t) BEGIN '
+                      'FOR source.count=begin_value() TO 2 DO v.value=7 ENDFOR END work'),
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+            p.run()
+        self.assertEqual((p.snapshot()['VISITS'], count(p)), (0, 17))
+
+    def test_separate_record_argument_with_nested_shared_storage_is_rejected(self):
+        p, _ = build(
+            'work(box)',
+            decl=DECL+' box:box_t', prefix=PREFIX+' TYPE box_t=STRUCTURE detail:child_t ENDSTRUCTURE',
+            routines=('ROUTINE work(v:box_t) BEGIN '
+                      'FOR source.count=1 TO 2 DO v.detail.value=7 ENDFOR END work'),
+        )
+        # Model a host-supplied record wrapper sharing one of this PATH's children.
+        raw(p, 'BOX').values['DETAIL'] = raw(p).data.values['CHILD']
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+            p.run()
+        self.assertEqual(count(p), 17)
+
+    def test_scalar_axis_output_alias_inside_path_is_rejected(self):
+        p, _ = build(
+            'work(source.joints[2])',
+            prefix=PREFIX.replace('child:child_t ENDSTRUCTURE', 'child:child_t joints:JOINTPOS2 ENDSTRUCTURE'),
+            routines=('ROUTINE work(v:REAL) BEGIN '
+                      'FOR source.count=1 TO 2 DO v=7.0 ENDFOR END work'),
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+            p.run()
+        self.assertEqual(count(p), 17)
+
+    def test_separate_joint_argument_sharing_path_axes_is_rejected(self):
+        p, _ = build(
+            'work(axes)',
+            decl=DECL+' axes:JOINTPOS2',
+            prefix=PREFIX.replace('child:child_t ENDSTRUCTURE', 'child:child_t joints:JOINTPOS2 ENDSTRUCTURE'),
+            routines=('ROUTINE work(v:JOINTPOS2) BEGIN '
+                      'FOR source.count=1 TO 2 DO v[1]=7.0 ENDFOR END work'),
+        )
+        raw(p, 'AXES').values = raw(p).data.values['JOINTS'].values
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+            p.run()
+        self.assertEqual(count(p), 17)
+
+    def test_resource_writes_and_timer_operations_in_the_loop_stay_blocked(self):
         cases = (
-            ('v:REAL', 'v=7.0', 'work(result)'),
             ('v:route_t', 'v.other=7', 'work(other)'),
             ('v:INTEGER', 'CONNECT TIMER TO v', 'work(result)'),
         )

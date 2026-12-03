@@ -137,8 +137,8 @@ not enter global type declarations, routine interfaces or caller/sibling scopes.
   calls over global aggregate counters remain blocked. [Owned PATH counters](path-for-counters.md)
   cover header/node fields and bank elements with complete-root write and
   retained-alias checks. Parameterized routines can use owned global PATH roots
-  when parameter writes are outside the loop or use integral cells proved
-  disjoint at entry. Nonintegral writes in the body, writes through parameters
+  when parameter writes are outside the loop or use ordinary data cells proved
+  disjoint at entry. Resource outputs in the body, writes through parameters
   in bounds and deferred writes remain excluded. Timers on parameters can be
   disconnected before loop entry or released by a returning helper. Live timer
   claims on the PATH root block entry.

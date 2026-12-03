@@ -1864,26 +1864,28 @@ def path_counter_root(spec):
     return collection_type(spec) and spec[0]=='PATH' or path_array_io_type(spec)
 
 
+def path_for_output_type(spec):
+    """Data-only scalar or aggregate outputs with ordinary storage semantics."""
+    return (type(spec) is tuple and bool(spec) and spec[0] not in ('FILE','PATH','QUEUE_TYPE')
+            and not resource_array_type(spec) and aggregate_write_type(spec))
+
+
 def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=()):
     """Preflight owned logical storage, live timers, and writable formal aliases."""
-    from .variable_archives import ordinary
+    from .variable_archives import cells, ordinary
     if (not _pythonic() or not path_counter_root(spec) or not ordinary(root) or root.spec!=spec
             or not ordinary(target) or target.spec not in (('INTEGER',),('BYTE',),('SHORT',))):
         raise KarelRuntimeError('PATH FOR requires owned storage and an ordinary integral leaf',line)
     if spec[0]=='PATH':collection_source_value(spec,root.raw(),line,source_spec=spec)
     else:collection_array_source_value(spec,root.raw(),line,source_spec=spec)
     claims = state.execution._timer_claims if state is not None else ()
-    forbidden = {}
-    for name, formal in writable_formals:
-        if not ordinary(formal) or formal.spec not in (('INTEGER',),('BYTE',),('SHORT',)):
-            raise KarelRuntimeError(f'PATH FOR writable parameter {name} requires ordinary integral storage', line)
-        forbidden[(id(formal.storage), formal.key)] = name
+    root_cells = set()
     found=False
-    def visit(schema,value,storage,key):
+    def visit(schema,value,storage,key,*,ordinary_leaf=True):
         nonlocal found
-        if forbidden and (name := forbidden.get((id(storage), key))) is not None:
-            raise KarelRuntimeError(f'PATH FOR root overlaps writable parameter {name}', line)
-        if schema in (('INTEGER',),('BYTE',),('SHORT',)):
+        if writable_formals:
+            root_cells.add((id(storage), key))
+        if ordinary_leaf and schema in (('INTEGER',),('BYTE',),('SHORT',)):
             if claims and schema == ('INTEGER',) and (id(storage), key) in claims:
                 raise KarelRuntimeError('PATH FOR root overlaps a connected timer', line)
             found=found or storage is target.storage and key==target.key and schema==target.spec
@@ -1892,11 +1894,28 @@ def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=
             if schema[2] is not None:visit(schema[2],value.data,vars(value),'data')
             for index,node in enumerate(value.nodes):visit(value.node_spec,node,value.nodes,index)
         elif schema[0]=='ARRAY':
-            for index,child in enumerate(value.values):visit(schema[2],child,value.values,index)
-        elif schema[0] in RECORD_TYPES and schema[0] not in ('CONFIG',*ASSOCIATION_TYPES):
-            for name,field in record_fields(schema):visit(field,value.values[name],value.values,name)
+            for index,child in enumerate(value.values):
+                values = value.values
+                backing,member = values.location(index) if type(values) is _ArrayWindow else (values,index)
+                visit(schema[2],child,backing,member)
+        elif schema[0]=='JOINTPOS' and writable_formals:
+            root_cells.update((id(value.values), index) for index in range(len(value.values)))
+        elif schema[0] in RECORD_TYPES:
+            ordinary_fields = schema[0] not in ('CONFIG',*ASSOCIATION_TYPES)
+            if ordinary_fields or writable_formals:
+                for name,field in record_fields(schema):
+                    visit(field,value.values[name],value.values,name,ordinary_leaf=ordinary_fields)
     visit(spec,root.raw(),root.storage,root.key)
     if not found:raise KarelRuntimeError('PATH FOR requires a matching integral cell in its current owned root',line)
+    for name, formal in writable_formals:
+        if not ordinary(formal) or not path_for_output_type(formal.spec):
+            raise KarelRuntimeError(f'PATH FOR writable parameter {name} requires ordinary data storage', line)
+        touched = ((id(formal.storage), formal.key),)
+        if formal.spec[0] in ('ARRAY','JOINTPOS',*RECORD_TYPES):
+            _aggregate_value(formal.spec, formal.raw(), line, allow_partial=True)
+            touched = cells(formal)
+        if not root_cells.isdisjoint(touched):
+            raise KarelRuntimeError(f'PATH FOR root overlaps writable parameter {name}', line)
     return target
 
 

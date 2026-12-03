@@ -54,13 +54,13 @@ class LoopAnalysis:
                 body = self.routine_effects_in(routine, statement.body)
                 blocked = entry.parameter_writes | body.timer_parameter_writes
                 blocked.update(self.deferred_parameter_writes.get(routine.name, ()))
-                blocked.update(name for name in body.parameter_writes if formals[name][0] not in INTEGRAL_TYPES)
+                blocked.update(name for name in body.parameter_writes if not rt.path_for_output_type(formals[name]))
                 if blocked:
                     names = ', '.join(sorted(blocked))
                     self.error('E_FOR_COUNTER', 'Owned global PATH FOR may alias writable parameters: ' + names, token)
                 writable_formals = tuple(sorted(body.parameter_writes))
                 if writable_formals:
-                    self.features.add('owned global PATH FOR with checked disjoint integral parameters')
+                    self.features.add('owned global PATH FOR with checked disjoint data parameters')
                 else:
                     self.features.add('owned global PATH FOR with parameter writes outside the loop')
             else:
