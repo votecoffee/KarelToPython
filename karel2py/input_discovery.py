@@ -1370,7 +1370,11 @@ class _Analyzer(TeachDiscovery):
     def allows_path_header_subscript(self, node, spec):
         if node.get('static_zero_subscript'):
             return True
-        return (self.plan.get('shared_path_record_index') and spec[0] == 'PATH' and spec[2] is not None
+        if spec[0] != 'PATH' or spec[2] is None:
+            return False
+        if node.get('shared_path_field'):
+            return True
+        return (self.plan.get('shared_path_record_index')
                 and spec[2] == (spec[1] or self.plan.get('default_path_node')))
 
     def locate(self, expr, flow, conditional, *, path_io=False, capture_node=False,
@@ -1442,7 +1446,7 @@ class _Analyzer(TeachDiscovery):
                         self.allows_path_header_subscript(expr, loc.spec) or path_io and self.plan.get('path_index_io')
                     )
                     if loc.spec[0] == 'PATH' and index == 0 and not header_allowed:
-                        self.unresolved_at('selection', 'PATH header requires a static zero or shared record schema', expr)
+                        self.unresolved_at('selection', 'PATH header selection requires static zero or a shared record or field type', expr)
                         loc = None
                     else:
                         if archived is None:
@@ -1806,7 +1810,7 @@ class _Analyzer(TeachDiscovery):
                         self.allows_path_header_subscript(node, value.spec) or path_io and self.plan.get('path_index_io')
                     )
                     if index == 0 and not header_allowed:
-                        self.unresolved_at('selection', 'PATH header requires a static zero or shared record schema', node)
+                        self.unresolved_at('selection', 'PATH header selection requires static zero or a shared record or field type', node)
                         return _Value(complete=False)
                     value = self.select_result_record(value, index, node)
                 else:

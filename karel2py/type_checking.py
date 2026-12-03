@@ -55,13 +55,17 @@ class TypeQueries:
             return spec[2]
         return spec[1] or rt.PREDEFINED_STRUCTURES['STD_PTH_NODE']
 
-    def path_record_index_kind(self, spec, operand):
-        if self.path_header_index(operand):
+    def path_record_index_kind(self, spec, operand, *, field=None):
+        if self.mode != 'pythonic':
+            return 'path_node'
+        literal = format_literal(operand, constants=self.visible_constants())
+        if literal == 0:
             return 'path_header'
-        if (self.mode == 'pythonic' and spec[2] is not None
-                and spec[2] == (spec[1] or rt.PREDEFINED_STRUCTURES['STD_PTH_NODE'])
-                and format_literal(operand, constants=self.visible_constants()) is None):
-            return 'path_record'
+        if literal is None and spec[2] is not None:
+            if spec[2] == (spec[1] or rt.PREDEFINED_STRUCTURES['STD_PTH_NODE']):
+                return 'path_record'
+            if rt.shared_path_field_type(spec, field) is not None:
+                return 'path_shared_field'
         return 'path_node'
 
     def path_record_selector(self, selector):

@@ -115,8 +115,10 @@ not enter global type declarations, routine interfaces or caller/sibling scopes.
   dynamic caller scope. [Explicit PATH headers](path-header-using.md) now support
   captured named/indexed storage and private computed results, with existing
   lexical, retained-handler, counter and timer checks. A runtime subscript can
-  select either header or node when their declared types match. Ordinary source
-  selection of a differently typed header still requires a static zero.
+  select either header or node when their types match, or project a field with
+  an identical name and type across different record types. A static zero
+  selects a differently typed whole header or a field without a matching
+  declaration in NODEDATA.
   [Computed record selectors](computed-using.md) now capture checked private values;
   [private INTEGER counters](private-using-counters.md) now use internal lexical
   whole-root identities, including [checked narrow counters](narrow-for.md).

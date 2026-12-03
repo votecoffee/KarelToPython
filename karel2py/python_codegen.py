@@ -61,6 +61,7 @@ class Emitter(DeclarationPasses, TypeQueries, ExpressionLowering, AssignmentLowe
         self.short_circuit_expressions=set()
         self.node_size_schemas = {}
         self.path_assignment_schemas = {}
+        self.shared_path_field_indexes = {}
         self.staged_data_assignments = {}
         self.data_argument_conversions = {}
         self.data_return_conversions = {}

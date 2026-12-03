@@ -227,7 +227,7 @@ class SharedPathRecordIndexTests(unittest.TestCase):
 
     def test_distinct_nominal_layouts_still_require_static_zero_outside_io(self):
         program, _ = compile_program(
-            'n=0 prior=source[0].value m=source[n].value', decl=DECL,
+            'n=0 prior=source[0].value picked=source[n]', decl=DECL + ' picked:node_t',
             prefix=PREFIX.replace('STRUCTURE count:INTEGER', 'STRUCTURE value:INTEGER'),
         )
         raw(program, 'SOURCE').data.values['VALUE'] = 23
@@ -245,6 +245,84 @@ class SharedPathRecordIndexTests(unittest.TestCase):
                 with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH node index out of range'):
                     program.run()
                 self.assertEqual(program.snapshot()['SOURCE']['data']['COUNT'], 7)
+
+
+class MixedPathRecordFieldTests(unittest.TestCase):
+    types = (
+        'TYPE row_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+        'node_t=STRUCTURE amount:INTEGER detail:row_t node_only:INTEGER pose:POSITION ENDSTRUCTURE '
+        'header_t=STRUCTURE amount:INTEGER detail:row_t title:STRING[6] pose:POSITION ENDSTRUCTURE '
+        'route_t=PATH NODEDATA=node_t PATHHEADER=header_t'
+    )
+    declarations = ('source:route_t bank:ARRAY[2,2] OF route_t f:FILE '
+                    'slot,status,calls,n,m:INTEGER')
+
+    def compile(self, body, **options):
+        return compile_program(body, prefix=self.types, decl=self.declarations, **options)
+
+    def test_shared_scalar_field_can_read_write_and_borrow_either_record(self):
+        program, translation = self.compile(
+            'calls=0 slot=0 source[slot].amount=7 APPEND_NODE(source,status) '
+            'source[1].amount=9 bump(source[pick()].amount) n=(source[pick()]).amount '
+            'slot=1 bump(source[pick()].amount) m=source[slot].amount',
+            routines=('ROUTINE pick:INTEGER BEGIN calls=calls+1 RETURN slot END pick '
+                      'ROUTINE bump(number:INTEGER) BEGIN number=number+1 END bump'),
+        )
+        values = program.run()
+        self.assertEqual((values['N'], values['M'], values['CALLS']), (8, 10, 3))
+        self.assertEqual(values['SOURCE']['data']['AMOUNT'], 8)
+        self.assertEqual(values['SOURCE']['nodes'][0]['AMOUNT'], 10)
+        self.assertIn('shared PATH header and node fields', translation.report['features'])
+
+    def test_binary_read_captures_shared_bank_field_before_format_effects(self):
+        program, _ = self.compile(
+            "calls=0 slot=0 APPEND_NODE(bank[1,2],status) bank[1][2][1].amount=9 "
+            "OPEN FILE f('RWB','scratch') WRITE f(41::2) SET_FILE_POS(f,0,status) "
+            "READ f(bank[choose_row(),2,slot].amount::width()) CLOSE FILE f "
+            "n=bank[1][2][0].amount m=bank[1][2][slot].amount",
+            routines=('ROUTINE choose_row:INTEGER BEGIN calls=calls+1 RETURN 1 END choose_row '
+                      'ROUTINE width:INTEGER BEGIN slot=1 RETURN 2 END width'),
+            context=rt.ExecutionContext(files=rt.MemoryFiles()),
+        )
+        values = program.run()
+        self.assertEqual((values['N'], values['M'], values['CALLS']), (41, 9, 1))
+
+    def test_using_shared_record_selects_private_result_or_retained_storage(self):
+        program, _ = self.compile(
+            'slot=0 source.detail.amount=7 APPEND_NODE(source,status) source[1].detail.amount=9 '
+            'USING make()[slot].detail DO amount=amount+1 n=amount ENDUSING '
+            'USING source[slot].detail DO slot=1 PAUSE amount=amount+10 ENDUSING '
+            'm=source[slot].detail.amount',
+            routines='ROUTINE make:route_t BEGIN RETURN source END make',
+            cooperative=True,
+        )
+        with self.assertRaises(rt.KarelPause):
+            program.run()
+        self.assertEqual(program.snapshot()['SOURCE']['data']['DETAIL']['AMOUNT'], 7)
+        program.resume()
+        values = program.snapshot()
+        self.assertEqual((values['N'], values['M']), (8, 9))
+        self.assertEqual(values['SOURCE']['data']['DETAIL']['AMOUNT'], 17)
+
+    def test_node_only_field_and_different_field_type_keep_positive_node_semantics(self):
+        for header in ('title:STRING[6]', 'amount:REAL'):
+            with self.subTest(header=header):
+                program, _ = compile_program(
+                    'APPEND_NODE(source,status) slot=1 source[slot].amount=7 '
+                    'n=source[slot].amount slot=0 m=source[slot].amount',
+                    prefix=('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                            f'header_t=STRUCTURE {header} ENDSTRUCTURE '
+                            'route_t=PATH NODEDATA=node_t PATHHEADER=header_t'),
+                    decl=self.declarations,
+                )
+                with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH node index out of range'):
+                    program.run()
+                self.assertEqual(program.snapshot()['N'], 7)
+
+    def test_common_pose_field_retains_protected_orientation(self):
+        with self.assertRaises(TranslationError) as error:
+            self.compile('slot=0 source[slot].pose.normal.x=1')
+        self.assertEqual(error.exception.code, 'E_POSITION_READ_ONLY')
 
 
 class PathCopyValueTests(unittest.TestCase):

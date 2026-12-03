@@ -23,6 +23,11 @@ supports USING. When the header and nodes have the same declared type,
 index. This also applies to PATH ARRAY cells and computed PATH values.
 Changing `slot` after capture leaves the selected record in place.
 
+With different header and node types, `USING route[slot].detail` can select a
+common `detail` record field when both records declare it with the same type.
+Written fields update the captured storage or private value under the existing
+USING ownership rules.
+
 ## Storage and computed values
 
 | Selector | Capture | Field writes |

@@ -1374,16 +1374,35 @@ def path_header_reference(path, spec, line=None):
     return Reference(header, vars(path), 'data')
 
 
-def path_record_reference(path, index, spec, line=None):
-    """Use one typed PATH record schema for the header and every node."""
+def shared_path_field_type(spec, field):
+    """Return the field schema when both PATH record declarations agree."""
+    header = spec[2]
+    if header is None or field is None:
+        return None
+    node = spec[1] or PREDEFINED_STRUCTURES['STD_PTH_NODE']
+    selected = dict(record_fields(node)).get(field)
+    return selected if selected == dict(record_fields(header)).get(field) else None
+
+
+def path_record_reference(path, index, spec, line=None, *, shared_field=None):
+    """Select an exact shared PATH record or the receiver of a shared field."""
     if (not _pythonic() or type(path) is not PathValue or path.spec != spec
-            or spec[2] is None or spec[2] != path.node_spec
-            or type(path.nodes) is not list or len(path.nodes) > 32767):
+            or spec[2] is None or type(path.nodes) is not list or len(path.nodes) > 32767):
         raise KarelRuntimeError('PATH record lookup requires matching header and node storage', line)
+    field_spec = shared_path_field_type(spec, shared_field)
+    shared = spec[2] == path.node_spec if shared_field is None else field_spec is not None
+    if not shared:
+        raise KarelRuntimeError('PATH record lookup requires a shared record or field type', line)
     index = integer(index, line)
     if index == 0:
         return path_header_reference(path, spec, line)
-    return index_reference(path, index, line)
+    reference = index_reference(path, index, line)
+    if field_spec is not None:
+        record = reference.raw()
+        if (type(record) is not Structure or record.spec != reference.spec
+                or record.types.get(shared_field) != field_spec):
+            raise KarelRuntimeError('PATH node lookup found mismatched field storage', line)
+    return reference
 
 
 def collection_path_reference(array,index,expected,line=None,*,defer_data=False,allow_header=False):

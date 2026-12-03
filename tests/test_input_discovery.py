@@ -374,6 +374,16 @@ class InputDiscoveryTests(unittest.TestCase):
         self.assertEqual(names(report), {('variable', 'ROUTE[0].AMOUNT'): 'required'})
         self.assertEqual(report['unresolved'], [])
 
+    def test_mixed_path_record_shared_field_discovers_header_in_an_array(self):
+        report, _ = scan(
+            'i=0 n=routes[1,i].amount routes[1][i].amount=7 m=routes[1,i].amount',
+            decl='routes:ARRAY[1] OF PATH NODEDATA=node_t PATHHEADER=header_t i,n,m:INTEGER',
+            prefix=('TYPE node_t=STRUCTURE amount:INTEGER node_only:INTEGER ENDSTRUCTURE '
+                    'header_t=STRUCTURE amount:INTEGER tag:STRING[5] ENDSTRUCTURE'),
+        )
+        self.assertEqual(names(report), {('variable', 'ROUTES[1][0].AMOUNT'): 'required'})
+        self.assertEqual(report['unresolved'], [])
+
     def test_computed_ordinary_zero_keeps_its_unresolved_node_selection(self):
         report, _ = scan(
             'i=0 n=route[i].amount',

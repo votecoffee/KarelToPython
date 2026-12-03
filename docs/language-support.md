@@ -2,7 +2,8 @@
 
 [Shared PATH record indexing](path-transfers.md#selecting-a-header-node-or-field)
 uses a runtime subscript for header or node access when their declared types
-match. It supports scalar and ARRAY PATHs, exact formal arguments, and USING.
+match. Different record types can share a field when its name and type match.
+Both forms support scalar and ARRAY PATHs, exact formal arguments, and USING.
 
 [Standalone run documents](run-documents.md) now retain supplied inputs and
 terminal or partial results through a CLI execution service for generated Python.

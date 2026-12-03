@@ -58,10 +58,17 @@ In Pythonic source, when NODEDATA and PATHHEADER resolve to the same declared
 record type, an INTEGER expression can select index zero or a positive node
 index. For example, `route[slot].count` can read or write either record,
 and `edit(routes[1,slot])` can borrow either through an exact routine formal.
-Comma-separated and chained PATH ARRAY indexes use the same rule.
-The receiver and indexes keep their normal evaluation order. If the types
-differ, use a static zero to select the header in ordinary expressions and
-references. PATH I/O keeps its own rules for selecting differently typed records.
+When NODEDATA and PATHHEADER have different record types, a runtime subscript
+can still select a field with the same name and declared type in both records.
+For example, `route[slot].count` can read or write the common INTEGER field.
+A common record or ARRAY field can be qualified further. Fields that occur only
+on the header or have a different declared type require a static zero for
+header access. Selecting the whole header also requires a static zero when
+the record types differ.
+
+Comma-separated and chained PATH ARRAY indexes follow the same rules. The
+receiver and indexes keep their normal evaluation order. PATH I/O retains its
+own rules for selecting differently typed records.
 
 ```karel
 GET_VAR(entry,'LIB','ROUTE[1].VALUE',amount,status)
