@@ -64,6 +64,14 @@ class AbortExecutionTests(unittest.TestCase):
         program,_=self.aborted('loop_stop',routines='ROUTINE loop_stop VAR count: INTEGER BEGIN FOR count=1 TO 3 DO value=count IF count=2 THEN ABORT ENDIF ENDFOR END loop_stop')
         self.assertEqual(program.snapshot()['VALUE'],2)
         self.assertNotIn('COUNT',program.snapshot())
+    def test_abort_clears_caller_counter_passed_by_reference(self):
+        routines = (
+            'ROUTINE loop_stop(count: INTEGER) BEGIN '
+            'FOR count=1 TO 3 DO finished=ON ABORT ENDFOR END loop_stop'
+        )
+        program, _ = self.aborted('value=9 loop_stop(value) finished=OFF', routines=routines)
+        self.assertEqual(program.snapshot(), dict(VALUE={'uninitialized': True}, FINISHED=True))
+
     def test_function_abort_before_assignment(self):
         program,_=self.aborted('value=7 value=stop_value()',routines='ROUTINE stop_value: INTEGER BEGIN ABORT RETURN 9 END stop_value')
         self.assertEqual(program.snapshot()['VALUE'],7)
@@ -142,9 +150,11 @@ class AbortTranslationTests(unittest.TestCase):
     def test_global_for_abort_blocked(self):
         with self.assertRaises(TranslationError) as caught: compile_program('FOR value=1 TO 3 DO ABORT ENDFOR', _translator=legacy_translate)
         self.assertEqual(caught.exception.code,'E_FOR_COUNTER')
-    def test_reference_for_abort_blocked(self):
-        with self.assertRaises(TranslationError) as caught: compile_program('loop_stop(value)',routines='ROUTINE loop_stop(count: INTEGER) BEGIN FOR count=1 TO 3 DO ABORT ENDFOR END loop_stop')
-        self.assertEqual(caught.exception.code,'E_FOR_COUNTER')
+    def test_reference_for_abort_blocked_in_strict_mode(self):
+        routines = 'ROUTINE loop_stop(count: INTEGER) BEGIN FOR count=1 TO 3 DO ABORT ENDFOR END loop_stop'
+        with self.assertRaises(TranslationError) as caught:
+            compile_program('loop_stop(value)', routines=routines, _translator=legacy_translate)
+        self.assertEqual(caught.exception.code, 'E_FOR_COUNTER')
     def test_direct_abort_effect_in_operator_blocked(self):
         with self.assertRaises(TranslationError) as caught: compile_program('value=stop_value()+1',routines='ROUTINE stop_value: INTEGER BEGIN ABORT RETURN 9 END stop_value', _translator=legacy_translate)
         self.assertEqual(caught.exception.code,'E_EVALUATION_ORDER')
