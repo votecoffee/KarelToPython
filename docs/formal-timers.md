@@ -102,6 +102,15 @@ calls and handler actions preserve whole-root FOR counter protections. Passing
 an active counter bare to a potentially timer-writing formal is rejected. A
 proved detached value argument does not expose that counter to writes.
 
+Guarded [owned, formal, and imported FOR counters](reference-for-counters.md)
+can use a timer operation through a separate parameter. This includes direct
+operations in the body and calls from the counter selector or either bound.
+The relevant entry check compares the entire timer argument's storage to the
+protected root before the selector or initial bound, as appropriate. A live
+claim anywhere on the protected root blocks entry. A disjoint timer retains
+its ordinary clock, defining-frame lifetime, and same-task control rules
+through pause, resume, or stop.
+
 Source handlers that can retain timer-writing aliases conservatively block
 later counters on those declared roots, including transitive forwarding and
 local/global storage. This is a lexical proof across the source, not an ordering

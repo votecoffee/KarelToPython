@@ -94,10 +94,10 @@ and FILE input into eligible parameters. If an owned PATH selector writes
 through a parameter, the runtime checks its parameter and named global
 destinations against the whole root before evaluating the selector.
 The selector runs once and the selected cell is verified before either bound.
-FILE outputs, timer changes through parameters, and unproved external,
-indirect, or deferred effects remain outside this proof. A routine can
-connect or disconnect a timer on a parameter outside the loop. When that parameter aliases the PATH root,
-disconnecting it before entry lets the loop run. A conditional disconnect is
+CONNECT and DISCONNECT through a parameter follow the same output checks.
+A timer already connected on the PATH root must be disconnected before entry.
+FILE outputs and unproved external, indirect, or deferred effects remain
+outside this proof. A conditional disconnect is
 checked against the live claim on the path actually taken. An unrelated live timer can continue running. A source helper's
 frame-scoped timer is released when the helper returns. These rules also apply
 to compiled linked routines. Named timer operations that directly target the

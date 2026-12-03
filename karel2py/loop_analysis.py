@@ -94,8 +94,7 @@ class LoopAnalysis:
         root_writes = body.parameter_writes if formal_root else body.global_writes
         if root in root_writes:
             self.error('E_FOR_COUNTER', f'{label} body may write the counter root', token)
-        if selector.timer_parameter_writes or bounds.timer_parameter_writes or body.timer_parameter_writes:
-            self.error('E_FOR_COUNTER', f'{label} cannot change timer claims through parameters', token)
+        # CONNECT/DISCONNECT are tracked as writes to their actual storage.
         writable_formals = bounds.parameter_writes | body.parameter_writes
         written_globals = bounds.global_writes | body.global_writes
         all_formals = selector.parameter_writes | writable_formals
@@ -124,8 +123,7 @@ class LoopAnalysis:
         writable_formals = bounds.parameter_writes | body.parameter_writes
         selector_formals = selector.parameter_writes
         checked_formals = writable_formals | selector_formals
-        blocked = selector.timer_parameter_writes | bounds.timer_parameter_writes | body.timer_parameter_writes
-        blocked.update(self.deferred_parameter_writes.get(routine.name, ()))
+        blocked = set(self.deferred_parameter_writes.get(routine.name, ()))
         blocked.update(name for name in checked_formals if not rt.for_output_type(formals[name]))
         if blocked:
             names = ', '.join(sorted(blocked))

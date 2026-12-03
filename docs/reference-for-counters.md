@@ -108,10 +108,12 @@ the selected cell belongs to the same root and checks destinations used by
 either bound or the body. An alias in the final bound prevents the initial
 bound from running. Effects from the completed selector are retained.
 
-Retained writable aliases, unproved effects, deferred parameter writes, and
-timer changes through parameters in the selector, bounds, or body remain
-excluded. A timer on a parameter can be disconnected before entry, and a
-source helper's timer on a borrowed parameter expires when that helper returns.
+[Borrowed timer operations](formal-timers.md#counter-effects-and-retained-aliases)
+follow the same output checks in selectors, bounds, and bodies. A timer
+target must be disjoint from the full root. A timer on the protected root
+must be disconnected before entry. A helper's timer on a borrowed parameter
+expires on return. Retained writable aliases, unproved effects, and deferred
+parameter writes remain excluded.
 
 ### Counters in formal arguments
 

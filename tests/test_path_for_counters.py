@@ -612,11 +612,35 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
             p.run()
         self.assertEqual((count(p), raw(p).nodes), (17, []))
 
-    def test_timer_operations_on_parameters_inside_the_loop_stay_blocked(self):
-        with self.assertRaises(TranslationError) as error:
-            build('work(result)', routines=('ROUTINE work(v:INTEGER) BEGIN '
-                  'FOR source.count=1 TO 2 DO CONNECT TIMER TO v ENDFOR END work'))
-        self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
+    def test_disjoint_body_timer_retains_its_claim_across_pause(self):
+        routines = ('ROUTINE work(v:INTEGER) BEGIN '
+                    'FOR source.count=1 TO 1 DO CONNECT TIMER TO v PAUSE '
+                    'DISCONNECT TIMER v ENDFOR END work')
+        for action in ('resume', 'stop', 'alias'):
+            with self.subTest(action=action):
+                clock = {'us': 0}
+                actual = 'source.other' if action == 'alias' else 'result'
+                p, translated = build(f'work({actual})', routines=routines, cooperative=True,
+                                      clock_us=lambda: clock['us'])
+                claims = p._state.execution._timer_claims
+                row, = translated.report['reference_for_counters']
+                self.assertEqual(row['disjoint_writable_formals'], ['V'])
+                if action == 'alias':
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+                        p.run()
+                    self.assertEqual((count(p), p.snapshot()['SOURCE']['data']['OTHER']), (17, 9))
+                else:
+                    with self.assertRaises(rt.KarelPause):
+                        p.run()
+                    self.assertEqual((count(p), p.snapshot()['RESULT'], len(claims)), (1, 0, 1))
+                    clock['us'] = 7000
+                    if action == 'resume':
+                        p.resume()
+                    else:
+                        p.stop()
+                    elapsed = 7 if action == 'resume' else 0
+                    self.assertEqual((count(p), p.snapshot()['RESULT']), (rt.UNINITIALIZED, elapsed))
+                self.assertEqual(claims, {})
 
     def test_bounds_can_write_a_disjoint_parameter_in_source_order(self):
         p, translated = build(

@@ -352,8 +352,6 @@ class OwnedGlobalDataForTests(unittest.TestCase):
             'ROUTINE opaque:INTEGER FROM LIB '
             'ROUTINE limit(v:INTEGER):INTEGER BEGIN v=9 RETURN opaque() END limit '
             'ROUTINE work(v:INTEGER) BEGIN FOR n=1 TO limit(v) DO ENDFOR END work',
-            'ROUTINE limit(v:INTEGER):INTEGER BEGIN CONNECT TIMER TO v RETURN 2 END limit '
-            'ROUTINE work(v:INTEGER) BEGIN FOR n=1 TO limit(v) DO ENDFOR END work',
         ):
             with self.subTest(routines=routines), self.assertRaises(TranslationError) as error:
                 program('work(result)', routines=routines)
@@ -406,6 +404,23 @@ class ImportedDataForTests(unittest.TestCase):
         observed = translate_project(sources).instantiate().run('MAIN')
         self.assertEqual(observed['MAIN']['values']['TOTAL'], 5)
         self.assertEqual(observed['LIB']['values']['N'], UNKNOWN)
+
+    def test_imported_final_bound_can_disconnect_independent_caller_timer(self):
+        sources = {
+            'main': ('PROGRAM MAIN VAR n FROM LIB:INTEGER elapsed,total:INTEGER '
+                     'ROUTINE stop_tick(v:INTEGER) BEGIN DISCONNECT TIMER v END stop_tick '
+                     'ROUTINE limit(v:INTEGER):INTEGER BEGIN stop_tick(v) RETURN 2 END limit '
+                     'ROUTINE work(timer_value:INTEGER) BEGIN '
+                     'FOR n=1 TO limit(timer_value) DO total=total+n ENDFOR END work '
+                     'BEGIN CONNECT TIMER TO elapsed total=0 work(elapsed) END MAIN'),
+            'lib': 'PROGRAM LIB VAR n:INTEGER BEGIN END LIB',
+        }
+        project = translate_project(sources).instantiate(options={'clock_us': lambda: 0})
+        observed = project.run('MAIN')
+        self.assertEqual(observed['MAIN']['state'], 'completed')
+        self.assertEqual((observed['MAIN']['values']['ELAPSED'], observed['MAIN']['values']['TOTAL']), (0, 3))
+        self.assertEqual(observed['LIB']['values']['N'], UNKNOWN)
+        self.assertEqual(project.context._timer_claims, {})
 
     def test_imported_record_counter_keeps_its_owner_at_runtime(self):
         sources = {
@@ -585,6 +600,29 @@ class FormalForStorageTests(unittest.TestCase):
                         p.run()
                     values = p.snapshot()
                     self.assertEqual((values['N'], values['VISITS'], values['COUNTERS'][:2]), (0, 0, [17, 18]))
+
+    def test_formal_counter_selector_can_run_transitive_scoped_timer(self):
+        routines = ('ROUTINE tick(v:INTEGER) BEGIN CONNECT TIMER TO v END tick '
+                    'ROUTINE pick(v:INTEGER):INTEGER BEGIN tick(v) visits=visits+1 RETURN 1 END pick '
+                    'ROUTINE work(items:ARRAY[*] OF INTEGER; output:INTEGER) BEGIN '
+                    'FOR items[pick(output)]=1 TO 2 DO ENDFOR END work')
+        for actual in ('result', 'counters[2]'):
+            with self.subTest(actual=actual):
+                p, translated = program(f'counters[1]=17 counters[2]=9 visits=0 work(counters,{actual})',
+                                        routines=routines, clock_us=lambda: 0)
+                row, = translated.report['reference_for_counters']
+                self.assertEqual(row['selector_writable_formals'], ['OUTPUT'])
+                if actual == 'result':
+                    values = p.run()
+                    self.assertEqual((values['RESULT'], values['VISITS'], values['COUNTERS'][:2]),
+                                     (0, 1, [UNKNOWN, 9]))
+                else:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'Formal FOR root overlaps writable parameter OUTPUT'):
+                        p.run()
+                    values = p.snapshot()
+                    self.assertEqual((values['RESULT'], values['VISITS'], values['COUNTERS'][:2]),
+                                     (UNKNOWN, 0, [17, 9]))
+                self.assertEqual(p._state.execution._timer_claims, {})
 
     def test_dispatcher_resumes_selector_once_before_initializing_counter(self):
         p, translated = program(
