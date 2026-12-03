@@ -70,11 +70,14 @@ through a routine call or FILE input. A parameter can observe the counter
 through another reference to the same PATH. The compiler checks the selector,
 bounds and body for direct and transitive writes to parameters. It also rejects
 parameter writes that can run later through a condition handler, a NOWAIT
-motion clause, a timer connected in the loop owner's frame, or a writable
-reference passed to an external routine. A completed source helper can connect
-a frame-scoped timer on a parameter before the loop. The connection is released
-when the helper returns, so its timer alone does not block the caller's loop.
-These rules also apply to compiled linked routines.
+motion clause or a writable reference passed to an external routine. A routine
+can connect or disconnect a timer on a parameter outside the loop. When that
+parameter aliases the PATH root, disconnecting it before entry lets the loop
+run. A conditional disconnect is checked against the live claim on the path
+actually taken. An unrelated live timer can continue running. A source helper's
+frame-scoped timer is released when the helper returns. These rules also apply
+to compiled linked routines. Named timer operations that directly target the
+PATH root still follow the compiler's whole-root effect checks.
 Imported PATHs and borrowed parameter roots remain excluded as counter targets.
 Global aggregate counters retain the guard against unknown external effects.
 FILE/QUEUE descriptors, CONFIG/association domains, readonly POSITION descendants,

@@ -245,6 +245,7 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
             ('', 'v=7'),
             ('ROUTINE write_value(n:INTEGER) BEGIN n=7 END write_value ', 'write_value(v)'),
             ('', "OPEN FILE stream('R','input') READ stream(v) CLOSE FILE stream"),
+            ('', 'CONNECT TIMER TO v'),
         )
         for prefix, body in cases:
             with self.subTest(body=body):
@@ -268,7 +269,7 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
     def test_parameter_writes_that_can_run_during_the_loop_are_rejected(self):
         cases = (
             ('', 'CONDITION[1]: WHEN EVENT[1] DO v=7 ENDCONDITION'),
-            ('', 'CONNECT TIMER TO v'),
+            ('', 'CONDITION[1]: WHEN EVENT[1] DO CONNECT TIMER TO v ENDCONDITION'),
             ('', 'MOVE AWAY 1 NOWAIT, WHEN TRUE DO v=7 ENDMOVE'),
             ('ROUTINE register_write(n:INTEGER) BEGIN '
              'CONDITION[1]: WHEN EVENT[1] DO n=7 ENDCONDITION END register_write '
@@ -320,6 +321,68 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
 
 
 class PathForTimerLifetimeTests(unittest.TestCase):
+    def test_same_frame_can_connect_and_disconnect_the_counter_alias_outside_for(self):
+        p, _ = build(
+            'work(source.count)',
+            routines=('ROUTINE work(v:INTEGER) BEGIN '
+                      'CONNECT TIMER TO v DISCONNECT TIMER v total=0 '
+                      'FOR source.count=1 TO 3 DO total=total+v ENDFOR '
+                      'flag=UNINIT(v) CONNECT TIMER TO v v=total DISCONNECT TIMER v END work'),
+            clock_us=lambda: 0,
+        )
+        values = p.run()
+        self.assertEqual((values['FLAG'], values['TOTAL'], values['SOURCE']['data']['COUNT']), (True, 6, 6))
+        self.assertEqual(p._state.execution._timer_claims, {})
+
+    def test_conditional_disconnect_checks_the_actual_path_before_the_bound(self):
+        routines = ('ROUTINE begin_value:INTEGER BEGIN visits=1 RETURN 1 END begin_value '
+                    'ROUTINE work(v:INTEGER) BEGIN CONNECT TIMER TO v '
+                    'IF flag THEN DISCONNECT TIMER v ENDIF '
+                    'FOR source.count=begin_value() TO 2 DO ENDFOR END work')
+        for disconnect in (True, False):
+            with self.subTest(disconnect=disconnect):
+                p, _ = build(f'flag={str(disconnect).upper()} work(source.other)',
+                             routines=routines, clock_us=lambda: 0)
+                if disconnect:
+                    values = p.run()
+                    self.assertEqual((values['VISITS'], values['SOURCE']['data']['COUNT']), (1, U))
+                else:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps a connected timer'):
+                        p.run()
+                    values = p.snapshot()
+                    self.assertEqual((values['VISITS'], values['SOURCE']['data']['COUNT']), (0, 17))
+                self.assertEqual(p._state.execution._timer_claims, {})
+
+    def test_resumed_routine_can_disconnect_before_entering_its_for(self):
+        p, _ = build(
+            'work(source.count)',
+            routines=('ROUTINE work(v:INTEGER) BEGIN CONNECT TIMER TO v PAUSE '
+                      'DISCONNECT TIMER v total=0 '
+                      'FOR source.count=1 TO 3 DO total=total+v ENDFOR END work'),
+            cooperative=True,
+            clock_us=lambda: 0,
+        )
+        with self.assertRaises(rt.KarelPause):
+            p.run()
+        self.assertEqual(len(p._state.execution._timer_claims), 1)
+        p.resume()
+        values = p.snapshot()
+        self.assertEqual((values['TOTAL'], values['SOURCE']['data']['COUNT']), (6, U))
+        self.assertEqual(p._state.execution._timer_claims, {})
+
+    def test_same_frame_can_keep_a_timer_on_independent_storage(self):
+        p, _ = build(
+            'work(other.count)',
+            routines=('ROUTINE work(v:INTEGER) BEGIN CONNECT TIMER TO v total=0 '
+                      'FOR source.count=1 TO 3 DO total=total+source.count ENDFOR '
+                      'DISCONNECT TIMER v END work'),
+            clock_us=lambda: 0,
+        )
+        values = p.run()
+        self.assertEqual((values['TOTAL'], values['SOURCE']['data']['COUNT']), (6, U))
+        self.assertEqual(values['OTHER']['data']['COUNT'], 88)
+        self.assertEqual(p._state.execution._timer_claims, {})
+
     def test_returned_helper_timer_can_use_a_parameter_aliasing_the_counter(self):
         p, _ = build(
             'work(source.count)',
