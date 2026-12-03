@@ -1,4 +1,5 @@
 """Plan checked memory FILE transfers without opening or writing a backend."""
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from itertools import groupby
 import struct
@@ -26,18 +27,30 @@ class UnknownFileBytes:
     """A binary field with a proven width and an editable value."""
 
     size: int
+    kind: str | None = None
+    code: str | None = None
 
     def __len__(self):
         return self.size
 
+    def matches(self, target, width, code):
+        return (type(target) is rt.Reference and self.kind == target.spec[0]
+                and self.size == width and self.code == code)
 
-def editable_binary_piece(kind, formats, line):
+
+def _binary_code(code, width, reverse):
+    return '>' + code[1:] if reverse and width > 1 and code is not None else code
+
+
+def editable_binary_piece(kind, formats, line, *, reverse, checked):
     if kind == 'STRING' and not formats:
         return None
-    width, _ = binary_format(kind, formats, line)
-    if kind == 'STRING' or width == _FULL_BINARY_WIDTH.get(kind):
-        return UnknownFileBytes(width)
-    return None
+    width, code = binary_format(kind, formats, line)
+    if kind != 'STRING' and width != _FULL_BINARY_WIDTH.get(kind):
+        return None
+    # A fixed width can be tracked for an unchecked expression, but it
+    # cannot prove a valid typed read (for example INTEGER's MAXINT).
+    return UnknownFileBytes(width, kind, _binary_code(code, width, reverse)) if checked else UnknownFileBytes(width)
 
 
 def _write_payloads(pieces, line):
@@ -92,6 +105,7 @@ class _ByteSpan:
     start: int
     end: int
     data: bytes | None
+    field: UnknownFileBytes | None = None
 
     def clip(self, start, end, *, tick):
         if self.start == start and self.end == end:
@@ -103,7 +117,8 @@ class _ByteSpan:
         return _ByteSpan(start, end, data)
 
     def join(self, following, *, tick):
-        if self.end != following.start or (self.data is None) != (following.data is None):
+        if (self.end != following.start or self.field is not None or following.field is not None
+                or (self.data is None) != (following.data is None)):
             return None
         data = None
         if self.data is not None:
@@ -145,7 +160,7 @@ class _MemoryImage:
                 spans.append(span)
         if len(spans) > span_budget:
             # A discarded write must not reveal the original saved bytes.
-            recent = tuple(span for span in changes if span.data is not None)[:span_budget]
+            recent = tuple(span for span in changes if span.data is not None or span.field is not None)[:span_budget]
             return replace(self, spans=recent, saved_available=False)
         return replace(self, spans=tuple(spans))
 
@@ -157,14 +172,17 @@ class _MemoryImage:
         for payload in payloads:
             if not payload.size:
                 continue
-            data = None
-            if (type(payload) is not UnknownFileBytes and span_budget and
-                    retained + payload.size <= byte_budget):
+            data, field = None, None
+            if type(payload) is UnknownFileBytes:
+                # Text publication can translate newline bytes.
+                if handle.binary and payload.kind is not None:
+                    field = payload
+            elif span_budget and retained + payload.size <= byte_budget:
                 tick((payload.size + 255) // 256)
                 data = payload.to_bytes(handle)
                 retained += payload.size
             stop = start + payload.size
-            changes.append(_ByteSpan(start, stop, data))
+            changes.append(_ByteSpan(start, stop, data, field))
             start = stop
         return self._replace_spans(before, changes, after, span_budget, tick=tick)
 
@@ -179,19 +197,21 @@ class _MemoryImage:
             changes = (_ByteSpan(start, end, None),)
         return self._replace_spans(before, changes, after, span_budget, tick=tick)
 
+    def spans_in_range(self, start, end):
+        left = bisect_right(self.spans, start, key=lambda span: span.end)
+        right = bisect_left(self.spans, end, key=lambda span: span.start)
+        return self.spans[left:right]
+
     def read_range(self, saved, start, end, *, tick):
         if start == end:
             return b""
         length = end - start
         if not self.saved_available or saved is None or len(saved) != self.saved_size:
             saved = None
-        tick(len(self.spans))
+        spans = self.spans_in_range(start, end)
+        tick(1 + len(spans))
         chunks = []
-        for span in self.spans:
-            if span.end <= start:
-                continue
-            if span.start >= end:
-                break
+        for span in spans:
             if span.start > start:
                 if saved is None or span.start > len(saved):
                     return None
@@ -208,6 +228,32 @@ class _MemoryImage:
             chunks.append(memoryview(saved)[start:end])
         tick(length)
         return b"".join(chunks)
+
+    def read_binary(self, saved, start, end, targets, fields, reverse, *, tick):
+        data = self.read_range(saved, start, end, tick=tick)
+        editable = {}
+        if data is None:
+            spans = self.spans_in_range(start, end)
+            tick(len(spans) + len(fields))
+            editable = {span.start: span.field for span in spans if span.field is not None}
+            if not editable:
+                return None
+        values = []
+        position = start
+        for target, (width, code) in zip(targets, fields):
+            code = _binary_code(code, width, reverse)
+            field = editable.get(position)
+            stop = position + width
+            if field is not None and field.matches(target, width, code):
+                values.append(UNKNOWN)
+            else:
+                raw = (data[position - start:stop - start] if data is not None
+                       else self.read_range(saved, position, stop, tick=tick))
+                if raw is None:
+                    return None
+                values.append(raw.decode('ascii') if code is None else struct.unpack(code, raw)[0])
+            position = stop
+        return values
 
 
 @dataclass(frozen=True)
@@ -533,17 +579,9 @@ class MemoryOutputs:
             end = start + sum(width for width, _ in fields)
             if end > image.extent(size)[0]:
                 return None
-            data = image.read_range(saved, start, end, tick=tick)
-            if data is None:
+            values = image.read_binary(saved, start, end, targets, fields, output.reverse, tick=tick)
+            if values is None:
                 return None
-            values = []
-            offset = 0
-            for width, code in fields:
-                raw = data[offset:offset + width]
-                offset += width
-                if code and output.reverse:
-                    code = '>' + code[1:]
-                values.append(raw.decode('ascii') if code is None else struct.unpack(code, raw)[0])
         else:
             if size is UNKNOWN:
                 return None
@@ -558,9 +596,13 @@ class MemoryOutputs:
             values = reader(dict(targets=fields, line_breaks=breaks))
             end = start + reader.offset
         for target, value in zip(targets, values):
-            rt._validate_read_value(target, value, line)
+            if value is UNKNOWN:
+                rt._validate_read_target(target, line)
+            else:
+                rt._validate_read_value(target, value, line)
         values = rt._prepare_read_values(targets, values, line)
-        checked = tuple(rt.checked(target.spec, value, line) for target, value in zip(targets, values))
+        checked = tuple(UNKNOWN if value is UNKNOWN else rt.checked(target.spec, value, line)
+                        for target, value in zip(targets, values))
         updated = replace(self, handles=self.handles | {key: replace(output, position=end)})
         # A saved file can also determine where an append or an end-relative
         # seek lands. Keep values from those seeded files editable.

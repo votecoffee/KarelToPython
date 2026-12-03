@@ -1039,10 +1039,15 @@ editable initialized scalar when its encoding accepts the full declared
 range at a known width. This includes INTEGER at four bytes, REAL at eight,
 BYTE, SHORT, BOOLEAN, and STRING with an explicit width. The field advances
 the cursor and masks its previous bytes. Known fields on either side remain
-available for later fixed-width reads. A later overwrite can make that
-range readable again. Reads that touch unknown bytes remain unresolved.
-Variable-width strings, editable text output, and narrower numeric
-encodings still use conservative analysis. Binary reads need the requested
+available for later fixed-width reads. If the source value has a checked
+scalar type, discovery can read the intact field back with the same type,
+width, and byte order. The destination becomes initialized and its value
+remains editable. This also applies when a read combines known fields and
+intact editable fields, or follows a memory file copy. Unknown byte ranges
+with no matching field, clipped fields, and destinations with extra domain
+checks such as CONFIG turn numbers remain unresolved. A later overwrite can
+make such a range readable again. Variable-width strings, editable text
+output, and narrower numeric encodings still use conservative analysis. Binary reads need the requested
 byte range. Text reads need the remaining suffix because the runtime decodes
 it as a unit. Values from a file seeded by the run context remain editable,
 including when a read overlaps a program overwrite.

@@ -98,8 +98,9 @@ aggregate destinations and update the cursor across pauses. Bounded byte
 ranges track published bytes through overwrites, truncation, and reopen.
 Fixed-width binary writes from editable scalars retain cursor and size
 facts, mask the affected bytes, and preserve neighboring known ranges.
-Reads can use a known range in a large file or recover a range after a later
-overwrite. Memory file copies, renames and deletions track status and update
+Reads with a matching scalar format can initialize their destinations from
+intact editable fields and continue tracking the cursor. Reads can also use
+a known range in a large file or recover a range after a later overwrite. Memory file copies, renames and deletions track status and update
 the names visible to later opens, including checked wildcard batches. Copies
 and renames retain the original saved byte dependency. Memory `FILE_LIST`
 uses the live namespace for pages in formats 0 through 4, preserving

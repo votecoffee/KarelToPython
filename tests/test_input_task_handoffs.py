@@ -5838,17 +5838,16 @@ END MAIN
 """
         child = """PROGRAM CHILD
 VAR stream:FILE first,last,pos,s,unused:INTEGER
-    code:BYTE small:SHORT flag:BOOLEAN number:REAL tag:STRING[8]
+    code,read_code:BYTE small,read_small:SHORT flag,read_flag:BOOLEAN
+    number,read_number:REAL tag,read_tag:STRING[8]
 BEGIN
   OPEN FILE stream('RWB','out')
   WRITE stream(77,code,small,flag,number::8,tag::4,41)
   pos=GET_FILE_POS(stream)
   PAUSE
   SET_FILE_POS(stream,0,s)
-  READ stream(first)
-  SET_FILE_POS(stream,20,s)
-  READ stream(last)
-  IF (first=77) AND (last=41) AND (pos=24) THEN
+  READ stream(first,read_code,read_small,read_flag,read_number::8,read_tag::4,last)
+  IF (first=77) AND (last=41) AND (pos=24) AND (GET_FILE_POS(stream)=24) AND (NOT UNINIT(read_small)) THEN
     CLOSE FILE stream
   ELSE
     WRITE(unused)
@@ -5867,6 +5866,8 @@ END CHILD
         self.assertEqual(result['status'], 'completed', result['error'])
         values = result['programs']['CHILD']['values']
         self.assertEqual((values['FIRST'], values['LAST'], values['POS']), (77, 41, 24))
+        self.assertEqual((values['READ_CODE'], values['READ_SMALL'], values['READ_FLAG'],
+                          values['READ_NUMBER'], values['READ_TAG']), (201, -2, True, 1.5, 'XY\0\0'))
         self.assertEqual(result['context']['files'],
                          {'out': {'hex': '4d000000c9feff01000000000000f83f5859000029000000'}})
 

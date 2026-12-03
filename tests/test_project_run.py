@@ -364,11 +364,85 @@ class SavedProjectTests(unittest.TestCase):
                                   dict(program='MAIN', path='UPDATED', type='INTEGER', value=99)])
         prepared = self.create(main, discover=True, context=context)
         report = prepared['inputs']['template']['discovery']
-        self.assertFalse(report['complete'])
-        self.assertTrue({'ORIGINAL', 'UPDATED'} <= {row['path'] for row in report['inputs']})
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('EDITABLE', 'required'), ('ORIGINAL', 'conditional'), ('UPDATED', 'conditional')])
         results = runner.run_document(self.document)['results']
         self.assertEqual(results['status'], 'completed', results['error'])
         self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 99)
+
+    def test_linked_binary_read_keeps_matched_field_editable_through_copy_and_array_input(self):
+        main = self.module(
+            'MAIN', "SET_FILE_ATR(source,ATR_REVERSE) OPEN FILE source('WB','packet') "
+                    "WRITE source(11,editable,41) CLOSE FILE source COPY_FILE('packet','mirror',FALSE,FALSE,s) "
+                    "SET_FILE_ATR(reader,ATR_REVERSE) OPEN FILE reader('RB','mirror') READ reader(items) "
+                    'pos=GET_FILE_POS(reader) CLOSE FILE reader '
+                    'IF (items[1]=11) AND (items[3]=41) AND (pos=12) AND (NOT UNINIT(items[2])) THEN '
+                    'result=items[2]+bias ELSE result=unused ENDIF',
+            'VAR source,reader:FILE items:ARRAY[3] OF INTEGER editable,bias,unused,s,pos,result:INTEGER',
+        )
+        prepared = self.create(main, discover=True, context={'files': {}})
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('BIAS', 'required'), ('EDITABLE', 'required')])
+        _, revision = runner.save_input_value(self.document, ('variable', 'MAIN', 'EDITABLE'),
+                                              'INTEGER', '21', expected=self.document.read_bytes())
+        runner.save_input_value(self.document, ('variable', 'MAIN', 'BIAS'), 'INTEGER', '1', expected=revision)
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        values = results['programs']['MAIN']['values']
+        self.assertEqual((values['ITEMS'], values['POS'], values['RESULT']), ([11, 21, 41], 12, 22))
+        packet = {'hex': '0000000b0000001500000029'}
+        self.assertEqual(results['context']['files'], {'mirror': packet, 'packet': packet})
+
+    def test_linked_binary_read_requires_whole_matching_field_and_checked_writer_type(self):
+        for case, writer_setup, expression, overwrite, declaration in (
+            ('byte_order', 'SET_FILE_ATR(source,ATR_REVERSE) ', 'editable', '', 'middle:INTEGER'),
+            ('clipped', '', 'editable', 'SET_FILE_POS(source,5,s) WRITE source(0::1) ', 'middle:INTEGER'),
+            ('type', '', 'editable', '', 'middle:REAL'),
+            ('unchecked', '', 'editable+1', '', 'middle:INTEGER'),
+        ):
+            with self.subTest(case=case):
+                main = self.module(
+                    'MAIN', writer_setup+"OPEN FILE source('RWB','packet') "
+                            f'WRITE source(11,{expression},41) '+overwrite+
+                            "CLOSE FILE source OPEN FILE reader('RB','packet') READ reader(first,middle,last) "
+                            'CLOSE FILE reader result=first+last',
+                    'VAR source,reader:FILE editable,s,first,last,result:INTEGER '+declaration,
+                )
+                editable = 2147483646 if case == 'unchecked' else 21
+                context = dict(files={}, variables=[dict(program='MAIN', path='EDITABLE',
+                                                         type='INTEGER', value=editable)])
+                document = self.folder / (case+'.run.json')
+                prepared = create_project_document([main], document, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                if case == 'unchecked':
+                    results = runner.run_document(document)['results']
+                    self.assertEqual(results['status'], 'failed')
+                    self.assertIn('MAXINT', results['error']['message'])
+                    values = results['programs']['MAIN']['values']
+                    self.assertEqual((values['FIRST'], values['MIDDLE'], values['LAST']), (MISSING, MISSING, MISSING))
+                    self.assertEqual(values['READER']['position'], 0)
+
+    def test_linked_editable_binary_read_keeps_config_turn_guard_and_atomic_batch(self):
+        main = self.module(
+            'MAIN', "config_value.cfg_turn_no1=2 OPEN FILE stream('WB','packet') "
+                    "WRITE stream(11,editable,41) CLOSE FILE stream OPEN FILE stream('RB','packet') "
+                    'READ stream(first,config_value.cfg_turn_no1,last) CLOSE FILE stream',
+            'VAR stream:FILE config_value:CONFIG editable,first,last:INTEGER',
+        )
+        context = dict(files={}, variables=[dict(program='MAIN', path='EDITABLE', type='INTEGER', value=8)])
+        prepared = self.create(main, context=context, discover=True)
+        self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'failed')
+        self.assertIn('CONFIG turn numbers', results['error']['message'])
+        values = results['programs']['MAIN']['values']
+        self.assertEqual((values['FIRST'], values['CONFIG_VALUE']['CFG_TURN_NO1'], values['LAST']),
+                         (MISSING, 2, MISSING))
+        self.assertEqual(values['STREAM']['position'], 0)
 
     def test_linked_binary_write_does_not_prove_narrowing_or_missing_byte(self):
         for case, statement, context in (

@@ -6363,7 +6363,8 @@ class _Analyzer(TeachDiscovery):
                 formats = [slot.constant for slot in controls]
                 if value.constant is UNKNOWN:
                     if value.complete and output is not None and output.binary:
-                        piece = editable_binary_piece(kind, formats, line)
+                        checked = bool(value.spec and value.spec[0] == kind)
+                        piece = editable_binary_piece(kind, formats, line, reverse=output.reverse, checked=checked)
                         if piece is not None:
                             return (piece,)
                     raise _TaskOrderUnknown()
