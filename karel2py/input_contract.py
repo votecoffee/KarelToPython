@@ -253,6 +253,8 @@ def build(program, emitter):
                     schema = emitter.path_array_conversion_schemas.get(id(value.args[0]))
                     if schema is not None:
                         row['path_array_conversion_type'] = encode(schema, depth + 1)
+                if value.kind == 'for' and id(value) in emitter.for_input_guards:
+                    row['for_guard'] = encode(emitter.for_input_guards[id(value)], depth + 1)
                 if value.kind == 'return' and value.args:
                     conversion = emitter.geometry_return_conversions.get(id(value.args[0]))
                     if conversion is not None:

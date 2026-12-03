@@ -27,7 +27,7 @@ from .input_position_values import (
 )
 from .input_task_segments import (
     FILE_TASK_QUERIES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, bind_repeat_samples, bounded_child,
-    explicit_pause, file_task_procedure, named_file_task_procedure, path_copy_task_call, path_task_storage,
+    explicit_pause, file_task_procedure, memory_entry_rules, named_file_task_procedure, path_copy_task_call, path_task_storage,
     queue_task_call, queue_task_storage,
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
@@ -717,6 +717,7 @@ class _Analyzer(TeachDiscovery):
         self.task_roots = (plan['program'],)
         self.suspended_depth = 0
         self.checked_child_segment = False
+        self.checked_file_entry = False
         self.task_blocks = ()
         self.capture_values = {}
         self.track_handlers = track_handlers
@@ -5209,6 +5210,23 @@ class _Analyzer(TeachDiscovery):
             self.frames, self.exits, self.capture_values = caller_frames, caller_exits, caller_values
             self.checked_child_segment, self.task_blocks = caller_checked_segment, caller_blocks
 
+    def discover_memory_entry(self, flow, rules):
+        """Attempt a synchronous entry with the checked memory FILE model."""
+        plan = self.plan
+        blocks = [(plan['body'], 0)]
+        self.checked_file_entry = True
+        self.task_blocks = blocks
+        try:
+            suspension = self.scheduled_segment(blocks, flow, rules)
+            return suspension is None and not (flow.opaque or flow.task_order_unknown)
+        except (_TaskOrderUnknown, _ActivationUnknown, _Limit):
+            return False
+        finally:
+            self.plan = plan
+            self.frames.clear()
+            self.task_blocks = ()
+            self.checked_file_entry = False
+
     def task_frame_plan(self):
         owner = self.frames[-1]['key'][0] if self.frames else self.task_roots[-1]
         return self.linked_plans[owner]
@@ -5287,7 +5305,7 @@ class _Analyzer(TeachDiscovery):
                 self.tick()
                 return _Suspension(tuple(blocks), child.copy())
             if scope is None or scope.statement(node):
-                self.statement(node, child, True)
+                self.statement(node, child, not self.checked_file_entry)
                 continue
             self.start_task_statement(blocks, child, scope, node)
         return None
@@ -5344,6 +5362,8 @@ class _Analyzer(TeachDiscovery):
             return
         if kind in STRUCTURED_LOOPS and scope.loop(node):
             if kind == 'for':
+                if self.checked_file_entry and not self.check_entry_for_guard(node, flow):
+                    return
                 self.start_task_selection(blocks, flow, args[0], node)
             else:
                 blocks.append(_TaskLoop(node))
@@ -6454,7 +6474,7 @@ class _Analyzer(TeachDiscovery):
             loc = self.slot(node['value'], node, flow)
             if loc is not None:
                 return self.read_task_scalar(loc, node, flow)
-        return self.expr(node, flow, True)
+        return self.expr(node, flow, not self.checked_file_entry)
 
     def task_data_operand(self, node, flow, scope, blocks, consumer):
         while node['kind'] == 'group':
@@ -6479,7 +6499,7 @@ class _Analyzer(TeachDiscovery):
     def read_task_scalar(self, loc, node, flow):
         if self.leaf_uninitialized(loc, flow):
             raise _TaskOrderUnknown()
-        return self.read(loc, node, flow, True)
+        return self.read(loc, node, flow, not self.checked_file_entry)
 
     def start_task_selection(self, blocks, flow, node, consumer, *, reading=False, assignment=None):
         root, selectors = node, []
@@ -6595,7 +6615,7 @@ class _Analyzer(TeachDiscovery):
             elif loc.spec[0] in TASK_DATA_AGGREGATES:
                 writing = isinstance(consumer, _TaskWrite)
                 self.task_data_schema(loc.spec, max_leaves=1024 if writing else MAX_FACTS)
-                value = self.read(loc, selection.node, flow, True, partial=not writing)
+                value = self.read(loc, selection.node, flow, not self.checked_file_entry, partial=not writing)
             else:
                 value = self.read_task_scalar(loc, selection.node, flow)
             self.consume_task_value(blocks, flow, consumer, value)
@@ -6713,7 +6733,10 @@ class _Analyzer(TeachDiscovery):
             owned = (('variable', self.program), ('local', local_owner))
             if loc.spec[0] not in INTEGRAL_TYPES:
                 raise _TaskOrderUnknown()
-            if (loc.kind, loc.owner) not in owned and not (
+            if self.checked_file_entry and consumer['for_guard'] is not None:
+                if not self.check_entry_for_guard(consumer, flow, selected=loc):
+                    return
+            elif (loc.kind, loc.owner) not in owned and not (
                     loc.kind == 'local' and any(scope.owner == loc.owner for scope in self.task_using_scopes())):
                 raise _TaskOrderUnknown()
             if loc.retains_path_record:
@@ -7212,6 +7235,36 @@ class _Analyzer(TeachDiscovery):
         if raw is rt.UNINITIALIZED:
             return _Value(complete=False, spec=spec, uninitialized=True)
         return _Value(raw, spec=spec)
+
+    def check_entry_for_guard(self, node, flow, *, selected=None):
+        """Reproduce the two write checks for ordinary guarded counter roots."""
+        if 'for_guard' not in node:
+            raise _TaskOrderUnknown()
+        guard = node['for_guard']
+        if guard is None:
+            return True
+        root = self.slot(guard['root'], node, flow)
+        if (root is None or root.kind not in ('variable', 'local') or root.named_data
+                or not rt.data_counter_root(tuple_spec(root.spec))):
+            raise _TaskOrderUnknown()
+        if selected is not None and (selected.key[:3] != root.key[:3]
+                                     or selected.parts[:len(root.parts)] != root.parts):
+            raise _TaskOrderUnknown()
+        formals = guard['selector_formals'] if selected is None else guard['writable_formals']
+        globals_ = guard['selector_globals'] if selected is None else guard['written_globals']
+        destinations = [(name, self.slot(name, node, flow)) for name in formals]
+        destinations.extend((name, self.global_slot(name, node)) for name in globals_)
+        for name, location in destinations:
+            if (location is None or location.kind not in ('variable', 'local') or location.named_data
+                    or not rt.for_output_type(tuple_spec(location.spec))
+                    or path_task_storage(location.spec) or queue_task_storage(location.spec)):
+                raise _TaskOrderUnknown()
+            shared = min(len(root.parts), len(location.parts))
+            if root.key[:3] == location.key[:3] and root.parts[:shared] == location.parts[:shared]:
+                self.unresolved_at('for-output-overlap', f'FOR counter root overlaps writable storage {name}', node)
+                flow.stopped = True
+                return False
+        return True
 
     def capture_task_for_bound(self, blocks, flow, header, value):
         if flow.stopped or flow.opaque:
@@ -8077,15 +8130,26 @@ def analyze_plan(plan, target, *, linked_plans=None, saved_path_count=None, save
 
 
 def _analyze_plan(plan, target, *, linked_plans, track_handlers, track_tasks, saved_path_count, saved_bindings):
-    analyzer = _Analyzer(plan, linked_plans=linked_plans, track_handlers=track_handlers, track_tasks=track_tasks,
-                         saved_path_count=saved_path_count, saved_bindings=saved_bindings)
+    options = dict(linked_plans=linked_plans, track_handlers=track_handlers, track_tasks=track_tasks,
+                   saved_path_count=saved_path_count, saved_bindings=saved_bindings)
+    analyzer = _Analyzer(plan, **options)
+    modeled_entry = False
+    if (track_handlers and track_tasks and plan.get('status') == 'available'
+            and getattr(saved_bindings, 'memory_files', None) is not None):
+        rules = memory_entry_rules(plan, analyzer.tick, predefined_files=saved_bindings.predefined_files)
+        if rules is not None:
+            modeled_entry = analyzer.discover_memory_entry(_Flow(), rules)
+            if not modeled_entry:
+                file_context = {key: row for key, row in analyzer.contexts.items() if row['service'] == 'files'}
+                analyzer = _Analyzer(plan, **options)
+                analyzer.contexts.update(file_context)
     modules = linked_plans.values() if linked_plans is not None else (plan,)
     for module in modules:
         if module.get('status') != 'available':
             analyzer.plan = module
             analyzer.unresolved_at('contract', module.get('reason', 'Analysis contract unavailable'), {})
     analyzer.plan = plan
-    if plan.get('status') == 'available':
+    if plan.get('status') == 'available' and not modeled_entry:
         try:
             flow = _Flow()
             analyzer.block(plan['body'], flow)

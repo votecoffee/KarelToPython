@@ -141,7 +141,9 @@ once before the live test and carry their values across pauses and iterations.
 PATH and queue ARRAY captures retain their shape and cell contents.
 FILE descriptors and selected FILE ARRAY rows retain their identities across
 pauses. Discovery tracks their live memory FILE state when it can verify the
-operations.
+operations. Checked entry programs also track explicit memory FILE operations
+and synchronous calls, including borrowed linked rows, source-written selector
+bytes, and disjoint outputs for guarded ordinary FOR counters.
 Discovery tracks numbered handler activation within
 each invocation and follows emitted motion capture order.
 Refreshing a module set carries compatible owner-qualified values into a new
@@ -154,7 +156,8 @@ document and reports changed, omitted and unresolved inputs.
    resource arguments and selectors, model-backed or unproven aggregate
    conversions, FILE reads of untracked data, wildcard file management on
    additional backends, additional FILE transports, and unresolved FILE capture
-   selectors.
+   selectors. For entry programs, retain more file state across unsupported
+   operations and account for selectors driven by editable bytes.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model
    additional synchronization and handler rearming where order and targets

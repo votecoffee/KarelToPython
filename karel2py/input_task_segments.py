@@ -532,6 +532,14 @@ class _SegmentRules:
         return kind in ('write_items', 'signal_event') and all(self.operand(arg) for arg in args)
 
 
+def memory_entry_rules(plan, tick, *, predefined_files=()):
+    """Use the staged model for an entry with explicit memory FILE operations."""
+    if any(node['kind'] in ('file_open', 'file_read', 'file_write', 'file_close', 'file_cancel')
+           for node in plan['body']):
+        return _SegmentRules(plan, tick, structured=True, predefined_files=predefined_files)
+    return None
+
+
 def bounded_child(plan, linked_plans, tick, *, segment=None, predefined_files=()):
     """Check an isolated child body or its requested execution segment."""
     if not _isolated(plan, linked_plans, tick):

@@ -45,6 +45,22 @@ signatures. It tracks reference arguments and resolves imported globals to the
 program that owns their storage. A candidate's `program` gives that owner.
 Each source location's `program` identifies the module containing the read.
 
+With a configured memory backend, discovery can follow explicit FILE
+operations in the entry and its checked synchronous routines. It tracks
+scalar descriptors and borrowed FILE rows by their original cells, including
+rows imported from another module. Reads can fill PATHs and PATH banks with
+known topology. Reads can also consume source-written bytes for selectors
+and preserve cursor state across routine calls. Reads of
+saved bytes record the file dependency and leave the value editable. If that
+value selects a counter or another address, the report remains partial.
+
+The entry model follows the emitted output checks on guarded ordinary
+`FOR` counters. Selector outputs are checked before selection and bound and
+body outputs before initialization. A known overlapping output reports
+`for-output-overlap` at the loop. The entry uses conservative discovery
+when execution order, values, or the storage proof are uncertain. Re-translate
+older modules to include the counter output checks.
+
 A known `RUN_TASK` target with a checked pinned body contributes conditional
 candidates. Discovery follows nested launches within its analysis budget. A
 known first launch with the pause flag set can leave the child at entry if

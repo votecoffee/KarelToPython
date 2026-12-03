@@ -95,6 +95,12 @@ class LoopLowering(LoopAnalysis):
     def for_operands(self, stmt):
         counter, initial, final, direction = stmt.args
         binding = self.check_for_counter(stmt)
+        if self.mode == 'pythonic':
+            guarded = binding.formal_root or binding.import_binding or binding.path_root or binding.owned_data_root
+            self.for_input_guards[id(stmt)] = (dict(
+                root=binding.root, selector_formals=binding.selector_formals, selector_globals=binding.selector_globals,
+                writable_formals=binding.writable_formals, written_globals=binding.written_globals,
+            ) if guarded else None)
         reference, spec, before_capture = (self._for_reference(counter, binding) if self.mode == 'pythonic'
                                            else (None, binding.schema, ()))
         first = self.require_type(initial, 'INTEGER')

@@ -141,8 +141,10 @@ class SavedProjectTests(unittest.TestCase):
         report = prepared['inputs']['template']['discovery']
         self.assertEqual(report['inputs'], [])
         self.assertEqual(report['path_storage'], [dict(program='MAIN', path='ROUTES', type=spec)])
-        self.assertEqual({row['code'] for row in report['unresolved']},
-                         {'input-stream', 'file-state', 'file-transport'})
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual(report['context_requirements'],
+                         [{'service': 'predefined_files', 'address': 'INPUT'},
+                          {'service': 'files', 'address': 'data'}])
 
         revised = self.folder/'revised.run.json'
         refreshed = runner.refresh_project_document(self.document, revised, [main])
@@ -263,6 +265,69 @@ class SavedProjectTests(unittest.TestCase):
         owner = result['programs']['LIB']['values']['ROUTES']
         self.assertEqual([cell['data']['COUNT'] for cell in owner], [17, MISSING])
 
+    def test_linked_entry_tracks_binary_file_counter_and_rejects_overlapping_read(self):
+        lib = self.module('LIB', declarations='VAR numbers:ARRAY[2] OF INTEGER outputs:ARRAY[2,2] OF FILE')
+        seed_file = ("OPEN FILE reader('WB','seed') WRITE reader(2,41,42) CLOSE FILE reader ")
+        routines = ('ROUTINE pick(stream:FILE; selector_out:INTEGER):INTEGER VAR slot:INTEGER BEGIN '
+                    'selector_out=9 READ stream(slot) RETURN slot END pick '
+                    'ROUTINE work(stream:FILE; row:ARRAY[*] OF FILE; reading,marker:INTEGER) BEGIN '
+                    'FOR numbers[pick(stream,marker)]=1 TO 2 DO READ stream(reading) WRITE row[1](numbers[2]) '
+                    'ENDFOR END work')
+        declarations = ('VAR numbers FROM LIB:ARRAY[2] OF INTEGER outputs FROM LIB:ARRAY[2,2] OF FILE '
+                        'reader:FILE separate,bias,result,decision:INTEGER')
+        for mode in ('written', 'selector_overlap', 'body_overlap', 'editable'):
+            with self.subTest(mode=mode):
+                actual = 'numbers[1]' if mode == 'body_overlap' else 'separate'
+                marker = 'numbers[1]' if mode == 'selector_overlap' else 'decision'
+                main = self.module(
+                    'MAIN', 'numbers[1]=17 numbers[2]=23 '+('' if mode == 'editable' else seed_file)+
+                            "OPEN FILE reader('RB','seed') OPEN FILE outputs[2,1]('WB','result') "
+                            f'work(reader,outputs[2],{actual},{marker}) result=separate+bias '
+                            'CLOSE FILE outputs[2,1] CLOSE FILE reader',
+                    declarations, routines,
+                )
+                files = {'seed': {'hex': '02000000290000002a000000'}} if mode == 'editable' else {}
+                document = self.folder / (mode+'.run.json')
+                prepared = create_project_document(
+                    [main, lib], document, entry='MAIN', context={'files': files}, discover=True,
+                )
+                report = prepared['inputs']['template']['discovery']
+                if mode == 'editable':
+                    self.assertFalse(report['complete'])
+                    self.assertIn({'service': 'files', 'address': 'seed'}, report['context_requirements'])
+                    self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+                    continue
+                if mode in ('selector_overlap', 'body_overlap'):
+                    self.assertFalse(report['complete'])
+                    self.assertEqual([row['code'] for row in report['unresolved']], ['for-output-overlap'])
+                    self.assertEqual(report['inputs'], [])
+                    results = runner.run_document(document)['results']
+                    output = 'MARKER' if mode == 'selector_overlap' else 'READING'
+                    self.assertIn(f'Imported FOR root overlaps writable parameter {output}', results['error']['message'])
+                    self.assertEqual(results['programs']['LIB']['values']['NUMBERS'], [17, 23])
+                    cursor = 0 if mode == 'selector_overlap' else 4
+                    self.assertEqual(results['programs']['MAIN']['values']['READER']['position'], cursor)
+                    continue
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['program'], row['path'], row['certainty']) for row in report['inputs']],
+                                 [('MAIN', 'BIAS', 'required')])
+                runner.save_input_value(document, ('variable', 'MAIN', 'BIAS'), 'INTEGER', '10',
+                                        expected=document.read_bytes())
+                results = runner.run_document(document)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 52)
+                self.assertEqual(results['programs']['LIB']['values']['NUMBERS'], [17, MISSING])
+                self.assertEqual(results['context']['files']['result'], {'hex': '0100000002000000'})
+
+    def test_linked_entry_discovers_scalar_inputs_after_reading_editable_file(self):
+        main = self.module('MAIN', "OPEN FILE reader('RB','seed') READ reader(n) CLOSE FILE reader result=n+bias",
+                           'VAR reader:FILE n,result,bias:INTEGER')
+        prepared = self.create(main, discover=True, context={'files': {'seed': {'hex': '2a000000'}}})
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'seed'}])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('BIAS', 'required')])
+
     def test_imported_node_counter_discovers_owner_and_replays_edited_sibling(self):
         types = ('TYPE row_t=STRUCTURE count:INTEGER weight:INTEGER ENDSTRUCTURE '
                  'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')
@@ -377,8 +442,10 @@ class SavedProjectTests(unittest.TestCase):
         prepared = runner.refresh_project_document(self.document, revised, [main])['inputs']
         report = prepared['template']['discovery']
         self.assertEqual(report['inputs'], [])
-        self.assertEqual({row['code'] for row in report['unresolved']},
-                         {'input-stream', 'file-state', 'file-transport'})
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual(report['context_requirements'],
+                         [{'service': 'predefined_files', 'address': 'INPUT'},
+                          {'service': 'files', 'address': 'data'}])
         self.assertEqual(prepared['context']['variables'], [seed])
         result = runner.run_document(revised)['results']
         self.assertEqual(result['status'], 'completed', result['error'])

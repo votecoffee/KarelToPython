@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1203.183443**.
+offline inspection and execution. The current build is **26.1203.184318**.
 
 ## Table of Contents
 
@@ -120,7 +120,8 @@ Console `WRITE` follows pausing PATH and queue selectors and PATH range bounds.
 Direct subscripts retain a PATH already selected before a pausing index.
 The analyzer also preserves captured records and entries while format
 routines run.
-Linked discovery also follows text and binary `READ` and `WRITE` on memory files. It
+Linked discovery follows text and binary `READ` and `WRITE` on memory files
+in checked entry programs and child task segments. It
 tracks predefined routes and source-declared FILE cells through attributes,
 open, seek, availability queries, idle cancellation, close, and reopen.
 Direct FILE arguments retain their original descriptors across calls to pinned

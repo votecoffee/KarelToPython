@@ -109,6 +109,7 @@ class Emitter(DeclarationPasses, TypeQueries, ExpressionLowering, AssignmentLowe
         self.retained_for_roots=set()
         self.unknown_retained_for_alias=False
         self.reference_for_uses=[]
+        self.for_input_guards = {}
         self.connected_timer_uses=[]
         self.handler_uses=[]
         self.callback_input_plans = {}
