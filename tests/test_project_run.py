@@ -741,6 +741,64 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual((values['COUNT'], values['STATUS'], values['COPIED']), (count, status, copied))
                 self.assertEqual(values['RESULT'], copied[-1] + (100 if status == 0 else 200))
 
+    def test_linked_large_copy_distinguishes_guaranteed_and_optional_writes(self):
+        main = self.module(
+            'MAIN', 'COPY_QUEUE(queue,backing,0,skip,copied,count,status) '
+                    'IF status=0 THEN result=copied[25]+copied[30] ELSE result=unused ENDIF',
+            'VAR queue:QUEUE_TYPE backing:ARRAY[280] OF INTEGER copied:ARRAY[30] OF INTEGER '
+            'skip:BYTE count,status,result,unused:INTEGER',
+        )
+        initial = dict(initialized=True, sequence=280, entries=[[entry, entry] for entry in range(1, 281)])
+        for skip, count, expected in ((0, 30, 55), (255, 25, 377)):
+            with self.subTest(skip=skip):
+                context = dict(variables=[
+                    dict(program='MAIN', path='QUEUE', type='QUEUE_TYPE', value=initial),
+                    dict(program='MAIN', path='SKIP', type='BYTE', value=skip),
+                    dict(program='MAIN', path='COPIED', type=['ARRAY', 30, ['INTEGER']], value=[0] * 29 + [97]),
+                ])
+                doc = self.folder / (str(skip)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('COPIED[30]', 'conditional'), ('SKIP', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['COUNT'], values['STATUS'], values['RESULT']), (count, 0, expected))
+                self.assertEqual(values['QUEUE']['entries'], initial['entries'])
+
+    def test_linked_large_copy_retains_equal_payloads_and_untouched_tail(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) step=0 FOR step=1 TO 30 DO '
+                    'APPEND_QUEUE(7,queue,backing,entry,status) ENDFOR '
+                    'copied[1]=7 copied[31]=90 '
+                    'COPY_QUEUE(queue,backing,selector,skip,copied,count,status) '
+                    'IF (copied[1]=7) AND (copied[31]=90) THEN '
+                    'IF status=0 THEN result=hit ELSE result=miss ENDIF ELSE result=unused ENDIF',
+            'VAR queue:QUEUE_TYPE backing,copied:ARRAY[31] OF INTEGER step,entry,count,status,result,hit,miss,unused:INTEGER '
+            'selector,skip:BYTE',
+        )
+        for selector, skip, count, status, result in ((1, 0, 30, 0, 10), (30, 255, 0, 0, 10), (255, 0, 0, 1, 20)):
+            with self.subTest(selector=selector, skip=skip):
+                context = dict(variables=[dict(program='MAIN', path=path, type=schema, value=value)
+                                          for path, schema, value in [('SELECTOR', 'BYTE', selector),
+                                                                      ('SKIP', 'BYTE', skip),
+                                                                      ('HIT', 'INTEGER', 10),
+                                                                      ('MISS', 'INTEGER', 20)]])
+                doc = self.folder / (f'{selector}-{skip}.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('HIT', 'conditional'), ('MISS', 'conditional'),
+                                  ('SELECTOR', 'required'), ('SKIP', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['COUNT'], values['STATUS'], values['RESULT']), (count, status, result))
+                self.assertEqual((values['COPIED'][0], values['COPIED'][-1]), (7, 90))
+
     def test_linked_queue_narrow_edits_cannot_select_ids_above_type_limit(self):
         lib = self.module('LIB', declarations='VAR queue:QUEUE_TYPE')
         for kind, limit in (('BYTE', 255), ('SHORT', 32766)):

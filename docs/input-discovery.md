@@ -1031,11 +1031,13 @@ records both the success and miss statuses when either can occur. This
 works without enumerating all possible selected entries. Edits with BYTE or SHORT selectors exclude IDs outside the
 selector's initialized type range. An edit that can only miss preserves the
 original entries and reports a miss. `COPY_QUEUE` follows known alternatives and
-editable BYTE controls. It groups combinations that start at the same entry,
-and retains each destination cell on paths that leave it untouched.
-Copy controls that could be negative, too many distinct copy starts,
-differing queue IDs or order after an edit, and unproven storage or capacity
-still yield partial reports.
+editable BYTE controls. It groups combinations that start at the same entry.
+When many starts are possible, it combines the shortest and longest prefixes
+to determine which cells are always written and which can retain their
+earlier values. The count and status reflect the possible outcomes. A copied
+cell keeps a known value if its possible sources span a run of that value.
+Copy controls that could be negative, differing queue IDs or order after an
+edit, and unproven storage or capacity still yield partial reports.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named
