@@ -577,22 +577,27 @@ class SavedProjectTests(unittest.TestCase):
     def test_linked_full_queue_does_not_invent_an_entry_id_for_editable_payload(self):
         main = self.module(
             'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(17,queue,backing,entry,status) attempted=61 '
-                    'APPEND_QUEUE(supplied,queue,backing,attempted,status) '
-                    'IF (status=2) AND (attempted=61) AND (backing[1]=17) THEN result=22 ELSE result=unused ENDIF',
-            'VAR queue:QUEUE_TYPE backing:ARRAY[1] OF INTEGER supplied,entry,status,attempted,result,unused:INTEGER',
+                    'APPEND_QUEUE(supplied,queue,backing,attempted,status) append_status=status '
+                    'INSERT_QUEUE(supplied,selector,queue,backing,status) '
+                    'IF (status=2) AND (append_status=2) AND (attempted=61) AND (backing[1]=17) '
+                    'THEN result=22 ELSE result=unused ENDIF',
+            'VAR queue:QUEUE_TYPE backing:ARRAY[1] OF INTEGER '
+            'supplied,selector,entry,status,append_status,attempted,result,unused:INTEGER',
         )
-        context = dict(variables=[dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=99)])
+        context = dict(variables=[dict(program='MAIN', path=path, type='INTEGER', value=value)
+                                  for path, value in [('SUPPLIED', 99), ('SELECTOR', 1)]])
         prepared = self.create(main, discover=True, context=context)
         report = prepared['inputs']['template']['discovery']
         self.assertTrue(report['complete'], report['unresolved'])
-        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('SUPPLIED', 'required')])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('SELECTOR', 'required'), ('SUPPLIED', 'required')])
         results = runner.run_document(self.document)['results']
         self.assertEqual(results['status'], 'completed', results['error'])
         values = results['programs']['MAIN']['values']
         self.assertEqual((values['RESULT'], values['ATTEMPTED'], values['STATUS']), (22, 61, 2))
         self.assertEqual(values['QUEUE']['entries'], [[1, 17]])
 
-    def test_linked_queue_edit_keeps_unknown_entry_selection_open(self):
+    def test_linked_modify_queue_joins_editable_entry_selection(self):
         main = self.module(
             'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(7,queue,backing,entry,status) '
                     'MODIFY_QUEUE(supplied,selector,queue,backing,status) '
@@ -607,11 +612,68 @@ class SavedProjectTests(unittest.TestCase):
                 doc = self.folder / (str(selector)+'.run.json')
                 prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
                 report = prepared['inputs']['template']['discovery']
-                self.assertFalse(report['complete'])
-                self.assertTrue({'CHANGED', 'MISSING', 'SELECTOR', 'SUPPLIED'} <= {row['path'] for row in report['inputs']})
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHANGED', 'conditional'), ('MISSING', 'conditional'),
+                                  ('SELECTOR', 'required'), ('SUPPLIED', 'required')])
                 results = runner.run_document(doc)['results']
                 self.assertEqual(results['status'], 'completed', results['error'])
-                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+                values = results['programs']['MAIN']['values']
+                self.assertEqual(values['RESULT'], expected)
+                self.assertEqual(values['QUEUE']['entries'], [[1, 73 if selector == 1 else 7]])
+
+    def test_linked_copy_queue_joins_finite_selectors_and_preserves_uncopied_cells(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(10,queue,backing,entry,status) '
+                    'APPEND_QUEUE(20,queue,backing,entry,status) APPEND_QUEUE(30,queue,backing,entry,status) '
+                    'copied[1]=101 copied[2]=102 copied[3]=103 '
+                    'IF from_head THEN selector=0 ELSE selector=entry ENDIF '
+                    'IF skip_first THEN skip=1 ELSE skip=0 ENDIF '
+                    'COPY_QUEUE(queue,backing,selector,skip,copied,count,status) '
+                    'IF (status=0) AND (NOT UNINIT(copied[1])) AND (NOT UNINIT(copied[3])) '
+                    'THEN result=count+bias ELSE result=unused ENDIF',
+            'VAR queue:QUEUE_TYPE backing,copied:ARRAY[3] OF INTEGER '
+            'entry,status,selector,skip,count,result,bias,unused:INTEGER from_head,skip_first:BOOLEAN',
+        )
+        for from_head, skip_first, count, copied in (
+            (True, False, 3, [10, 20, 30]), (True, True, 2, [20, 30, 103]),
+            (False, False, 1, [30, 102, 103]), (False, True, 0, [101, 102, 103]),
+        ):
+            with self.subTest(from_head=from_head, skip_first=skip_first):
+                context = dict(variables=[dict(program='MAIN', path=path, type=schema, value=value)
+                                          for path, schema, value in [('FROM_HEAD', 'BOOLEAN', from_head),
+                                                                      ('SKIP_FIRST', 'BOOLEAN', skip_first),
+                                                                      ('BIAS', 'INTEGER', 1)]])
+                doc = self.folder / (f'{int(from_head)}-{int(skip_first)}.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'required'), ('FROM_HEAD', 'required'), ('SKIP_FIRST', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['COUNT'], values['RESULT'], values['COPIED']), (count, count + 1, copied))
+                self.assertEqual(values['QUEUE']['entries'], [[1, 10], [2, 20], [3, 30]])
+
+    def test_linked_queue_selection_with_diverging_entry_ids_stays_partial(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(10,queue,backing,first,status) '
+                    'APPEND_QUEUE(20,queue,backing,last,status) '
+                    'IF remove_first THEN selector=first ELSE selector=last ENDIF '
+                    'DELETE_QUEUE(selector,queue,backing,status)',
+            'VAR queue:QUEUE_TYPE backing:ARRAY[2] OF INTEGER first,last,status,selector:INTEGER remove_first:BOOLEAN',
+        )
+        for remove_first, remaining in ((True, [2, 20]), (False, [1, 10])):
+            with self.subTest(remove_first=remove_first):
+                context = dict(variables=[dict(program='MAIN', path='REMOVE_FIRST', type='BOOLEAN', value=remove_first)])
+                doc = self.folder / (str(remove_first)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['QUEUE']['entries'], [remaining])
 
     def test_linked_entry_discovers_file_work_reached_through_imported_function(self):
         main = self.module(

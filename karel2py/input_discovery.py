@@ -326,6 +326,14 @@ class _TaskQueue:
 
 
 @dataclass(frozen=True)
+class _TaskQueueEdit:
+    entries: tuple[tuple[int, object], ...]
+    sequence: int
+    writes: tuple[tuple[_Location, object], ...]
+    copied: tuple[object, ...] = ()
+
+
+@dataclass(frozen=True)
 class _TaskQueueField:
     location: _Location
     snapshot: _TaskQueue
@@ -5980,15 +5988,87 @@ class _Analyzer(TeachDiscovery):
             cell = self.child(loc, 'index', index, node)
             self.write(cell, _Value(value, spec=cell.spec), flow, node)
 
-    def task_queue_edit_inputs(self, name, operands, line):
-        inputs = []
-        for index, value in enumerate(operands):
-            if (index == 0 and name in QUEUE_VALUE_EDITS and value.constant is UNKNOWN
-                    and value.complete and not value.uninitialized and value.spec and value.spec[0] in INTEGRAL_TYPES):
-                inputs.append(UNKNOWN)
+    @staticmethod
+    def editable_queue_integer(value):
+        return (value.constant is UNKNOWN and value.complete and not value.uninitialized
+                and value.spec and value.spec[0] in INTEGRAL_TYPES)
+
+    def task_queue_edit_cases(self, name, operands, entries, capacity, line):
+        payload = ()
+        if name in QUEUE_VALUE_EDITS:
+            value, *operands = operands
+            payload = (UNKNOWN if self.editable_queue_integer(value) else rt.integer(value.constant, line),)
+        if not operands:
+            return (payload,)
+
+        selector, = operands
+        choices = scalar_options(selector)
+        if not choices and self.editable_queue_integer(selector):
+            # Zero is the common miss case for edits. A full insert and an
+            # edit on an empty queue do not depend on the selected ID.
+            if not entries or (name == 'INSERT_QUEUE' and len(entries) == capacity):
+                choices = (0,)
+            elif name == 'MODIFY_QUEUE' and len(entries) < MAX_SERVICE_CASES:
+                choices = (0, *(entry for entry, _ in entries))
+        if not choices:
+            raise _TaskOrderUnknown()
+        return tuple((*payload, rt.integer(choice, line)) for choice in choices)
+
+    def task_queue_copy_cases(self, operands, line):
+        choices = operand_cases(operands, (0, 1)) or [[value.constant for value in operands]]
+        cases = tuple(tuple(rt.integer(value, line) for value in row) for row in choices)
+        if any(entry < 0 or skip < 0 for entry, skip in cases):
+            raise _TaskOrderUnknown()
+        return cases
+
+    def task_queue_edit_plans(self, name, actuals, previous, capacity, line):
+        entries, sequence = previous.entries, previous.sequence
+        if name == 'COPY_QUEUE':
+            cases = self.task_queue_copy_cases(actuals[2:4], line)
+            target, *outputs = actuals[4:]
+            output_capacity = self.task_queue_array_capacity(target)
+        else:
+            offset = QUEUE_EDIT_INPUTS[name]
+            cases = self.task_queue_edit_cases(name, actuals[:offset], entries, capacity, line)
+            outputs = actuals[offset + 2:]
+        if any(loc.spec != ['INTEGER'] for loc in outputs):
+            raise _TaskOrderUnknown()
+
+        plans = []
+        for inputs in cases:
+            copied = ()
+            if name == 'COPY_QUEUE':
+                entry, skip = inputs
+                copied, status = plan_queue_copy(entries, entry, skip, output_capacity)
+                remaining, next_id = entries, sequence
+                writes = [(0, len(copied)), (1, status)]
             else:
-                inputs.append(rt.integer(value.constant, line))
-        return inputs
+                remaining, next_id, writes = plan_queue_edit(name, entries, sequence, capacity, inputs, line,
+                                                             editable_payload=UNKNOWN)
+            self.tick(1 + len(remaining) + len(copied))
+            checked = tuple((entry, value if value is UNKNOWN else rt.checked(rt.INTEGER, value, line))
+                            for entry, value in remaining)
+            prepared = tuple((outputs[index], value if value is UNKNOWN else rt.checked(rt.INTEGER, value, line))
+                             for index, value in writes)
+            plans.append(_TaskQueueEdit(checked, next_id, prepared, copied))
+        return plans
+
+    def task_queue_join(self, previous, plans, buffer):
+        first = plans[0]
+        entries = first.entries
+        if len(plans) > 1:
+            ids = tuple(entry for entry, _ in entries)
+            if any(plan.sequence != first.sequence or tuple(entry for entry, _ in plan.entries) != ids
+                   for plan in plans[1:]):
+                raise _TaskOrderUnknown()
+            merged = []
+            for first_entry, *alternatives in zip(*(plan.entries for plan in plans)):
+                entry, value = first_entry
+                if any(other[1] != value for other in alternatives):
+                    value = UNKNOWN
+                merged.append((entry, value))
+            entries = tuple(merged)
+        return replace(previous, entries=entries, sequence=first.sequence, buffer=buffer.key)
 
     def apply_task_queue_call(self, node, actuals, flow):
         name = node['value']
@@ -6002,8 +6082,7 @@ class _Analyzer(TeachDiscovery):
             return
 
         locations = [loc for loc in actuals if isinstance(loc, _Location)]
-        if any(self.path_contains_reference(first, second) or self.path_contains_reference(second, first)
-               for index, first in enumerate(locations) for second in locations[index + 1:]):
+        if self.service_outputs_overlap(locations):
             raise _TaskOrderUnknown()
         buffer = actuals[offset + 1]
         capacity = self.task_queue_array_capacity(buffer)
@@ -6011,38 +6090,26 @@ class _Analyzer(TeachDiscovery):
         if previous.buffer not in (None, buffer.key) or len(previous.entries) > capacity:
             raise _TaskOrderUnknown()
 
-        entries, sequence = previous.entries, previous.sequence
-        line = node.get('line')
         try:
             with rt._numeric_scope('pythonic'):
-                if name == 'COPY_QUEUE':
-                    entry_id, skip = (rt.integer(value.constant, line) for value in actuals[2:4])
-                    if entry_id < 0 or skip < 0:
-                        raise _TaskOrderUnknown()
-                    target, *outputs = actuals[4:]
-                    copied, status = plan_queue_copy(entries, entry_id, skip, self.task_queue_array_capacity(target))
-                    writes = [(0, len(copied)), (1, status)]
-                else:
-                    inputs = self.task_queue_edit_inputs(name, actuals[:offset], line)
-                    outputs = actuals[offset + 2:]
-                    entries, sequence, writes = plan_queue_edit(name, entries, sequence, capacity, inputs, line,
-                                                               editable_payload=UNKNOWN)
-                if any(loc.spec != ['INTEGER'] for loc in outputs):
-                    raise _TaskOrderUnknown()
-                self.tick(len(entries))
-                values = [value if value is UNKNOWN else rt.checked(('INTEGER',), value, line)
-                          for _, value in entries]
-                prepared = [(outputs[index], value if value is UNKNOWN else rt.checked(('INTEGER',), value, line))
-                            for index, value in writes]
+                plans = self.task_queue_edit_plans(name, actuals, previous, capacity, node.get('line'))
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
+        joined = self.task_queue_join(previous, plans, buffer)
 
-        self.write_task_array_prefix(buffer, values + [0] * (capacity - len(values)), flow, node)
-        if name == 'COPY_QUEUE':
-            self.write_task_array_prefix(target, copied, flow, node)
-        for loc, value in prepared:
-            self.write(loc, _Value(value, spec=loc.spec), flow, node)
-        flow.task_queues[queue.key] = replace(previous, entries=entries, sequence=sequence, buffer=buffer.key)
+        def publish(plan, branch):
+            values = [value for _, value in plan.entries]
+            self.write_task_array_prefix(buffer, values + [0] * (capacity - len(values)), branch, node)
+            if name == 'COPY_QUEUE':
+                self.write_task_array_prefix(actuals[4], plan.copied, branch, node)
+            for loc, value in plan.writes:
+                self.write(loc, _Value(value, spec=loc.spec), branch, node)
+            branch.task_queues[queue.key] = joined
+
+        if len(plans) == 1:
+            publish(plans[0], flow)
+        else:
+            self.apply_service_cases(flow, plans, publish)
 
     def task_path_transfer_operands(self, scope, operand, *, indexed):
         while operand['kind'] == 'group':

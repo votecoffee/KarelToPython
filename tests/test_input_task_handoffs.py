@@ -7656,6 +7656,49 @@ END CHILD
         self.assertEqual((values['FIRST'], values['LAST']), (11, 21))
         self.assertEqual(result['context']['files'], {'out': {'hex': '0b00000015000000'}})
 
+    def test_editable_modify_queue_keeps_topology_through_binary_file_and_pause(self):
+        main = """PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR queue:QUEUE_TYPE backing:ARRAY[2] OF INTEGER
+    stream:FILE selector,updated,entry,status,first,last,unused:INTEGER
+BEGIN
+  INIT_QUEUE(queue)
+  APPEND_QUEUE(17,queue,backing,entry,status)
+  APPEND_QUEUE(41,queue,backing,entry,status)
+  MODIFY_QUEUE(updated,selector,queue,backing,status)
+  PAUSE
+  OPEN FILE stream('WB','out')
+  WRITE stream(queue)
+  CLOSE FILE stream
+  OPEN FILE stream('RB','out')
+  READ stream(first,last)
+  IF (GET_FILE_POS(stream)=8) AND (NOT UNINIT(first)) AND (NOT UNINIT(last)) THEN
+    CLOSE FILE stream
+  ELSE
+    WRITE(unused)
+  ENDIF
+END CHILD
+"""
+        for selector, expected in ((1, [[1, 21], [2, 41]]), (3, [[1, 17], [2, 41]])):
+            with self.subTest(selector=selector):
+                variables = [dict(program='CHILD', path='SELECTOR', type='INTEGER', value=selector),
+                             dict(program='CHILD', path='UPDATED', type='INTEGER', value=21)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], files={}, variables=variables)
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assert_inputs(report, [('variable', 'CHILD', 'SELECTOR', 'conditional'),
+                                            ('variable', 'CHILD', 'UPDATED', 'conditional')])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual(values['QUEUE']['entries'], expected)
+                self.assertEqual((values['FIRST'], values['LAST']), (expected[0][1], expected[1][1]))
+
     def test_queue_file_read_keeps_ids_and_allows_rebinding_after_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

@@ -1023,8 +1023,13 @@ initialized INTEGER payloads. With known storage and entry IDs,
 while tracking ordering, IDs, status, and the backing ARRAY. A full queue
 still returns its capacity status and preserves the entry output.
 `COPY_QUEUE` and `GET_QUEUE` carry editable values to their output cells.
-Programs can use these checks without a FILE backend. Editable entry IDs,
-skip counts, and unproven storage or capacity still yield partial reports.
+Programs can use these checks without a FILE backend. For an editable
+`MODIFY_QUEUE` selector on a small queue, discovery follows every possible
+match and the miss. It retains the ordered IDs and merges the possible values
+and statuses. `COPY_QUEUE` follows a bounded set of known entry ID and skip
+combinations, retaining each destination cell on paths that leave it untouched.
+An unrestricted copy control, differing queue IDs or order after an edit, and
+unproven storage or capacity still yield partial reports.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named
