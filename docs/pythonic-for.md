@@ -43,7 +43,8 @@ it does not count as a write to that global.
 | `change((i))` or `change(i+0)` | Independent writable value; no copy-back. |
 | INTEGER counter passed to a REAL formal | Independent promoted value, including through forwarding routines. |
 | Global counter in the program or a parameter-free routine | Supported with the write proof above. |
-| Formal counter, or nonlocal counter in a parameterized routine | Still rejected; use a fresh local counter. |
+| Owned global counter in a parameterized routine | Supported with [entry checks for writable argument and timer overlap](reference-for-counters.md#conservative-write-proof). |
+| Borrowed formal counter | Translation error. |
 
 Fresh local counters remain usable in any internal routine. The existing
 direct-counter-assignment and nested-counter-reuse guards remain.
@@ -51,8 +52,8 @@ direct-counter-assignment and nested-counter-reuse guards remain.
 when leaving their scope; entering an unstarted FOR remains blocked.
 [Reference counters](reference-for-counters.md) additionally support captured
 INTEGER fields, ARRAY elements and USING fields, plus [checked BYTE/SHORT counters](narrow-for.md), with conservative aggregate-root
-write/reuse guards. Formal/nonlocal roots in parameterized routines and unproven
-external calls over global aggregate counters remain rejected.
+write and reuse guards. Unknown external effects remain blocked while a global
+aggregate or a checked global counter in a parameterized routine is active.
 Conversion outputs cannot write active counters. The analysis covers
 translated KAREL calls; host callbacks retain their ordinary external side effects.
 

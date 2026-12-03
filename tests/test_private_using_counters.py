@@ -208,8 +208,7 @@ class PrivateUsingCounterProtectionTests(unittest.TestCase):
 
     def test_exact_integer_domain_still_required(self):self.reject('USING VEC(1,2,3) DO FOR x=1 TO 2 DO ENDFOR ENDUSING')
 
-    def test_parameterized_declared_global_and_formal_counter_rules_unchanged(self):
-        self.reject('work(1)',routines=MAKE+' ROUTINE work(p:INTEGER) BEGIN FOR i=1 TO 2 DO ENDFOR END work')
+    def test_direct_formal_still_cannot_own_a_counter(self):
         self.reject('work(1)',routines=MAKE+' ROUTINE work(p:INTEGER) BEGIN FOR p=1 TO 2 DO ENDFOR END work')
 
 

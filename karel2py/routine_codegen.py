@@ -62,12 +62,14 @@ class RoutineLowering:
                 self.error('E_FOR_COUNTER', 'Routine calls inside FOR require every active counter to be a fresh routine-local variable', token)
             if self.mode == 'pythonic' and routine is not None:
                 locals_only = {t.value for t, _ in self.current_routine.declarations} if self.current_routine else set()
-                conflict = (self.named_active_counters() - locals_only) & routine.global_writes
+                global_roots = self.named_active_counters() - locals_only
+                conflict = global_roots & routine.global_writes
                 if conflict:
                     self.error('E_FOR_COUNTER', 'Routine may write active global FOR counter(s): ' + ', '.join(sorted(conflict)), token)
-                aggregate_roots={root for root in self.named_active_counters()-locals_only if self.types[root][0] not in INTEGRAL_TYPES}
-                if aggregate_roots and routine.name in self.external_write_routines:
-                    self.error('E_FOR_COUNTER','External routine effects cannot prove active aggregate counter roots unchanged',token)
+                if global_roots and routine.name in self.external_write_routines:
+                    parameterized = self.current_routine is not None and bool(self.current_routine.parameters)
+                    if parameterized or any(self.types[root][0] not in INTEGRAL_TYPES for root in global_roots):
+                        self.error('E_FOR_COUNTER', 'External routine effects cannot prove active global counter roots unchanged', token)
             if self.has_fresh_active_counters(): self.features.add('routine call inside FOR with fresh local counters')
             if self.mode == 'pythonic': self.features.add('routine call inside FOR with checked counter effects')
 

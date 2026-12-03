@@ -586,8 +586,9 @@ def add_policies(report, *, expansion, filename):
         exact='Reject imported/borrowed formal roots, global PATHs with unproven writable formal aliases, FILE/queue descriptors, CONFIG domains, readonly POSITION fields, REAL/BOOLEAN counters and direct computed roots',
         boundary='Authored offline Pythonic extension; no native FOR/compiler/controller/strict equivalence or prevention of arbitrary host/independently driven program writes',
         guide='docs/path-for-counters.md',controller_validated=False)
-    report['reference_for_counter_policy']['path_roots']='Owned PATH header/node/bank leaves follow path_for_policy; normal data roots retain their existing contracts'
-    report['reference_for_counter_policy']['boundary']='No CONFIG domains, FILE/queue or imported/borrowed PATH roots, readonly POSITION descendants, direct computed roots, new FOR/USING scope entry, arbitrary host-write prevention or native counter ABI claim; parameterized global PATHs require the path_for_policy proof'
+    report['reference_for_counter_policy']['path_roots']='Owned PATH header, node and bank leaves follow path_for_policy'
+    report['reference_for_counter_policy']['owned_global_capture']='Parameterized owned global data roots validate the selected integral cell and its containing aggregate. Before the initial bound, reject live timer claims, retained writable aliases and overlap with body-writable formal slots, descendants and queue backing storage.'
+    report['reference_for_counter_policy']['boundary']='No CONFIG domains, FILE or queue roots, imported or formal roots in parameterized routines, readonly POSITION descendants, direct computed roots, new FOR/USING scope entry, arbitrary host-write prevention or native counter ABI claim'
     report['narrow_for_policy']['path_roots']='Owned PATH integral leaves follow path_for_policy under the same domains and cleanup markers'
     report['narrow_for_policy']['boundary']='No REAL/BOOLEAN, FILE/queue/imported/borrowed roots or CONFIG counters, BYTE UNINIT, retained writable aliases or native counter/storage equivalence'
     report['using_policy']['path_nodes']='Storage selectors freeze the selected node object once; later deletion/replacement cannot retarget captured fields; path_node metadata records this choice'

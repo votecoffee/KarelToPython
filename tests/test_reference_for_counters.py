@@ -175,9 +175,16 @@ class ReferenceForGuardTests(unittest.TestCase):
         execute('work',routines=routines,context=context)
         self.assertEqual(calls,[1,1])
 
-    def test_formal_and_nonlocal_parameterized_counter_roots_are_blocked(self):
+    def test_formal_and_imported_parameterized_counter_roots_are_blocked(self):
         self.reject('work(box)',routines='ROUTINE work(value:row_t) BEGIN FOR value.count=1 TO 2 DO ENDFOR END work')
-        self.reject('work(1)',routines='ROUTINE work(value:INTEGER) BEGIN FOR box.count=1 TO 2 DO ENDFOR END work')
+        self.reject('work(1)', decl='box FROM LIB:row_t',
+                    routines='ROUTINE work(value:INTEGER) BEGIN FOR box.count=1 TO 2 DO ENDFOR END work')
+
+    def test_strict_mode_still_rejects_parameterized_global_counters(self):
+        with self.assertRaises(TranslationError) as error:
+            legacy_translate('PROGRAM T VAR n:INTEGER ROUTINE work(v:INTEGER) '
+                             'BEGIN FOR n=1 TO v DO ENDFOR END work BEGIN work(2) END T')
+        self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
 
     def test_nonintegral_counter_types_remain_rejected(self):
         for declaration in ('values:ARRAY[2] OF BOOLEAN','values:ARRAY[2] OF REAL'):
@@ -196,6 +203,162 @@ class ReferenceForGuardTests(unittest.TestCase):
     def test_legacy_field_and_array_counter_syntax_remains_rejected(self):
         for selector in ('box.count','counters[1]'):
             with self.assertRaises(TranslationError):legacy_translate('PROGRAM T '+SCHEMA+' VAR '+DECL+' BEGIN FOR '+selector+'=1 TO 2 DO ENDFOR END T')
+
+
+class OwnedGlobalDataForTests(unittest.TestCase):
+    def test_read_only_parameter_observes_the_aliased_scalar_counter(self):
+        values = execute(
+            'n=17 total=0 work(n,3)',
+            routines=('ROUTINE work(view:INTEGER; last:INTEGER) BEGIN '
+                      'FOR n=1 TO last DO total=total+view ENDFOR END work'),
+        )
+        self.assertEqual((values['TOTAL'], values['N']), (6, UNKNOWN))
+
+    def test_disjoint_record_and_array_formals_can_receive_using_counter_values(self):
+        p, translated = program(
+            'box.other=9 work(other_box,counters)',
+            routines=('ROUTINE store(v:INTEGER; out:INTEGER) BEGIN out=v END store '
+                      'ROUTINE work(output:row_t; values:ARRAY[*] OF INTEGER) BEGIN '
+                      'USING box DO FOR count=1 TO 3 DO '
+                      'store(count,output.other) values[count]=count ENDFOR ENDUSING END work'),
+        )
+        values = p.run()
+        self.assertEqual(values['OTHER_BOX']['OTHER'], 3)
+        self.assertEqual(values['COUNTERS'], [1, 2, 3])
+        self.assertEqual(values['BOX'], {'COUNT': UNKNOWN, 'OTHER': 9})
+        row, = translated.report['reference_for_counters']
+        self.assertEqual(row['disjoint_writable_formals'], ['OUTPUT', 'VALUES'])
+        self.assertEqual(row['root_ownership'], 'owned_declared_storage')
+
+    def test_short_array_counter_retains_cell_at_pause_and_clears_on_goto(self):
+        p, _ = program(
+            'slot=1 short_values[2]=8 total=0 work(result)',
+            decl=DECL+' short_values:ARRAY[2] OF SHORT',
+            routines=('ROUTINE work(out:INTEGER) BEGIN '
+                      'FOR short_values[slot]=3 DOWNTO 1 DO total=total+short_values[1] '
+                      'IF slot=1 THEN slot=2 PAUSE ENDIF '
+                      'IF short_values[1]=2 THEN GOTO done ENDIF ENDFOR '
+                      'done:: out=total END work'),
+            cooperative=True,
+        )
+        with self.assertRaises(rt.KarelPause):
+            p.run()
+        self.assertEqual(p.snapshot()['SHORT_VALUES'], [3, 8])
+        p.resume()
+        values = p.snapshot()
+        self.assertEqual((values['RESULT'], values['SHORT_VALUES']), (5, [UNKNOWN, 8]))
+
+    def test_byte_counter_allows_alias_writes_before_loop_and_after_cleanup(self):
+        values = execute(
+            'work(counter)',
+            decl=DECL+' counter:BYTE',
+            routines=('ROUTINE work(v:BYTE) BEGIN v=21 total=0 '
+                      'FOR counter=1 TO 3 DO total=total+v ENDFOR v=total END work'),
+        )
+        self.assertEqual((values['COUNTER'], values['TOTAL']), (6, 6))
+
+    def test_borrowed_formal_row_cannot_write_another_row_in_protected_array(self):
+        for actual, overlaps in (('grid[2]', False), ("BYNAME('','GRID[2]',result)", True)):
+            with self.subTest(actual=actual):
+                p, _ = program(
+                    'grid[1,1]=17 grid[2,2]=9 visits=0 work('+actual+')',
+                    routines=('ROUTINE first_value:INTEGER BEGIN visits=1 RETURN 1 END first_value '
+                              'ROUTINE work(v:ARRAY[*] OF INTEGER) BEGIN '
+                              'FOR grid[1,1]=first_value() TO 2 DO v[2]=2 ENDFOR END work'),
+                )
+                if overlaps:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'Global FOR root overlaps writable parameter V'):
+                        p.run()
+                    state = p.snapshot()
+                    self.assertEqual((state['VISITS'], state['GRID'][0][0]), (0, 17))
+                else:
+                    state = p.run()
+                    self.assertEqual((state['VISITS'], state['GRID'][0][0]), (1, UNKNOWN))
+                self.assertEqual(state['GRID'][1][1], 9)
+
+    def test_output_through_using_formal_and_helper_rejects_before_initial_bound(self):
+        p, _ = program(
+            'box.count=17 box.other=9 visits=0 work(box)',
+            routines=('ROUTINE first_value:INTEGER BEGIN visits=1 RETURN 1 END first_value '
+                      'ROUTINE put(v:INTEGER) BEGIN v=8 END put '
+                      'ROUTINE work(v:row_t) BEGIN USING v DO '
+                      'FOR box.count=first_value() TO 2 DO put(other) ENDFOR ENDUSING END work'),
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'Global FOR root overlaps writable parameter V'):
+            p.run()
+        state = p.snapshot()
+        self.assertEqual((state['VISITS'], state['BOX']), (0, {'COUNT': 17, 'OTHER': 9}))
+
+    def test_queue_formal_checks_existing_backing_row_before_bound(self):
+        for backing, overlaps in (('buffers[2]', False), ('grid[2]', True)):
+            with self.subTest(backing=backing):
+                p, _ = program(
+                    'grid[1,1]=17 visits=0 INIT_QUEUE(queue) '
+                    'APPEND_QUEUE(9,queue,'+backing+',n,status) work(queue)',
+                    decl=DECL+' queue:QUEUE_TYPE buffers:ARRAY[2,2] OF INTEGER',
+                    routines=('ROUTINE first_value:INTEGER BEGIN visits=1 RETURN 1 END first_value '
+                              'ROUTINE work(q:QUEUE_TYPE) BEGIN '
+                              'FOR grid[1,1]=first_value() TO 2 DO INIT_QUEUE(q) ENDFOR END work'),
+                )
+                if overlaps:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'Global FOR root overlaps writable parameter Q'):
+                        p.run()
+                    state = p.snapshot()
+                    self.assertEqual((state['VISITS'], state['GRID'][0][0], state['QUEUE']['entries']),
+                                     (0, 17, [[1, 9]]))
+                else:
+                    state = p.run()
+                    self.assertEqual((state['VISITS'], state['GRID'][0][0], state['QUEUE']['entries']),
+                                     (1, UNKNOWN, []))
+
+    def test_live_timer_on_a_formal_sibling_rejects_until_disconnected(self):
+        routines = ('ROUTINE first_value:INTEGER BEGIN visits=1 RETURN 1 END first_value '
+                    'ROUTINE work(v:INTEGER) BEGIN CONNECT TIMER TO v '
+                    'IF flag THEN DISCONNECT TIMER v ENDIF '
+                    'FOR box.count=first_value() TO 2 DO ENDFOR END work')
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect):
+                p, _ = program('box.count=17 box.other=9 visits=0 flag='+str(disconnect).upper()
+                               +' work(box.other)', routines=routines, clock_us=lambda: 0)
+                if disconnect:
+                    state = p.run()
+                    self.assertEqual((state['VISITS'], state['BOX']['COUNT']), (1, UNKNOWN))
+                else:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'Global FOR root overlaps a connected timer'):
+                        p.run()
+                    state = p.snapshot()
+                    self.assertEqual((state['VISITS'], state['BOX']['COUNT']), (0, 17))
+                self.assertFalse(p._state.execution._timer_claims)
+
+    def test_formal_write_in_bound_and_deferred_handler_remain_blocked(self):
+        for routines in (
+            'ROUTINE limit(v:INTEGER):INTEGER BEGIN v=9 RETURN 2 END limit '
+            'ROUTINE work(v:INTEGER) BEGIN FOR n=1 TO limit(v) DO ENDFOR END work',
+            'ROUTINE work(v:INTEGER) BEGIN CONDITION[1]: WHEN EVENT[1] DO v=9 ENDCONDITION '
+            'FOR n=1 TO 2 DO ENDFOR END work',
+        ):
+            with self.subTest(routines=routines), self.assertRaises(TranslationError) as error:
+                program('work(result)', routines=routines)
+            self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
+            self.assertIn('may alias writable parameters: V', str(error.exception))
+
+    def test_opaque_calls_and_deferred_opaque_actions_protect_the_global_scalar(self):
+        for body in ('FOR n=1 TO v DO opaque ENDFOR',
+                     'CONDITION[1]: WHEN EVENT[1] DO opaque ENDCONDITION FOR n=1 TO v DO ENDFOR'):
+            with self.subTest(body=body), self.assertRaises(TranslationError) as error:
+                program('work(2)', cooperative=True,
+                        routines='ROUTINE opaque FROM LIB ROUTINE work(v:INTEGER) BEGIN '+body+' END work')
+            self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
+
+    def test_retained_handler_and_motion_action_protect_a_later_routine_counter(self):
+        for action in ('CONDITION[1]: WHEN EVENT[1] DO v=7 ENDCONDITION',
+                       'MOVE AWAY 1 NOWAIT, WHEN TRUE DO v=7 ENDMOVE'):
+            with self.subTest(action=action), self.assertRaises(TranslationError) as error:
+                program('retain(box.other) work(2)', cooperative=True,
+                        routines=('ROUTINE retain(v:INTEGER) BEGIN '+action+' END retain '
+                                  'ROUTINE work(last:INTEGER) BEGIN FOR box.count=1 TO last DO ENDFOR END work'))
+            self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
+            self.assertIn('retained writable', str(error.exception))
 
 
 class ReferenceForLifetimeTests(unittest.TestCase):

@@ -86,20 +86,26 @@ when the formal is proved readonly. Grouped value copies are detached and may
 be edited privately under the existing aggregate rules. Ordinary readonly
 observations, expressions and writes to independent roots remain usable.
 
-Global aggregate counter roots additionally reject direct or transitive external
-routine calls whose global writes are unknown at translation time. Fresh local
-roots are isolated from no-argument external globals; passing them as writable
-references remains blocked. Parameterized routines can use fresh local or
-isolated private counter roots. The
-[PATH counter proof](path-for-counters.md#whole-root-and-alias-proof)
-also covers owned global PATHs in parameterized routines. A loop body can write
-ordinary data, PATH and QUEUE_TYPE parameters, including collection arrays.
-Their actual slots, nested storage and live queue backing cells must be
-disjoint from the entire PATH or bank root.
-PATH entry checks live timer claims on the full root. A timer on a parameter
-can be disconnected before entering the loop. A source helper's timer on a
-borrowed parameter expires with the helper's frame.
-Borrowed formal roots remain excluded.
+Global aggregate counter roots reject direct or transitive external routine
+calls whose global writes are unknown. Fresh local and private roots can call
+an external routine without passing it a writable reference to that root.
+
+Parameterized routines can use a fresh local, a private capture, or an owned
+global INTEGER, BYTE, SHORT, data ARRAY, or STRUCTURE with an integral counter
+leaf. The same whole-root protection applies to
+[global PATH counters](path-for-counters.md#whole-root-and-alias-proof).
+A read-only parameter can observe the counter through an alias. The loop body
+can write ordinary data, PATH, and QUEUE_TYPE parameters, including collection
+arrays, when their actual storage is disjoint from the entire counter root.
+Entry checks include writable argument slots, descendant cells, live queue
+backing cells, and timers claimed anywhere in the same root.
+
+The guard runs after the counter selector and before the initial bound.
+Writes through parameters in selectors, bounds, or deferred actions remain
+blocked. Imported and borrowed formal roots, retained writable aliases,
+and unproved external calls are excluded from this extension. A timer on a
+parameter can be disconnected before entry, and a source helper's timer on a
+borrowed parameter expires when that helper returns.
 
 Condition actions and connected timers that can write any part of the root also
 block the counter. These are conservative source proofs, without a claim that

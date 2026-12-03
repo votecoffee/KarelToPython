@@ -186,8 +186,9 @@ class CounterWriteProofTests(unittest.TestCase):
     def test_formal_counter_still_blocked(self):
         self.reject('work(i)', 'ROUTINE work(p: INTEGER) BEGIN FOR p=1 TO 3 DO ENDFOR END work')
 
-    def test_parameterized_routine_nonlocal_counter_still_blocked(self):
-        self.reject('work(total)', 'ROUTINE work(p: INTEGER) BEGIN FOR i=1 TO 3 DO p=p+i ENDFOR END work')
+    def test_parameterized_routine_with_owned_global_counter_and_disjoint_output(self):
+        state = execute('total=0 work(total)', 'ROUTINE work(p: INTEGER) BEGIN FOR i=1 TO 3 DO p=p+i ENDFOR END work')
+        self.assertEqual((state['TOTAL'], state['I']), (6, {'uninitialized': True}))
 
     def test_nested_reused_counter_still_blocked(self):
         self.reject('FOR i=1 TO 3 DO FOR i=1 TO 2 DO ENDFOR ENDFOR')

@@ -65,12 +65,12 @@ conversions and grouped value arguments own detached private cells and can be
 written there. Their formal writes do not propagate to the caller's counter;
 explicit global writes and transitive matching-reference writes still do.
 
-Global BYTE/SHORT variables follow the scalar INTEGER external-call policy.
-Aggregate roots containing narrow fields/elements retain the conservative guard
-against unknown external global writes. Fresh local and isolated private roots
-remain separate storage. Parameterized routines still require a fresh local or
-isolated private counter root; their formal and nonlocal declared roots remain
-restricted.
+Global BYTE and SHORT variables follow the scalar INTEGER external-call policy.
+Aggregate roots containing narrow fields and elements retain the guard against
+unknown external writes. Parameterized routines can use owned global scalars
+or narrow leaves in global data and PATH aggregates under the
+[whole-root and parameter checks](reference-for-counters.md#conservative-write-proof).
+An active writable formal must be disjoint from the protected root.
 
 Handler writes and retained writable private aliases keep their existing guards.
 Connected timers still require ordinary declared INTEGER storage; narrow

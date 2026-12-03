@@ -136,14 +136,14 @@ not enter global type declarations, routine interfaces or caller/sibling scopes.
   CONFIG/FILE/queue roots, imported or borrowed PATH roots and unproven external
   calls over global aggregate counters remain blocked. [Owned PATH counters](path-for-counters.md)
   cover header/node fields and bank elements with complete-root write and
-  retained-alias checks. Parameterized routines can use owned global PATH roots
-  when parameter writes are outside the loop or use ordinary data, PATH or
-  queue storage proved disjoint at entry. This includes collection arrays and
-  live queue backing cells. FILE outputs remain outside the disjoint-output
-  proof. Writes through parameters in bounds and deferred writes remain
-  excluded. Timers on parameters can be disconnected before loop entry or
-  released by a returning helper. Live timer
-  claims on the PATH root block entry.
+  retained-alias checks. Parameterized routines can use owned global integral
+  scalars, ordinary ARRAY and STRUCTURE leaves, and PATH or PATH bank leaves.
+  They can write data, PATH, and queue parameters whose storage is disjoint at
+  entry. This includes collection arrays and live queue backing cells. FILE
+  outputs, imported or formal counter roots, parameter writes in bounds, and
+  deferred writes remain outside that proof. Timers on parameters can be
+  disconnected before entry or released by a returning helper. Live claims on
+  the protected root block entry.
   [Captured USING selectors](using-selectors.md)
   now accept indexed/grouped record storage and built-in records; calls inside
   indexes use the one-time entry capture policy. [Scalar SELECT](scalar-select.md)

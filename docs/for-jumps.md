@@ -67,13 +67,12 @@ lexical field bindings. A jump cannot capture a new selector, even if it names
 the same record storage as an earlier USING.
 
 Every source statement remains type/effect checked, including unreachable or
-skipped statements. FOR counters can be direct INTEGER/BYTE/SHORT globals in permitted
-parameter-free contexts, fresh routine locals, or captured
-[INTEGER storage selectors](reference-for-counters.md). Aggregate selectors use
-conservative root-write/reuse guards. Formal counters and nonlocal roots in
-parameterized routines remain rejected. Direct/indirect output writes, potentially writable
-reference arguments, transitive global writes and handler/timer counter writes
-retain the same protections as structured FORs. Readonly counter observations
+skipped statements. FOR counters use the same
+[INTEGER, BYTE and SHORT storage selectors](reference-for-counters.md) as
+structured loops, including checked owned global roots in parameterized
+routines. Direct and indirect output writes, writable reference arguments,
+transitive global writes, handlers, and timers follow the same whole-root
+protection. Readonly counter observations
 remain usable.
 
 ## Cleanup and cooperative lifetime

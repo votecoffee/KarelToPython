@@ -39,7 +39,7 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
 
         external = {routine.name for routine in self.program.routines if routine.external}
         self.external_write_routines = _callers_reaching(edges, external)
-        handlers, timers = set(), set()
+        handlers, timers, motion_actions = set(), set(), set()
         for routine in self.program.routines:
             for node in self.walk_nodes(routine.body):
                 if isinstance(node, Statement):
@@ -47,10 +47,12 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
                         handlers.add(routine.name)
                     elif node.kind == 'timer_connect':
                         timers.add(routine.name)
+                    elif node.kind == 'motion' and node.args[2] and node.body:
+                        motion_actions.add(routine.name)
         private_retainers = _callers_reaching(edges, handlers | timers | external)
         handler_retainers = _callers_reaching(edges, handlers)
-        path_retainers = _callers_reaching(edges, handler_retainers | external)
-        self.analyze_retained_aliases(private_retainers, handler_retainers, path_retainers)
+        counter_retainers = _callers_reaching(edges, handlers | motion_actions | external)
+        self.analyze_retained_aliases(private_retainers, handler_retainers, counter_retainers)
         self.deferred_parameter_writes = self._deferred_parameter_effects(calls) if self.mode == 'pythonic' else {}
         self.current_routine = None
 

@@ -26,7 +26,9 @@ now have their own modules. Condition handlers and connected timers share
 dedicated compiler modules for capture, storage checks, and lowering. Both
 control-flow engines share FOR counter checks, bound emission, and USING
 entry capture. Dedicated control-flow and SELECT generators handle label
-dispatch, CASE emission, and FOR scope unwinding. Routine effect propagation
+dispatch, CASE emission, and FOR scope unwinding. The FOR storage module shares
+owned-root validation, argument overlap, and timer checks for ordinary data and
+PATH counters. Routine effect propagation
 and retained-alias analysis run after source normalization. ARRAY subscript,
 bare routine call, and USING reference normalization have dedicated modules.
 Constant evaluation and dependency ordering have their own compiler module.

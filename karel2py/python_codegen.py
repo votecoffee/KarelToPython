@@ -106,8 +106,8 @@ class Emitter(DeclarationPasses, TypeQueries, ExpressionLowering, AssignmentLowe
         self.private_using_roots = {}
         self.escaped_private_using_roots = set()
         self.retained_timer_alias_roots=set()
-        self.retained_path_counter_roots=set()
-        self.unknown_path_counter_alias=False
+        self.retained_for_roots=set()
+        self.unknown_retained_for_alias=False
         self.reference_for_uses=[]
         self.connected_timer_uses=[]
         self.handler_uses=[]

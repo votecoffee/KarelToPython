@@ -95,7 +95,7 @@ class HandlerAnalysis:
         return any(mode in ('o', 'r', 'm') and self.protection_root(value) == name
                    for value, (mode, _) in zip(call.args, signature))
 
-    def _handler_call_writes_counter(self, call, name):
+    def _handler_call_writes_counter(self, call, name, *, opaque_global):
         if name not in self.private_using_roots and ex.variable_write_call(call.value, call.args):
             return True
         routine = self.routines.get(call.value)
@@ -103,13 +103,14 @@ class HandlerAnalysis:
             return self._service_writes_counter(call, name)
         if name in routine.global_writes:
             return True
-        if name in self.types and self.types[name][0] not in INTEGRAL_TYPES and routine.name in self.external_write_routines:
+        aggregate = name in self.types and self.types[name][0] not in INTEGRAL_TYPES
+        if (opaque_global or aggregate) and routine.name in self.external_write_routines:
             return True
         return any(formal.value in routine.parameter_writes and self.protection_root(value) == name
                    and self.argument_is_reference(value, expected)
                    for (formal, expected), value in zip(routine.parameters, call.args))
 
-    def _handler_action_writes_counter(self, action, name):
+    def _handler_action_writes_counter(self, action, name, *, opaque_global):
         if isinstance(action, Statement):
             if action.kind in ('assign', 'for'):
                 return self.protection_root(action.args[0]) == name
@@ -117,10 +118,10 @@ class HandlerAnalysis:
                 return any(self.protection_root(item.args[0] if item.kind == 'read_item' else item) == name
                            for item in action.args if item.kind != 'read_cr')
         if isinstance(action, Expr) and action.kind == 'call':
-            return self._handler_call_writes_counter(action, name)
+            return self._handler_call_writes_counter(action, name, opaque_global=opaque_global)
         return False
 
-    def implicit_counter_write(self, name):
+    def implicit_counter_write(self, name, *, opaque_global=False):
         """Find timer or handler effects that may run while a FOR counter is active."""
         current_local = self.current_routine is not None and any(
             token.value == name for token, _ in self.current_routine.declarations)
@@ -133,6 +134,7 @@ class HandlerAnalysis:
                     if self._timer_owner_matches_counter(owner, name, current_local):
                         return True
                 elif node.kind == 'condition' or (node.kind == 'motion' and node.args[2] and node.body):
-                    if any(self._handler_action_writes_counter(action, name) for action in self.walk_nodes(node.body)):
+                    if any(self._handler_action_writes_counter(action, name, opaque_global=opaque_global)
+                           for action in self.walk_nodes(node.body)):
                         return True
         return False

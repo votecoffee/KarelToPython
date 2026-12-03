@@ -223,8 +223,11 @@ class ParameterRejectionTests(unittest.TestCase):
     def test_formal_for_counter_alias_effects_blocked(self):
         self.rejected('x = 1 r(x,x)', 'ROUTINE r(p,q: INTEGER) BEGIN FOR p = 1 TO 2 DO q = 9 ENDFOR END r', 'E_FOR_COUNTER')
 
-    def test_global_for_counter_in_parameterized_routine_blocked(self):
-        self.rejected('x = 1 r(x)', 'ROUTINE r(p: INTEGER) BEGIN FOR x = 1 TO 2 DO p = 9 ENDFOR END r', 'E_FOR_COUNTER')
+    def test_global_for_counter_rejects_a_writable_alias_at_entry(self):
+        program, _ = compile_program('x = 1 r(x)', 'ROUTINE r(p: INTEGER) BEGIN FOR x = 1 TO 2 DO p = 9 ENDFOR END r')
+        with self.assertRaisesRegex(KarelRuntimeError, 'Global FOR root overlaps writable parameter P'):
+            program.run()
+        self.assertEqual(program.snapshot()['X'], 1)
 
     def test_side_effect_function_in_binary_expression_blocked(self):
         routine = 'ROUTINE f(p: INTEGER): INTEGER BEGIN p = p + 1 RETURN p END f'

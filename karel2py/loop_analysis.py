@@ -11,6 +11,7 @@ class ForCounterBinding:
     root: str
     schema: tuple
     path_root: bool
+    owned_data_root: bool
     private: bool
     writable_formals: tuple[str, ...]
 
@@ -31,48 +32,29 @@ class LoopAnalysis:
             self.error('E_FOR_COUNTER', 'Counter root may be retained by a handler that can borrow it for a timer', token)
         if private and root in self.escaped_private_using_roots:
             self.error('E_FOR_COUNTER', 'Private USING counter root may have escaped through a potentially retained writable routine alias', token)
-        if self.cooperative and self.implicit_counter_write(root):
-            self.error('E_FOR_COUNTER', 'Condition action or connected timer may modify this FOR counter root', token)
-
         counter_types = self.types | (routine.local_types if routine else {}) | self.private_using_roots
         if root not in counter_types or root in self.visible_constants():
             self.error('E_FOR_COUNTER', 'FOR counter requires declared writable integral scalar storage', token)
         schema = counter_types[root]
-        path_root = self.mode == 'pythonic' and rt.path_counter_root(schema)
-        if path_root:
-            if (local_owner, root) in self.retained_path_counter_roots or local_owner is None and self.unknown_path_counter_alias:
-                self.error('E_FOR_COUNTER', 'PATH counter root may have a retained writable routine or dynamic alias', token)
+        pythonic = self.mode == 'pythonic'
+        path_root = pythonic and rt.path_counter_root(schema)
+        parameterized_outer = bool(routine and routine.parameters) and not private and not declared_local
+        owned_data_root = pythonic and parameterized_outer and rt.data_counter_root(schema)
+        if path_root or owned_data_root:
+            kind = 'PATH' if path_root else 'Global'
+            if (local_owner, root) in self.retained_for_roots or local_owner is None and self.unknown_retained_for_alias:
+                self.error('E_FOR_COUNTER', f'{kind} counter root may have a retained writable routine or dynamic alias', token)
             if local_owner is None and any(row[0] == root for row in self.program.imported_variables):
-                self.error('E_FOR_COUNTER', 'PATH counters require an owned declared root; imported roots remain excluded', token)
+                self.error('E_FOR_COUNTER', f'{kind} counters require an owned declared root; imported roots remain excluded', token)
+        if self.cooperative and self.implicit_counter_write(root, opaque_global=owned_data_root):
+            self.error('E_FOR_COUNTER', 'Condition action or connected timer may modify this FOR counter root', token)
+
         writable_formals = ()
-        if not private and routine and routine.parameters and not declared_local:
+        if parameterized_outer:
             formals = {parameter.value: spec for parameter, spec in routine.parameters}
-            if not path_root or root not in self.types or root in formals:
-                self.error('E_FOR_COUNTER', 'Parameterized routines require a fresh local FOR counter or an owned global PATH', token)
-            if routine.parameter_writes:
-                entry = self.routine_effects_in(routine, statement.args[:3])
-                body = self.routine_effects_in(routine, statement.body)
-                blocked = entry.parameter_writes | body.timer_parameter_writes
-                blocked.update(self.deferred_parameter_writes.get(routine.name, ()))
-                blocked.update(name for name in body.parameter_writes if not rt.path_for_output_type(formals[name]))
-                if blocked:
-                    names = ', '.join(sorted(blocked))
-                    self.error('E_FOR_COUNTER', 'Owned global PATH FOR may alias writable parameters: ' + names, token)
-                writable_formals = tuple(sorted(body.parameter_writes))
-                if writable_formals:
-                    output_types = [formals[name] for name in writable_formals]
-                    has_path_output = any(rt.path_counter_root(spec) for spec in output_types)
-                    has_queue_output = any(rt.queue_io_type(spec) for spec in output_types)
-                    if has_path_output:
-                        self.features.add('owned global PATH FOR with checked disjoint PATH parameters')
-                    if has_queue_output:
-                        self.features.add('owned global PATH FOR with checked disjoint queue parameters')
-                    if not (has_path_output or has_queue_output):
-                        self.features.add('owned global PATH FOR with checked disjoint data parameters')
-                else:
-                    self.features.add('owned global PATH FOR with parameter writes outside the loop')
-            else:
-                self.features.add('owned global PATH FOR with read-only parameters')
+            if not (path_root or owned_data_root) or root not in self.types or root in formals:
+                self.error('E_FOR_COUNTER', 'Parameterized routines require a fresh local FOR counter or an owned global root', token)
+            writable_formals = self._check_owned_for_formals(statement, routine, formals, token, path_root)
         if root in self.active_counters:
             self.error('E_FOR_COUNTER', 'Nested loops cannot reuse an active FOR counter root', token)
 
@@ -84,7 +66,36 @@ class LoopAnalysis:
                 self.error('E_POSITION_READ_ONLY', 'FOR counter storage is read-only', token)
         elif schema[0] != 'INTEGER':
             self.error('E_FOR_COUNTER', 'FOR counter must be an INTEGER variable', token)
-        return ForCounterBinding(root, schema, path_root, private, writable_formals)
+        return ForCounterBinding(root, schema, path_root, owned_data_root, private, writable_formals)
+
+    def _check_owned_for_formals(self, statement, routine, formals, token, path_root):
+        storage = 'PATH' if path_root else 'data'
+        label = f'owned global {storage} FOR'
+        if not routine.parameter_writes:
+            self.features.add(label + ' with read-only parameters')
+            return ()
+        entry = self.routine_effects_in(routine, statement.args[:3])
+        body = self.routine_effects_in(routine, statement.body)
+        blocked = entry.parameter_writes | body.timer_parameter_writes
+        blocked.update(self.deferred_parameter_writes.get(routine.name, ()))
+        blocked.update(name for name in body.parameter_writes if not rt.for_output_type(formals[name]))
+        if blocked:
+            names = ', '.join(sorted(blocked))
+            self.error('E_FOR_COUNTER', f'Owned global {storage} FOR may alias writable parameters: {names}', token)
+        if not body.parameter_writes:
+            self.features.add(label + ' with parameter writes outside the loop')
+            return ()
+        outputs = tuple(sorted(body.parameter_writes))
+        output_types = [formals[name] for name in outputs]
+        has_path_output = any(rt.path_counter_root(spec) for spec in output_types)
+        has_queue_output = any(rt.queue_io_type(spec) for spec in output_types)
+        if has_path_output:
+            self.features.add(label + ' with checked disjoint PATH parameters')
+        if has_queue_output:
+            self.features.add(label + ' with checked disjoint queue parameters')
+        if not (has_path_output or has_queue_output):
+            self.features.add(label + ' with checked disjoint data parameters')
+        return outputs
 
     def check_for_reference_schema(self, spec, token):
         if spec[0] not in INTEGRAL_TYPES:

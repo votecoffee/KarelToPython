@@ -16,6 +16,10 @@ import re
 import struct
 import time
 
+from .for_storage import (
+    data_counter_root, data_for_reference, for_output_type, path_counter_root, path_for_reference,
+)
+
 
 # Keep the previous conservative contracts available for regression tests. Public
 # translation selects Pythonic behavior explicitly; strict mode is not released.
@@ -1857,114 +1861,6 @@ def using_path_node_reference(spec,reference,line=None,*,header=False):
         raise KarelRuntimeError(f'USING {record} requires existing shaped {data} data',line)
     _aggregate_value(spec,value,line,allow_partial=True)
     return Reference(spec,{'value':value},'value')
-
-
-def path_counter_root(spec):
-    """Explicit PATH storage only; FILE and queue descriptors remain resources."""
-    return collection_type(spec) and spec[0]=='PATH' or path_array_io_type(spec)
-
-
-def path_for_output_type(spec):
-    """Ordinary data and logical collection outputs eligible for the overlap check."""
-    return path_counter_root(spec) or queue_io_type(spec) or (
-        type(spec) is tuple and bool(spec) and spec[0] not in ('FILE', 'PATH', 'QUEUE_TYPE')
-        and not resource_array_type(spec) and aggregate_write_type(spec)
-    )
-
-
-def _validate_for_collection_storage(spec, value, line):
-    if spec[0] == 'ARRAY':
-        collection_array_source_value(spec, value, line, source_spec=spec)
-    else:
-        collection_source_value(spec, value, line, source_spec=spec)
-
-
-def _path_for_queue_overlap(value, root_cells, line):
-    """Check existing queue backing windows against protected physical cells."""
-    from bisect import bisect_left
-
-    root_indexes = {}
-    for storage, key in root_cells:
-        if type(key) is int:
-            root_indexes.setdefault(storage, []).append(key)
-    for indexes in root_indexes.values():
-        indexes.sort()
-
-    pending = [value]
-    while pending:
-        item = pending.pop()
-        if type(item) is Array:
-            pending.extend(item.values)
-            continue
-        # Distinct descriptors can share an empty list in host-supplied storage.
-        if (id(item.entries), 'path_nodes') in root_cells:
-            return True
-        witness = _queue_buffer_witness(item.buffer, line)
-        if witness is not None:
-            _, _, storage, start, size, _ = witness
-            indexes = root_indexes.get(storage, ())
-            first = bisect_left(indexes, start)
-            if first < len(indexes) and indexes[first] < start + size:
-                return True
-    return False
-
-
-def path_for_reference(root,spec,target,line=None,*,state=None,writable_formals=()):
-    """Preflight owned logical storage, live timers, and writable formal aliases."""
-    from .variable_archives import cells, ordinary
-    if (not _pythonic() or not path_counter_root(spec) or not ordinary(root) or root.spec!=spec
-            or not ordinary(target) or target.spec not in (('INTEGER',),('BYTE',),('SHORT',))):
-        raise KarelRuntimeError('PATH FOR requires owned storage and an ordinary integral leaf',line)
-    _validate_for_collection_storage(spec, root.raw(), line)
-    claims = state.execution._timer_claims if state is not None else ()
-    root_cells = set()
-    found=False
-    def visit(schema,value,storage,key,*,ordinary_leaf=True):
-        nonlocal found
-        if writable_formals:
-            root_cells.add((id(storage), key))
-        if ordinary_leaf and schema in (('INTEGER',),('BYTE',),('SHORT',)):
-            if claims and schema == ('INTEGER',) and (id(storage), key) in claims:
-                raise KarelRuntimeError('PATH FOR root overlaps a connected timer', line)
-            found=found or storage is target.storage and key==target.key and schema==target.spec
-        elif value is UNINITIALIZED or value is UNKNOWN_BYTE:return
-        elif schema[0]=='PATH':
-            if writable_formals:
-                root_cells.update(((id(value), 'aggregate'), (id(value.nodes), 'path_nodes')))
-            if schema[2] is not None:visit(schema[2],value.data,vars(value),'data')
-            for index,node in enumerate(value.nodes):visit(value.node_spec,node,value.nodes,index)
-        elif schema[0]=='ARRAY':
-            for index,child in enumerate(value.values):
-                values = value.values
-                backing,member = values.location(index) if type(values) is _ArrayWindow else (values,index)
-                visit(schema[2],child,backing,member)
-        elif schema[0]=='JOINTPOS' and writable_formals:
-            root_cells.update((id(value.values), index) for index in range(len(value.values)))
-        elif schema[0] in RECORD_TYPES:
-            ordinary_fields = schema[0] not in ('CONFIG',*ASSOCIATION_TYPES)
-            if ordinary_fields or writable_formals:
-                for name,field in record_fields(schema):
-                    visit(field,value.values[name],value.values,name,ordinary_leaf=ordinary_fields)
-    visit(spec,root.raw(),root.storage,root.key)
-    if not found:raise KarelRuntimeError('PATH FOR requires a matching integral cell in its current owned root',line)
-    for name, formal in writable_formals:
-        if not ordinary(formal) or not path_for_output_type(formal.spec):
-            raise KarelRuntimeError(f'PATH FOR writable parameter {name} requires ordinary data or collection storage', line)
-        queue_output = queue_io_type(formal.spec)
-        if path_counter_root(formal.spec) or queue_output:
-            value = formal.raw()
-            _validate_for_collection_storage(formal.spec, value, line)
-            if queue_output and _path_for_queue_overlap(value, root_cells, line):
-                raise KarelRuntimeError(f'PATH FOR root overlaps writable parameter {name}', line)
-            touched = cells(formal)
-        elif formal.spec[0] in ('ARRAY', 'JOINTPOS', *RECORD_TYPES):
-            _aggregate_value(formal.spec, formal.raw(), line, allow_partial=True)
-            touched = cells(formal)
-        else:
-            touched = ((id(formal.storage), formal.key),)
-        if not root_cells.isdisjoint(touched):
-            raise KarelRuntimeError(f'PATH FOR root overlaps writable parameter {name}', line)
-    return target
 
 
 def for_bound(spec,value,line=None):

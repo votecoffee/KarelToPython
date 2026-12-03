@@ -263,10 +263,15 @@ class ForJumpProofTests(unittest.TestCase):
         values=execute('total=0 FOR i=1 TO 2 DO suffix:: observe(i) ENDFOR',routines='ROUTINE observe(value:INTEGER) BEGIN total=total+value END observe')
         self.assertEqual(values['TOTAL'],3)
 
-    def test_formal_counter_and_parameterized_global_counter_remain_rejected(self):
-        for routine in ('ROUTINE work(i:INTEGER) BEGIN FOR i=1 TO 2 DO suffix:: total=i ENDFOR END work',
-                        'ROUTINE work(value:INTEGER) BEGIN FOR i=1 TO 2 DO suffix:: total=i ENDFOR END work'):
-            self.reject('work(1)','E_FOR_COUNTER',routines=routine)
+    def test_formal_counter_remains_rejected_in_label_dispatch(self):
+        self.reject('work(1)', 'E_FOR_COUNTER', routines=(
+            'ROUTINE work(i:INTEGER) BEGIN FOR i=1 TO 2 DO suffix:: total=i ENDFOR END work'))
+
+    def test_owned_global_counter_can_exit_a_parameterized_labelled_loop(self):
+        values = execute('i=17 work(2)', routines=(
+            'ROUTINE work(last:INTEGER) BEGIN '
+            'FOR i=1 TO last DO total=i GOTO done ENDFOR done:: END work'))
+        self.assertEqual((values['TOTAL'], values['I']), (1, {'uninitialized': True}))
 
     def test_nested_loops_cannot_share_the_same_counter(self):self.reject('FOR i=1 TO 2 DO FOR i=1 TO 2 DO suffix:: total=i ENDFOR ENDFOR','E_FOR_COUNTER')
 
