@@ -1367,6 +1367,12 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return loc
 
+    def allows_path_header_subscript(self, node, spec):
+        if node.get('static_zero_subscript'):
+            return True
+        return (self.plan.get('shared_path_record_index') and spec[0] == 'PATH' and spec[2] is not None
+                and spec[2] == (spec[1] or self.plan.get('default_path_node')))
+
     def locate(self, expr, flow, conditional, *, path_io=False, capture_node=False,
                selector_path_edits=False, reading=False):
         if not isinstance(expr,dict):return None
@@ -1433,10 +1439,10 @@ class _Analyzer(TeachDiscovery):
                     self.unresolved_at('dynamic-address','Index is not statically known for '+(loc.path if loc else '<computed>'),expr);loc=None
                 elif loc:
                     header_allowed = position == len(args) - 1 and (
-                        expr.get('static_zero_subscript') or path_io and self.plan.get('path_index_io')
+                        self.allows_path_header_subscript(expr, loc.spec) or path_io and self.plan.get('path_index_io')
                     )
                     if loc.spec[0] == 'PATH' and index == 0 and not header_allowed:
-                        self.unresolved_at('selection', 'PATH header requires a statically selected zero subscript', expr)
+                        self.unresolved_at('selection', 'PATH header requires a static zero or shared record schema', expr)
                         loc = None
                     else:
                         if archived is None:
@@ -1797,10 +1803,10 @@ class _Analyzer(TeachDiscovery):
                     return _Value(complete=False)
                 if value.spec and value.spec[0] == 'PATH':
                     header_allowed = position == len(arguments) and (
-                        node.get('static_zero_subscript') or path_io and self.plan.get('path_index_io')
+                        self.allows_path_header_subscript(node, value.spec) or path_io and self.plan.get('path_index_io')
                     )
                     if index == 0 and not header_allowed:
-                        self.unresolved_at('selection', 'PATH header requires a statically selected zero subscript', node)
+                        self.unresolved_at('selection', 'PATH header requires a static zero or shared record schema', node)
                         return _Value(complete=False)
                     value = self.select_result_record(value, index, node)
                 else:
@@ -6550,7 +6556,7 @@ class _Analyzer(TeachDiscovery):
 
     def select_task_path_record(self, path, index, node, flow, *, archived, borrow):
         count = len(archived.nodes) if archived is not None else self.known_path_count(path, flow, False)
-        minimum = 0 if node.get('static_zero_subscript') and path.spec[2] is not None else 1
+        minimum = 0 if path.spec[2] is not None and self.allows_path_header_subscript(node, path.spec) else 1
         if count is None or not minimum <= index <= count:
             raise _TaskOrderUnknown()
         record = (self.retired_path_child(path, index, node, flow, archived) if archived is not None
@@ -6762,7 +6768,7 @@ class _Analyzer(TeachDiscovery):
         self.tick(len(value.facts or ()))
         if value.spec and value.spec[0] == 'PATH':
             if kind == 'index':
-                if selector == 0 and not node.get('static_zero_subscript'):
+                if selector == 0 and not self.allows_path_header_subscript(node, value.spec):
                     raise _TaskOrderUnknown()
                 result = self.select_result_record(value, selector, node)
             else:

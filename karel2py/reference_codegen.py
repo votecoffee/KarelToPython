@@ -31,8 +31,12 @@ class ReferenceLowering:
             return f'_rt.{helper}({base}, {expr.value!r}, {line})', member
         if spec[0] == 'PATH':
             index, selected = self._path_node_index(expr, spec)
-            if self.path_header_index(expr.args[1]):
+            kind = self.path_record_index_kind(spec, expr.args[1])
+            if kind == 'path_header':
                 return f'_rt.path_header_reference({base},{spec!r},{line})', selected
+            if kind == 'path_record':
+                self.features.add('shared schema PATH record index')
+                return f'_rt.path_record_reference({base},{index},{spec!r},{line})', selected
             return f'_rt.index_reference({base},{index},{line})', selected
 
         self._check_indexable_schema(expr, spec)
@@ -46,11 +50,17 @@ class ReferenceLowering:
             check = ',check=self._state.tick' if collection_io and resource else ''
             return f'_rt.{helper}({base},{index},{spec!r},{line}{check})', selected
         if self.mode == 'pythonic' and rt.collection_array_node_type(spec, count) is not None:
-            header = ',allow_header=True' if self.path_header_index(expr.args[-1]) else ''
+            header = self._path_array_header_option(expr, spec)
             return f'_rt.collection_path_reference({base},{index},{spec!r},{line}{header})', selected
         if self.mode == 'pythonic' and rt.joint_axis_access(spec, count):
             return f'_rt.joint_index_reference({base},{index},{spec!r},{line})', selected
         return f'_rt.index_reference({base}, {index}, {line})', selected
+
+    def _path_array_header_option(self, expr, spec):
+        kind = self.path_record_index_kind(rt.array_leaf_spec(spec), expr.args[-1])
+        if kind == 'path_record':
+            self.features.add('shared schema PATH record index')
+        return ',allow_header=True' if kind != 'path_node' else ''
 
     def _check_indexable_schema(self, expr, spec):
         if spec[0] != 'ARRAY' and not (self.mode == 'pythonic' and spec[0] == 'JOINTPOS'):
@@ -156,10 +166,16 @@ class ReferenceLowering:
         base, spec = self.expression(receiver, raw=True, borrow_file_prefix=borrow_file_prefix)
         if spec[0] == 'PATH':
             index, selected = self._path_node_index(expr, spec)
-            if self.path_header_index(expr.args[1]):
-                value = f'_rt.path_header_reference({base},{spec!r},{line}).raw()'
-                return (value if raw else f'_rt.require({value},{line})'), selected
-            return f'{base}.node({index},{line})', selected
+            kind = self.path_record_index_kind(spec, expr.args[1])
+            if kind == 'path_node':
+                return f'{base}.node({index},{line})', selected
+            if kind == 'path_header':
+                reference = f'_rt.path_header_reference({base},{spec!r},{line})'
+            else:
+                self.features.add('shared schema PATH record index')
+                reference = f'_rt.path_record_reference({base},{index},{spec!r},{line})'
+            value = reference + '.raw()'
+            return (value if raw else f'_rt.require({value},{line})'), selected
         self._check_indexable_schema(expr, spec)
         count = len(expr.args) - 1
         prefix = rt.array_prefix_type(spec, count) if pythonic else None
@@ -168,7 +184,7 @@ class ReferenceLowering:
         resource = pythonic and rt.collection_array_type(spec)
         index, selected = self.index_code(expr, spec, allow_prefix=True, collection_prefix=resource)
         if pythonic and rt.collection_array_node_type(spec, count) is not None:
-            header = ',allow_header=True' if self.path_header_index(expr.args[-1]) else ''
+            header = self._path_array_header_option(expr, spec)
             reference = f'_rt.collection_path_reference({base},{index},{spec!r},{line}{header})'
             return (reference + '.raw()' if raw else f'_rt.require({reference}.raw(),{line})'), selected
         if prefix is not None:

@@ -24,8 +24,12 @@ class UsingLowering:
                 if record_selector is None:
                     reference = value
                 else:
-                    header = record_selector == 'path_header'
-                    option = ',header=True' if header else ''
-                    self.features.add('stable PATH header USING capture' if header else 'stable PATH node USING capture')
+                    if record_selector == 'path_record':
+                        option = ',header=None'
+                        self.features.add('stable PATH record USING capture')
+                    else:
+                        header = record_selector == 'path_header'
+                        option = ',header=True' if header else ''
+                        self.features.add('stable PATH header USING capture' if header else 'stable PATH node USING capture')
                     reference = f'_rt.using_path_node_reference({spec!r},{value},{line}{option})'
             self.line(f'{name} = {reference}', selector.token)

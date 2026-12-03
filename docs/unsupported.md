@@ -114,7 +114,9 @@ not enter global type declarations, routine interfaces or caller/sibling scopes.
 - Whole ARRAY/FILE/QUEUE_TYPE/JOINTPOS and headerless PATH USING selectors, plus
   dynamic caller scope. [Explicit PATH headers](path-header-using.md) now support
   captured named/indexed storage and private computed results, with existing
-  lexical, retained-handler, counter and timer checks.
+  lexical, retained-handler, counter and timer checks. A runtime subscript can
+  select either header or node when their declared types match. Ordinary source
+  selection of a differently typed header still requires a static zero.
   [Computed record selectors](computed-using.md) now capture checked private values;
   [private INTEGER counters](private-using-counters.md) now use internal lexical
   whole-root identities, including [checked narrow counters](narrow-for.md).

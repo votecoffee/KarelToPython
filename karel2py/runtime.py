@@ -1374,6 +1374,18 @@ def path_header_reference(path, spec, line=None):
     return Reference(header, vars(path), 'data')
 
 
+def path_record_reference(path, index, spec, line=None):
+    """Use one typed PATH record schema for the header and every node."""
+    if (not _pythonic() or type(path) is not PathValue or path.spec != spec
+            or spec[2] is None or spec[2] != path.node_spec
+            or type(path.nodes) is not list or len(path.nodes) > 32767):
+        raise KarelRuntimeError('PATH record lookup requires matching header and node storage', line)
+    index = integer(index, line)
+    if index == 0:
+        return path_header_reference(path, spec, line)
+    return index_reference(path, index, line)
+
+
 def collection_path_reference(array,index,expected,line=None,*,defer_data=False,allow_header=False):
     """Capture a PATH ARRAY record; PC may defer node data checks until budget admission."""
     current,node=_collection_path_slot(array,index,expected,line)
@@ -1805,13 +1817,13 @@ class _ArrayPrefixTarget:
 def using_path_node_reference(spec,reference,line=None,*,header=False):
     """Retain a selected PATH record across later replacement of its container."""
     from .variable_archives import ordinary
-    record = 'PATH header' if header else 'PATH node'
+    record = 'PATH record' if header is None else 'PATH header' if header else 'PATH node'
     if not _pythonic() or not ordinary(reference) or reference.spec!=spec or spec[0]!='STRUCTURE':
         raise KarelRuntimeError(f'USING {record} requires an ordinary exact record reference',line)
     value=reference.raw()
     if type(value) is not Structure or value.spec!=spec:
-        detail = 'header data' if header else 'node data'
-        raise KarelRuntimeError(f'USING {record} requires existing shaped {detail}',line)
+        data = record.removeprefix('PATH ')
+        raise KarelRuntimeError(f'USING {record} requires existing shaped {data} data',line)
     _aggregate_value(spec,value,line,allow_partial=True)
     return Reference(spec,{'value':value},'value')
 

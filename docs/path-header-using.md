@@ -18,7 +18,10 @@ END
 
 The existing route header receives COUNT=42; no node is created. A PATH node or
 nested header field can still be selected as an ordinary record where its type
-supports USING.
+supports USING. When the header and nodes have the same declared type,
+`USING route[slot]` captures the header at zero or the node at a positive
+index. This also applies to PATH ARRAY cells and computed PATH values.
+Changing `slot` after capture leaves the selected record in place.
 
 ## Storage and computed values
 

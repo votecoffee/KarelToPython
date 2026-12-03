@@ -304,7 +304,8 @@ def build(program, emitter):
                     types=encode(emitter.types), constants=encode(emitter.constants),
                     imports=encode(program.imported_variables), default_group=group,
                     record_fields=encode(fields), port_types=encode(PORT_TYPES),
-                    path_index_io=True, default_path_node=encode(default_path_node),
+                    path_index_io=True, shared_path_record_index=emitter.mode == 'pythonic',
+                    default_path_node=encode(default_path_node),
                     source_map=encode(emitter.source_map),
                     body=body, routines=routines)
     except (InputContractError, RecursionError) as error:

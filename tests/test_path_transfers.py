@@ -174,6 +174,79 @@ class PathHeaderSelectorTests(unittest.TestCase):
         self.assertEqual(p._state.execution.entries, {})
 
 
+class SharedPathRecordIndexTests(unittest.TestCase):
+    types = ('TYPE row_t=STRUCTURE count:INTEGER ENDSTRUCTURE '
+             'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')
+    declarations = 'source:route_t bank:ARRAY[2,2] OF route_t slot,status,calls,n,m:INTEGER'
+
+    def compile(self, body, **options):
+        return compile_program(body, prefix=self.types, decl=self.declarations, **options)
+
+    def test_ordinary_assignment_borrow_and_using_share_the_selected_header(self):
+        program, translation = self.compile(
+            'slot=0 calls=0 source[slot].count=7 APPEND_NODE(source,status) source[1].count=9 '
+            'bump(source[pick()]) n=source[slot].count '
+            'USING (source[pick()]) DO slot=1 count=count+30 ENDUSING '
+            'm=source[slot].count',
+            routines=('ROUTINE pick:INTEGER BEGIN calls=calls+1 RETURN slot END pick '
+                      'ROUTINE bump(r:row_t) BEGIN r.count=r.count+1 END bump'),
+        )
+        values = program.run()
+        self.assertEqual((values['N'], values['M'], values['CALLS']), (8, 9, 2))
+        self.assertEqual(values['SOURCE'], {'data': {'COUNT': 38}, 'nodes': [{'COUNT': 9}]})
+        self.assertIn('shared schema PATH record index', translation.report['features'])
+        self.assertTrue(translation.report['using_scopes'][0]['selector_captures'][0]['path_record'])
+
+    def test_combined_and_chained_bank_selections_share_a_header(self):
+        program, _ = self.compile(
+            'calls=0 slot=0 bank[1,2,pick()].count=7 APPEND_NODE(bank[1,2],status) '
+            'bank[1][2][1].count=9 n=bank[1][2][pick()].count '
+            'USING bank[1,2,pick()] DO slot=1 count=count+1 ENDUSING '
+            'm=bank[1,2,slot].count',
+            routines='ROUTINE pick:INTEGER BEGIN calls=calls+1 RETURN slot END pick',
+        )
+        values = program.run()
+        self.assertEqual((values['N'], values['M'], values['CALLS']), (7, 9, 3))
+        self.assertEqual(values['BANK'][0][1], {'data': {'COUNT': 8}, 'nodes': [{'COUNT': 9}]})
+
+    def test_private_result_and_paused_storage_keep_their_own_captures(self):
+        program, _ = self.compile(
+            'slot=0 source.count=7 APPEND_NODE(source,status) source[1].count=9 '
+            'USING build()[slot] DO count=count+1 n=count ENDUSING '
+            'USING source[slot] DO slot=1 PAUSE count=count+10 ENDUSING m=source[slot].count',
+            routines='ROUTINE build:route_t BEGIN RETURN source END build',
+            cooperative=True,
+        )
+        with self.assertRaises(rt.KarelPause):
+            program.run()
+        self.assertEqual(program.snapshot()['SOURCE']['data']['COUNT'], 7)
+        program.resume()
+        values = program.snapshot()
+        self.assertEqual((values['N'], values['M']), (8, 9))
+        self.assertEqual(values['SOURCE']['data']['COUNT'], 17)
+
+    def test_distinct_nominal_layouts_still_require_static_zero_outside_io(self):
+        program, _ = compile_program(
+            'n=0 prior=source[0].value m=source[n].value', decl=DECL,
+            prefix=PREFIX.replace('STRUCTURE count:INTEGER', 'STRUCTURE value:INTEGER'),
+        )
+        raw(program, 'SOURCE').data.values['VALUE'] = 23
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH node index out of range'):
+            program.run()
+        self.assertEqual(program.snapshot()['PRIOR'], 23)
+
+    def test_shared_record_checks_index_bounds_before_using_body(self):
+        for index in (-1, 2):
+            with self.subTest(index=index):
+                program, _ = self.compile(
+                    f'slot={index} source.count=7 APPEND_NODE(source,status) '
+                    'USING source[slot] DO count=42 ENDUSING',
+                )
+                with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH node index out of range'):
+                    program.run()
+                self.assertEqual(program.snapshot()['SOURCE']['data']['COUNT'], 7)
+
+
 class PathCopyValueTests(unittest.TestCase):
     def test_get_and_set_copy_all_nodes_and_header(self):
         for action in ('GET_VAR','SET_VAR'):

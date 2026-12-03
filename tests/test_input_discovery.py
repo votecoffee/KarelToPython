@@ -363,6 +363,17 @@ class InputDiscoveryTests(unittest.TestCase):
         })
         self.assertIn('path-topology', {row['code'] for row in report['unresolved']})
 
+    def test_shared_path_record_index_finds_header_reads_and_prior_writes(self):
+        report, _ = scan(
+            'i=0 n=route[i].amount '
+            'routes[1,i].amount=7 m=routes[1][i].amount',
+            decl='route:route_t routes:ARRAY[1] OF route_t i,n,m:INTEGER',
+            prefix=('TYPE row_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                    'route_t=PATH NODEDATA=row_t PATHHEADER=row_t'),
+        )
+        self.assertEqual(names(report), {('variable', 'ROUTE[0].AMOUNT'): 'required'})
+        self.assertEqual(report['unresolved'], [])
+
     def test_computed_ordinary_zero_keeps_its_unresolved_node_selection(self):
         report, _ = scan(
             'i=0 n=route[i].amount',

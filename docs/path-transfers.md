@@ -54,6 +54,15 @@ at a positive index. Either can be followed by field names and ARRAY selectors.
 For example, `ROUTE[0].COUNT` and `ROUTE.COUNT` address the same field.
 For PATH ARRAY cells, `ROUTES[1,0]` and `ROUTES[1][0]` select the same header.
 
+In Pythonic source, when NODEDATA and PATHHEADER resolve to the same declared
+record type, an INTEGER expression can select index zero or a positive node
+index. For example, `route[slot].count` can read or write either record,
+and `edit(routes[1,slot])` can borrow either through an exact routine formal.
+Comma-separated and chained PATH ARRAY indexes use the same rule.
+The receiver and indexes keep their normal evaluation order. If the types
+differ, use a static zero to select the header in ordinary expressions and
+references. PATH I/O keeps its own rules for selecting differently typed records.
+
 ```karel
 GET_VAR(entry,'LIB','ROUTE[1].VALUE',amount,status)
 SET_VAR(entry,'LIB','ROUTE[1].VALUE',amount,status)

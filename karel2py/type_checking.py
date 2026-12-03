@@ -55,6 +55,15 @@ class TypeQueries:
             return spec[2]
         return spec[1] or rt.PREDEFINED_STRUCTURES['STD_PTH_NODE']
 
+    def path_record_index_kind(self, spec, operand):
+        if self.path_header_index(operand):
+            return 'path_header'
+        if (self.mode == 'pythonic' and spec[2] is not None
+                and spec[2] == (spec[1] or rt.PREDEFINED_STRUCTURES['STD_PTH_NODE'])
+                and format_literal(operand, constants=self.visible_constants()) is None):
+            return 'path_record'
+        return 'path_node'
+
     def path_record_selector(self, selector):
         """Identify an indexed PATH record that needs a stable USING binding."""
         while selector.kind == 'group':
@@ -62,8 +71,10 @@ class TypeQueries:
         if selector.kind != 'index':
             return None
         spec = self.relative_operand_type(selector.args[0])
-        if spec[0] == 'PATH' or rt.collection_array_node_type(spec, len(selector.args) - 1) is not None:
-            return 'path_header' if self.path_header_index(selector.args[-1]) else 'path_node'
+        if rt.collection_array_node_type(spec, len(selector.args) - 1) is not None:
+            spec = rt.array_leaf_spec(spec)
+        if spec[0] == 'PATH':
+            return self.path_record_index_kind(spec, selector.args[-1])
         return None
 
     def member_type(self, spec, expr):
