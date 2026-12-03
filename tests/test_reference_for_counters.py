@@ -335,17 +335,29 @@ class OwnedGlobalDataForTests(unittest.TestCase):
                     self.assertEqual((state['VISITS'], state['BOX']['COUNT']), (0, 17))
                 self.assertFalse(p._state.execution._timer_claims)
 
-    def test_formal_write_in_bound_and_deferred_handler_remain_blocked(self):
+    def test_owned_data_counter_accepts_a_disjoint_bound_output(self):
+        p, translated = program(
+            'work(result)',
+            routines=('ROUTINE limit(v:INTEGER):INTEGER BEGIN v=9 RETURN 2 END limit '
+                      'ROUTINE work(v:INTEGER) BEGIN FOR n=1 TO limit(v) DO total=n ENDFOR END work'),
+        )
+        values = p.run()
+        self.assertEqual((values['RESULT'], values['TOTAL'], values['N']), (9, 2, UNKNOWN))
+        self.assertEqual(translated.report['reference_for_counters'][0]['disjoint_writable_formals'], ['V'])
+
+    def test_owned_counter_still_blocks_deferred_and_unproved_bound_writes(self):
         for routines in (
-            'ROUTINE limit(v:INTEGER):INTEGER BEGIN v=9 RETURN 2 END limit '
-            'ROUTINE work(v:INTEGER) BEGIN FOR n=1 TO limit(v) DO ENDFOR END work',
             'ROUTINE work(v:INTEGER) BEGIN CONDITION[1]: WHEN EVENT[1] DO v=9 ENDCONDITION '
             'FOR n=1 TO 2 DO ENDFOR END work',
+            'ROUTINE opaque:INTEGER FROM LIB '
+            'ROUTINE limit(v:INTEGER):INTEGER BEGIN v=9 RETURN opaque() END limit '
+            'ROUTINE work(v:INTEGER) BEGIN FOR n=1 TO limit(v) DO ENDFOR END work',
+            'ROUTINE limit(v:INTEGER):INTEGER BEGIN CONNECT TIMER TO v RETURN 2 END limit '
+            'ROUTINE work(v:INTEGER) BEGIN FOR n=1 TO limit(v) DO ENDFOR END work',
         ):
             with self.subTest(routines=routines), self.assertRaises(TranslationError) as error:
                 program('work(result)', routines=routines)
             self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
-            self.assertIn('may alias writable parameters: V', str(error.exception))
 
     def test_opaque_calls_and_deferred_opaque_actions_protect_the_global_scalar(self):
         for body in ('FOR n=1 TO v DO opaque ENDFOR',
@@ -503,12 +515,65 @@ class FormalForStorageTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
             self.assertIn('cannot prove external, indirect or deferred writes disjoint', str(error.exception))
 
-    def test_bound_cannot_write_a_global_that_may_alias_the_formal(self):
+    def test_global_bound_write_is_checked_against_the_actual_formal(self):
+        for argument, aliases in (('n', True), ('slot', False)):
+            with self.subTest(argument=argument):
+                p, translated = program(
+                    f'n=17 slot=18 total=0 work({argument})',
+                    routines=('ROUTINE limit:INTEGER BEGIN n=9 RETURN 2 END limit '
+                              'ROUTINE work(v:INTEGER) BEGIN '
+                              'FOR v=1 TO limit() DO total=total+v ENDFOR END work'),
+                )
+                self.assertEqual(translated.report['reference_for_counters'][0]['disjoint_writable_globals'], ['N', 'TOTAL'])
+                if aliases:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'Formal FOR root overlaps writable global N'):
+                        p.run()
+                    self.assertEqual((p.snapshot()['N'], p.snapshot()['TOTAL']), (17, 0))
+                else:
+                    values = p.run()
+                    self.assertEqual((values['N'], values['TOTAL'], values['SLOT']), (9, 3, UNKNOWN))
+
+    def test_bound_failure_keeps_disjoint_output_and_cleans_only_an_initialized_counter(self):
+        for labelled in (False, True):
+            for final_failure in (False, True):
+                with self.subTest(labelled=labelled, final_failure=final_failure):
+                    first, last = ('1', 'fail(out)') if final_failure else ('fail(out)', '2')
+                    label = 'unused:: ' if labelled else ''
+                    p, _ = program(
+                        'n=17 result=0 work(n,result)',
+                        routines=('ROUTINE fail(v:INTEGER):INTEGER BEGIN v=7 RETURN limit_value END fail '
+                                  'ROUTINE work(v:INTEGER; out:INTEGER) BEGIN '
+                                  +label+f'FOR v={first} TO {last} DO ENDFOR END work'),
+                        decl=DECL+' limit_value:INTEGER',
+                    )
+                    with self.assertRaises(rt.KarelRuntimeError):
+                        p.run()
+                    values = p.snapshot()
+                    self.assertEqual(values['RESULT'], 7)
+                    self.assertEqual(values['N'], UNKNOWN if final_failure else 17)
+
+    def test_final_bound_pause_retains_the_initialized_counter_and_output(self):
+        p, _ = program(
+            'n=17 result=0 total=0 work(n,result)',
+            routines=('ROUTINE finish(v:INTEGER):INTEGER BEGIN v=5 PAUSE RETURN 2 END finish '
+                      'ROUTINE work(v:INTEGER; output:INTEGER) BEGIN '
+                      'FOR v=1 TO finish(output) DO total=total+v ENDFOR END work'),
+            cooperative=True,
+        )
+        with self.assertRaises(rt.KarelPause):
+            p.run()
+        self.assertEqual((p.snapshot()['N'], p.snapshot()['RESULT']), (1, 5))
+        p.resume()
+        values = p.snapshot()
+        self.assertEqual((values['N'], values['RESULT'], values['TOTAL']), (UNKNOWN, 5, 3))
+
+    def test_selector_cannot_write_a_global_before_formal_root_check(self):
         with self.assertRaises(TranslationError) as error:
-            program('work(n)', routines=('ROUTINE limit:INTEGER BEGIN n=9 RETURN 2 END limit '
-                                        'ROUTINE work(v:INTEGER) BEGIN FOR v=1 TO limit() DO ENDFOR END work'))
+            program('work(counters)', routines=('ROUTINE pick:INTEGER BEGIN n=9 RETURN 1 END pick '
+                                               'ROUTINE work(v:ARRAY[*] OF INTEGER) BEGIN '
+                                               'FOR v[pick()]=1 TO 2 DO ENDFOR END work'))
         self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
-        self.assertIn('selector and bounds cannot write', str(error.exception))
+        self.assertIn('selector cannot write', str(error.exception))
 
 
 class ReferenceForLifetimeTests(unittest.TestCase):

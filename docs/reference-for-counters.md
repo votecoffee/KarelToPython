@@ -94,17 +94,19 @@ Parameterized routines can use a fresh local, a private capture, or an owned
 global INTEGER, BYTE, SHORT, data ARRAY, or STRUCTURE with an integral counter
 leaf. The same whole-root protection applies to
 [global PATH counters](path-for-counters.md#whole-root-and-alias-proof).
-A read-only parameter can observe the counter through an alias. The loop body
-can write ordinary data, PATH, and QUEUE_TYPE parameters, including collection
-arrays, when their actual storage is disjoint from the entire counter root.
-Entry checks include writable argument slots, descendant cells, live queue
-backing cells, and timers claimed anywhere in the same root.
+A read-only parameter can observe the counter through an alias. The bounds and
+loop body can write ordinary data, PATH, and QUEUE_TYPE parameters, including
+collection arrays, when their actual storage is disjoint from the entire
+counter root. Entry checks include writable argument slots, descendant cells,
+live queue backing cells, and timers claimed anywhere in the same root.
 
-The owned-global guard runs after the counter selector and before the initial
-bound. Retained writable aliases, unproved external calls, and writes through
-parameters in selectors, bounds, or deferred actions remain excluded. A timer on a parameter can be disconnected before
-entry, and a source helper's timer on a borrowed parameter expires when that
-helper returns.
+The owned-global guard runs after the counter selector and before either bound.
+It checks all writable destinations together, so an alias in the final bound
+also prevents the initial bound from running. Retained writable aliases,
+unproved effects, writes through parameters in selectors or deferred actions,
+and timer operations through parameters in the bounds or body remain excluded.
+A timer on a parameter can be disconnected before entry, and a source helper's
+timer on a borrowed parameter expires when that helper returns.
 
 ### Counters in formal arguments
 
@@ -115,11 +117,9 @@ retains its private argument storage. Ordinary cleanup clears the captured
 cell in either case.
 
 The compiler tracks writes through built-ins and transitive routine calls.
-The selector and bounds of a formal counter can write fresh local storage.
-They cannot write globals or formals because those may alias the counter.
-A loop body can write other parameters and named globals. Before the initial
-bound, the runtime checks their actual storage and live timers against the
-whole formal root. Enabled condition handlers in the current task's
+The selector can write fresh local storage. Either bound and the loop body can
+write other parameters and named globals. Before the initial bound, the runtime
+checks all those destinations and live timers against the whole formal root. Enabled condition handlers in the current task's
 call chain and pending local motion callbacks block entry. External, indirect
 and deferred effects reachable from the selector, bounds or body remain
 outside this proof.

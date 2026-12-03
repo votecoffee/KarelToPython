@@ -86,21 +86,26 @@ class LoopAnalysis:
     def _check_shared_for_effects(self, statement, scope, root, formals, token, *, label, formal_root):
         if self.has_unproved_shared_for_effect(statement):
             self.error('E_FOR_COUNTER', f'{label} cannot prove external, indirect or deferred writes disjoint', token)
-        entry = self.routine_effects_in(scope, statement.args[:3])
-        if entry.global_writes or entry.parameter_writes:
-            self.error('E_FOR_COUNTER', f'{label} selector and bounds cannot write global or parameter storage', token)
+        selector = self.routine_effects_in(scope, statement.args[0])
+        if selector.global_writes or selector.parameter_writes:
+            self.error('E_FOR_COUNTER', f'{label} selector cannot write global or parameter storage', token)
+        bounds = self.routine_effects_in(scope, statement.args[1:3])
         body = self.routine_effects_in(scope, statement.body)
         root_writes = body.parameter_writes if formal_root else body.global_writes
         if root in root_writes:
             self.error('E_FOR_COUNTER', f'{label} body may write the counter root', token)
-        if body.timer_parameter_writes:
-            self.error('E_FOR_COUNTER', f'{label} body cannot change timer claims through parameters', token)
-        if (any(not rt.for_output_type(formals[name]) for name in body.parameter_writes)
-                or any(not rt.for_output_type(self.types[name]) for name in body.global_writes)):
+        if bounds.timer_parameter_writes or body.timer_parameter_writes:
+            self.error('E_FOR_COUNTER', f'{label} bounds and body cannot change timer claims through parameters', token)
+        writable_formals = bounds.parameter_writes | body.parameter_writes
+        written_globals = bounds.global_writes | body.global_writes
+        if (any(not rt.for_output_type(formals[name]) for name in writable_formals)
+                or any(not rt.for_output_type(self.types[name]) for name in written_globals)):
             self.error('E_FOR_COUNTER', f'{label} cannot validate writable output storage', token)
+        if bounds.parameter_writes or bounds.global_writes:
+            self.features.add('FOR bounds with checked disjoint outputs')
         storage = 'formal' if formal_root else 'imported'
         self.features.add(f'FOR counter through checked {storage} storage')
-        return tuple(sorted(body.parameter_writes)), tuple(sorted(body.global_writes))
+        return tuple(sorted(writable_formals)), tuple(sorted(written_globals))
 
     def _check_owned_for_formals(self, statement, routine, formals, token, path_root):
         storage = 'PATH' if path_root else 'data'
@@ -108,18 +113,24 @@ class LoopAnalysis:
         if not routine.parameter_writes:
             self.features.add(label + ' with read-only parameters')
             return ()
-        entry = self.routine_effects_in(routine, statement.args[:3])
+        selector = self.routine_effects_in(routine, statement.args[0])
+        bounds = self.routine_effects_in(routine, statement.args[1:3])
         body = self.routine_effects_in(routine, statement.body)
-        blocked = entry.parameter_writes | body.timer_parameter_writes
+        writable_formals = bounds.parameter_writes | body.parameter_writes
+        blocked = selector.parameter_writes | bounds.timer_parameter_writes | body.timer_parameter_writes
         blocked.update(self.deferred_parameter_writes.get(routine.name, ()))
-        blocked.update(name for name in body.parameter_writes if not rt.for_output_type(formals[name]))
+        blocked.update(name for name in writable_formals if not rt.for_output_type(formals[name]))
         if blocked:
             names = ', '.join(sorted(blocked))
             self.error('E_FOR_COUNTER', f'Owned global {storage} FOR may alias writable parameters: {names}', token)
-        if not body.parameter_writes:
+        if bounds.parameter_writes:
+            if self.has_unproved_shared_for_effect(statement.args[1:3]):
+                self.error('E_FOR_COUNTER', f'Owned global {storage} FOR cannot prove bound effects disjoint', token)
+            self.features.add('FOR bounds with checked disjoint outputs')
+        if not writable_formals:
             self.features.add(label + ' with parameter writes outside the loop')
             return ()
-        outputs = tuple(sorted(body.parameter_writes))
+        outputs = tuple(sorted(writable_formals))
         output_types = [formals[name] for name in outputs]
         has_path_output = any(rt.path_counter_root(spec) for spec in output_types)
         has_queue_output = any(rt.queue_io_type(spec) for spec in output_types)

@@ -71,10 +71,10 @@ handler writes keep existing root protection.
 A parameterized routine can use its module's own global PATH or PATH ARRAY.
 Parameters may be written before the loop or after its cleanup, including
 through a routine call or FILE input. A parameter can observe the counter
-through another reference to the same PATH. The body may write ordinary scalar
-and data-only aggregate parameters, as well as logical PATH and QUEUE_TYPE
-parameters and their arrays, when their storage is disjoint from the full
-protected root. The entry check uses the concrete argument schema, including
+through another reference to the same PATH. Either bound and the body may
+write ordinary scalar and data-only aggregate parameters, as well as logical
+PATH and QUEUE_TYPE parameters and their arrays, when their storage is
+disjoint from the full protected root. The entry check uses the concrete argument schema, including
 when the formal has open ARRAY dimensions. It checks argument slots and
 descendant cells, including
 PATH descriptors and node lists, before the initial bound runs. An independent
@@ -91,9 +91,9 @@ rules, including private flat slices and explicitly borrowed BYNAME prefixes.
 
 The disjoint-output check covers direct assignments, checked routine calls
 and FILE input into eligible parameters. FILE outputs remain outside this check.
-Parameter writes in the selector or bounds, timer operations on parameters in
-the body, and deferred writes through handlers, NOWAIT motion or external
-bindings remain blocked. A routine can connect or disconnect a timer on a
+Parameter writes in the selector, timer operations on parameters in the bounds
+or body, and unproved external, indirect or deferred effects remain outside
+the bound-output proof. A routine can connect or disconnect a timer on a
 parameter outside the loop. When that parameter aliases the PATH root,
 disconnecting it before entry lets the loop run. A conditional disconnect is
 checked against the live claim on the path actually taken. An unrelated live timer can continue running. A source helper's

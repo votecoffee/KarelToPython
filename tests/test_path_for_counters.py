@@ -618,11 +618,75 @@ class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
                   'FOR source.count=1 TO 2 DO CONNECT TIMER TO v ENDFOR END work'))
         self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
 
-    def test_parameter_write_during_final_bound_evaluation_is_rejected(self):
+    def test_bounds_can_write_a_disjoint_parameter_in_source_order(self):
+        p, translated = build(
+            'total=0 work(result)',
+            routines=('ROUTINE first_value(out:INTEGER):INTEGER BEGIN out=4 RETURN 1 END first_value '
+                      'ROUTINE last_value(out:INTEGER):INTEGER BEGIN '
+                      'out=out*10+source.count RETURN 3 END last_value '
+                      'ROUTINE work(v:INTEGER) BEGIN '
+                      'FOR source.count=first_value(v) TO last_value(v) DO '
+                      'total=total+source.count ENDFOR END work'),
+        )
+        values = p.run()
+        self.assertEqual((values['RESULT'], values['TOTAL'], values['SOURCE']['data']['COUNT']), (41, 6, U))
+        self.assertIn('FOR bounds with checked disjoint outputs', translated.report['features'])
+        self.assertEqual(translated.report['reference_for_counters'][0]['disjoint_writable_formals'], ['V'])
+
+    def test_final_bound_parameter_alias_stops_before_initial_bound_effects(self):
+        p, _ = build(
+            'result=0 work(result,source.other)',
+            routines=('ROUTINE first_value(n:INTEGER):INTEGER BEGIN n=4 RETURN 1 END first_value '
+                      'ROUTINE finish(n:INTEGER):INTEGER BEGIN n=7 RETURN 2 END finish '
+                      'ROUTINE work(start_out:INTEGER; finish_out:INTEGER) BEGIN '
+                      'FOR source.count=first_value(start_out) TO finish(finish_out) DO ENDFOR END work'),
+        )
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter FINISH_OUT'):
+            p.run()
+        values = p.snapshot()
+        self.assertEqual((values['RESULT'], values['SOURCE']['data']['COUNT'],
+                          values['SOURCE']['data']['OTHER']), (0, 17, 9))
+
+    def test_disjoint_path_output_from_nested_bound_keeps_the_protected_path(self):
+        p, _ = build(
+            'work(other)',
+            routines=('ROUTINE append_value(path_out:route_t):INTEGER BEGIN '
+                      'APPEND_NODE(path_out,status) path_out[1].count=93 RETURN 2 END append_value '
+                      'ROUTINE plan(path_out:route_t):INTEGER BEGIN RETURN append_value(path_out) END plan '
+                      'ROUTINE work(out:route_t) BEGIN '
+                      'FOR source.count=1 TO plan(out) DO total=source.count ENDFOR END work'),
+        )
+        values = p.run()
+        self.assertEqual(values['OTHER']['nodes'][0]['COUNT'], 93)
+        self.assertEqual(values['SOURCE']['nodes'], [])
+        self.assertEqual((values['TOTAL'], values['SOURCE']['data']['COUNT']), (2, U))
+
+    def test_queue_bound_output_checks_its_existing_backing_array(self):
+        for backing, aliases in (('entries', False), ('source.values', True)):
+            with self.subTest(backing=backing):
+                p, _ = build(
+                    'INIT_QUEUE(queue) APPEND_QUEUE(9,queue,'+backing+',result,status) work(queue)',
+                    decl=DECL+' queue:QUEUE_TYPE entries:ARRAY[2] OF INTEGER',
+                    routines=('ROUTINE prepare_queue(q:QUEUE_TYPE):INTEGER BEGIN INIT_QUEUE(q) '
+                              'RETURN 2 END prepare_queue ROUTINE work(v:QUEUE_TYPE) BEGIN '
+                              'FOR source.count=1 TO prepare_queue(v) DO ENDFOR END work'),
+                )
+                if aliases:
+                    with self.assertRaisesRegex(rt.KarelRuntimeError, 'PATH FOR root overlaps writable parameter V'):
+                        p.run()
+                    values = p.snapshot()
+                    self.assertEqual((values['SOURCE']['data']['COUNT'], values['QUEUE']['entries']),
+                                     (17, [[1, 9]]))
+                else:
+                    values = p.run()
+                    self.assertEqual((values['SOURCE']['data']['COUNT'], values['QUEUE']['entries']), (U, []))
+                    self.assertEqual(values['ENTRIES'], [9, 0])
+
+    def test_counter_selector_cannot_write_through_a_parameter(self):
         with self.assertRaises(TranslationError) as error:
-            build('work(total)', routines=(
-                'ROUTINE finish(n:INTEGER):INTEGER BEGIN n=7 RETURN 2 END finish '
-                'ROUTINE work(v:INTEGER) BEGIN FOR source.count=1 TO finish(v) DO ENDFOR END work'
+            build('work(result)', routines=(
+                'ROUTINE pick(v:INTEGER):INTEGER BEGIN v=7 RETURN 1 END pick '
+                'ROUTINE work(v:INTEGER) BEGIN FOR bank[pick(v)].count=1 TO 2 DO ENDFOR END work'
             ))
         self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
         self.assertIn('may alias writable parameters: V', str(error.exception))

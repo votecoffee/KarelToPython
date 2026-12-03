@@ -221,6 +221,27 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['text_output'], ' 31 32\n')
 
+    def test_imported_counter_bounds_update_separate_global_and_formal_outputs(self):
+        types = ('TYPE row_t=STRUCTURE count:INTEGER other:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')
+        lib = self.module('LIB', declarations=types+' VAR route:route_t')
+        main = self.module(
+            'MAIN', 'route.count=17 route.other=9 first_result=0 final_result=0 total=0 '
+                    'work(final_result) WRITE(total,first_result,final_result,CR)',
+            types+' VAR route FROM LIB:route_t first_result,final_result,total:INTEGER',
+            'ROUTINE first_value:INTEGER BEGIN first_result=4 RETURN 1 END first_value '
+            'ROUTINE last_value(out:INTEGER):INTEGER BEGIN out=route.count+9 RETURN 3 END last_value '
+            'ROUTINE work(out:INTEGER) BEGIN '
+            'FOR route.count=first_value() TO last_value(out) DO '
+            'total=total+route.count ENDFOR END work',
+        )
+        self.create(main, lib, discover=True)
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['text_output'], ' 6 4 10\n')
+        owner = result['programs']['LIB']['values']['ROUTE']['data']
+        self.assertEqual(owner, {'COUNT': MISSING, 'OTHER': 9})
+
     def test_imported_node_counter_discovers_owner_and_replays_edited_sibling(self):
         types = ('TYPE row_t=STRUCTURE count:INTEGER weight:INTEGER ENDSTRUCTURE '
                  'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')

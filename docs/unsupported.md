@@ -143,10 +143,10 @@ not enter global type declarations, routine interfaces or caller/sibling scopes.
   also check writable globals and the current task's enabled handlers and
   pending motion callbacks. [Imported PATH counters and imported data counters
   in parameterized routines](reference-for-counters.md#counters-in-imported-variables)
-  verify their live link and use those same checks. Known body writes can proceed through disjoint
-  references. FILE outputs, effectful selector or bound writes through
-  potentially shared references, and unproved external, indirect or deferred
-  effects remain outside these checks. Live timer claims on the protected root
+  verify their live link and use those same checks. Known bound and body
+  writes can proceed through disjoint references. FILE outputs, selector
+  writes through potentially shared references, and unproved external,
+  indirect or deferred effects remain outside these checks. Live timer claims on the protected root
   block entry.
   [Captured USING selectors](using-selectors.md)
   now accept indexed/grouped record storage and built-in records; calls inside
