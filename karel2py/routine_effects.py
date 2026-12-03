@@ -41,8 +41,8 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
         self.external_write_routines = _callers_reaching(edges, external)
         if self.mode == 'pythonic':
             unproved = {routine.name for routine in self.program.routines
-                        if any(self._unproved_formal_effect(node) for node in self.walk_nodes(routine.body))}
-            self.unproved_formal_for_routines = _callers_reaching(edges, external | unproved)
+                        if any(self._unproved_shared_for_effect(node) for node in self.walk_nodes(routine.body))}
+            self.unproved_shared_for_routines = _callers_reaching(edges, external | unproved)
         handlers, timers, motion_actions = set(), set(), set()
         for routine in self.program.routines:
             for node in self.walk_nodes(routine.body):
@@ -60,7 +60,7 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
         self.deferred_parameter_writes = self._deferred_parameter_effects(calls) if self.mode == 'pythonic' else {}
         self.current_routine = None
 
-    def _unproved_formal_effect(self, node):
+    def _unproved_shared_for_effect(self, node):
         """Identify effects that can escape named writable storage."""
         if isinstance(node, Statement):
             return (node.kind in ('condition', 'condition_control', 'handler_action')
@@ -72,9 +72,9 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
                 or node.value in ('KCL', 'KCL_NO_WAIT', 'KCL_STATUS', 'RUN_TASK',
                                   'CONT_TASK', 'PAUSE_TASK', 'ABORT_TASK'))
 
-    def has_unproved_formal_for_effect(self, body):
-        return any(self._unproved_formal_effect(node)
-                   or isinstance(node, Expr) and node.kind == 'call' and node.value in self.unproved_formal_for_routines
+    def has_unproved_shared_for_effect(self, body):
+        return any(self._unproved_shared_for_effect(node)
+                   or isinstance(node, Expr) and node.kind == 'call' and node.value in self.unproved_shared_for_routines
                    for node in self.walk_nodes(body))
 
     def routine_effects_in(self, routine, body):

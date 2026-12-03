@@ -152,17 +152,85 @@ class PathForProofTests(unittest.TestCase):
         self.assertEqual(values['TOTAL'], 6)
         self.assertEqual(values['BANK'][1]['nodes'][0]['COUNT'], U)
         self.assertEqual(values['BANK'][1]['nodes'][0]['OTHER'], 8)
-    def test_imported_root_rejects(self):
-        source=f'PROGRAM MAIN {PREFIX} VAR alias FROM LIB:route_t BEGIN FOR alias.count=1 TO 2 DO ENDFOR END MAIN'
-        from karel2py import translate
-        with self.assertRaises(TranslationError) as caught:translate(source)
-        self.assertEqual(caught.exception.code,'E_FOR_COUNTER')
+    def test_imported_root_requires_live_linkage_before_initial_assignment(self):
+        p, _ = build('source.count=17 FOR source.count=1 TO 2 DO ENDFOR',
+                     decl='source FROM LIB:route_t', seed=False)
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'Imported FOR requires linked variable SOURCE FROM LIB'):
+            p.run()
+        self.assertEqual(p.snapshot()['SOURCE']['data']['COUNT'], 17)
     def test_direct_computed_root_rejects(self):self.assertEqual(reject('FOR make().count=1 TO 2 DO ENDFOR',routines='ROUTINE make:route_t BEGIN RETURN source END make'),'E_SYNTAX')
     def test_real_counter_rejects(self):self.assertEqual(reject('FOR source.value=1 TO 2 DO ENDFOR',prefix='TYPE h=STRUCTURE value:REAL ENDSTRUCTURE route_t=PATH PATHHEADER=h',seed=False),'E_FOR_COUNTER')
     def test_config_domain_counter_rejects(self):self.assertEqual(reject('FOR source.cfg.cfg_turn_no1=1 TO 2 DO ENDFOR',prefix='TYPE h=STRUCTURE cfg:CONFIG ENDSTRUCTURE route_t=PATH PATHHEADER=h',seed=False),'E_FOR_COUNTER')
     def test_connected_timer_root_rejects(self):self.assertEqual(reject('CONNECT TIMER TO source.other FOR source.count=1 TO 2 DO ENDFOR',cooperative=True),'E_FOR_COUNTER')
     def test_direct_handler_root_write_rejects(self):self.assertEqual(reject('CONDITION[1]: WHEN EVENT[1] DO source.other=9 ENDCONDITION FOR source.count=1 TO 2 DO ENDFOR',cooperative=True),'E_FOR_COUNTER')
     def test_named_using_header_root_is_protected(self):self.assertEqual(reject('USING source DO FOR count=1 TO 2 DO other=9 ENDFOR ENDUSING'),'E_FOR_COUNTER')
+
+class ImportedPathForTests(unittest.TestCase):
+    def test_import_chain_retains_counter_through_pause_then_clears_it_on_jump(self):
+        sources = {
+            'main': (f'PROGRAM MAIN {PREFIX} VAR source FROM MID:route_t total:INTEGER '
+                     'BEGIN source.count=17 source.other=8 total=0 '
+                     'FOR source.count=1 TO 3 DO total=total+source.count '
+                     'IF source.count=1 THEN PAUSE ENDIF '
+                     'IF source.count=2 THEN GOTO done ENDIF ENDFOR done:: END MAIN'),
+            'mid': f'PROGRAM MID {PREFIX} VAR source FROM LIB:route_t BEGIN END MID',
+            'lib': f'PROGRAM LIB {PREFIX} VAR source:route_t BEGIN END LIB',
+        }
+        project = translate_project(sources)
+        row, = project.translations['MAIN'].report['reference_for_counters']
+        self.assertEqual(row['imported_from'], {'program': 'MID', 'variable': 'SOURCE'})
+        instance = project.instantiate()
+        paused = instance.run('MAIN')
+        self.assertEqual(paused['MAIN']['state'], 'paused')
+        self.assertEqual(paused['LIB']['values']['SOURCE']['data']['COUNT'], 1)
+        instance.scheduler.continue_task('MAIN')
+        finished = instance.scheduler.run()
+        self.assertEqual(finished['MAIN']['values']['TOTAL'], 3)
+        for module in ('MAIN', 'MID', 'LIB'):
+            state = finished[module]['values']['SOURCE']['data']
+            self.assertEqual((state['COUNT'], state['OTHER']), (U, 8))
+
+    def test_imported_path_rejects_a_formal_alias_to_its_sibling_field(self):
+        sources = {
+            'main': (f'PROGRAM MAIN {PREFIX} VAR source FROM LIB:route_t '
+                     'ROUTINE work(v:INTEGER) BEGIN '
+                     'FOR source.count=1 TO 3 DO v=source.count ENDFOR END work '
+                     'BEGIN source.count=17 source.other=8 work(source.other) END MAIN'),
+            'lib': f'PROGRAM LIB {PREFIX} VAR source:route_t BEGIN END LIB',
+        }
+        instance = translate_project(sources).instantiate()
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'Imported FOR root overlaps writable parameter V'):
+            instance.run('MAIN')
+        values = instance.programs['LIB'].snapshot()['SOURCE']['data']
+        self.assertEqual((values['COUNT'], values['OTHER']), (17, 8))
+
+    def test_imported_root_rejects_a_queue_backed_by_its_header_array(self):
+        sources = {
+            'main': (f'PROGRAM MAIN {PREFIX} VAR source FROM LIB:route_t queue:QUEUE_TYPE n,status:INTEGER '
+                     'BEGIN source.count=17 INIT_QUEUE(queue) APPEND_QUEUE(9,queue,source.values,n,status) '
+                     'FOR source.count=1 TO 2 DO INIT_QUEUE(queue) ENDFOR END MAIN'),
+            'lib': f'PROGRAM LIB {PREFIX} VAR source:route_t BEGIN END LIB',
+        }
+        instance = translate_project(sources).instantiate()
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'Imported FOR root overlaps writable global QUEUE'):
+            instance.run('MAIN')
+        owner = instance.programs['LIB'].snapshot()['SOURCE']['data']
+        self.assertEqual((owner['COUNT'], owner['VALUES']), (17, [9, 0]))
+        self.assertEqual(instance.programs['MAIN'].snapshot()['QUEUE']['entries'], [[1, 9]])
+
+    def test_imported_root_rejects_a_mismatched_reference_even_when_its_schema_matches(self):
+        sources = {
+            'main': (f'PROGRAM MAIN {PREFIX} VAR source FROM LIB:route_t other:route_t '
+                     'BEGIN FOR source.count=1 TO 2 DO ENDFOR END MAIN'),
+            'lib': f'PROGRAM LIB {PREFIX} VAR source:route_t BEGIN END LIB',
+        }
+        instance = translate_project(sources).instantiate()
+        state = instance.programs['MAIN']._state
+        state.values['SOURCE'] = state.reference('OTHER')
+        with self.assertRaisesRegex(rt.KarelRuntimeError, 'Imported FOR requires linked variable SOURCE FROM LIB'):
+            instance.run('MAIN')
+        self.assertEqual(instance.programs['LIB'].snapshot()['SOURCE']['data']['COUNT'], U)
+
 
 class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
     def test_owned_global_counter_and_read_only_formal_may_share_the_path(self):

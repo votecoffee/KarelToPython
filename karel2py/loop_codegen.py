@@ -28,9 +28,11 @@ class LoopLowering(LoopAnalysis):
         token = counter.token
         reference, spec = self.reference(counter)
         self.check_for_reference_schema(spec, token)
-        if binding.formal_root or binding.path_root or binding.owned_data_root:
+        if binding.formal_root or binding.import_binding or binding.path_root or binding.owned_data_root:
             if binding.formal_root:
                 guard = 'formal_for_reference'
+            elif binding.import_binding:
+                guard = 'imported_for_reference'
             else:
                 guard = 'path_for_reference' if binding.path_root else 'data_for_reference'
             outputs = ''.join(f'({name!r},self._state.reference({name!r},{token.line})),'
@@ -38,6 +40,8 @@ class LoopLowering(LoopAnalysis):
             option = f',writable_formals=({outputs})' if outputs else ''
             if binding.written_globals:
                 option += f',written_globals={binding.written_globals!r}'
+            if binding.import_binding:
+                option += f',import_binding={binding.import_binding!r}'
             reference = (f'_rt.{guard}(self._state.reference({binding.root!r},{token.line}),'
                          f'{binding.schema!r},{reference},{token.line},state=self._state{option})')
             if binding.path_root:
@@ -50,6 +54,10 @@ class LoopLowering(LoopAnalysis):
             usage['path_counter'] = True
         if binding.formal_root:
             usage.update(root_type_spec=binding.schema, root_ownership='formal_argument_storage')
+        elif binding.import_binding:
+            _, owner, foreign = binding.import_binding
+            usage.update(root_type_spec=binding.schema, root_ownership='linked_import',
+                         imported_from=dict(program=owner, variable=foreign))
         elif binding.path_root or binding.owned_data_root:
             usage.update(root_type_spec=binding.schema, root_ownership='owned_declared_storage')
         if binding.written_globals:

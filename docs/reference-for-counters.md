@@ -59,10 +59,10 @@ USING resolves a bare counter field to its captured record storage. A global
 variable with the same spelling remains a separate cell. Nested/rightmost USING
 priority and existing selector capture rules remain unchanged. Record siblings
 may remain uninitialized: only the counter's ordinary INTEGER leaf needs storage.
-[Owned PATH header/node/bank counters](path-for-counters.md) now extend this
-contract with logical-root preflight and retained-alias proof. FILE/QUEUE roots,
-imported or borrowed PATH roots, CONFIG-domain subfields, readonly POSITION
-descendants and acquired controller/port storage remain invalid counter targets.
+[PATH header, node and bank counters](path-for-counters.md) extend this contract
+with logical-root checks. FILE and QUEUE_TYPE roots, CONFIG-domain subfields,
+readonly POSITION descendants, and acquired controller or port storage remain
+excluded as counter targets.
 
 ## Conservative write proof
 
@@ -100,10 +100,9 @@ arrays, when their actual storage is disjoint from the entire counter root.
 Entry checks include writable argument slots, descendant cells, live queue
 backing cells, and timers claimed anywhere in the same root.
 
-The guard runs after the counter selector and before the initial bound.
-The owned-global extension excludes directly imported roots, retained writable
-aliases, unproved external calls, and writes through parameters in selectors,
-bounds, or deferred actions. A timer on a parameter can be disconnected before
+The owned-global guard runs after the counter selector and before the initial
+bound. Retained writable aliases, unproved external calls, and writes through
+parameters in selectors, bounds, or deferred actions remain excluded. A timer on a parameter can be disconnected before
 entry, and a source helper's timer on a borrowed parameter expires when that
 helper returns.
 
@@ -124,6 +123,18 @@ whole formal root. Enabled condition handlers in the current task's
 call chain and pending local motion callbacks block entry. External, indirect
 and deferred effects reachable from the selector, bounds or body remain
 outside this proof.
+
+### Counters in imported variables
+
+A linked module can use an integral leaf of an imported PATH or PATH ARRAY
+directly as a counter. Parameterized routines can also use imported INTEGER,
+BYTE and SHORT variables and integral leaves of imported data ARRAYs and
+STRUCTUREs. Entry verifies that the import points to the declared module's
+exact storage. It applies the same effect and runtime overlap checks as a
+formal counter. Iteration and cleanup update the owner’s selected cell,
+including when the import passes through another module. Ordinary imported
+data counters in a program body or parameter-free routine follow the ordinary
+reference-counter rules.
 
 Condition actions and connected timers that can write any part of the root also
 block the counter. These are conservative source proofs, without a claim that

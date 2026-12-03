@@ -79,8 +79,7 @@ Connected timers still require ordinary declared INTEGER storage; narrow
 counters do not widen timer or other INTEGER output-reference interfaces.
 [Owned PATH counters](path-for-counters.md) now share these narrow domains and
 cleanup rules. CONFIG-domain fields, readonly POSITION descendants, FILE/queue
-roots, direct imported PATH roots and direct function-result counter syntax
-remain excluded.
+roots and direct function-result counter syntax remain excluded.
 
 ## Jumps, suspension and failures
 

@@ -93,18 +93,42 @@ def formal_for_reference(root, formal_spec, target, line=None, *, state, writabl
 
     if not ordinary(root) or not rt.parameter_accepts(formal_spec, root.spec):
         raise rt.KarelRuntimeError('Formal FOR requires an ordinary matching argument reference', line)
+    return _shared_reference(root, root.spec, target, line, state, writable_formals, written_globals,
+                             label='Formal FOR', ownership='argument')
+
+
+def imported_for_reference(root, spec, target, line=None, *, state, import_binding,
+                           writable_formals=(), written_globals=()):
+    """Verify the linked owner of an imported counter before evaluating its bounds."""
+    from . import runtime as rt
+
+    local, owner, foreign = import_binding
+    source = state.execution.variables.programs.get(owner.upper())
+    error = f'Imported FOR requires linked variable {local} FROM {owner}'
+    if source is None or state.values.get(local) is not root or foreign not in source.types or not ordinary(root):
+        raise rt.KarelRuntimeError(error, line)
+    origin = source.reference(foreign, line, global_only=True)
+    if not ordinary(origin) or origin.spec != spec or origin.storage is not root.storage or origin.key != root.key:
+        raise rt.KarelRuntimeError(error, line)
+    return _shared_reference(root, spec, target, line, state, writable_formals, written_globals,
+                             label='Imported FOR', ownership='linked')
+
+
+def _shared_reference(root, spec, target, line, state, writable_formals, written_globals, *, label, ownership):
+    from . import runtime as rt
+
     current = state
     while current is not None:
         if any(handler['enabled'] for handler in current._handlers.values()):
-            raise rt.KarelRuntimeError('Formal FOR cannot verify an enabled condition handler in this task', line)
+            raise rt.KarelRuntimeError(f'{label} cannot verify an enabled condition handler in this task', line)
         current = current._budget_parent
     motion = state.execution.motion
     if motion is not None and motion.has_pending_callbacks(state):
-        raise rt.KarelRuntimeError('Formal FOR cannot verify pending motion callbacks in this task', line)
+        raise rt.KarelRuntimeError(f'{label} cannot verify pending motion callbacks in this task', line)
     globals_ = tuple((name, state.reference(name, line, global_only=True)) for name in written_globals)
-    return _checked_reference(root, root.spec, target, line, state, writable_formals,
-                              label='Formal FOR', path_root=path_counter_root(root.spec),
-                              writable_globals=globals_, ownership='argument')
+    return _checked_reference(root, spec, target, line, state, writable_formals,
+                              label=label, path_root=path_counter_root(spec),
+                              writable_globals=globals_, ownership=ownership)
 
 
 def _checked_reference(root, spec, target, line, state, writable_formals, *,

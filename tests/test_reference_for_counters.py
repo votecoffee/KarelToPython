@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from karel2py import translate,runtime as rt
+from karel2py import translate, translate_project, runtime as rt
 from karel2py.lexer import TranslationError
 from tests.legacy_numeric_support import translate as legacy_translate
 from tests.test_extended_services import compile_program
@@ -175,9 +175,15 @@ class ReferenceForGuardTests(unittest.TestCase):
         execute('work',routines=routines,context=context)
         self.assertEqual(calls,[1,1])
 
-    def test_imported_parameterized_counter_roots_are_blocked(self):
+    def test_imported_counter_rejects_transitive_global_write_to_its_root(self):
         self.reject('work(1)', decl='box FROM LIB:row_t',
-                    routines='ROUTINE work(value:INTEGER) BEGIN FOR box.count=1 TO 2 DO ENDFOR END work')
+                    routines=('ROUTINE touch BEGIN box.other=7 END touch '
+                              'ROUTINE work(value:INTEGER) BEGIN FOR box.count=1 TO 2 DO touch ENDFOR END work'))
+
+    def test_imported_counter_rejects_opaque_calls_from_the_loop(self):
+        self.reject('work(1)', decl='box FROM LIB:row_t',
+                    routines=('ROUTINE opaque FROM LIB '
+                              'ROUTINE work(value:INTEGER) BEGIN FOR box.count=1 TO 2 DO opaque ENDFOR END work'))
 
     def test_strict_mode_still_rejects_parameterized_global_counters(self):
         with self.assertRaises(TranslationError) as error:
@@ -358,6 +364,49 @@ class OwnedGlobalDataForTests(unittest.TestCase):
                                   'ROUTINE work(last:INTEGER) BEGIN FOR box.count=1 TO last DO ENDFOR END work'))
             self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
             self.assertIn('retained writable', str(error.exception))
+
+
+class ImportedDataForTests(unittest.TestCase):
+    def test_parameterized_routine_can_clear_an_imported_narrow_counter(self):
+        sources = {
+            'main': ('PROGRAM MAIN VAR codes FROM LIB:ARRAY[2] OF BYTE result:INTEGER '
+                     'ROUTINE work(last:INTEGER; output:INTEGER) BEGIN '
+                     'FOR codes[2]=254 TO last DO output=output+codes[2] ENDFOR END work '
+                     'BEGIN codes[1]=9 codes[2]=17 result=0 work(255,result) END MAIN'),
+            'lib': 'PROGRAM LIB VAR codes:ARRAY[2] OF BYTE BEGIN END LIB',
+        }
+        project = translate_project(sources)
+        row, = project.translations['MAIN'].report['reference_for_counters']
+        self.assertEqual(row['root_ownership'], 'linked_import')
+        self.assertEqual(row['imported_from'], {'program': 'LIB', 'variable': 'CODES'})
+        self.assertEqual(row['disjoint_writable_formals'], ['OUTPUT'])
+        observed = project.instantiate().run('MAIN')
+        self.assertEqual(observed['MAIN']['values']['RESULT'], 509)
+        self.assertEqual(observed['LIB']['values']['CODES'], [9, {'unknown_byte': True}])
+
+    def test_preexisting_top_level_imported_scalar_keeps_its_bound_order(self):
+        sources = {
+            'main': ('PROGRAM MAIN VAR n FROM LIB:INTEGER total:INTEGER '
+                     'ROUTINE last:INTEGER BEGIN n=2 RETURN 3 END last '
+                     'BEGIN total=0 FOR n=1 TO last() DO total=total+n ENDFOR END MAIN'),
+            'lib': 'PROGRAM LIB VAR n:INTEGER BEGIN END LIB',
+        }
+        observed = translate_project(sources).instantiate().run('MAIN')
+        self.assertEqual(observed['MAIN']['values']['TOTAL'], 5)
+        self.assertEqual(observed['LIB']['values']['N'], UNKNOWN)
+
+    def test_imported_record_counter_keeps_its_owner_at_runtime(self):
+        sources = {
+            'main': (f'PROGRAM MAIN {SCHEMA} VAR box FROM LIB:row_t total:INTEGER '
+                     'ROUTINE apply(view:row_t; output:INTEGER) BEGIN '
+                     'USING box DO FOR count=1 TO view.other DO output=output+view.count '
+                     'ENDFOR ENDUSING END apply '
+                     'BEGIN box.other=3 total=0 apply(box,total) END MAIN'),
+            'lib': f'PROGRAM LIB {SCHEMA} VAR box:row_t BEGIN END LIB',
+        }
+        observed = translate_project(sources).instantiate().run('MAIN')
+        self.assertEqual(observed['MAIN']['values']['TOTAL'], 6)
+        self.assertEqual(observed['LIB']['values']['BOX'], {'COUNT': UNKNOWN, 'OTHER': 3})
 
 
 class FormalForStorageTests(unittest.TestCase):

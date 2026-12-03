@@ -69,8 +69,8 @@ the same record storage as an earlier USING.
 Every source statement remains type/effect checked, including unreachable or
 skipped statements. FOR counters use the same
 [INTEGER, BYTE and SHORT storage selectors](reference-for-counters.md) as
-structured loops, including checked global roots and formal arguments in
-parameterized routines. Direct and indirect output writes, writable reference arguments,
+structured loops, including checked globals, linked imports and formal
+arguments in parameterized routines. Direct and indirect output writes, writable reference arguments,
 transitive global writes, handlers, and timers follow the same whole-root
 protection. Readonly counter observations
 remain usable.

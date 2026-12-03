@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1203.175545**.
+offline inspection and execution. The current build is **26.1203.180641**.
 
 ## Table of Contents
 
@@ -159,9 +159,9 @@ See [linked project runs](docs/run-documents.md#linked-project-runs).
 - Offline registers, ports, files, PATH and queues, task control, and timers.
   [PATH record indexing](docs/path-transfers.md#selecting-a-header-node-or-field)
   supports runtime selection of records or nested fields with the same declared type.
-  Routines can use owned or [formal data counters](docs/reference-for-counters.md)
-  and [PATH counters](docs/path-for-counters.md). Entry checks cover writable
-  aliases and timers when a counter can share caller storage.
+  Routines can use [data counters](docs/reference-for-counters.md) and
+  [PATH counters](docs/path-for-counters.md) from owned storage, formal
+  arguments, or linked imports. Entry checks cover writable aliases and timers.
 - Position and joint operations with explicit models for kinematics.
 
 Pythonic mode uses practical Python numeric behavior. The [feature guide](docs/feature-guide.md)

@@ -221,6 +221,33 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['text_output'], ' 31 32\n')
 
+    def test_imported_node_counter_discovers_owner_and_replays_edited_sibling(self):
+        types = ('TYPE row_t=STRUCTURE count:INTEGER weight:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')
+        main = self.module('MAIN', 'total=0 FOR routes[2,1].count=1 TO 3 DO '
+                           'total=total+routes[2,1].weight ENDFOR WRITE(total,CR)',
+                           types+' VAR routes FROM LIB:ARRAY[2] OF route_t total:INTEGER')
+        lib = self.module('LIB', declarations=types+' VAR routes:ARRAY[2] OF route_t')
+        row = ['STRUCTURE', 'ROW_T', [['COUNT', ['INTEGER']], ['WEIGHT', ['INTEGER']]]]
+        seed = dict(program='LIB', path='ROUTES', type=['ARRAY', 2, ['PATH', row, row]], value=[
+            {'nodes': [], 'data': {'COUNT': MISSING, 'WEIGHT': MISSING}},
+            {'nodes': [{'COUNT': 17, 'WEIGHT': 5}], 'data': {'COUNT': MISSING, 'WEIGHT': MISSING}},
+        ])
+        created = self.create(main, lib, context={'variables': [seed]}, discover=True)
+        actual = created['inputs']['template']['bindings']
+        self.assertIn(('LIB', 'ROUTES[2][1].WEIGHT', 'supplied'),
+                      [(item['program'], item['path'], item['status']) for item in actual])
+        edited, revision = runner.save_input_value(
+            self.document, ('variable', 'LIB', 'ROUTES[2][1].WEIGHT'), 'INTEGER', '7',
+            expected=self.document.read_bytes())
+        self.assertEqual(edited['inputs']['context']['variables'][0]['value'][1]['nodes'][0],
+                         {'COUNT': 17, 'WEIGHT': 7})
+        observed = runner.run_document(self.document, expected=revision)['results']
+        self.assertEqual(observed['status'], 'completed', observed['error'])
+        self.assertEqual(observed['text_output'], ' 21\n')
+        self.assertEqual(observed['programs']['LIB']['values']['ROUTES'][1]['nodes'][0],
+                         {'COUNT': MISSING, 'WEIGHT': 7})
+
     def test_linked_path_header_array_discovery_edits_refresh_and_replay(self):
         types = ('TYPE row_t=STRUCTURE grid:ARRAY[2,2] OF INTEGER ENDSTRUCTURE '
                  'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')

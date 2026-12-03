@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 from . import runtime as rt
 from .compiler_language import INTEGRAL_TYPES
-from .syntax import Expr
+from .syntax import Expr, Routine
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,7 @@ class ForCounterBinding:
     path_root: bool
     owned_data_root: bool
     formal_root: bool
+    import_binding: tuple[str, str, str] | None
     private: bool
     writable_formals: tuple[str, ...]
     written_globals: tuple[str, ...]
@@ -43,21 +44,27 @@ class LoopAnalysis:
         formals = {parameter.value: spec for parameter, spec in routine.parameters} if routine else {}
         formal_root = pythonic and root in formals
         parameterized_outer = bool(formals) and not private and not declared_local
-        owned_data_root = pythonic and parameterized_outer and not formal_root and rt.data_counter_root(schema)
-        if (path_root or owned_data_root) and not formal_root:
+        import_binding = None
+        if pythonic and (path_root or parameterized_outer) and not (formal_root or private or declared_local):
+            import_binding = next((row for row in self.program.imported_variables if row[0] == root), None)
+        shared_root = formal_root or import_binding is not None
+        owned_data_root = pythonic and parameterized_outer and not shared_root and rt.data_counter_root(schema)
+        if (path_root or owned_data_root) and not shared_root:
             kind = 'PATH' if path_root else 'Global'
             if (local_owner, root) in self.retained_for_roots or local_owner is None and self.unknown_retained_for_alias:
                 self.error('E_FOR_COUNTER', f'{kind} counter root may have a retained writable routine or dynamic alias', token)
-            if local_owner is None and any(row[0] == root for row in self.program.imported_variables):
-                self.error('E_FOR_COUNTER', f'{kind} counters require an owned declared root; imported roots remain excluded', token)
-        if self.cooperative and not formal_root and self.implicit_counter_write(root, opaque_global=owned_data_root):
+        if self.cooperative and not shared_root and self.implicit_counter_write(root, opaque_global=owned_data_root):
             self.error('E_FOR_COUNTER', 'Condition action or connected timer may modify this FOR counter root', token)
 
         writable_formals = written_globals = ()
-        if formal_root:
+        if shared_root:
+            label = 'Formal FOR' if formal_root else 'Imported FOR'
             if not (path_root or rt.data_counter_root(schema)):
-                self.error('E_FOR_COUNTER', 'Formal FOR requires integral data or PATH storage', token)
-            writable_formals, written_globals = self._check_formal_for_effects(statement, routine, root, formals, token)
+                self.error('E_FOR_COUNTER', f'{label} requires integral data or PATH storage', token)
+            scope = routine if routine is not None else Routine(self.program.name, token, None, [])
+            writable_formals, written_globals = self._check_shared_for_effects(
+                statement, scope, root, formals, token, label=label, formal_root=formal_root,
+            )
         elif parameterized_outer:
             if not (path_root or owned_data_root) or root not in self.types or root in formals:
                 self.error('E_FOR_COUNTER', 'Parameterized routines require a fresh local FOR counter or an owned global root', token)
@@ -73,24 +80,26 @@ class LoopAnalysis:
                 self.error('E_POSITION_READ_ONLY', 'FOR counter storage is read-only', token)
         elif schema[0] != 'INTEGER':
             self.error('E_FOR_COUNTER', 'FOR counter must be an INTEGER variable', token)
-        return ForCounterBinding(root, schema, path_root, owned_data_root, formal_root, private,
+        return ForCounterBinding(root, schema, path_root, owned_data_root, formal_root, import_binding, private,
                                  writable_formals, written_globals)
 
-    def _check_formal_for_effects(self, statement, routine, root, formals, token):
-        if self.has_unproved_formal_for_effect(statement):
-            self.error('E_FOR_COUNTER', 'Formal FOR cannot prove external, indirect or deferred writes disjoint', token)
-        entry = self.routine_effects_in(routine, statement.args[:3])
+    def _check_shared_for_effects(self, statement, scope, root, formals, token, *, label, formal_root):
+        if self.has_unproved_shared_for_effect(statement):
+            self.error('E_FOR_COUNTER', f'{label} cannot prove external, indirect or deferred writes disjoint', token)
+        entry = self.routine_effects_in(scope, statement.args[:3])
         if entry.global_writes or entry.parameter_writes:
-            self.error('E_FOR_COUNTER', 'Formal FOR selector and bounds cannot write global or parameter storage', token)
-        body = self.routine_effects_in(routine, statement.body)
-        if root in body.parameter_writes:
-            self.error('E_FOR_COUNTER', 'Formal FOR body may write the counter root', token)
+            self.error('E_FOR_COUNTER', f'{label} selector and bounds cannot write global or parameter storage', token)
+        body = self.routine_effects_in(scope, statement.body)
+        root_writes = body.parameter_writes if formal_root else body.global_writes
+        if root in root_writes:
+            self.error('E_FOR_COUNTER', f'{label} body may write the counter root', token)
         if body.timer_parameter_writes:
-            self.error('E_FOR_COUNTER', 'Formal FOR body cannot change timer claims through parameters', token)
+            self.error('E_FOR_COUNTER', f'{label} body cannot change timer claims through parameters', token)
         if (any(not rt.for_output_type(formals[name]) for name in body.parameter_writes)
                 or any(not rt.for_output_type(self.types[name]) for name in body.global_writes)):
-            self.error('E_FOR_COUNTER', 'Formal FOR cannot validate writable output storage', token)
-        self.features.add('FOR counter through checked formal storage')
+            self.error('E_FOR_COUNTER', f'{label} cannot validate writable output storage', token)
+        storage = 'formal' if formal_root else 'imported'
+        self.features.add(f'FOR counter through checked {storage} storage')
         return tuple(sorted(body.parameter_writes)), tuple(sorted(body.global_writes))
 
     def _check_owned_for_formals(self, statement, routine, formals, token, path_root):

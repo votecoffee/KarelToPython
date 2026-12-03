@@ -133,15 +133,17 @@ not enter global type declarations, routine interfaces or caller/sibling scopes.
   states. Persistent borrowed connections after return, cross-task control and
   inferred native alias ownership remain unavailable. [Reference FOR counters](reference-for-counters.md)
   now capture writable INTEGER fields/elements once. Aggregate-root writes/reuse,
-  CONFIG/FILE/queue roots, direct imported PATH roots and unproven external
-  calls over global aggregate counters remain blocked. [Owned PATH counters](path-for-counters.md)
+  CONFIG/FILE/queue roots and unproven external calls over global aggregate
+  counters remain blocked. [Owned PATH counters](path-for-counters.md)
   cover header/node fields and bank elements with complete-root write and
   retained-alias checks. Parameterized routines can use owned global integral
   scalars, ordinary ARRAY and STRUCTURE leaves, and PATH or PATH bank leaves.
   They can write data, PATH, and queue parameters whose storage is disjoint at
   entry. [Formal counters](reference-for-counters.md#counters-in-formal-arguments)
   also check writable globals and the current task's enabled handlers and
-  pending motion callbacks. Known body writes can proceed through disjoint
+  pending motion callbacks. [Imported PATH counters and imported data counters
+  in parameterized routines](reference-for-counters.md#counters-in-imported-variables)
+  verify their live link and use those same checks. Known body writes can proceed through disjoint
   references. FILE outputs, effectful selector or bound writes through
   potentially shared references, and unproved external, indirect or deferred
   effects remain outside these checks. Live timer claims on the protected root

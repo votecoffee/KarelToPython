@@ -45,6 +45,7 @@ it does not count as a write to that global.
 | Global counter in the program or a parameter-free routine | Supported with the write proof above. |
 | Owned global counter in a parameterized routine | Supported with [entry checks for writable argument and timer overlap](reference-for-counters.md#conservative-write-proof). |
 | Counter in a formal argument | [Captures the actual argument cell](reference-for-counters.md#counters-in-formal-arguments) and checks its aliases before the initial bound. |
+| Imported PATH leaf or imported data counter in a parameterized routine | [Verifies the linked owner](reference-for-counters.md#counters-in-imported-variables) and checks aliases before the initial bound. |
 
 Fresh local counters remain usable in any internal routine. The existing
 direct-counter-assignment and nested-counter-reuse guards remain.

@@ -2,8 +2,9 @@
 
 Pythonic mode accepts INTEGER, BYTE and SHORT counter leaves in PATH headers,
 nodes and PATH ARRAY cells. Global, routine-local and USING selectors retain
-their storage. Parameterized routines can use an owned global PATH or a
-[checked formal PATH or bank](reference-for-counters.md#counters-in-formal-arguments).
+their storage. Parameterized routines can use an owned global PATH, a
+[checked formal PATH or bank](reference-for-counters.md#counters-in-formal-arguments),
+or a [linked import](reference-for-counters.md#counters-in-imported-variables).
 These are offline Pythonic rules.
 
 ```karel
@@ -38,8 +39,8 @@ Python modules to pick up the entry checks.
 
 Capture precedes initial expression evaluation and assignment. Evaluate the final
 expression once after successful initial assignment; it can observe or update the
-initialized counter before the range start is captured. Index changes or node
-changes performed by bound expressions do not retarget an already captured scalar.
+initialized counter before the range start is captured. For an owned PATH, index or node changes performed by an allowed bound
+expression do not retarget an already captured scalar.
 TO/DOWNTO remain inclusive. A zero-iteration loop still initializes and clears its
 selected counter.
 
@@ -99,10 +100,11 @@ checked against the live claim on the path actually taken. An unrelated live tim
 frame-scoped timer is released when the helper returns. These rules also apply
 to compiled linked routines. Named timer operations that directly target the
 PATH root still follow the compiler's whole-root effect checks.
-Direct imported PATH counter targets remain excluded. A PATH supplied through
-a formal follows the additional checks for writable globals, selector and bound
-effects, and pending callbacks. Global aggregate counters retain the guard
-against unknown external effects.
+Imported PATHs and PATHs supplied through formals follow the additional
+checks for writable globals, selector and bound effects, and pending
+callbacks. Imported counters also verify the linked owner before setting the
+initial value. Global aggregate counters retain the guard against unknown
+external effects.
 FILE/QUEUE descriptors, CONFIG/association domains, readonly POSITION descendants,
 REAL/BOOLEAN counters and direct computed counter roots remain excluded. Explicit
 host mutation and independently driven program interference are outside this
