@@ -43,7 +43,14 @@ class LoopAnalysis:
             if local_owner is None and any(row[0] == root for row in self.program.imported_variables):
                 self.error('E_FOR_COUNTER', 'PATH counters require an owned declared root; imported roots remain excluded', token)
         if not private and routine and routine.parameters and not declared_local:
-            self.error('E_FOR_COUNTER', 'Parameterized routines require fresh local FOR counter roots until alias effects are validated', token)
+            formals = {parameter.value for parameter, _ in routine.parameters}
+            if not path_root or root not in self.types or root in formals:
+                self.error('E_FOR_COUNTER', 'Parameterized routines require a fresh local FOR counter or an owned global PATH', token)
+            if routine.parameter_writes:
+                # A writable formal may refer to a field in the global PATH.
+                names = ', '.join(sorted(routine.parameter_writes))
+                self.error('E_FOR_COUNTER', 'Owned global PATH FOR requires read-only parameters: ' + names, token)
+            self.features.add('owned global PATH FOR with read-only parameters')
         if root in self.active_counters:
             self.error('E_FOR_COUNTER', 'Nested loops cannot reuse an active FOR counter root', token)
 

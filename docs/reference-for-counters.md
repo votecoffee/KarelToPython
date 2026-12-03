@@ -89,9 +89,10 @@ observations, expressions and writes to independent roots remain usable.
 Global aggregate counter roots additionally reject direct or transitive external
 routine calls whose global writes are unknown at translation time. Fresh local
 roots are isolated from no-argument external globals; passing them as writable
-references remains blocked. Parameterized routines require a fresh local counter
-root, so formal roots and nonlocal/global roots are excluded there. Existing
-bare scalar counter policies retain their previous contracts.
+references remains blocked. Parameterized routines can use fresh local or
+isolated private counter roots. They can also use owned global PATH roots when
+all formal parameters are read-only under the [PATH counter proof](path-for-counters.md#whole-root-and-alias-proof).
+Borrowed formal roots remain excluded.
 
 Condition actions and connected timers that can write any part of the root also
 block the counter. These are conservative source proofs, without a claim that

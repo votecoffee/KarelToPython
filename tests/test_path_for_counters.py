@@ -142,7 +142,10 @@ class PathForProofTests(unittest.TestCase):
     def test_mutable_path_argument_rejects(self):self.assertEqual(reject('FOR source.count=1 TO 2 DO change(source) ENDFOR',routines='ROUTINE change(v:route_t) BEGIN v.other=9 END change'),'E_FOR_COUNTER')
     def test_transitive_global_root_write_rejects(self):self.assertEqual(reject('FOR source.count=1 TO 2 DO relay ENDFOR',routines='ROUTINE change BEGIN source.other=9 END change ROUTINE relay BEGIN change END relay'),'E_FOR_COUNTER')
     def test_unknown_external_effects_reject_for_global_path(self):self.assertEqual(reject('FOR source.count=1 TO 2 DO opaque ENDFOR',routines='ROUTINE opaque FROM LIB'),'E_FOR_COUNTER')
-    def test_parameterized_nonlocal_root_rejects(self):self.assertEqual(reject('work(2)',routines='ROUTINE work(v:INTEGER) BEGIN FOR source.count=1 TO v DO ENDFOR END work'),'E_FOR_COUNTER')
+    def test_parameterized_nonlocal_non_path_root_rejects(self):
+        self.assertEqual(reject('work(2)', routines=(
+            'ROUTINE work(v:INTEGER) BEGIN FOR total=1 TO v DO ENDFOR END work'
+        )), 'E_FOR_COUNTER')
     def test_borrowed_formal_root_rejects(self):self.assertEqual(reject('work(source)',routines='ROUTINE work(v:route_t) BEGIN FOR v.count=1 TO 2 DO ENDFOR END work'),'E_FOR_COUNTER')
     def test_imported_root_rejects(self):
         source=f'PROGRAM MAIN {PREFIX} VAR alias FROM LIB:route_t BEGIN FOR alias.count=1 TO 2 DO ENDFOR END MAIN'
@@ -155,6 +158,86 @@ class PathForProofTests(unittest.TestCase):
     def test_connected_timer_root_rejects(self):self.assertEqual(reject('CONNECT TIMER TO source.other FOR source.count=1 TO 2 DO ENDFOR',cooperative=True),'E_FOR_COUNTER')
     def test_direct_handler_root_write_rejects(self):self.assertEqual(reject('CONDITION[1]: WHEN EVENT[1] DO source.other=9 ENDCONDITION FOR source.count=1 TO 2 DO ENDFOR',cooperative=True),'E_FOR_COUNTER')
     def test_named_using_header_root_is_protected(self):self.assertEqual(reject('USING source DO FOR count=1 TO 2 DO other=9 ENDFOR ENDUSING'),'E_FOR_COUNTER')
+
+class OwnedPathInParameterizedRoutineTests(unittest.TestCase):
+    def test_owned_global_counter_and_read_only_formal_may_share_the_path(self):
+        p, translation = build(
+            'source.other=3 work(source)',
+            routines=('ROUTINE work(view:route_t) BEGIN total=0 '
+                      'FOR source.count=1 TO view.other DO total=total+view.count ENDFOR END work'),
+        )
+        values = p.run()
+        self.assertEqual((values['TOTAL'], values['SOURCE']['data']['COUNT']), (6, U))
+        self.assertIn('owned global PATH FOR with read-only parameters', translation.report['features'])
+
+    def test_nested_node_counter_in_owned_bank_survives_a_pause(self):
+        p, _ = build(
+            'APPEND_NODE(bank[2],status) work(2)',
+            routines=('ROUTINE work(last:INTEGER) BEGIN total=0 '
+                      'FOR bank[2,1].small=1 TO last DO '
+                      'total=total+bank[2][1].small '
+                      'IF bank[2,1].small=1 THEN PAUSE ENDIF ENDFOR END work'),
+            cooperative=True,
+        )
+        with self.assertRaises(rt.KarelPause):
+            p.run()
+        self.assertEqual(p.snapshot()['BANK'][1]['nodes'][0]['SMALL'], 1)
+        p.resume()
+        values = p.snapshot()
+        self.assertEqual((values['TOTAL'], values['BANK'][1]['nodes'][0]['SMALL']), (3, B))
+
+    def test_label_exit_clears_the_owned_header_counter(self):
+        p, _ = build(
+            'work(source.other) result=total',
+            routines=('ROUTINE work(last:INTEGER) BEGIN '
+                      'USING source DO FOR count=1 TO last DO total=count GO TO done ENDFOR '
+                      'ENDUSING done:: flag=UNINIT(source.count) END work'),
+        )
+        values = p.run()
+        self.assertEqual((values['FLAG'], values['RESULT'], values['SOURCE']['data']['OTHER']), (True, 1, 9))
+
+    def test_potential_writable_formals_reject_even_when_writes_are_indirect(self):
+        header = 'ROUTINE work(v:INTEGER) BEGIN '
+        loop = ' FOR source.count=1 TO 2 DO ENDFOR END work'
+        cases = (
+            ('', 'v=7'),
+            ('ROUTINE write_value(n:INTEGER) BEGIN n=7 END write_value ', 'write_value(v)'),
+            ('', "OPEN FILE stream('R','input') READ stream(v) CLOSE FILE stream"),
+            ('', 'CONDITION[1]: WHEN EVENT[1] DO v=7 ENDCONDITION'),
+        )
+        for prefix, body in cases:
+            with self.subTest(body=body):
+                with self.assertRaises(TranslationError) as error:
+                    build('work(total)', decl=DECL+' stream:FILE', routines=prefix+header+body+loop)
+                self.assertEqual(error.exception.code, 'E_FOR_COUNTER')
+                self.assertIn('read-only parameters: V', str(error.exception))
+
+    def test_retained_alias_still_blocks_owned_root_with_read_only_parameters(self):
+        self.assertEqual(reject('retain(source.other) work(2)', routines=(
+            'ROUTINE retain(n:INTEGER) BEGIN CONDITION[1]: WHEN EVENT[1] DO n=7 ENDCONDITION END retain '
+            'ROUTINE work(last:INTEGER) BEGIN FOR source.count=1 TO last DO ENDFOR END work'
+        )), 'E_FOR_COUNTER')
+
+    def test_unknown_external_effects_still_block_owned_root_with_read_only_parameters(self):
+        self.assertEqual(reject('work(2)', routines=(
+            'ROUTINE unknown FROM LIB ROUTINE work(last:INTEGER) BEGIN '
+            'FOR source.count=1 TO last DO unknown ENDFOR END work'
+        )), 'E_FOR_COUNTER')
+
+    def test_linked_routine_can_count_its_own_global_path_with_read_only_parameter(self):
+        sources = {
+            'main': 'PROGRAM MAIN VAR result:INTEGER ROUTINE count_to(last:INTEGER):INTEGER FROM LIB '
+                    'BEGIN result=count_to(3) END MAIN',
+            'lib': f'PROGRAM LIB {PREFIX} VAR source:route_t total:INTEGER '
+                   'ROUTINE count_to(last:INTEGER):INTEGER BEGIN total=0 '
+                   'FOR source.count=1 TO last DO total=total+source.count ENDFOR RETURN total '
+                   'END count_to BEGIN END LIB',
+        }
+        project = translate_project(sources).instantiate()
+        result = project.run('MAIN')
+        self.assertEqual(result['MAIN']['values']['RESULT'], 6)
+        self.assertEqual(result['LIB']['values']['SOURCE']['data']['COUNT'], U)
+
 
 class PathForRetainedAliasTests(unittest.TestCase):
     RETAIN='ROUTINE retain(v:route_t) BEGIN CONDITION[1]: WHEN EVENT[1] DO v.other=42 ENDCONDITION END retain'

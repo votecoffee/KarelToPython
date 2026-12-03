@@ -56,15 +56,15 @@ def add_policies(report, *, expansion, filename, mode):
         failure='Stop on the first runtime error or ABORT; retain earlier effects, skip later evaluations and unwind routine frames',
         controller_validated=False)
     report['for_policy'] = dict(
-        counters='Captured exact INTEGER scalar references: declared names, record fields, ARRAY elements and resolved USING fields; parameterized routines require fresh local or isolated private capture roots',
+        counters='Captured scalar references: declared names, record fields, ARRAY elements and resolved USING fields; parameterized routines allow fresh locals, isolated private captures and owned global PATHs with read-only parameters',
         routine_calls='Transitive potential writes must exclude active roots; global aggregate roots reject unproved external effects; fresh local and isolated private roots are separate storage',
         counter_arguments='Bare references allowed only to transitively read-only formals; expressions/grouping and INTEGER-to-REAL or checked BYTE/SHORT conversions pass independent values',
         write_proof='Flow-insensitive fixed point over recursive calls, direct assignments, FOR initialization and built-in outputs; map writable formal actuals back to caller globals/formals; do not infer dead branches',
-        return_from_for='Evaluate and check RETURN value before clearing counters and leaving the routine frame; parameter-free routines may use global counters',
+        return_from_for='Evaluate and check RETURN value before clearing counters and leaving the routine frame',
         bounds='Capture selector/reference before initial evaluation; assign initial and evaluate final once; capture resulting start and inclusive final without retargeting after index changes',
         cleanup='After successful initial assignment, finally clear only captured scalar on normal/empty completion, RETURN, ABORT, final-bound failure, body/callback errors, interruption and step/call-depth exhaustion',
         initial_failure='If the initial expression or checked initial assignment fails, do not clear that counter; previous storage and earlier effects remain',
-        global_or_formal_counter_calls_and_returns='Global counters follow write proof and cleanup; formal counters and nonlocal counters in parameterized routines remain blocked',
+        global_or_formal_counter_calls_and_returns='Global counters follow write proof and cleanup; owned PATHs in parameterized routines require read-only formals; formal roots remain blocked',
         jumps_and_labels_inside_for='Pythonic labels, same-active-loop transfers and checked exits with cleanup; entry to new FOR scopes blocked', controller_validated=False)
     report['abort_policy']['for_boundary'] = 'Pythonic FOR scopes clear initialized counters during ABORT unwinding; prior non-counter effects remain'
     report['using_policy'] = dict(
@@ -712,7 +712,7 @@ def add_policies(report, *, expansion, filename, mode):
         selectors='Exact INTEGER names, record fields, ARRAY leaves and resolved USING fields including isolated private computed captures; direct computed/root function-result counter expressions remain blocked',
         capture='Evaluate ordinary writable reference once before initial expression, then assign initial/evaluate final once and retain selected storage for iteration and cleanup',
         protection='Conservative whole-root write proof: forbid direct/service/indirect/callee/handler/timer writes or writable aliases and same-root nested counters; readonly observations and detached value copies remain allowed',
-        routines='Parameterized routines require fresh local or isolated private capture roots; global aggregate roots reject external calls without global write proof; private roots reject potentially retained writable aliases',
+        routines='Parameterized routines allow fresh locals, isolated private captures and owned global PATHs with read-only parameters; global aggregate roots reject unproved external calls; private roots reject potentially retained writable aliases',
         cleanup='Clear only initialized captured scalar, preserving sibling values; initial/selector failure leaves previous storage, final/body/RETURN/ABORT/budget/stop follows existing FOR lifetime',
         reports='reference_for_counters records selector text, source line/column, root, selector kind and capture/cleanup/protection policy; dispatcher for_scopes retain selector text',
         boundary='No BYTE/SHORT promotion, CONFIG-domain subfields, PATH/FILE/QUEUE roots, readonly POSITION descendants, formal roots, new FOR/USING scope entry, dynamic host-write prevention or native FOR-counter ABI claim',
