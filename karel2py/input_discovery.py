@@ -19,7 +19,7 @@ from .extended import (
 from .file_io import MAX_PATH_IO_FIELDS, path_io_field_count, path_io_indexes
 from .fileops import check_name
 from .input_contract import extract, InputContractError
-from .input_file_output import FileKey, MemoryOutputs
+from .input_file_output import FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
     POSITION_CLEARED, POSITION_GETTERS, POSITION_MODIFIED, POSITION_SERVICES, POSITION_SETTERS,
@@ -314,7 +314,7 @@ class _TaskWrite:
     aggregate: rt._AggregateWriteValue | None = None
     rendered_pieces: int = 0
     rendered_length: int = 0
-    file_pieces: tuple[str | bytes, ...] = ()
+    file_pieces: tuple[str | bytes | UnknownFileBytes, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -6348,17 +6348,26 @@ class _Analyzer(TeachDiscovery):
         blocks[-1] = replace(write, aggregate=captured)
 
     def render_task_write_item(self, item, write, output):
-        if any(value.constant is UNKNOWN or value.uninitialized for value in write.values):
-            raise _TaskOrderUnknown()
-        values = [slot.constant for slot in write.values]
         line = item.get('line')
         try:
             with rt._numeric_scope('pythonic'):
                 if write.aggregate is not None:
-                    return rt.format_aggregate_write(write.aggregate, values, line, file=output)
-                value, *formats = values
+                    if any(slot.constant is UNKNOWN or slot.uninitialized for slot in write.values):
+                        raise _TaskOrderUnknown()
+                    formats = [slot.constant for slot in write.values]
+                    return rt.format_aggregate_write(write.aggregate, formats, line, file=output)
+                value, *controls = write.values
+                if value.uninitialized or any(slot.constant is UNKNOWN or slot.uninitialized for slot in controls):
+                    raise _TaskOrderUnknown()
                 kind = item['write_type']
-                return (rt.optional_file_piece(output, kind, value, formats, line),)
+                formats = [slot.constant for slot in controls]
+                if value.constant is UNKNOWN:
+                    if value.complete and output is not None and output.binary:
+                        piece = editable_binary_piece(kind, formats, line)
+                        if piece is not None:
+                            return (piece,)
+                    raise _TaskOrderUnknown()
+                return (rt.optional_file_piece(output, kind, value.constant, formats, line),)
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
 
@@ -6497,7 +6506,11 @@ class _Analyzer(TeachDiscovery):
         raise _TaskOrderUnknown()
 
     def read_task_scalar(self, loc, node, flow):
-        if self.leaf_uninitialized(loc, flow):
+        key = loc.key
+        # BYTE has a distinct initial marker that scalar UNINIT cannot test.
+        missing_byte = (loc.spec == ['BYTE'] and key not in flow.defined
+                        and (key in flow.assigned or loc.kind == 'local' and key not in flow.maybe))
+        if missing_byte or self.leaf_uninitialized(loc, flow):
             raise _TaskOrderUnknown()
         return self.read(loc, node, flow, not self.checked_file_entry)
 

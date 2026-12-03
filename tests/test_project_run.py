@@ -328,6 +328,70 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'seed'}])
         self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('BIAS', 'required')])
 
+    def test_linked_binary_write_keeps_neighboring_bytes_and_recovers_overwritten_field(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RWB','out') WRITE stream(77,editable,41) pos=GET_FILE_POS(stream) "
+                    'SET_FILE_POS(stream,0,s) READ stream(first) SET_FILE_POS(stream,8,s) READ stream(last) '
+                    'SET_FILE_POS(stream,4,s) WRITE stream(9) SET_FILE_POS(stream,4,s) READ stream(repaired) '
+                    'CLOSE FILE stream IF (first=77) AND (last=41) AND (pos=12) AND (repaired=9) THEN '
+                    'result=last+bias ELSE result=unused ENDIF',
+            'VAR stream:FILE editable,bias,unused,first,last,pos,repaired,s,result:INTEGER',
+        )
+        prepared = self.create(main, discover=True, context={'files': {}})
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('BIAS', 'required'), ('EDITABLE', 'required')])
+        _, revision = runner.save_input_value(self.document, ('variable', 'MAIN', 'EDITABLE'),
+                                              'INTEGER', '42', expected=self.document.read_bytes())
+        runner.save_input_value(self.document, ('variable', 'MAIN', 'BIAS'), 'INTEGER', '1', expected=revision)
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        values = results['programs']['MAIN']['values']
+        self.assertEqual((values['FIRST'], values['LAST'], values['REPAIRED'], values['POS'], values['RESULT']),
+                         (77, 41, 9, 12, 42))
+        self.assertEqual(results['context']['files'], {'out': {'hex': '4d0000000900000029000000'}})
+
+    def test_linked_binary_write_shadows_saved_bytes_when_value_is_editable(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('UDB','out') SET_FILE_POS(stream,4,s) WRITE stream(editable) "
+                    'SET_FILE_POS(stream,4,s) READ stream(changed) CLOSE FILE stream '
+                    'IF changed=9 THEN result=original ELSE result=updated ENDIF',
+            'VAR stream:FILE editable,changed,s,result,original,updated:INTEGER',
+        )
+        context = dict(files={'out': {'hex': '4d0000000900000029000000'}},
+                       variables=[dict(program='MAIN', path='EDITABLE', type='INTEGER', value=20),
+                                  dict(program='MAIN', path='UPDATED', type='INTEGER', value=99)])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertTrue({'ORIGINAL', 'UPDATED'} <= {row['path'] for row in report['inputs']})
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 99)
+
+    def test_linked_binary_write_does_not_prove_narrowing_or_missing_byte(self):
+        for case, statement, context in (
+            ('narrow', 'WRITE stream(editable::1)',
+             {'files': {}, 'variables': [dict(program='MAIN', path='EDITABLE', type='INTEGER', value=200)]}),
+            ('byte', 'write_missing(stream)', {'files': {}}),
+        ):
+            with self.subTest(case=case):
+                main = self.module(
+                    'MAIN', "OPEN FILE stream('WB','out') "+statement+' CLOSE FILE stream',
+                    'VAR stream:FILE editable:INTEGER',
+                    'ROUTINE write_missing(v:FILE) VAR missing:BYTE BEGIN WRITE v(missing) END write_missing',
+                )
+                document = self.folder / (case+'.run.json')
+                prepared = create_project_document([main], document, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                results = runner.run_document(document)['results']
+                self.assertEqual(results['status'], 'failed')
+                expected = 'cannot represent supplied value' if case == 'narrow' else 'BYTE contents are unknown'
+                self.assertIn(expected, results['error']['message'])
+                self.assertEqual(results['context']['files'], {'out': {'hex': ''}})
+
     def test_linked_entry_discovers_file_work_reached_through_imported_function(self):
         main = self.module(
             'MAIN', 'IF TRUE THEN result=process(streams[2])+bias ENDIF',

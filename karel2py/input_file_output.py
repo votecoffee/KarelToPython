@@ -1,11 +1,12 @@
 """Plan checked memory FILE transfers without opening or writing a backend."""
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 import struct
 
 from . import runtime as rt
 from .communications import message_address
 from .extended import MemoryFiles
-from .file_io import FileHandle, binary_read_fields, set_file_attribute
+from .file_io import FileHandle, binary_format, binary_read_fields, set_file_attribute
 from .fileops import binary_comparison_bounds, comparison_report, memory_file_list_page, memory_move_plan
 from .input_file_patterns import memory_wildcard_plan
 from .input_value_conversions import UNKNOWN
@@ -17,6 +18,38 @@ _MAX_IMAGE_BYTES = 64 * 1024
 _MAX_IMAGE_SPANS = 256
 _FILE_ATTRIBUTES = ('eol', 'xml', 'field', 'passall', 'noecho', 'interactive',
                     'pipe_wait', 'pipe_overflow', 'read_timeout_ms')
+_FULL_BINARY_WIDTH = {'BYTE': 1, 'SHORT': 2, 'BOOLEAN': 1, 'INTEGER': 4, 'REAL': 8}
+
+
+@dataclass(frozen=True)
+class UnknownFileBytes:
+    """A binary field with a proven width and an editable value."""
+
+    size: int
+
+    def __len__(self):
+        return self.size
+
+
+def editable_binary_piece(kind, formats, line):
+    if kind == 'STRING' and not formats:
+        return None
+    width, _ = binary_format(kind, formats, line)
+    if kind == 'STRING' or width == _FULL_BINARY_WIDTH.get(kind):
+        return UnknownFileBytes(width)
+    return None
+
+
+def _write_payloads(pieces, line):
+    if type(pieces) not in (list, tuple) or not 1 <= len(pieces) <= 1024:
+        raise rt.KarelRuntimeError('WRITE requires 1..1024 rendered items', line)
+    payloads = []
+    for unknown, group in groupby(pieces, key=lambda piece: type(piece) is UnknownFileBytes):
+        if unknown:
+            payloads.extend(group)
+        else:
+            payloads.append(rt._FileWritePayload(tuple(group), line))
+    return payloads
 
 
 def _memory_name(name):
@@ -116,15 +149,24 @@ class _MemoryImage:
             return replace(self, spans=recent, saved_available=False)
         return replace(self, spans=tuple(spans))
 
-    def overwrite(self, start, payload, handle, byte_budget, span_budget, *, tick):
-        end = start + payload.size
+    def overwrite(self, start, end, payloads, handle, byte_budget, span_budget, *, tick):
         before, after = self._outside(start, end, tick=tick)
         retained = sum(len(span.data) for span in (*before, *after) if span.data is not None)
-        data = None
-        if retained + payload.size <= byte_budget and span_budget:
-            tick((payload.size + 255) // 256)
-            data = payload.to_bytes(handle)
-        return self._replace_spans(before, (_ByteSpan(start, end, data),), after, span_budget, tick=tick)
+        changes = []
+        tick(len(payloads))
+        for payload in payloads:
+            if not payload.size:
+                continue
+            data = None
+            if (type(payload) is not UnknownFileBytes and span_budget and
+                    retained + payload.size <= byte_budget):
+                tick((payload.size + 255) // 256)
+                data = payload.to_bytes(handle)
+                retained += payload.size
+            stop = start + payload.size
+            changes.append(_ByteSpan(start, stop, data))
+            start = stop
+        return self._replace_spans(before, changes, after, span_budget, tick=tick)
 
     def overwrite_comparison(self, start, prefix, end, byte_budget, span_budget, *, tick):
         before, after = self._outside(start, end, tick=tick)
@@ -448,26 +490,27 @@ class MemoryOutputs:
         output = self.descriptor(key)
         if output.closed:
             return None
-        payload = rt._FileWritePayload(pieces, line)
+        payloads = _write_payloads(pieces, line)
+        width = sum(payload.size for payload in payloads)
         name = output.name
         prior_size = self.sizes[name]
         if output.position is UNKNOWN or (prior_size is UNKNOWN and output.appends_at_end):
             return None
         image = self.images[name]
         minimum, maximum = image.extent(prior_size)
-        if prior_size is UNKNOWN and output.mode == 'UD' and output.position + payload.size > minimum:
+        if prior_size is UNKNOWN and output.mode == 'UD' and output.position + width > minimum:
             return None
-        start = backend._write_start(output, minimum, payload.size, line)
-        end = start + payload.size
+        start = backend._write_start(output, minimum, width, line)
+        end = start + width
         extent = max(minimum, end), max(maximum, end)
         size = extent[0] if extent[0] == extent[1] else UNKNOWN
         images = self.images
-        if payload.size:
+        if width:
             byte_budget, span_budget = self.image_budget(name, tick=tick)
             tick(len(image.spans))
-            modified = image.overwrite(start, payload, output.format_handle(), byte_budget, span_budget, tick=tick)
+            modified = image.overwrite(start, end, payloads, output.format_handle(), byte_budget, span_budget, tick=tick)
             images = images | {name: replace(modified, uncertain_extent=extent)}
-        handle = replace(output, position=end, append_ready=output.append_ready or (output.mode == 'AP' and payload.size > 0))
+        handle = replace(output, position=end, append_ready=output.append_ready or (output.mode == 'AP' and width > 0))
         return MemoryOutputs(self.handles | {key: handle}, self.sizes | {name: size}, images)
 
     def read(self, key, backend, targets, formats, breaks, line, *, tick):

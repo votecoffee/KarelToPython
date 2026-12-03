@@ -96,6 +96,8 @@ routine calls and forwarding, including borrowed rows and planes.
 Text and binary reads from memory files can capture scalar and ordinary
 aggregate destinations and update the cursor across pauses. Bounded byte
 ranges track published bytes through overwrites, truncation, and reopen.
+Fixed-width binary writes from editable scalars retain cursor and size
+facts, mask the affected bytes, and preserve neighboring known ranges.
 Reads can use a known range in a large file or recover a range after a later
 overwrite. Memory file copies, renames and deletions track status and update
 the names visible to later opens, including checked wildcard batches. Copies

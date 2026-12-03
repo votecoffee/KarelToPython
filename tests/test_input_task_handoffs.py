@@ -5827,6 +5827,49 @@ END CHILD
         self.assertEqual((values['FIRST'],values['LAST']),(258,-3))
         self.assertEqual(result['context']['files'],{'out':{'hex':'0102fffd'}})
 
+    def test_editable_binary_file_fields_keep_lengths_and_known_neighbors_across_pause(self):
+        main = """PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR stream:FILE first,last,pos,s,unused:INTEGER
+    code:BYTE small:SHORT flag:BOOLEAN number:REAL tag:STRING[8]
+BEGIN
+  OPEN FILE stream('RWB','out')
+  WRITE stream(77,code,small,flag,number::8,tag::4,41)
+  pos=GET_FILE_POS(stream)
+  PAUSE
+  SET_FILE_POS(stream,0,s)
+  READ stream(first)
+  SET_FILE_POS(stream,20,s)
+  READ stream(last)
+  IF (first=77) AND (last=41) AND (pos=24) THEN
+    CLOSE FILE stream
+  ELSE
+    WRITE(unused)
+  ENDIF
+END CHILD
+"""
+        variables = [dict(program='CHILD', path=path, type=schema, value=value)
+                     for path, schema, value in (
+                         ('CODE', 'BYTE', 201), ('SMALL', 'SHORT', -2), ('FLAG', 'BOOLEAN', True),
+                         ('NUMBER', 'REAL', 1.5), ('TAG', ['STRING', 8], 'XY'),
+                     )]
+        report, result = self.prepare([('MAIN', main), ('CHILD', child)], files={}, variables=variables)
+        self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                    for path in ('CODE', 'SMALL', 'FLAG', 'NUMBER', 'TAG')])
+        self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['CHILD']['values']
+        self.assertEqual((values['FIRST'], values['LAST'], values['POS']), (77, 41, 24))
+        self.assertEqual(result['context']['files'],
+                         {'out': {'hex': '4d000000c9feff01000000000000f83f5859000029000000'}})
+
     def test_partial_overwrite_preserves_saved_bytes_without_folding_the_value(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

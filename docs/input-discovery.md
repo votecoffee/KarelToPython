@@ -1034,8 +1034,15 @@ including any entries it started with in the saved context.
 
 Discovery retains up to 64 KiB of modified bytes across 256 tracked ranges
 per flow. Untouched offsets can use the saved file, and an oversized write
-still establishes size and cursor facts. A later overwrite can make part of
-an otherwise untracked file readable again. Binary reads need the requested
+still establishes size and cursor facts. A binary `WRITE` can also use an
+editable initialized scalar when its encoding accepts the full declared
+range at a known width. This includes INTEGER at four bytes, REAL at eight,
+BYTE, SHORT, BOOLEAN, and STRING with an explicit width. The field advances
+the cursor and masks its previous bytes. Known fields on either side remain
+available for later fixed-width reads. A later overwrite can make that
+range readable again. Reads that touch unknown bytes remain unresolved.
+Variable-width strings, editable text output, and narrower numeric
+encodings still use conservative analysis. Binary reads need the requested
 byte range. Text reads need the remaining suffix because the runtime decodes
 it as a unit. Values from a file seeded by the run context remain editable,
 including when a read overlaps a program overwrite.
