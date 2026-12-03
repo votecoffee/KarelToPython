@@ -833,6 +833,86 @@ class SavedProjectTests(unittest.TestCase):
                 queue = results['programs']['LIB']['values']['QUEUE']
                 self.assertEqual(queue['entries'], [[unreachable + 1, 57]])
 
+    def test_linked_copy_uses_signed_mod_bounds_after_routine_and_branch(self):
+        main = self.module(
+            'MAIN', 'skip=normalize(raw) IF use_zero THEN skip=0 ENDIF '
+                    'copied[1]=99 COPY_QUEUE(queue,backing,0,skip,copied,count,status) '
+                    'IF status=0 THEN result=copied[1] ELSE result=unused ENDIF',
+            'VAR queue FROM LIB:QUEUE_TYPE backing:ARRAY[30] OF INTEGER copied:ARRAY[2] OF INTEGER '
+            'raw,skip,count,status,result,unused:INTEGER use_zero:BOOLEAN',
+            'ROUTINE normalize(signed:INTEGER):INTEGER FROM LIB',
+        )
+        lib = self.module(
+            'LIB', declarations='VAR queue:QUEUE_TYPE',
+            routines='ROUTINE normalize(signed:INTEGER):INTEGER BEGIN RETURN (signed MOD (MAXINT-1))+1 END normalize',
+        )
+        initial = dict(initialized=True, sequence=30, entries=[[i, i] for i in range(1, 31)])
+        for raw, use_zero, count, result in ((-2147483646, False, 2, 2), (-1, False, 0, 99), (-1, True, 2, 1)):
+            with self.subTest(raw=raw, use_zero=use_zero):
+                context = dict(variables=[
+                    dict(program='LIB', path='QUEUE', type='QUEUE_TYPE', value=initial),
+                    dict(program='MAIN', path='RAW', type='INTEGER', value=raw),
+                    dict(program='MAIN', path='USE_ZERO', type='BOOLEAN', value=use_zero),
+                ])
+                doc = self.folder / (f'{raw}-{use_zero}.run.json')
+                prepared = create_project_document([main, lib], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('RAW', 'required'), ('USE_ZERO', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['COUNT'], values['STATUS'], values['RESULT']), (count, 0, result))
+
+    def test_linked_queue_controls_use_mask_bounds_and_short_abs(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) step=0 FOR step=1 TO 8 DO '
+                    'APPEND_QUEUE(step,queue,backing,entry,status) ENDFOR '
+                    'selector=(raw AND 7)+1 MODIFY_QUEUE(99,selector,queue,backing,edit_status) '
+                    'copied[1]=57 COPY_QUEUE(queue,backing,selector,ABS(delta),copied,count,status) '
+                    'IF (edit_status=0) AND (status=0) THEN result=copied[1] ELSE result=unused ENDIF',
+            'VAR queue:QUEUE_TYPE backing:ARRAY[8] OF INTEGER copied:ARRAY[4] OF INTEGER '
+            'raw,step,selector,entry,count,status,edit_status,result,unused:INTEGER delta:SHORT',
+        )
+        for raw, delta, count, result in ((-1, -1, 0, 57), (0, 0, 4, 99), (0, -32768, 0, 57)):
+            with self.subTest(raw=raw, delta=delta):
+                context = dict(variables=[dict(program='MAIN', path=path, type=kind, value=value)
+                                          for path, kind, value in [('RAW', 'INTEGER', raw), ('DELTA', 'SHORT', delta)]])
+                doc = self.folder / (f'{raw}-{delta}.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('DELTA', 'required'), ('RAW', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['COUNT'], values['STATUS'], values['EDIT_STATUS'], values['RESULT']),
+                                 (count, 0, 0, result))
+                self.assertEqual(values['QUEUE']['entries'][(raw & 7)][1], 99)
+
+    def test_linked_queue_copy_drops_overwritten_or_unsafe_bounds(self):
+        cases = (
+            ('skip=raw MOD 20 skip=raw', -1, 'must be nonnegative'),
+            ('skip=raw MOD (-20)', -1, 'must be nonnegative'),
+            ('skip=ABS(raw)', -2147483648, 'INTEGER overflow'),
+            ('skip=(raw MOD MAXINT)+1', -1, 'MAXINT'),
+        )
+        for index, (body, raw_value, message) in enumerate(cases):
+            with self.subTest(body=body):
+                main = self.module(
+                    'MAIN', 'INIT_QUEUE(queue) ' + body + ' COPY_QUEUE(queue,backing,0,skip,copied,count,status)',
+                    'VAR queue:QUEUE_TYPE backing,copied:ARRAY[1] OF INTEGER raw,skip,count,status:INTEGER',
+                )
+                context = dict(variables=[dict(program='MAIN', path='RAW', type='INTEGER', value=raw_value)])
+                doc = self.folder / (str(index)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'failed')
+                self.assertIn(message, results['error']['message'])
+
     def test_linked_queue_copy_requires_nonnegative_controls(self):
         for control in ('selector', 'skip'):
             with self.subTest(control=control):

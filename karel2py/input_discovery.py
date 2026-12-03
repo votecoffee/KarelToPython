@@ -40,7 +40,7 @@ from .input_teach_discovery import (
     TEACH_SCALAR_GETTERS, TEACH_SCALAR_SECTIONS, TEACH_SCALAR_SETTERS, TeachDiscovery, TeachFacts,
 )
 from .position_register_models import register_description
-from .input_queue_copy import copy_queue_cases, summarize_queue_copies
+from .input_queue_copy import copy_control_count, copy_queue_cases, summarize_queue_copies
 from .queue_operations import (
     QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
 )
@@ -62,7 +62,8 @@ from .inspection import (
 from .input_value_conversions import (
     MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value, array_dimensions as _array_dimensions,
     array_prefix_addresses, array_prefix_values, convert_value_facts, detached_facts, editable_aggregate_fields,
-    materialized_value, merge_scalar_choices, operand_cases, scalar_options, stored_value as _stored_value,
+    integer_operator_result, integer_value_bounds, materialized_value, merge_scalar_choices, operand_cases,
+    scalar_options, stored_value as _stored_value,
     variable_array_prefix_size, variable_transfer_policy,
 )
 from .schema_conversion import DATA_AGGREGATE_CONVERTERS, MODEL_CONVERSIONS, pythonic_schema_conversion
@@ -79,7 +80,6 @@ MAX_LOOP_ITERATIONS = 32
 MAX_INPUTS = 2048
 MAX_CALL_DEPTH = 32
 MAX_FACTS = 32767
-QUEUE_SELECTOR_MAX_ID = {'BYTE': 255, 'SHORT': 32766, 'INTEGER': 2147483646}
 MAX_BYTES = 16 * 1024 * 1024
 REGISTER_SERVICES = {
     'GET_REG': ('numeric', 'NUMERIC'), 'SET_INT_REG': ('numeric', 'INTEGER'), 'SET_REAL_REG': ('numeric', 'REAL'),
@@ -505,6 +505,7 @@ class _Flow:
     scalar_choices: dict = field(default_factory=dict)
     task_queues: dict = field(default_factory=dict)
     task_file_outputs: MemoryOutputs | None = field(default_factory=MemoryOutputs)
+    integer_bounds: dict = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -516,7 +517,8 @@ class _Flow:
                      self.named_bindings.copy(),self.creation_counts.copy(),self.allocated_variable_units,
                      self.program_attributes.copy(),self.numeric_kinds.copy(),self.port_simulation.copy(),
                      self.position_cells.copy(),self.position_order_unknown,self.robot_tables.copy(),
-                     self.teach.copy(), self.scalar_choices.copy(), self.task_queues.copy(), self.task_file_outputs)
+                     self.teach.copy(), self.scalar_choices.copy(), self.task_queues.copy(), self.task_file_outputs,
+                     self.integer_bounds.copy())
 
     def take(self, other):
         self.handlers = other.handlers
@@ -543,6 +545,7 @@ class _Flow:
         self.scalar_choices = other.scalar_choices
         self.task_queues = other.task_queues
         self.task_file_outputs = other.task_file_outputs
+        self.integer_bounds = other.integer_bounds
 
 
 def _merge(flows):
@@ -564,6 +567,19 @@ def _merge(flows):
             merged = merge_scalar_choices(groups)
             if len(merged) > 1:
                 choices[key] = merged
+    bounds = {}
+    for key in set().union(*(flow.integer_bounds for flow in live)) - constants.keys():
+        limits = []
+        for flow in live:
+            if key not in flow.defined:
+                break
+            constant = flow.constants.get(key)
+            bound = (constant, constant) if type(constant) is int else flow.integer_bounds.get(key)
+            if bound is None:
+                break
+            limits.append(bound)
+        else:
+            bounds[key] = (min(lower for lower, _ in limits), max(upper for _, upper in limits))
     handlers = {}
     for flow in live:
         for key, definitions in flow.handlers.items():
@@ -640,7 +656,7 @@ def _merge(flows):
                  merge_positions([flow.position_cells for flow in live], _merged_value),
                  any(flow.position_order_unknown for flow in live),
                  RobotTableFacts.merge([flow.robot_tables for flow in live]),
-                 TeachFacts.merge([flow.teach for flow in live], _merged_value), choices, queues, files)
+                 TeachFacts.merge([flow.teach for flow in live], _merged_value), choices, queues, files, bounds)
 
 
 def _path_record_identity(part):
@@ -700,8 +716,13 @@ def _merged_value(values,spec=None):
     choices = ()
     if constant is UNKNOWN and schema and schema[0] in ('INTEGER', 'BOOLEAN', 'STRING'):
         choices = merge_scalar_choices(scalar_options(item) for item in values)
+    bounds = None
+    if constant is UNKNOWN and any(item.integer_bounds is not None for item in values):
+        limits = [integer_value_bounds(item) for item in values]
+        if all(limit is not None for limit in limits):
+            bounds = (min(lower for lower, _ in limits), max(upper for _, upper in limits))
     return _Value(constant, all(item.complete for item in values), schema, facts, path_records,
-                  uninitialized=all(item.uninitialized for item in values), scalar_choices=choices)
+                  uninitialized=all(item.uninitialized for item in values), scalar_choices=choices, integer_bounds=bounds)
 
 
 class _Analyzer(TeachDiscovery):
@@ -776,6 +797,7 @@ class _Analyzer(TeachDiscovery):
             self.lose_task_order(flow)
         flow.opaque=True;flow.defined.clear();flow.assigned.clear();flow.constants.clear()
         flow.scalar_choices.clear()
+        flow.integer_bounds.clear()
         flow.task_queues.clear()
         flow.task_file_outputs = None
         flow.uninitialized.clear()
@@ -1603,13 +1625,15 @@ class _Analyzer(TeachDiscovery):
                     flow.constants.get(leaf.key, UNKNOWN) if leaf.key in flow.defined else UNKNOWN,
                     leaf.key in initialized, leaf.spec, uninitialized=self.leaf_uninitialized(leaf, flow),
                     scalar_choices=flow.scalar_choices.get(leaf.key, ()) if leaf.key in flow.defined else (),
+                    integer_bounds=flow.integer_bounds.get(leaf.key) if leaf.key in flow.defined else None,
                 )
                 for leaf in leaves
             }
         uninitialized = bool(scalar and raw_scalar and self.leaf_uninitialized(loc, flow))
         return _Value(flow.constants.get(loc.key, UNKNOWN) if loc.key in flow.defined else UNKNOWN,
                       complete, loc.spec, facts, uninitialized=uninitialized,
-                      scalar_choices=flow.scalar_choices.get(loc.key, ()) if loc.key in flow.defined else ())
+                      scalar_choices=flow.scalar_choices.get(loc.key, ()) if loc.key in flow.defined else (),
+                      integer_bounds=flow.integer_bounds.get(loc.key) if loc.key in flow.defined else None)
 
     def copy_requires_complete(self,target,source):
         self.tick()
@@ -1636,6 +1660,7 @@ class _Analyzer(TeachDiscovery):
             if value.spec != loc.spec:
                 fact.constant = UNKNOWN
                 fact.scalar_choices = ()
+                fact.integer_bounds = None
             facts[key]=fact
         return _Value(stored.constant,all(fact.complete for fact in facts.values()),loc.spec,facts)
 
@@ -1704,6 +1729,7 @@ class _Analyzer(TeachDiscovery):
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
+            flow.integer_bounds.pop(key, None)
             fact=stored.facts.get(leaf.parts[len(loc.parts):],_Value(complete=False)) if stored.facts is not None else stored
             if not fact.complete:flow.defined.discard(key)
             if definite or not fact.uninitialized:
@@ -1718,6 +1744,8 @@ class _Analyzer(TeachDiscovery):
                         flow.constants[key] = fact.constant
                     elif fact.complete and fact.scalar_choices:
                         flow.scalar_choices[key] = fact.scalar_choices
+                    if fact.complete and fact.integer_bounds is not None:
+                        flow.integer_bounds[key] = fact.integer_bounds
         if len(flow.maybe)>MAX_FACTS:raise _Limit('Analysis storage limit reached')
 
     def logical(self,node,left,flow,conditional,*,typed=True):
@@ -1933,11 +1961,18 @@ class _Analyzer(TeachDiscovery):
                         elif value=='>=':result=a>=b
                         elif value=='AND':result=(a and b) if type(a) is bool and type(b) is bool else a & b
                         elif value=='OR':result=(a or b) if type(a) is bool and type(b) is bool else a | b
+                        elif value=='MOD':
+                            with rt._numeric_scope('pythonic'):
+                                result=rt.binary(value,a,b,node.get('line'))
                         else:return _Value()
                     if (type(result) in (bool,int,float,str) and (type(result) is not str or len(result)<=254)
                             and (type(result) is not int or result.bit_length()<=64)
                             and (type(result) is not float or math.isfinite(result))):return _Value(result)
-                except (ArithmeticError,TypeError,ValueError):pass
+                except (ArithmeticError,TypeError,ValueError,rt.KarelRuntimeError):pass
+            elif value in ('MOD', 'AND', '+', '-'):
+                bounded = integer_operator_result(value, values)
+                if bounded is not None:
+                    return bounded
             return _Value(spec=['BOOLEAN'] if kind=='binary' and value in ('=','<>','<','<=','>','>=') else None)
         if kind == 'call':
             result = self.call(node, flow, conditional, statement_call=statement_call,
@@ -1987,7 +2022,11 @@ class _Analyzer(TeachDiscovery):
             return _Value(complete=False)
         complete=complete and all(value.complete for value in values)
         known=[value.constant for value in values]
-        if not complete or any(value is UNKNOWN for value in known):return _Value(complete=complete)
+        if not complete:
+            return _Value(complete=False)
+        if any(value is UNKNOWN for value in known):
+            bounded = integer_operator_result(name, values) if name == 'ABS' else None
+            return bounded if bounded is not None else _Value()
         if any(type(value) not in (bool,int,float,str) or type(value) is int and value.bit_length()>64
                or type(value) is str and len(value)>254 for value in known):return _Value()
         try:
@@ -4197,9 +4236,10 @@ class _Analyzer(TeachDiscovery):
         self.bank_status(status, code, flow, node)
 
     def invalidate_bank_constants(self, kind, flow):
-        self.tick(len(flow.constants) + len(flow.scalar_choices))
+        self.tick(len(flow.constants) + len(flow.scalar_choices) + len(flow.integer_bounds))
         flow.constants = {key: value for key, value in flow.constants.items() if key[0] != kind}
         flow.scalar_choices = {key: values for key, values in flow.scalar_choices.items() if key[0] != kind}
+        flow.integer_bounds = {key: bounds for key, bounds in flow.integer_bounds.items() if key[0] != kind}
 
     def register_transfer(self, operation, inputs, outputs, node, flow, conditional, stable):
         service, kind = REGISTER_SERVICES[operation]
@@ -6012,12 +6052,17 @@ class _Analyzer(TeachDiscovery):
         if not choices and self.editable_queue_integer(selector):
             # Zero is the common miss case for edits. A full insert and an
             # edit on an empty queue do not depend on the selected ID.
-            highest_entry = QUEUE_SELECTOR_MAX_ID[selector.spec[0]]
+            bounds = integer_value_bounds(selector)
+            if bounds is None:
+                raise _TaskOrderUnknown()
+            lower, upper = bounds
             if not entries or (name == 'INSERT_QUEUE' and len(entries) == capacity):
                 choices = (0,)
+            elif lower == upper:
+                choices = (lower,)
             else:
                 self.tick(len(entries))
-                if all(entry > highest_entry for entry, _ in entries):
+                if all(not lower <= entry <= upper for entry, _ in entries):
                     choices = (0,)
         if not choices:
             raise _TaskOrderUnknown()
@@ -6025,8 +6070,10 @@ class _Analyzer(TeachDiscovery):
 
     def task_queue_copy_options(self, value, line):
         choices = scalar_options(value)
-        if not choices and self.editable_queue_integer(value) and value.spec == ['BYTE']:
-            return range(256)
+        if not choices:
+            bounds = integer_value_bounds(value)
+            if bounds is not None and bounds[0] >= 0:
+                return range(bounds[0], bounds[1] + 1)
         controls = sorted(rt.integer(item, line) for item in choices or (value.constant,))
         if controls[0] < 0:
             raise _TaskOrderUnknown()
@@ -6061,8 +6108,11 @@ class _Analyzer(TeachDiscovery):
         selectors = self.task_queue_copy_options(selector, line)
         skips = self.task_queue_copy_options(skip, line)
         entries = previous.entries
+        selector_cases = copy_control_count(selectors)
+        if isinstance(selectors, range):
+            selector_cases = min(selector_cases, len(entries) + 1)
         skip_cases = 1 if isinstance(skips, range) else len(skips)
-        self.tick(len(entries) + len(selectors) * skip_cases)
+        self.tick(len(entries) + selector_cases * skip_cases)
         cases = copy_queue_cases(entries, selectors, skips)
         values = [item if item is UNKNOWN else rt.checked(rt.INTEGER, item, line) for _, item in entries]
         summary = None
@@ -6130,11 +6180,15 @@ class _Analyzer(TeachDiscovery):
         if status.spec != ['INTEGER']:
             raise _TaskOrderUnknown()
         line = node.get('line')
-        limit = QUEUE_SELECTOR_MAX_ID[selector.spec[0]]
+        bounds = integer_value_bounds(selector)
+        if bounds is None:
+            raise _TaskOrderUnknown()
+        lower, upper = bounds
         self.tick(len(previous.entries) + capacity)
         value = self.task_queue_payload(payload, line)
-        can_match = any(entry <= limit for entry, _ in previous.entries)
-        if can_match and value is not UNKNOWN:
+        matches = sum(lower <= entry <= upper for entry, _ in previous.entries)
+        can_miss = matches < upper - lower + 1
+        if matches and value is not UNKNOWN:
             value = rt.checked(rt.INTEGER, value, line)
 
         replacement = _Value(value, spec=['INTEGER'])
@@ -6143,15 +6197,15 @@ class _Analyzer(TeachDiscovery):
             if old is not UNKNOWN:
                 old = rt.checked(rt.INTEGER, old, line)
             fact = _Value(old, spec=['INTEGER'])
-            # Zero always misses. A reachable entry can retain its old value
-            # or receive the replacement, independently of the other slots.
-            if entry <= limit:
-                fact = _merged_value([fact, replacement])
+            if lower <= entry <= upper:
+                fact = _merged_value([fact, replacement]) if can_miss or matches > 1 else replacement
             entries.append((entry, fact.constant))
             backing.append(fact)
         backing.extend([_Value(0, spec=['INTEGER'])] * (capacity - len(backing)))
-        result = (_Value(spec=status.spec, scalar_choices=(QUEUE_OK, QUEUE_ENTRY_NOT_FOUND))
-                  if can_match else _Value(QUEUE_ENTRY_NOT_FOUND, spec=status.spec))
+        if matches and can_miss:
+            result = _Value(spec=status.spec, scalar_choices=(QUEUE_OK, QUEUE_ENTRY_NOT_FOUND))
+        else:
+            result = _Value(QUEUE_OK if matches else QUEUE_ENTRY_NOT_FOUND, spec=status.spec)
 
         for index, fact in enumerate(backing, 1):
             self.write(self.child(buffer, 'index', index, node), fact, flow, node)
@@ -7091,7 +7145,8 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         operands = tuple(value.constant for value in values)
         if any(value is UNKNOWN for value in operands):
-            return _Value(complete=all(value.complete for value in values))
+            bounded = integer_operator_result(node['value'], values) if node['value'] in ('MOD', 'AND', '+', '-') else None
+            return bounded if bounded is not None else _Value(complete=all(value.complete for value in values))
         if any(type(value) not in (bool, int, float, str) for value in operands):
             raise _TaskOrderUnknown()
         operation = rt.unary if node['kind'] == 'unary' else rt.binary
@@ -7751,6 +7806,7 @@ class _Analyzer(TeachDiscovery):
             setattr(flow,field_name,{key for key in getattr(flow,field_name) if key[1]!=owner})
         flow.constants={key:value for key,value in flow.constants.items() if key[1]!=owner}
         flow.scalar_choices = {key: values for key, values in flow.scalar_choices.items() if key[1] != owner}
+        flow.integer_bounds = {key: bounds for key, bounds in flow.integer_bounds.items() if key[1] != owner}
         flow.path_orders = {key: order for key, order in flow.path_orders.items() if key is None or key[1] != owner}
         flow.retired_paths = {key: order for key, order in flow.retired_paths.items() if key[0][1] != owner}
         flow.record_storage = {key: stored for key, stored in flow.record_storage.items() if key[1] != owner}
@@ -8235,6 +8291,7 @@ class _Analyzer(TeachDiscovery):
             self.lose_task_order(flow)
             before=flow.copy();body=flow.copy();body.constants.clear()
             body.scalar_choices.clear()
+            body.integer_bounds.clear()
             self.block(node['body'],body,True)
             if not body.stopped:self.expr(args[0],body,True)
             flow.take(_merge([before,body]));return
@@ -8244,6 +8301,7 @@ class _Analyzer(TeachDiscovery):
             exits_before_body = len(self.exits)
             flow.constants.clear()
             flow.scalar_choices.clear()
+            flow.integer_bounds.clear()
             self.repeat_depth += 1
             try:
                 self.block(node['body'],flow,conditional)
@@ -8280,6 +8338,7 @@ class _Analyzer(TeachDiscovery):
                 self.lose_task_order(flow)
                 before=flow.copy();body=flow.copy();body.constants.clear()
                 body.scalar_choices.clear()
+                body.integer_bounds.clear()
                 self.block(node['body'],body,True);flow.take(_merge([before,body]))
             if loc:
                 self.write(loc,_Value(complete=False),flow,node)

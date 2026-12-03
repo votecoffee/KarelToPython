@@ -13,6 +13,7 @@ UNKNOWN = object()
 SCALARS = {'INTEGER', 'BYTE', 'SHORT', 'REAL', 'BOOLEAN', 'STRING', 'NUMERIC'}
 MAX_SCALAR_CHOICES = 8
 MAX_SERVICE_CASES = 24
+INTEGER_DOMAINS = {'BYTE': (0, 255), 'SHORT': (-32768, 32766), 'INTEGER': (-2147483648, 2147483647)}
 
 
 @dataclass
@@ -25,6 +26,7 @@ class Value:
     uninitialized: bool = False  # Positive proof, separate from incomplete knowledge.
     whole_record_missing: bool = False
     scalar_choices: tuple = ()
+    integer_bounds: tuple[int, int] | None = None
 
 
 def scalar_options(value):
@@ -46,6 +48,61 @@ def merge_scalar_choices(groups):
             if len(choices) > MAX_SCALAR_CHOICES:
                 return ()
     return tuple(choices.values())
+
+
+def integer_value_bounds(value):
+    if not value.complete or value.uninitialized:
+        return None
+    if type(value.constant) is int:
+        bounds = (value.constant, value.constant)
+    elif value.constant is UNKNOWN and value.spec and value.spec[0] in INTEGER_DOMAINS:
+        choices = value.scalar_choices
+        if choices:
+            if any(type(item) is not int for item in choices):
+                return None
+            bounds = (min(choices), max(choices))
+        else:
+            bounds = value.integer_bounds or INTEGER_DOMAINS[value.spec[0]]
+    else:
+        return None
+    lower, upper = INTEGER_DOMAINS['INTEGER']
+    return bounds if lower <= bounds[0] <= bounds[1] <= upper else None
+
+
+def integer_operator_result(operator, values):
+    """Retain bounds for integer operations that are safe throughout the operands' ranges."""
+    limits = [integer_value_bounds(value) for value in values]
+    if any(limit is None for limit in limits):
+        return None
+    lo, hi = limits[0]
+    if len(limits) == 1:
+        if operator == '-':
+            lo, hi = -hi, -lo
+        elif operator == 'ABS':
+            lo, hi = 0 if lo <= 0 <= hi else min(abs(lo), abs(hi)), max(abs(lo), abs(hi))
+        elif operator != '+':
+            return None
+    else:
+        other_lo, other_hi = limits[1]
+        if operator == 'MOD' and other_lo == other_hi and other_lo != 0:
+            lo, hi = (0, other_hi - 1) if other_lo > 0 else (other_lo + 1, 0)
+        elif operator == 'AND':
+            masks = [lower for lower, upper in limits if 0 <= lower == upper]
+            if not masks:
+                return None
+            lo, hi = 0, min(masks)
+        elif operator == '+':
+            lo, hi = lo + other_lo, hi + other_hi
+        elif operator == '-':
+            lo, hi = lo - other_hi, hi - other_lo
+        else:
+            return None
+    lower, upper = INTEGER_DOMAINS['INTEGER']
+    if lo < lower or hi > upper:
+        return None
+    if lo == hi:
+        return Value(lo, spec=['INTEGER'])
+    return Value(spec=['INTEGER'], integer_bounds=(lo, hi))
 
 
 def operand_cases(values, indices):
@@ -91,7 +148,17 @@ def stored_value(spec, value):
         constant = UNKNOWN
     if spec == ['SHORT'] and constant == 32767:
         complete, uninitialized = False, True
-    if spec == ['SHORT'] and value.constant is UNKNOWN and value.spec not in (['SHORT'], ['BYTE']):
+    bounds = value.integer_bounds
+    domain = INTEGER_DOMAINS.get(spec[0]) if spec else None
+    if bounds is not None and domain is not None:
+        lower, upper = domain
+        if spec == ['INTEGER']:
+            upper -= 1  # MAXINT is a valid expression but reserved in INTEGER cells.
+        if not lower <= bounds[0] <= bounds[1] <= upper:
+            bounds = None
+    else:
+        bounds = None
+    if spec == ['SHORT'] and value.constant is UNKNOWN and value.spec not in (['SHORT'], ['BYTE']) and bounds is None:
         complete = False
     if spec and spec[0] == 'ARRAY' and value.spec and value.spec[0] == 'ARRAY':
         _, target = array_dimensions(spec)
@@ -106,7 +173,8 @@ def stored_value(spec, value):
             type(item) is str and len(item) <= spec[1] for item in value.scalar_choices
         ):
             choices = value.scalar_choices
-    return Value(constant, complete, spec, uninitialized=uninitialized, scalar_choices=choices)
+    return Value(constant, complete, spec, uninitialized=uninitialized, scalar_choices=choices,
+                 integer_bounds=bounds if complete and not uninitialized else None)
 
 
 def _indices(shape):
@@ -221,7 +289,8 @@ def _cast_scalar(expected, actual, source):
     if source.uninitialized:
         return Value(complete=False, spec=schema, uninitialized=True)
     if not source.complete or source.constant is UNKNOWN:
-        return stored_value(schema, Value(complete=source.complete, spec=list(actual)))
+        return stored_value(schema, Value(complete=source.complete, spec=list(actual),
+                                          integer_bounds=source.integer_bounds))
     value = rt.checked(actual, source.constant)
     if expected != actual:
         if rt.real_integral_kind(expected, actual):

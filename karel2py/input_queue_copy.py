@@ -12,27 +12,41 @@ class QueueCopySummary:
     may_miss: bool
 
 
+def copy_control_count(values):
+    return values.stop - values.start if isinstance(values, range) else len(values)
+
+
 def copy_queue_cases(entries, selectors, skips):
-    """Reduce validated controls to absolute starts and one representative miss."""
-    if len(selectors) == len(skips) == 1:
+    """Reduce finite controls or contiguous ranges to absolute starts and one miss."""
+    if copy_control_count(selectors) == copy_control_count(skips) == 1:
         return ((selectors[0], skips[0]),)
     stop = len(entries)
     positions = {entry_id: index for index, (entry_id, _) in enumerate(entries)}
     positions[0] = 0
-    firsts = sorted({positions[selector] for selector in selectors if selector in positions})
+    if isinstance(selectors, range):
+        reachable = [first for selector, first in positions.items() if selector in selectors]
+        missing = None
+        if len(reachable) < copy_control_count(selectors):
+            missing = selectors.start
+            while missing in positions:
+                missing += 1
+    else:
+        reachable = [positions[selector] for selector in selectors if selector in positions]
+        missing = next((selector for selector in selectors if selector not in positions), None)
+    firsts = sorted(set(reachable))
     if isinstance(skips, range):
-        # Editable BYTE skips form consecutive spans. Enumerate each merged
-        # span once rather than visiting the selector/skip cross product.
+        # Consecutive skips form spans. Enumerate each merged span once
+        # rather than visiting the selector/skip cross product.
         starts = []
         last = -1
         for first in firsts:
-            end = min(first + skips[-1], stop)
-            starts.extend(range(max(first, last + 1), end + 1))
+            begin = min(first + skips.start, stop)
+            end = min(first + skips.stop - 1, stop)
+            starts.extend(range(max(begin, last + 1), end + 1))
             last = end
     else:
         starts = sorted({min(first + skip, stop) for first in firsts for skip in skips})
     cases = tuple((0, start) for start in starts)
-    missing = next((selector for selector in selectors if selector not in positions), None)
     return cases if missing is None else (*cases, (missing, skips[0]))
 
 

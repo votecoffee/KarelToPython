@@ -1031,7 +1031,12 @@ records both the success and miss statuses when either can occur. This
 works without enumerating all possible selected entries. Edits with BYTE or SHORT selectors exclude IDs outside the
 selector's initialized type range. An edit that can only miss preserves the
 original entries and reports a miss. `COPY_QUEUE` follows known alternatives and
-editable BYTE controls. It groups combinations that start at the same entry.
+editable BYTE controls. Signed controls can use proven nonnegative ranges
+from expressions such as `n MOD 256`, `n AND 255`, or `ABS` of an initialized
+SHORT. These ranges survive checked scalar assignments, linked INTEGER
+results, and branches that all establish a range. Copy discovery considers
+only matching queue IDs and the possible miss, even when the integer range
+is much larger than the queue. It groups combinations that start at the same entry.
 When many starts are possible, it combines the shortest and longest prefixes
 to determine which cells are always written and which can retain their
 earlier values. The count and status reflect the possible outcomes. A copied
