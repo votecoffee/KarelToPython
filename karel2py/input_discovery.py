@@ -40,7 +40,9 @@ from .input_teach_discovery import (
     TEACH_SCALAR_GETTERS, TEACH_SCALAR_SECTIONS, TEACH_SCALAR_SETTERS, TeachDiscovery, TeachFacts,
 )
 from .position_register_models import register_description
-from .queue_operations import QUEUE_EDIT_INPUTS, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit
+from .queue_operations import (
+    QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
+)
 from .input_robot_tables import RobotTableFacts
 from .input_robot_transfers import inspect_robot_variable, transfer_robot_variable
 from .input_robot_values import (
@@ -76,6 +78,7 @@ MAX_LOOP_ITERATIONS = 32
 MAX_INPUTS = 2048
 MAX_CALL_DEPTH = 32
 MAX_FACTS = 32767
+QUEUE_SELECTOR_MAX_ID = {'BYTE': 255, 'SHORT': 32766, 'INTEGER': 2147483646}
 MAX_BYTES = 16 * 1024 * 1024
 REGISTER_SERVICES = {
     'GET_REG': ('numeric', 'NUMERIC'), 'SET_INT_REG': ('numeric', 'INTEGER'), 'SET_REAL_REG': ('numeric', 'REAL'),
@@ -5993,11 +5996,14 @@ class _Analyzer(TeachDiscovery):
         return (value.constant is UNKNOWN and value.complete and not value.uninitialized
                 and value.spec and value.spec[0] in INTEGRAL_TYPES)
 
+    def task_queue_payload(self, value, line):
+        return UNKNOWN if self.editable_queue_integer(value) else rt.integer(value.constant, line)
+
     def task_queue_edit_cases(self, name, operands, entries, capacity, line):
         payload = ()
         if name in QUEUE_VALUE_EDITS:
             value, *operands = operands
-            payload = (UNKNOWN if self.editable_queue_integer(value) else rt.integer(value.constant, line),)
+            payload = (self.task_queue_payload(value, line),)
         if not operands:
             return (payload,)
 
@@ -6006,14 +6012,13 @@ class _Analyzer(TeachDiscovery):
         if not choices and self.editable_queue_integer(selector):
             # Zero is the common miss case for edits. A full insert and an
             # edit on an empty queue do not depend on the selected ID.
-            highest_entry = {'BYTE': 255, 'SHORT': 32766}.get(selector.spec[0])
+            highest_entry = QUEUE_SELECTOR_MAX_ID[selector.spec[0]]
             if not entries or (name == 'INSERT_QUEUE' and len(entries) == capacity):
                 choices = (0,)
-            elif name == 'MODIFY_QUEUE' or highest_entry is not None:
+            else:
                 self.tick(len(entries))
-                hits = tuple(entry for entry, _ in entries if highest_entry is None or entry <= highest_entry)
-                if not hits or (name == 'MODIFY_QUEUE' and len(hits) < MAX_SERVICE_CASES):
-                    choices = (0, *hits)
+                if all(entry > highest_entry for entry, _ in entries):
+                    choices = (0,)
         if not choices:
             raise _TaskOrderUnknown()
         return tuple((*payload, rt.integer(choice, line)) for choice in choices)
@@ -6105,6 +6110,39 @@ class _Analyzer(TeachDiscovery):
             entries = tuple(merged)
         return replace(previous, entries=entries, sequence=first.sequence, buffer=buffer.key)
 
+    def apply_task_queue_editable_modify(self, node, actuals, previous, capacity, flow):
+        payload, selector, queue, buffer, status = actuals
+        if status.spec != ['INTEGER']:
+            raise _TaskOrderUnknown()
+        line = node.get('line')
+        limit = QUEUE_SELECTOR_MAX_ID[selector.spec[0]]
+        self.tick(len(previous.entries) + capacity)
+        value = self.task_queue_payload(payload, line)
+        can_match = any(entry <= limit for entry, _ in previous.entries)
+        if can_match and value is not UNKNOWN:
+            value = rt.checked(rt.INTEGER, value, line)
+
+        replacement = _Value(value, spec=['INTEGER'])
+        entries, backing = [], []
+        for entry, old in previous.entries:
+            if old is not UNKNOWN:
+                old = rt.checked(rt.INTEGER, old, line)
+            fact = _Value(old, spec=['INTEGER'])
+            # Zero always misses. A reachable entry can retain its old value
+            # or receive the replacement, independently of the other slots.
+            if entry <= limit:
+                fact = _merged_value([fact, replacement])
+            entries.append((entry, fact.constant))
+            backing.append(fact)
+        backing.extend([_Value(0, spec=['INTEGER'])] * (capacity - len(backing)))
+        result = (_Value(spec=status.spec, scalar_choices=(QUEUE_OK, QUEUE_ENTRY_NOT_FOUND))
+                  if can_match else _Value(QUEUE_ENTRY_NOT_FOUND, spec=status.spec))
+
+        for index, fact in enumerate(backing, 1):
+            self.write(self.child(buffer, 'index', index, node), fact, flow, node)
+        self.write(status, result, flow, node)
+        flow.task_queues[queue.key] = replace(previous, entries=tuple(entries), buffer=buffer.key)
+
     def apply_task_queue_call(self, node, actuals, flow):
         name = node['value']
         offset = QUEUE_EDIT_INPUTS.get(name, 0)
@@ -6127,6 +6165,10 @@ class _Analyzer(TeachDiscovery):
 
         try:
             with rt._numeric_scope('pythonic'):
+                if (name == 'MODIFY_QUEUE' and self.editable_queue_integer(actuals[1])
+                        and not scalar_options(actuals[1])):
+                    self.apply_task_queue_editable_modify(node, actuals, previous, capacity, flow)
+                    return
                 plans = self.task_queue_edit_plans(name, actuals, previous, capacity, node.get('line'))
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None

@@ -1025,9 +1025,10 @@ while tracking ordering, IDs, status, and the backing ARRAY. A full queue
 still returns its capacity status and preserves the entry output.
 `COPY_QUEUE` and `GET_QUEUE` carry editable values to their output cells.
 Programs can use these checks without a FILE backend. For an editable
-`MODIFY_QUEUE` selector on a small queue, discovery follows every possible
-match and the miss. It retains the ordered IDs and merges the possible values
-and statuses. Edits with BYTE or SHORT selectors exclude IDs outside the
+`MODIFY_QUEUE` selector, discovery tracks the old and replacement values
+for each reachable entry. It retains the ordered IDs and sequence and
+records both the success and miss statuses when either can occur. This
+works without enumerating all possible selected entries. Edits with BYTE or SHORT selectors exclude IDs outside the
 selector's initialized type range. An edit that can only miss preserves the
 original entries and reports a miss. `COPY_QUEUE` follows known alternatives and
 editable BYTE controls. It groups combinations that start at the same entry,

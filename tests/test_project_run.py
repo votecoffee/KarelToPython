@@ -622,6 +622,55 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(values['RESULT'], expected)
                 self.assertEqual(values['QUEUE']['entries'], [[1, 73 if selector == 1 else 7]])
 
+    def test_linked_editable_modify_retains_facts_for_large_queues(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) step=0 FOR step=1 TO 30 DO '
+                    'APPEND_QUEUE(step,queue,backing,entry,status) ENDFOR '
+                    'MODIFY_QUEUE(17,selector,queue,backing,status) '
+                    'IF (backing[17]=17) AND (backing[31]=0) THEN '
+                    'IF status=0 THEN result=hit ELSE result=miss ENDIF ELSE result=unused ENDIF',
+            'VAR queue:QUEUE_TYPE backing:ARRAY[31] OF INTEGER '
+            'step,entry,status,selector,result,hit,miss,unused:INTEGER',
+        )
+        for selector, expected in ((1, 17), (17, 17), (999, 91)):
+            with self.subTest(selector=selector):
+                context = dict(variables=[dict(program='MAIN', path=path, type='INTEGER', value=value)
+                                          for path, value in [('SELECTOR', selector), ('HIT', 17), ('MISS', 91)]])
+                doc = self.folder / (str(selector)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('HIT', 'conditional'), ('MISS', 'conditional'), ('SELECTOR', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                rows = [17 if index == selector else index for index in range(1, 31)]
+                self.assertEqual(values['RESULT'], expected)
+                self.assertEqual(values['QUEUE']['entries'], [[index, value] for index, value in enumerate(rows, 1)])
+                self.assertEqual(values['BACKING'], rows + [0])
+
+    def test_linked_editable_modify_validates_replacement_only_when_reachable(self):
+        for seed in (False, True):
+            with self.subTest(seed=seed):
+                append = 'APPEND_QUEUE(17,queue,backing,entry,status) ' if seed else ''
+                main = self.module(
+                    'MAIN', 'INIT_QUEUE(queue) ' + append + 'MODIFY_QUEUE(MAXINT,selector,queue,backing,status) '
+                            'IF status=0 THEN GET_QUEUE(queue,backing,result,entry,status) ENDIF',
+                    'VAR queue:QUEUE_TYPE backing:ARRAY[2] OF INTEGER entry,status,selector,result:INTEGER',
+                )
+                context = dict(variables=[dict(program='MAIN', path='SELECTOR', type='INTEGER', value=1)])
+                doc = self.folder / (str(seed)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertEqual(prepared['inputs']['template']['discovery']['complete'], not seed)
+                results = runner.run_document(doc)['results']
+                if seed:
+                    self.assertEqual(results['status'], 'failed')
+                    self.assertIn('MAXINT', results['error']['message'])
+                else:
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    self.assertEqual(results['programs']['MAIN']['values']['STATUS'], 1)
+
     def test_linked_copy_queue_joins_finite_selectors_and_preserves_uncopied_cells(self):
         main = self.module(
             'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(10,queue,backing,entry,status) '

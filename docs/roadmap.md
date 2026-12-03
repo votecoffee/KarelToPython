@@ -89,10 +89,10 @@ records or entries. Queue calls retain evaluated operands through pauses and
 track edits, removals, and copies, including entry IDs and partial output writes.
 Linked entries also follow checked queue operations without a FILE backend.
 Editable INTEGER payloads retain their positions and queue IDs through
-insertion, modification, copy, and retrieval. Discovery merges possible
-`MODIFY_QUEUE` matches when the ordered IDs agree, uses BYTE and SHORT limits
-for entry ID edits, and follows bounded `COPY_QUEUE` start positions with
-known choices or editable BYTE controls.
+insertion, modification, copy, and retrieval. An editable `MODIFY_QUEUE`
+selector keeps per-entry value facts and ordered IDs without enumerating its
+matches. Discovery uses BYTE and SHORT limits for entry ID edits and follows
+bounded `COPY_QUEUE` start positions with known choices or editable BYTE controls.
 Predefined memory FILE aliases and declared FILE cells support text and binary
 output in checked child slices. Declaration-based OPEN captures the receiver
 before its mode and name. Attribute, seek, and availability calls retain
