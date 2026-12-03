@@ -49,7 +49,8 @@ def array_state_values(shape,payload):
     return [value for row in payload for value in array_state_values(shape[1:],row)]
 
 
-def restore_value(spec, payload):
+def restore_value(spec, payload, *, flat_arrays=False):
+    """Restore a typed payload using physical ARRAY fields inside PATH records."""
     runtime=rt(); spec=tuple_spec(spec)
     if runtime.file_storage_type(spec): raise ValueError('FILE handles and FILE ARRAYs are not persistent values')
     if runtime.collection_array_type(spec):return restore_collection_array(spec,payload)
@@ -60,14 +61,20 @@ def restore_value(spec, payload):
         return runtime.UNKNOWN_BYTE
     if spec[0]=='ARRAY':
         result=runtime.Array(spec)
-        try:
-            values=array_state_values(result.shape,payload)
-            restored=[restore_value(spec[2],item) for item in values]
-        except (ValueError,runtime.KarelRuntimeError):
-            # Earlier configurations accepted flat physical storage, including
-            # singleton dimensions. Keep that explicit representation readable.
-            if len(result.shape)==1 or type(payload) is not list or len(payload)!=len(result.values): raise
-            restored=[restore_value(spec[2],item) for item in payload]
+        if flat_arrays:
+            # PATH fields always use the physical layout, including named elements.
+            if type(payload) is not list or len(payload)!=len(result.values):
+                raise ValueError('PATH ARRAY field state shape mismatch')
+            restored=[restore_value(spec[2],item,flat_arrays=True) for item in payload]
+        else:
+            try:
+                values=array_state_values(result.shape,payload)
+                restored=[restore_value(spec[2],item) for item in values]
+            except (ValueError,runtime.KarelRuntimeError):
+                # Earlier configurations accepted flat physical storage, including
+                # singleton dimensions. Keep that explicit representation readable.
+                if len(result.shape)==1 or type(payload) is not list or len(payload)!=len(result.values): raise
+                restored=[restore_value(spec[2],item) for item in payload]
         result.values[:]=restored
         return result
     if spec[0]=='JOINTPOS':
@@ -83,7 +90,8 @@ def restore_value(spec, payload):
         fields={key.upper():value for key,value in payload.items()}
         if set(fields)!=set(result.types): raise ValueError('Record state fields do not match its type')
         for key,member in result.types.items():
-            result.values[key]=runtime.replace_value(result.values[key],restore_value(member,fields[key]))
+            restored=restore_value(member,fields[key],flat_arrays=flat_arrays)
+            result.values[key]=runtime.replace_value(result.values[key],restored)
         if runtime.fully_initialized(result): return runtime.checked(spec,result)
         return result
     return runtime.checked(spec,payload)
@@ -327,8 +335,8 @@ def restore_collection(spec,payload):
             for member in item: check_markers(member)
     check_markers(payload)
     value=runtime.PathValue(spec)
-    value.nodes=[restore_value(value.node_spec,node) for node in payload['nodes']]
-    value.data=restore_value(spec[2],payload['data']) if spec[2] else None
+    value.nodes=[restore_value(value.node_spec,node,flat_arrays=True) for node in payload['nodes']]
+    value.data=restore_value(spec[2],payload['data'],flat_arrays=True) if spec[2] else None
     if collection_payload(spec,value)!=payload: raise ValueError('PATH payload must preserve canonical fields, capacities and missing markers')
     return value
 

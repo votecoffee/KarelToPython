@@ -221,6 +221,34 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['text_output'], ' 31 32\n')
 
+    def test_linked_path_header_array_discovery_edits_refresh_and_replay(self):
+        types = ('TYPE row_t=STRUCTURE grid:ARRAY[2,2] OF INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')
+        main = self.module('MAIN', 'picked=bank[1,2,0].grid[2] '
+                           'WRITE(picked,bank[1,1,0].grid[1,1],CR)',
+                           types+' VAR bank FROM LIB:ARRAY[1,2] OF route_t picked:ARRAY[2] OF INTEGER')
+        lib = self.module('LIB', declarations=types+' VAR bank:ARRAY[1,2] OF route_t')
+        created = self.create(main, lib, discover=True)
+        scalar = ('variable', 'LIB', 'BANK[1][1][0].GRID[1][1]')
+        row = ('variable', 'LIB', 'BANK[1][2][0].GRID[2]')
+        self.assertEqual({(item['program'], item['path']): item['status']
+                          for item in created['inputs']['template']['bindings']},
+                         {scalar[1:]: 'missing', row[1:]: 'missing'})
+        _, revision = runner.save_input_value(self.document, scalar, 'INTEGER', '19',
+                                              expected=self.document.read_bytes())
+        edited, revision = runner.save_input_structure(self.document, row, [7, 8], expected=revision)
+        bank = edited['inputs']['context']['variables'][0]['value']
+        self.assertEqual([path['data']['GRID'] for path in bank[0]],
+                         [[19, MISSING, MISSING, MISSING], [MISSING, MISSING, 7, 8]])
+        destination = self.folder / 'refreshed.json'
+        refreshed = runner.refresh_project_document(self.document, destination, [main, lib], expected=revision)
+        self.assertEqual(refreshed['inputs']['context'], edited['inputs']['context'])
+        self.assertEqual({item['status'] for item in refreshed['inputs']['template']['bindings']}, {'supplied'})
+        result = runner.run_document(destination)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['PICKED'], [7, 8])
+        self.assertEqual(result['text_output'], ' 7 8 19\n')
+
     def test_linked_path_bank_refresh_keeps_migrated_path_count_only_storage(self):
         types = 'TYPE row_t=STRUCTURE value:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
         main = self.module('MAIN', 'WRITE(get_count(),CR)', routines='ROUTINE get_count:INTEGER FROM LIB')

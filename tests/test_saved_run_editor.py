@@ -157,6 +157,54 @@ class SavedRunEditorTests(unittest.TestCase):
         self.assertEqual(edited['inputs']['context']['variables'][0]['value'], [[1, 2], [3, 13]])
         self.assertEqual(runner.run_document(self.path)['results']['variables']['ROW'], [3, 13])
 
+    def test_path_header_plane_edit_keeps_sibling_cells_in_flat_storage(self):
+        missing = {'uninitialized': True}
+        row = ['STRUCTURE', 'ROW_T', [['GRID', ['ARRAY', [2, 2, 2], ['INTEGER']]]]]
+        route = dict(program='DEMO', path='ROUTE', type=['PATH', row, row], value={
+            'nodes': [],
+            'data': {'GRID': [1, 2, 3, 4, 5, missing, 7, 8]},
+        })
+        self.create('plane=route[0].grid[2]',
+                    declarations=('TYPE row_t=STRUCTURE grid:ARRAY[2,2,2] OF INTEGER ENDSTRUCTURE '
+                                  'route_t=PATH NODEDATA=row_t PATHHEADER=row_t '
+                                  'VAR route:route_t plane:ARRAY[2,2] OF INTEGER'),
+                    context={'variables': [route]})
+        key = ('variable', 'DEMO', 'ROUTE[0].GRID[2]')
+        draft = self.draft(key)
+        self.assertEqual(draft.payload, [[5, missing], [7, 8]])
+        dict(draft.fields)['ROUTE[0].GRID[2][1][2]'].set_text('INTEGER', '16')
+        old = self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.save_structure(key, [[9], [8]])
+        self.assertEqual(self.path.read_bytes(), old)
+        edited = self.save_structure(key, draft.checked_payload())
+        stored = edited['inputs']['context']['variables'][0]['value']
+        self.assertEqual(stored['data']['GRID'], [1, 2, 3, 4, 5, 16, 7, 8])
+        self.assertEqual(route['value']['data']['GRID'][5], missing)
+        self.assertEqual(runner.run_document(self.path)['results']['variables']['PLANE'], [[5, 16], [7, 8]])
+
+    def test_whole_path_node_edit_reencodes_nested_arrays_without_touching_header(self):
+        missing = {'uninitialized': True}
+        row = ['STRUCTURE', 'ROW_T', [['GRID', ['ARRAY', [2, 2], ['INTEGER']]]]]
+        route = dict(program='DEMO', path='ROUTE', type=['PATH', row, row], value={
+            'nodes': [{'GRID': [5, 6, missing, 8]}],
+            'data': {'GRID': [1, 2, 3, 4]},
+        })
+        self.create('WRITE(route[1],CR)',
+                    declarations=('TYPE row_t=STRUCTURE grid:ARRAY[2,2] OF INTEGER ENDSTRUCTURE '
+                                  'VAR route:PATH NODEDATA=row_t PATHHEADER=row_t'),
+                    context={'variables': [route]})
+        key = ('variable', 'DEMO', 'ROUTE[1]')
+        draft = self.draft(key)
+        self.assertEqual(draft.payload, {'GRID': [[5, 6], [missing, 8]]})
+        dict(draft.fields)['ROUTE[1].GRID[2][1]'].set_text('INTEGER', '17')
+        edited = self.save_structure(key, draft.checked_payload())
+        self.assertEqual(edited['inputs']['context']['variables'][0]['value'],
+                         {'nodes': [{'GRID': [5, 6, 17, 8]}], 'data': {'GRID': [1, 2, 3, 4]}})
+        result = runner.run_document(self.path)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['variables']['ROUTE']['nodes'], [{'GRID': [[5, 6], [17, 8]]}])
+
     def test_initializing_a_wholly_missing_path_record_rediscover_inputs(self):
         missing = {'uninitialized': True}
         row = ['STRUCTURE', 'ROW_T', [['AMOUNT', ['INTEGER']]]]

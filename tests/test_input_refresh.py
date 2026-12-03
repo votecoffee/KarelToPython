@@ -111,6 +111,31 @@ class InputRefreshTests(unittest.TestCase):
                          ('migrated', 2, 1))
         self.assertEqual(migration['context_pointer'], '/variables/0/value')
 
+    def test_additive_multidimensional_path_fields_preserve_flat_saved_data_on_refresh(self):
+        types = ('TYPE node_t=STRUCTURE grid:ARRAY[2,2] OF INTEGER ENDSTRUCTURE '
+                 'header_t=STRUCTURE grid:ARRAY[2,2] OF INTEGER {extra} ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=node_t PATHHEADER=header_t')
+        old = code('WRITE(route[0].grid[1,2])', decl='route:route_t', prefix=types.format(extra=''))
+        previous = prepare_inputs(old)
+        rows(previous)['ROUTE']['value'] = {'nodes': [{'GRID': [5, 6, 7, 8]}], 'data': {'GRID': [1, 2, 3, 4]}}
+        original = deepcopy(previous)
+        new = code('IF PATH_LEN(route)=1 THEN WRITE(route[0].grid[1,2],route[0].extra[2,1],'
+                   'route[1].grid[2,2]) ELSE WRITE(unused) ENDIF',
+                   decl='route:route_t unused:INTEGER', prefix=types.format(extra='extra:ARRAY[2,2] OF BYTE'))
+        refreshed = refresh_inputs(new, previous)
+        self.assertEqual(previous, original)
+        self.assertEqual(rows(refreshed)['ROUTE']['value'], {
+            'nodes': [{'GRID': [5, 6, 7, 8]}],
+            'data': {'GRID': [1, 2, 3, 4], 'EXTRA': [{'unknown_byte': True}] * 4},
+        })
+        self.assertEqual({row['path']: row['status'] for row in refreshed['template']['bindings']}, {
+            'ROUTE[0].GRID[1][2]': 'supplied', 'ROUTE[0].EXTRA[2][1]': 'missing',
+            'ROUTE[1].GRID[2][2]': 'supplied',
+        })
+        migration, = refreshed['template']['refresh']['variables']
+        self.assertEqual((migration['status'], migration['preserved_leaves'], migration['missing_leaves']),
+                         ('migrated', 8, 4))
+
     def test_previously_headerless_path_keeps_nodes_when_header_is_added(self):
         types = 'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE'
         old = code('WRITE(PATH_LEN(route))', decl='route:PATH NODEDATA=node_t', prefix=types)

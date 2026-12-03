@@ -8,7 +8,7 @@ from .input_discovery import DEFAULT_EMPTY_PATH, MISSING_PATH_RECORD, _discover_
 from .input_teach_discovery import (
     TEACH_POSITION_SECTIONS, TEACH_SCALAR_SECTIONS, teach_position_config_address, teach_program_config_key,
 )
-from .storage import collection_array_cost, collection_data_spec, list_spec, restore_value, tuple_spec
+from .storage import collection_array_cost, collection_data_spec, list_spec, restore_value, tuple_spec, typed_value
 
 
 SCHEMA = 'karel2py.input-template.v1'
@@ -30,8 +30,6 @@ def _missing(spec):
             return [shape(dimensions[1:]) if len(dimensions) > 1 else _missing(spec[2])
                     for _ in range(dimensions[0])]
         return shape(rt.array_shape(spec))
-    if kind == 'PATH':
-        return {'nodes': [], 'data': _missing(spec[2]) if spec[2] is not None else None}
     if kind == 'JOINTPOS':
         return {'axes': [{'uninitialized': True} for _ in range(rt.joint_width(spec))]}
     if kind in rt.RECORD_TYPES:
@@ -258,7 +256,9 @@ def _saved_path_count(execution, *, migrate_path=None):
             elif migrate_path is not None:
                 migrated = migrate_path(key, reference, spec)
                 if migrated is not None:
-                    snapshots[snapshot_key] = migrated.value
+                    with rt._numeric_scope('pythonic'):
+                        value = restore_value(spec, migrated.value)
+                    snapshots[snapshot_key] = rt.snapshot_value(value)
         if snapshot_key not in snapshots:
             return None
         path = _selected(spec, snapshots[snapshot_key], selectors)
@@ -362,7 +362,14 @@ def _prepare(report, context, *, materialize=True, execution=None):
                     allocated += count
                     rows = config.setdefault('variables', [])
                     roots[key] = len(rows)
-                    rows.append(dict(program=key[0], path=key[1], type=deepcopy(candidate['root_type']), value=_missing(spec)))
+                    if path_storage:
+                        with rt._numeric_scope('pythonic'):
+                            initial = rt.initial_value(spec)
+                            payload = typed_value(initial, spec)['value']
+                        snapshots[key] = rt.snapshot_value(initial)
+                    else:
+                        payload = _missing(spec)
+                    rows.append(dict(program=key[0], path=key[1], type=deepcopy(candidate['root_type']), value=payload))
                 else:
                     continue
                 index = roots[key]

@@ -66,10 +66,12 @@ conditional. Linked discovery follows known paused entries and explicit
 child pauses at the top level, in known `IF` and `SELECT` arms, and in
 bounded `FOR`, `WHILE`, and `REPEAT` iterations. A child can retain an
 integral `FOR` counter in an owned variable, ordinary ARRAY cell, STRUCTURE
-field, or known PATH header or node field. `USING` retains borrowed
-and private records across pauses and nested scopes, including fields of
-selected PATH nodes and headers. Direct PATH selections keep their records
-through known edits and `COPY_PATH` replacement. Bindings from forwarded
+field, or known PATH header or node field. Saved contexts support discovery
+and edits of multidimensional ARRAY fields inside PATH headers and nodes,
+including selected rows and planes. `USING` retains borrowed and private
+records across pauses and nested scopes, including fields of selected PATH
+nodes and headers. Direct PATH selections keep their records through known
+edits and `COPY_PATH` replacement. Bindings from forwarded
 whole-record formals follow the captured slot. Scalar `UNINIT` supports
 pausing selectors on these fields.
 Procedure calls, scalar expressions, and ordinary aggregate
@@ -150,8 +152,6 @@ document and reports changed, omitted and unresolved inputs.
    resource arguments and selectors, model-backed or unproven aggregate
    conversions, FILE reads of untracked data, wildcard file management on
    additional backends, additional FILE transports, and unresolved FILE capture
-   selectors. Generate editable context for multidimensional ARRAY fields in
-   PATH headers using the persisted field layout and preserve coordinate-based
    selectors.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model

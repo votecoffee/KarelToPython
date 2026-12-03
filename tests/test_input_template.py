@@ -151,6 +151,32 @@ class InputTemplateTests(unittest.TestCase):
         self.assertEqual([item['nodes'] for row in bank for item in row], [[], [], [], []])
         self.assertEqual([item['data']['TOTAL'] for row in bank for item in row], [MISSING, MISSING, MISSING, 17])
 
+    def test_path_bank_header_uses_flat_physical_fields_and_logical_named_coordinates(self):
+        from karel2py.runner_values import scalar_slot
+
+        prefix = ('TYPE slot_t=ARRAY[1] OF INTEGER '
+                  'row_t=STRUCTURE slots:ARRAY[2,1] OF slot_t ENDSTRUCTURE '
+                  'route_t=PATH NODEDATA=row_t PATHHEADER=row_t')
+        body = 'WRITE(bank[2,1,0].slots[2,1,1],CR)'
+        decl = 'bank:ARRAY[2,1] OF route_t'
+        prepared = prepare(body, decl=decl, prefix=prefix)
+        candidate, = prepared['template']['discovery']['inputs']
+        binding, = prepared['template']['bindings']
+        path = 'BANK[2][1][0].SLOTS[2][1][1]'
+        self.assertEqual((candidate['path'], binding['status']), (path, 'missing'))
+        self.assertEqual(binding['selectors'], [
+            ['index', 2], ['index', 1], ['index', 0], ['field', 'SLOTS'],
+            ['index', 2], ['index', 1], ['index', 1],
+        ])
+        bank = prepared['context']['variables'][0]['value']
+        self.assertEqual(bank[1][0]['data']['SLOTS'], [[MISSING], [MISSING]])
+        scalar_slot(prepared['context'], candidate, binding).set_text('INTEGER', '71')
+        self.assertEqual(bank[1][0]['data']['SLOTS'], [[MISSING], [71]])
+        self.assertEqual(bank[0][0]['data']['SLOTS'], [[MISSING], [MISSING]])
+        updated = prepare(body, decl=decl, prefix=prefix, context=prepared['context'])
+        self.assertEqual(by_path(updated)[path]['status'], 'supplied')
+        self.assertEqual(updated['context'], prepared['context'])
+
     def test_fresh_path_bank_header_shape_counts_against_template_limit(self):
         prefix = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
                   'header_t=STRUCTURE total:INTEGER ENDSTRUCTURE '

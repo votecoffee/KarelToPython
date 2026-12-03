@@ -5,7 +5,7 @@ from . import runtime as rt
 from .input_teach_discovery import TEACH_POSITION_SECTIONS, teach_position_config_address
 from .input_template import InputTemplateError, _missing
 from .runner_values import ScalarSlot, variable_location
-from .storage import decode_typed, restore_value, tuple_spec
+from .storage import collection_data_payload, decode_typed, restore_value, tuple_spec
 
 
 STRUCTURED_TYPES = ('ARRAY', 'JOINTPOS', *rt.RECORD_TYPES)
@@ -56,7 +56,7 @@ class StructuredDraft:
         return _checked_payload(self.spec, self.payload, self.position_register)
 
 
-def _checked_payload(spec, payload, position_register):
+def _checked_payload(spec, payload, position_register, *, path_data=False):
     try:
         with rt._numeric_scope('pythonic'):
             rt._validate_data_schema(spec)
@@ -65,7 +65,7 @@ def _checked_payload(spec, payload, position_register):
                 value = rt.positional_value(spec, value)
             else:
                 value = rt._partial_aggregate_value(spec, value)
-            return rt.snapshot_value(value)
+            return collection_data_payload(spec, value) if path_data else rt.snapshot_value(value)
     except (ValueError, TypeError, rt.KarelRuntimeError) as error:
         raise InputTemplateError(str(error)) from error
 
@@ -73,9 +73,10 @@ def _checked_payload(spec, payload, position_register):
 @dataclass(frozen=True)
 class StructuredSlot:
     container: dict | list
-    key: int | str
+    key: int | str | slice
     spec: tuple
     position_register: bool = False
+    path_data: bool = False
 
     def draft(self, label):
         try:
@@ -85,7 +86,8 @@ class StructuredSlot:
                     row = self.container.get(self.key)
                     payload = _missing(self.spec) if row is None else rt.snapshot_value(decode_typed(row)[1])
                 else:
-                    payload = rt.snapshot_value(restore_value(self.spec, self.container[self.key]))
+                    value = restore_value(self.spec, self.container[self.key], flat_arrays=self.path_data)
+                    payload = rt.snapshot_value(value)
         except (ValueError, TypeError, rt.KarelRuntimeError) as error:
             raise InputTemplateError(str(error)) from error
         root = [payload]
@@ -93,7 +95,7 @@ class StructuredSlot:
         return StructuredDraft(self.spec, root[0], fields, self.position_register)
 
     def replace(self, payload):
-        value = _checked_payload(self.spec, payload, self.position_register)
+        value = _checked_payload(self.spec, payload, self.position_register, path_data=self.path_data)
         if self.position_register:
             row = self.container.get(self.key)
             schema = row['type'] if row is not None else list(self.spec)
@@ -129,13 +131,13 @@ def structured_slot(context, candidate, binding):
     try:
         spec = tuple_spec(candidate['type'])
         if candidate['kind'] == 'variable':
-            container, key, actual, _ = variable_location(context, candidate)
+            container, key, actual, _, path_data = variable_location(context, candidate)
             same_array = (spec[0] == actual[0] == 'ARRAY'
                           and rt.array_shape(spec) == rt.array_shape(actual)
                           and spec[2:] == actual[2:])
             if spec != actual and not same_array:
                 raise InputTemplateError('The saved aggregate differs from the discovered type.')
-            return StructuredSlot(container, key, actual)
+            return StructuredSlot(container, key, actual, path_data=path_data)
 
         if candidate['kind'] in TEACH_POSITION_SECTIONS:
             kind = candidate['kind']

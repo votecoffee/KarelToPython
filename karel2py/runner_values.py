@@ -77,13 +77,17 @@ def _field_key(payload, name):
     return matches[0]
 
 
-def _array_slot(payload, spec, indices):
-    """Resolve an element or a nested row inside saved ARRAY storage."""
+def _array_slot(payload, spec, indices, *, path_data):
+    """Resolve a cell or a contiguous prefix in the saved ARRAY layout."""
     shape = rt.array_shape(spec)
     if not 1 <= len(indices) <= len(shape) or any(type(index) is not int or not 1 <= index <= size
                                                  for index, size in zip(indices, shape)):
         raise InputTemplateError('The input ARRAY index is outside its saved shape.')
-    if len(shape) > 1 and isinstance(payload, list) and len(payload) == prod(shape):
+    flat = path_data
+    if path_data:
+        if type(payload) is not list or len(payload) != prod(shape):
+            raise InputTemplateError('The saved PATH ARRAY field has an invalid physical shape.')
+    elif len(shape) > 1 and isinstance(payload, list) and len(payload) == prod(shape):
         try:
             # With singleton dimensions, a flat list of record/axis values may
             # also look like nested rows. Use the state decoder's same fallback.
@@ -93,10 +97,16 @@ def _array_slot(payload, spec, indices):
         except (ValueError, rt.KarelRuntimeError):
             if len(indices) < len(shape):
                 raise InputTemplateError('A row in legacy flat storage requires Edit context.')
-            offset = 0
-            for index, size in zip(indices, shape):
-                offset = offset * size + index - 1
+            flat = True
+    if flat:
+        offset = 0
+        for index, size in zip(indices, shape):
+            offset = offset * size + index - 1
+        remaining = shape[len(indices):]
+        if not remaining:
             return payload, offset
+        width = prod(remaining)
+        return payload, slice(offset * width, (offset + 1) * width)
     for index in indices[:-1]:
         payload = payload[index - 1]
     return payload, indices[-1] - 1
@@ -111,6 +121,7 @@ def variable_location(context, candidate):
     container, key = row, 'value'
     spec = tuple_spec(candidate['root_type'])
     config_field = False
+    path_data = False
     remaining = list(candidate.get('selectors', ()))
     while remaining:
         payload = container[key]
@@ -125,7 +136,7 @@ def variable_location(context, candidate):
             if any(selector != 'index' for selector, _ in tail):
                 raise InputTemplateError('The array selector needs its complete index.')
             indices = [value, *(index for _, index in tail)]
-            container, key = _array_slot(payload, spec, indices)
+            container, key = _array_slot(payload, spec, indices, path_data=path_data)
             del remaining[:len(shape) - 1]
             spec = spec[2] if len(indices) == len(shape) else ('ARRAY', shape[len(indices):], spec[2])
         elif kind == 'index' and spec[0] == 'JOINTPOS':
@@ -135,11 +146,13 @@ def variable_location(context, candidate):
             container, key, spec = axes, value - 1, ('REAL',)
         elif kind == 'index' and spec[0] == 'PATH':
             container, key, spec = _path_record_slot(payload, spec, value)
+            path_data = True
         else:
             raise InputTemplateError('This selector requires Edit context.')
-    if (type(key) is int and not isinstance(container, list)) or (type(key) is str and not isinstance(container, dict)):
+    uses_list = type(key) in (int, slice)
+    if not isinstance(container, list if uses_list else dict):
         raise InputTemplateError('The saved receiver has no initialized shape. Review Edit context.')
-    return container, key, spec, config_field
+    return container, key, spec, config_field, path_data
 
 
 def _teach_scalar_slot(context, candidate, options):
@@ -180,7 +193,7 @@ def scalar_slot(context, candidate, binding):
         raise InputTemplateError('This input needs a scalar binding. Review Requirements or Edit context.')
     try:
         if candidate['kind'] == 'variable':
-            container, key, spec, config_field = variable_location(context, candidate)
+            container, key, spec, config_field, _ = variable_location(context, candidate)
             if (spec[0],) != options:
                 raise InputTemplateError('The selected scalar does not match its discovered type.')
             return ScalarSlot(container, key, options, spec[1] if spec[0] == 'STRING' else None, config_field)

@@ -3,8 +3,7 @@
 from dataclasses import dataclass
 
 from . import runtime as rt
-from .input_template import _missing
-from .storage import collection_array_cost, collection_data_spec
+from .storage import collection_array_cost, collection_data_payload, collection_data_spec, typed_value
 
 
 @dataclass
@@ -75,12 +74,13 @@ def _resize_path(reference, spec):
         if header == old_header and old is not None:
             data = old['data']
         else:
-            data = _missing(header) if header is not None else None
+            data = collection_data_payload(header, rt.initial_value(header)) if header is not None else None
             if data is not None and old is not None and old['data'] is not None:
                 data.update({name: value for name, value in old['data'].items() if name in data})
         return {'nodes': nodes, 'data': data}
 
-    payload = build(0, rt.snapshot_value(reference.raw()))
+    with rt._numeric_scope('pythonic'):
+        payload = build(0, typed_value(reference.raw(), reference.spec)['value'])
     supplied = _supplied_leaves(payload)
     return _MigratedPath(payload, supplied, fields - supplied)
 

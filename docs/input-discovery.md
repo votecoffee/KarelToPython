@@ -1064,8 +1064,13 @@ A discovered header in a fresh PATH or fixed PATH ARRAY can be edited directly.
 The template builds an empty node list and the declared header with missing
 field markers. This consumes the shared template allocation budget. To edit
 an existing node, provide the exact typed PATH root in `inputs.context.variables`.
-The template preserves supplied records and node counts. An input with no
-editable node storage is reported as a `path-storage` requirement.
+The template preserves supplied records and node counts. Multidimensional ARRAY
+fields inside PATH headers and nodes use flat row-major storage in saved
+context. For example, a two-by-two INTEGER field uses four consecutive values.
+Discovery and the field editor retain the declared coordinates for individual
+cells, rows, and planes. Saving a selected row or plane updates only that
+selection. Refresh preserves compatible fields in their saved layout. An input
+with no editable node storage is reported as a `path-storage` requirement.
 Standalone and linked saved-run discovery can use the offline runtime's
 empty initial node list for a declared PATH or PATH ARRAY cell with no
 context override. An exact saved root supplies its own initial node count.
