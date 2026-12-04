@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.202346**.
+offline inspection and execution. The current build is **26.1204.202929**.
 
 ## Table of Contents
 
@@ -154,6 +154,8 @@ for FILE cells or rows passed by reference. Discovery retains possible cursor
 positions when the descriptor states can be joined.
 Bounded selectors can pass PATH and queue storage by reference and retain
 possible results from `PATH_LEN` and queue `UNINIT`.
+Private collection arguments and detached returns can join when PATH layouts
+or queue entry histories match across the choices.
 It tracks predefined routes, including default input and output, and
 source-declared FILE cells through attributes, open, seek, availability
 queries, idle cancellation, close, and reopen. Direct FILE arguments retain

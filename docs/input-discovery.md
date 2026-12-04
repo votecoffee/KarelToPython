@@ -1168,6 +1168,11 @@ components selected by a bounded index. The reference stays bound while
 later arguments run. Direct `PATH_LEN` and queue `UNINIT` keep the results
 from each verified candidate. A later collection operation remains partial
 if the possible node layouts or queue topologies cannot be joined.
+Bounded selectors also work for private PATH and queue arguments and detached
+results from checked routines. PATH snapshots need matching schemas and node
+counts for every cell. Queue snapshots need matching initialization, entry IDs
+and sequence numbers. They retain common values and can move to a fresh
+backing buffer. The original storage keeps its own values and bindings.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

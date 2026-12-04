@@ -185,6 +185,8 @@ Bounded FILE array selectors can bind reference arguments or direct memory-file
 operations. Discovery tracks compatible file effects and cursor alternatives.
 Bounded PATH and queue references retain their selected storage during calls.
 `PATH_LEN` and queue `UNINIT` can use their possible results directly.
+Private PATH and queue arguments and returns join when the selected layouts
+and entry histories are compatible.
 Discovery also tracks disjoint outputs for guarded ordinary FOR counters.
 Discovery tracks numbered handler activation within
 each invocation and follows emitted motion capture order.
@@ -199,7 +201,7 @@ document and reports changed, omitted and unresolved inputs.
    conversions, FILE reads of untracked data, wildcard file management on
    additional backends, additional FILE transports, and unresolved FILE capture
    selectors. For entry programs, retain more file state across unsupported
-   operations and extend bounded computed selectors to resource results and
+   operations and extend bounded computed selectors to FILE results and
    resource READ destinations. Retain more collection states after topology
    changes and more FILE descriptor states after diverging lifecycles.
    Model shared storage in called library

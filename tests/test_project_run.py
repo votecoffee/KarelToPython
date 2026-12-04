@@ -3098,6 +3098,95 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(values['BANK'][0]['entries'], [[1, 41 if choose else 10]])
                 self.assertEqual(values['BANK'][2]['entries'], [[1, 30 if choose else 41]])
 
+    def test_linked_bounded_path_bank_return_keeps_shape_and_detached_node_values(self):
+        types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=node_t row_t=ARRAY[2] OF route_t ')
+        main = self.module(
+            'MAIN', "OPEN FILE selector('WB','choice') "
+                    'IF choose THEN WRITE selector(1) ELSE WRITE selector(3) ENDIF '
+                    "CLOSE FILE selector OPEN FILE selector('RB','choice') READ selector(slot) CLOSE FILE selector "
+                    'APPEND_NODE(bank[1,2],status) bank[1,2,1].amount=16 '
+                    'APPEND_NODE(bank[3,2],status) bank[3,2,1].amount=30 '
+                    'received=adjust(bank[slot],retarget(slot)) bank[1,2,1].amount=94 '
+                    'IF (PATH_LEN(received[1])=0) AND (PATH_LEN(received[2])=1) THEN '
+                    'SELECT received[2,1].amount OF CASE(17): result=low CASE(31): result=high ENDSELECT '
+                    'ELSE result=unexpected ENDIF',
+            types+'VAR selector:FILE choose:BOOLEAN bank:ARRAY[3] OF row_t received:row_t '
+            'slot,status,result,low,high,unexpected:INTEGER',
+            'ROUTINE adjust(v:row_t; delta:INTEGER):row_t FROM LIB ROUTINE retarget(r:INTEGER):INTEGER FROM LIB',
+        )
+        library = self.module('LIB', '', types,
+                              'ROUTINE adjust(v:row_t; delta:INTEGER):row_t '
+                              'BEGIN v[2,1].amount=v[2,1].amount+delta RETURN(v) END adjust '
+                              'ROUTINE retarget(r:INTEGER):INTEGER BEGIN r=2 RETURN(1) END retarget')
+        for choose, amount, expected in ((True, 17, 20), (False, 31, 30)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=20),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=30),
+                ])
+                doc = self.folder / f'bounded-path-return-{choose}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['RESULT']), (2, expected))
+                self.assertEqual(values['BANK'][0][1]['nodes'], [{'AMOUNT': 94}])
+                self.assertEqual(values['RECEIVED'][1]['nodes'], [{'AMOUNT': amount}])
+
+    def test_linked_bounded_queue_bank_returns_join_only_matching_entry_history(self):
+        types = 'TYPE qrow_t=ARRAY[2] OF QUEUE_TYPE '
+        library = self.module('LIB', '', types,
+                              'ROUTINE keep(v:qrow_t; aux:INTEGER):qrow_t BEGIN RETURN(v) END keep '
+                              'ROUTINE retarget(r:INTEGER):INTEGER BEGIN r=2 RETURN(1) END retarget')
+        for mode in ('reference', 'private', 'different-sequence'):
+            argument = '(bank[slot])' if mode == 'private' else 'bank[slot]'
+            extra = ('APPEND_QUEUE(53,bank[3,1],last_buf,key,status) DELETE_QUEUE(3,bank[3,1],last_buf,status) '
+                     if mode == 'different-sequence' else '')
+            main = self.module(
+                'MAIN', "OPEN FILE selector('WB','choice') "
+                        'IF choose THEN WRITE selector(1) ELSE WRITE selector(3) ENDIF '
+                        "CLOSE FILE selector OPEN FILE selector('RB','choice') READ selector(slot) CLOSE FILE selector "
+                        'INIT_QUEUE(bank[1,1]) INIT_QUEUE(bank[3,1]) '
+                        'APPEND_QUEUE(17,bank[1,1],first_buf,key,status) APPEND_QUEUE(19,bank[1,1],first_buf,key,status) '
+                        'APPEND_QUEUE(17,bank[3,1],last_buf,key,status) APPEND_QUEUE(31,bank[3,1],last_buf,key,status) '
+                        + extra + f'received=keep({argument},retarget(slot)) '
+                        'GET_QUEUE(received[1],out_buf,item,entry,status) '
+                        'APPEND_QUEUE(41,received[1],out_buf,next_id,status) '
+                        'missing=UNINIT(received[2]) result=item+bias',
+                types+'VAR selector:FILE choose,missing:BOOLEAN bank:ARRAY[3] OF qrow_t received:qrow_t '
+                'first_buf,last_buf,out_buf:ARRAY[3] OF INTEGER slot,key,status,item,entry,next_id,result,bias:INTEGER',
+                'ROUTINE keep(v:qrow_t; aux:INTEGER):qrow_t FROM LIB ROUTINE retarget(r:INTEGER):INTEGER FROM LIB',
+            )
+            for choose in (True, False):
+                with self.subTest(mode=mode, choose=choose):
+                    context = dict(files={}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                        dict(program='MAIN', path='BIAS', type='INTEGER', value=5),
+                    ])
+                    doc = self.folder / f'bounded-queue-return-{mode}-{choose}.run.json'
+                    prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertEqual(report['complete'], mode != 'different-sequence',
+                                     [item['code'] for item in report['unresolved']])
+                    if report['complete']:
+                        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                         [('BIAS', 'required'), ('CHOOSE', 'required')])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    values = results['programs']['MAIN']['values']
+                    next_id = 4 if mode == 'different-sequence' and not choose else 3
+                    self.assertEqual((values['SLOT'], values['ENTRY'], values['NEXT_ID'], values['MISSING'], values['RESULT']),
+                                     (2, 1, next_id, True, 22))
+                    self.assertEqual(values['RECEIVED'][0]['entries'], [[2, 19 if choose else 31], [next_id, 41]])
+                    self.assertEqual(values['BANK'][0][0]['entries'], [[1, 17], [2, 19]])
+                    self.assertEqual(values['BANK'][2][0]['entries'], [[1, 17], [2, 31]])
+
     def test_linked_default_file_read_keeps_dependency_when_selector_is_editable(self):
         lib = self.module('LIB', declarations='\n%CRTDEVICE\nVAR status:INTEGER',
                           routines='ROUTINE receive(v:INTEGER) BEGIN READ(v) END receive')

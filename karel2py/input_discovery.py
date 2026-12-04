@@ -244,7 +244,7 @@ class _TaskArguments:
 
 @dataclass(frozen=True)
 class _TaskCallResults:
-    values: list[_Value] = field(default_factory=list)
+    values: 'list[_Value | _TaskQueueValue]' = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -5577,12 +5577,12 @@ class _Analyzer(TeachDiscovery):
             # An uncertain state cannot be reloaded from the saved context.
             joined.task_queues[key] = current
 
-    def join_task_branch_queue(self, first, last):
+    def join_task_branch_queue(self, first, last, *, detached=False):
         if first == last:
             return first
         if not isinstance(first, _TaskQueue) or not isinstance(last, _TaskQueue):
             return UNKNOWN
-        if (first.generation != last.generation or first.sequence != last.sequence
+        if ((not detached and first.generation != last.generation) or first.sequence != last.sequence
                 or first.buffer is not None and last.buffer not in (None, first.buffer)
                 or len(first.entries) != len(last.entries)):
             return UNKNOWN
@@ -6759,6 +6759,11 @@ class _Analyzer(TeachDiscovery):
             return value
         raise _TaskOrderUnknown()
 
+    def capture_task_selected_collection(self, loc, node, flow):
+        if queue_task_storage(loc.spec):
+            return self.capture_task_queue_value(loc, node, flow)
+        return self.capture_task_path_value(loc, node, flow)
+
     def start_task_collection_value(self, blocks, flow, scope, node, consumer):
         call = scope.path_routine_call(node) or scope.queue_routine_call(node)
         if call is not None:
@@ -7355,7 +7360,9 @@ class _Analyzer(TeachDiscovery):
             passing_reference = isinstance(consumer, _TaskArguments) and not selection.reading
             file_receiver = isinstance(consumer, _TaskFile) and consumer.key is None
             collection_query = isinstance(consumer, (_TaskPathLength, _TaskQueueUninit))
-            allow_aggregate = reading or read_target or passing_reference or file_receiver or collection_query
+            collection_value = isinstance(consumer, _TaskCollectionValue)
+            allow_aggregate = (reading or read_target or passing_reference or file_receiver
+                               or collection_query or collection_value)
             if self.checked_entry_segment and len(self.task_roots) == 1 and not tail and (allow_aggregate or assigning):
                 shape = self.array_selection_shape(location, len(selection.indices), allow_aggregate=allow_aggregate)
                 if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
@@ -7379,6 +7386,10 @@ class _Analyzer(TeachDiscovery):
                     elif collection_query:
                         values = [self.task_selected_collection_query(cell, flow, consumer) for cell in cells]
                         self.consume_task_value(blocks, flow, consumer.consumer, _merged_value(values))
+                    elif collection_value:
+                        values = [self.capture_task_selected_collection(cell, selection.node, flow) for cell in cells]
+                        value = self.merge_task_selected_values(values, cells[0].spec)
+                        self.consume_task_value(blocks, flow, consumer.consumer, value)
                     else:
                         value = self.checked_task_scalar(cells[0].spec, selection.assignment, consumer.node)
                         self.write_array_choices(cells, value, flow, consumer.node)
@@ -7479,10 +7490,7 @@ class _Analyzer(TeachDiscovery):
             self.capture_task_queue_value(loc, consumer.node, flow)
             self.publish_task_queue_value(loc, value, flow)
         elif isinstance(consumer, _TaskCollectionValue):
-            if queue_task_storage(loc.spec):
-                value = self.capture_task_queue_value(loc, selection.node, flow)
-            else:
-                value = self.capture_task_path_value(loc, selection.node, flow)
+            value = self.capture_task_selected_collection(loc, selection.node, flow)
             self.consume_task_value(blocks, flow, consumer.consumer, value)
         elif isinstance(consumer, (_TaskPathLength, _TaskQueueUninit)):
             value = self.task_selected_collection_query(loc, flow, consumer)
@@ -7749,7 +7757,8 @@ class _Analyzer(TeachDiscovery):
         if len(cells) == 1:
             blocks[-1] = captured(cells[0], pending.consumer)
             return
-        if pending.consumer is not None and (not spec or not self.task_read_data_storage(spec)):
+        if pending.consumer is not None and (not spec or not (
+                self.task_read_data_storage(spec) or path_task_storage(spec) or queue_task_storage(spec))):
             raise _TaskOrderUnknown()
         # Trailing direct indexes retain their values until argument capture completes.
         selectors = []
@@ -7775,11 +7784,33 @@ class _Analyzer(TeachDiscovery):
         if results is not None:
             if len(results.values) != len(cells):
                 raise _TaskOrderUnknown()
-            if spec[0] in TASK_DATA_AGGREGATES:
-                if any(value.spec != results.values[0].spec for value in results.values):
-                    raise _TaskOrderUnknown()
-                self.tick(sum(len(value.facts) for value in results.values))
-            self.consume_task_value(blocks, flow, pending.consumer, _merged_value(results.values, spec))
+            value = self.merge_task_selected_values(results.values, spec)
+            self.consume_task_value(blocks, flow, pending.consumer, value)
+
+    def merge_task_selected_values(self, values, spec):
+        concrete = values[0].spec
+        if (spec[0] in TASK_DATA_AGGREGATES or task_resource_storage(spec)) and any(
+                value.spec != concrete for value in values):
+            raise _TaskOrderUnknown()
+        if queue_task_storage(spec):
+            if any(len(value.cells) != len(values[0].cells) for value in values):
+                raise _TaskOrderUnknown()
+            cells = []
+            for entries in zip(*(value.cells for value in values), strict=True):
+                parts, state = entries[0]
+                for other_parts, other in entries[1:]:
+                    if parts != other_parts:
+                        raise _TaskOrderUnknown()
+                    # Detached copies have no caller-owned queue generation or buffer.
+                    state = self.join_task_branch_queue(state, other, detached=True)
+                    if state is UNKNOWN:
+                        raise _TaskOrderUnknown()
+                cells.append((parts, state))
+            return _TaskQueueValue(concrete, tuple(cells))
+        if spec[0] in TASK_DATA_AGGREGATES:
+            self.tick(sum(len(value.facts) for value in values))
+        value = _merged_value(values, spec)
+        return self.checked_task_path_value(spec, value) if path_task_storage(spec) else value
 
     def next_task_argument(self, blocks, flow, scope, arguments):
         self.tick()
