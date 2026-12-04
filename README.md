@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.174934**.
+offline inspection and execution. The current build is **26.1204.175556**.
 
 ## Table of Contents
 
@@ -135,7 +135,8 @@ at both fixed offsets and EOF when a branch leaves those choices. An append
 can proceed when the file length has a safe upper bound. Bounded comparison
 reports written inside a file retain cursor ranges for later writes and
 integer guards. Reads can continue from those cursors when discovery can
-verify the untouched bytes after every possible report end.
+verify the untouched bytes after every possible report end. Text reads can
+also use complete records before an untracked tail when the file is proven ASCII.
 It tracks predefined routes, including default input and output, and
 source-declared FILE cells through attributes, open, seek, availability
 queries, idle cancellation, close, and reopen. Direct FILE arguments retain

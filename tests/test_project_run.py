@@ -974,6 +974,81 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(results['status'], 'completed', results['error'])
         self.assertEqual(results['programs']['MAIN']['values']['HEAD'], 'Z')
 
+    def test_linked_text_reads_use_verified_records_before_untracked_ascii_tail(self):
+        for attributes, pad, terminator in (
+            ('', '', b'\n'),
+            ('SET_FILE_ATR(stream,ATR_EOL,124) ', 'Z' * 240, b'|'),
+        ):
+            main = self.module(
+                'MAIN', attributes + "OPEN FILE stream('RW','report') "
+                        f"WRITE stream('17',CR,'39',CR,'{pad}') "
+                        "SET_FILE_POS(stream,6,status) COMPARE_FILE('a','b',stream,FALSE,diff,status) "
+                        'SET_FILE_POS(stream,0,status) READ stream(first,CR) READ stream(second,CR) '
+                        'pos=GET_FILE_POS(stream) left=BYTES_LEFT(stream) CLOSE FILE stream '
+                        'IF (first=17) AND (second=39) AND (pos=6) AND (left>=91) '
+                        'THEN result=first+second+diff+bias ELSE result=unused ENDIF',
+                'VAR stream:FILE first,second,status,diff,pos,left,result,bias,unused:INTEGER',
+            )
+            for tail, result in (('x', 57), ('y', 58)):
+                with self.subTest(terminator=terminator, tail=tail):
+                    context = dict(files={'a': 'x', 'b': tail}, variables=[
+                        dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+                    ])
+                    doc = self.folder / f'record-prefix-{terminator.hex()}-{tail}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('BIAS', 'required')])
+                    self.assertEqual(report['context_requirements'],
+                                     [{'service': 'files', 'address': name} for name in ('a', 'b')])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    values = results['programs']['MAIN']['values']
+                    self.assertEqual((values['RESULT'], values['POS']), (result, 6))
+                    data = bytes.fromhex(results['context']['files']['report']['hex'])
+                    self.assertTrue(data.startswith(terminator.join((b'17', b'39', b''))))
+                    self.assertEqual(json.loads(data[6:data.index(terminator, 6)])['first_difference'], result - 57)
+
+    def test_linked_text_prefix_cannot_hide_possible_non_ascii_tail(self):
+        main = self.module(
+            'MAIN', "OPEN FILE writer('WO','report') WRITE writer('57',CR) CLOSE FILE writer "
+                    "OPEN FILE binary_file('RWB','report') SET_FILE_POS(binary_file,-1,status) "
+                    "WRITE binary_file(supplied) CLOSE FILE binary_file OPEN FILE reader('RO','report') "
+                    'READ reader(n,CR) CLOSE FILE reader',
+            'VAR writer,binary_file,reader:FILE status,supplied,n:INTEGER',
+        )
+        for supplied, expected in ((42, 'completed'), (200, 'failed')):
+            with self.subTest(supplied=supplied):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied),
+                ])
+                doc = self.folder / f'ascii-tail-{supplied}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertTrue(report['unresolved'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], expected, results['error'])
+                if expected == 'completed':
+                    self.assertEqual(results['programs']['MAIN']['values']['N'], 57)
+                else:
+                    self.assertIn('requires ASCII data', results['error']['message'])
+
+    def test_linked_text_read_needs_a_complete_record_for_every_target(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RW','report') WRITE stream('57',CR) "
+                    "COMPARE_FILE('a','b',stream,FALSE,diff,status) SET_FILE_POS(stream,0,status) "
+                    'READ stream(first,CR,second,CR) CLOSE FILE stream',
+            'VAR stream:FILE diff,status,first,second:INTEGER',
+        )
+        prepared = self.create(main, discover=True, context=dict(files={'a': 'x', 'b': 'y'}))
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertTrue(report['unresolved'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'failed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['FIRST'], MISSING)
+
     def test_linked_branch_file_join_does_not_hide_maybe_uninitialized_short(self):
         main = self.module(
             'MAIN', "OPEN FILE stream('WB','out') IF choose THEN WRITE stream(7::2) "

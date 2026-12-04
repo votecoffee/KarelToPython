@@ -1105,6 +1105,13 @@ can recover an exact cursor when reads reach the same record boundary.
 An absolute seek uses the absolute file image. Discovery stays partial if
 any candidate read needs untracked bytes or exceeds the file length.
 
+For a file proven ASCII, text discovery can read complete records before a
+tail with untracked contents or length. It checks the configured record
+terminator and leaves a trailing CR unresolved if an untracked LF could
+follow it. Each requested field and `CR` must fit in the proved records.
+A potentially non-ASCII tail keeps discovery partial because runtime text
+reads decode the entire remainder.
+
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named
 ARRAY components passed by reference keep their caller's cells. Grouped

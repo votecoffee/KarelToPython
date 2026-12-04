@@ -92,6 +92,22 @@ def _write_payloads(pieces, line):
     return payloads
 
 
+def _ascii_payload(payload):
+    if type(payload) is UnknownFileBytes:
+        return payload.kind == 'STRING'
+    return all(type(piece) is str or type(piece) is bytes and piece.isascii() for piece in payload.pieces)
+
+
+def _complete_text_records(data, terminator):
+    if terminator not in (None, 10, 13):
+        last = data.rfind(bytes((terminator,)))
+    else:
+        # A trailing CR may begin a CRLF pair in the untracked suffix.
+        last_cr = data.rfind(b'\r', 0, len(data) - data.endswith(b'\r'))
+        last = max(data.rfind(b'\n'), last_cr)
+    return data[:last + 1]
+
+
 def _memory_name(name):
     return (type(name) is str and not name.upper().startswith(('PIP:', 'KB:', 'WD:'))
             and not serial_address(name) and not message_address(name))
@@ -209,6 +225,9 @@ class _MemoryImage:
     saved_available: bool = True
     uncertain_extent: tuple[int, int] = (0, 0)
     alternatives: tuple['_MemoryImage', ...] = ()
+    # Text READ decodes the entire remainder. Losing byte values must not
+    # also lose the distinction between ASCII and potentially binary bytes.
+    ascii_only: bool = False
 
     def variants(self):
         return self.alternatives or (self,)
@@ -248,17 +267,22 @@ class _MemoryImage:
         variants = tuple(variants)
         tick(sum(1 + image.retained_spans + (image.retained_bytes + 255) // 256 for image in variants))
         unique = tuple(dict.fromkeys(variants))
+        ascii_only = all(image.ascii_only for image in unique)
         if (len(unique) > _MAX_IMAGE_ALTERNATIVES
                 or sum(image.retained_bytes for image in unique) > byte_budget
                 or sum(image.retained_spans for image in unique) > span_budget):
-            return self.forget_bytes()
+            return replace(self.forget_bytes(), ascii_only=ascii_only)
         if len(unique) == 1:
             return replace(unique[0], uncertain_extent=self.uncertain_extent)
-        return replace(self, spans=(), alternatives=unique, saved_available=False)
+        return replace(self, spans=(), alternatives=unique, saved_available=False, ascii_only=ascii_only)
 
     def with_write_extent(self, min_end, max_end):
         minimum, maximum = self.uncertain_extent
         return replace(self, uncertain_extent=(max(minimum, min_end), max(maximum, max_end)))
+
+    def ascii_after_write(self, last_start, min_end):
+        return self.ascii_only or (self.saved_name is None and last_start == 0
+                                   and min_end >= self.uncertain_extent[1])
 
     def _outside(self, start, end, *, tick):
         before, after = [], []
@@ -383,6 +407,38 @@ class _MemoryImage:
                 rest = self.read_range(saved, start + len(prefix), end, tick=tick)
                 return None if rest is None else prefix + rest
         return self.read_range(saved, start, end, tick=tick)
+
+    def known_text_end(self, saved, cursor, start, end, *, tick):
+        if type(cursor) is _CursorRange and cursor.minimum <= start:
+            start = max(start, min(end, cursor.minimum + len(cursor.unwritten)))
+        saved_end = self.saved_size if self.saved_available and saved is not None and len(saved) == self.saved_size else 0
+        spans = self.spans_in_range(start, end)
+        tick(1 + len(spans))
+        for span in spans:
+            if span.start > start and saved_end < span.start:
+                return max(start, saved_end)
+            if span.data is None:
+                return max(start, span.start)
+            start = min(end, span.end)
+        return max(start, min(end, saved_end))
+
+    def read_text(self, saved, cursor, start, terminator, *, tick):
+        minimum, maximum = self.uncertain_extent
+        if start > minimum:
+            return None
+        if minimum == maximum:
+            data = self.read_from_cursor(saved, cursor, start, minimum, tick=tick)
+            if data is not None:
+                return data.decode('ascii'), True
+        if not self.ascii_only:
+            return None
+        end = self.known_text_end(saved, cursor, start, minimum, tick=tick)
+        data = self.read_from_cursor(saved, cursor, start, end, tick=tick)
+        if data:
+            records = _complete_text_records(data, terminator)
+            if records:
+                return records.decode('ascii'), False
+        return None
 
     def read_binary(self, saved, cursor, start, end, targets, fields, reverse, *, tick):
         data = self.read_from_cursor(saved, cursor, start, end, tick=tick)
@@ -523,7 +579,7 @@ class MemoryOutputs:
         images = self.images
         if mode == 'W' or size is None:
             size = 0
-            images = images | {name: _MemoryImage()}
+            images = images | {name: _MemoryImage(ascii_only=True)}
         elif name not in images:
             images = images | {name: _MemoryImage(saved_name=name, saved_size=size)}
         position = _EOF if mode in ('A', 'AP') or size == 0 else 0
@@ -709,6 +765,7 @@ class MemoryOutputs:
                     changed = variant.overwrite_comparison(first, prefix, min_end, max_end, *site_budget, tick=tick)
                 else:
                     changed = variant.overwrite_at_range(first, min_end, max_end, site_budget[1], tick=tick)
+                changed = replace(changed, ascii_only=variant.ascii_after_write(last, min_end))
                 position = variant.cursor_after_write(None, start, min_end, max_end, tick=tick)
                 changes.append((changed, position))
             updated = self.publish_write(file_key, output, changes, bool(min_size), *budget, tick=tick)
@@ -816,6 +873,7 @@ class MemoryOutputs:
         site_budget = tuple(limit // len(sites) for limit in budget)
         handle = output.format_handle()
         saved = backend.files.get(self.images[output.name].saved_name)
+        ascii_payload = all(_ascii_payload(payload) for payload in payloads)
         changes = []
         for variant, start, first, last in sites:
             min_end, max_end = first + width, last + width
@@ -825,6 +883,8 @@ class MemoryOutputs:
                 changed = variant.overwrite(first, max_end, payloads, handle, *site_budget, tick=tick)
             else:
                 changed = variant.overwrite_at_range(first, min_end, max_end, site_budget[1], tick=tick)
+            if width:
+                changed = replace(changed, ascii_only=ascii_payload and variant.ascii_after_write(last, min_end))
             position = variant.cursor_after_write(saved, start, min_end, max_end, tick=tick)
             changes.append((changed, position))
         return self.publish_write(key, output, changes, bool(width), *budget, tick=tick)
@@ -863,13 +923,13 @@ class MemoryOutputs:
                 if values is None:
                     return None
             else:
-                if minimum != maximum or start > minimum:
+                terminator = attributes.get('eol')
+                capture = variant.read_text(saved, cursor, start, terminator, tick=tick)
+                if capture is None:
                     return None
-                data = variant.read_from_cursor(saved, cursor, start, minimum, tick=tick)
-                if data is None:
-                    return None
-                reader = rt.TextInput(data.decode('ascii'), terminator=attributes.get('eol'),
-                                      field_mode=attributes.get('field', False))
+                text, final = capture
+                reader = rt.TextInput(text, terminator=terminator, field_mode=attributes.get('field', False),
+                                      final=final)
                 values = reader(dict(targets=target_specs, line_breaks=breaks))
                 end = start + reader.offset
             for target, value in zip(targets, values):
