@@ -1055,13 +1055,19 @@ Copy controls that could be negative, differing queue IDs or order after an
 edit, and unproven storage or capacity still yield partial reports.
 
 Synchronous linked discovery also follows queue and memory FILE statements
-in `SELECT` cases with fixed labels. It evaluates the selector once and
-uses the first matching case when labels overlap. An integer case narrows a
-named selector to its exact case value, and `ELSE` follows the remaining integer
+in `SELECT` cases with fixed or computed labels. Discovery uses labels with
+a known value or a small set of possibilities. When the selector has a
+finite set of values, a wide integer label can be represented by its
+possible matches and one miss. Discovery captures the selector once, then
+evaluates every label in source order before choosing the first match.
+A label routine can update the live selector while dispatch still uses the
+captured value. With read-only labels, an integer case narrows a named
+selector to its exact case value, and `ELSE` follows the remaining integer
 ranges. A shorter STRING selector excludes labels beyond its capacity.
 Exhaustive Boolean cases can omit `ELSE`. A possible unmatched selector
-without `ELSE`, an unknown selector with dynamic labels, or too many
-feasible paths can leave a partial report.
+without `ELSE`, a label whose possibilities cannot be narrowed, or too many
+feasible paths can leave a partial report. Discovery considers the options for each
+computed label independently when their values are correlated.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

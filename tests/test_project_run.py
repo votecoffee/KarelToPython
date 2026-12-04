@@ -1200,6 +1200,122 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(results['status'], 'failed')
         self.assertIn('No match in CASE', results['error']['message'])
 
+    def test_linked_dynamic_select_captures_selector_before_label_side_effects(self):
+        main = self.module(
+            'MAIN', 'trace=0 SELECT selector OF '
+                    'CASE(first_label()): COPY_QUEUE(queue,backing,selector,0,copied,count,status) result=copied[1] '
+                    'CASE(later_label()): COPY_QUEUE(queue,backing,2,0,copied,count,status) result=copied[1] '
+                    'ELSE: result=fallback ENDSELECT',
+            'VAR queue:QUEUE_TYPE backing:ARRAY[3] OF INTEGER copied:ARRAY[1] OF INTEGER '
+            'selector,trace,stamp,captured,status,count,result,fallback:INTEGER',
+            ('ROUTINE first_label:INTEGER BEGIN selector=2 trace=trace*10+1 RETURN 1 END first_label '
+             'ROUTINE later_label:INTEGER BEGIN selector=3 trace=trace*10+2 captured=stamp RETURN 2 END later_label'),
+        )
+        queue = dict(initialized=True, sequence=3, entries=[[1, 7], [2, 11], [3, 19]])
+        for selector, expected in ((1, 19), (2, 11), (0, 90)):
+            with self.subTest(selector=selector):
+                context = dict(variables=[dict(program='MAIN', path=path, type=kind, value=value)
+                                          for path, kind, value in [('QUEUE', 'QUEUE_TYPE', queue),
+                                                                      ('SELECTOR', 'INTEGER', selector),
+                                                                      ('STAMP', 'INTEGER', 40),
+                                                                      ('FALLBACK', 'INTEGER', 90)]])
+                doc = self.folder / (str(selector)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('FALLBACK', 'conditional'), ('SELECTOR', 'required'), ('STAMP', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['RESULT'], values['SELECTOR'], values['TRACE'], values['CAPTURED']),
+                                 (expected, 3, 12, 40))
+
+    def test_linked_dynamic_select_partitions_bounded_integer_label_choices(self):
+        main = self.module(
+            'MAIN', 'early=raw MOD 3 SELECT selector OF '
+                    'CASE(early): COPY_QUEUE(queue,backing,selector,0,copied,count,status) result=count+bias '
+                    'CASE(1): COPY_QUEUE(queue,backing,selector,0,copied,count,status) result=count+20 '
+                    'ELSE: result=90 ENDSELECT',
+            'VAR queue:QUEUE_TYPE backing:ARRAY[2] OF INTEGER copied:ARRAY[2] OF INTEGER '
+            'raw,early,selector,count,status,result,bias:INTEGER',
+        )
+        queue = dict(initialized=True, sequence=2, entries=[[1, 7], [2, 11]])
+        for raw, selector, expected in ((0, 0, 12), (0, 1, 22), (1, 1, 12), (-1, 2, 11), (2, -1, 90)):
+            with self.subTest(raw=raw, selector=selector):
+                context = dict(variables=[dict(program='MAIN', path=path, type=kind, value=value)
+                                          for path, kind, value in [('QUEUE', 'QUEUE_TYPE', queue),
+                                                                      ('SELECTOR', 'INTEGER', selector),
+                                                                      ('RAW', 'INTEGER', raw),
+                                                                      ('BIAS', 'INTEGER', 10)]])
+                doc = self.folder / (f'{raw}-{selector}.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'conditional'), ('RAW', 'required'), ('SELECTOR', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_dynamic_select_with_boolean_label_writes_first_matching_file_case(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','out') SELECT ready OF CASE(preferred): WRITE stream(first) "
+                    'CASE(TRUE,FALSE): WRITE stream(second) ENDSELECT CLOSE FILE stream',
+            'VAR stream:FILE ready,preferred:BOOLEAN first,second:INTEGER',
+        )
+        for ready, preferred, expected in ((True, True, '1d000000'), (True, False, '07000000')):
+            with self.subTest(ready=ready, preferred=preferred):
+                variables = [('READY', 'BOOLEAN', ready), ('PREFERRED', 'BOOLEAN', preferred),
+                             ('FIRST', 'INTEGER', 29), ('SECOND', 'INTEGER', 7)]
+                context = dict(files={}, variables=[dict(program='MAIN', path=path, type=kind, value=value)
+                                                    for path, kind, value in variables])
+                doc = self.folder / (str(preferred)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('FIRST', 'conditional'), ('PREFERRED', 'required'),
+                                  ('READY', 'required'), ('SECOND', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['context']['files'], {'out': {'hex': expected}})
+
+    def test_linked_dynamic_select_projects_unbounded_label_onto_known_selector(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(7,queue,backing,entry,status) '
+                    'SELECT 1 OF CASE(label): COPY_QUEUE(queue,backing,0,0,copied,count,status) result=copied[1] '
+                    'CASE(1): result=fallback ENDSELECT',
+            'VAR queue:QUEUE_TYPE backing,copied:ARRAY[1] OF INTEGER label,entry,status,count,result,fallback:INTEGER',
+        )
+        for label, result in ((1, 7), (-2147483648, 90)):
+            with self.subTest(label=label):
+                context = dict(variables=[dict(program='MAIN', path=path, type='INTEGER', value=value)
+                                          for path, value in [('LABEL', label), ('FALLBACK', 90)]])
+                doc = self.folder / (str(label)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('FALLBACK', 'conditional'), ('LABEL', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], result)
+
+    def test_linked_dynamic_select_keeps_unbounded_label_partial(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) SELECT selector OF '
+                    'CASE(choice): COPY_QUEUE(queue,backing,0,0,copied,count,status) ELSE: count=1 ENDSELECT',
+            'VAR queue:QUEUE_TYPE backing,copied:ARRAY[1] OF INTEGER selector,choice,count,status:INTEGER',
+        )
+        context = dict(variables=[dict(program='MAIN', path=path, type='INTEGER', value=1)
+                                  for path in ('SELECTOR', 'CHOICE')])
+        prepared = self.create(main, discover=True, context=context)
+        self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['COUNT'], 0)
+
     def test_linked_queue_copy_requires_nonnegative_controls(self):
         for control in ('selector', 'skip'):
             with self.subTest(control=control):

@@ -46,7 +46,7 @@ from .queue_operations import (
     QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
 )
 from .input_robot_tables import RobotTableFacts
-from .input_select_cases import select_paths
+from .input_select_cases import project_integer_labels, select_paths
 from .input_robot_transfers import inspect_robot_variable, transfer_robot_variable
 from .input_robot_values import (
     CONFIG_TEXT_CONVERSIONS, GEOMETRY_FUNCTIONS, POSE_CONSTRUCTORS, ROBOT_CONVERSIONS, ROBOT_RANGE_QUERIES,
@@ -210,11 +210,12 @@ class _TaskRepeatCapture:
 @dataclass(frozen=True)
 class _TaskSelect:
     node: dict
-    selected: object
+    selected: _Value
     category: str
     labels: tuple[tuple[int, dict], ...]
     index: int = 0
     match: int | None = None
+    captured_labels: tuple[tuple[int, tuple], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -6857,19 +6858,23 @@ class _Analyzer(TeachDiscovery):
             labels.append((arm, source, value))
         return _TaskFixedSelect(node, scope, tuple(labels))
 
-    def task_fixed_select_paths(self, selection, value):
+    @staticmethod
+    def task_select_kind(value):
         if not value.complete or value.uninitialized:
             raise _TaskOrderUnknown()
-        known = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
         kind = {bool: 'BOOLEAN', int: 'INTEGER', float: 'REAL', str: 'STRING'}.get(type(value.constant))
         if kind is None:
             kind = value.spec[0] if value.spec else None
         if kind not in ('BOOLEAN', 'STRING', 'REAL', 'NUMERIC', *INTEGRAL_TYPES):
             raise _TaskOrderUnknown()
+        return kind
+
+    def task_select_paths(self, node, value, labels):
+        kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
-        labels = [(arm, self.checked_select_value(label, category, source)) for arm, source, label in selection.labels]
+        known = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
         if known:
-            choices = tuple(self.checked_select_value(item, category, selection.node) for item in known)
+            choices = tuple(self.checked_select_value(item, category, node) for item in known)
             return select_paths(labels, choices=choices)
         if kind == 'BOOLEAN':
             return select_paths(labels, choices=(False, True))
@@ -6884,17 +6889,23 @@ class _Analyzer(TeachDiscovery):
         return select_paths(labels)
 
     def run_task_fixed_select(self, blocks, flow, selection, value):
-        node = selection.node
+        kind = self.task_select_kind(value)
+        category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
+        labels = [(arm, (self.checked_select_value(label, category, source),))
+                  for arm, source, label in selection.labels]
+        self.run_task_select_paths(blocks, flow, selection.scope, selection.node, value, labels, refine=True)
+
+    def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine):
         source, cases = node['args']
         while source['kind'] == 'group':
             source = source['args'][0]
-        location = self.slot(source['value'], source, flow) if source['kind'] == 'name' else None
+        location = self.slot(source['value'], source, flow) if refine and source['kind'] == 'name' else None
         if (location is not None and (location.kind not in ('local', 'variable')
                                      or location.path_slot is not None or location.retains_path_record)):
             location = None
 
         def arms():
-            for path in self.task_fixed_select_paths(selection, value):
+            for path in self.task_select_paths(node, value, labels):
                 if path.arm is None and not node['has_else']:
                     raise _TaskOrderUnknown()
                 branch = flow.copy()
@@ -6905,27 +6916,52 @@ class _Analyzer(TeachDiscovery):
                 body = node['alternate'] if path.arm is None else cases[path.arm][2]
                 yield body, branch, set()
 
-        self.run_task_branches(blocks, flow, selection.scope, arms())
+        self.run_task_branches(blocks, flow, scope, arms())
 
     def start_task_branch(self, blocks, flow, node, value):
-        selected = value.constant
-        if flow.stopped or flow.opaque or selected is UNKNOWN:
+        if flow.stopped or flow.opaque:
             raise _TaskOrderUnknown()
         if node['kind'] == 'if':
-            if type(selected) is not bool:
+            if type(value.constant) is not bool:
                 raise _TaskOrderUnknown()
-            blocks.append((node['body'] if selected else node['alternate'], 0))
+            blocks.append((node['body'] if value.constant else node['alternate'], 0))
             return
-        category = {bool: 'BOOLEAN', str: 'STRING'}.get(type(selected), 'NUMERIC')
-        selected = self.checked_select_value(selected, category, node)
-        blocks.append(_TaskSelect(node, selected, category, tuple(select_case_labels(node))))
+        checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
+        if not checked_entry and value.constant is UNKNOWN:
+            raise _TaskOrderUnknown()
+        kind = self.task_select_kind(value)
+        category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
+        known = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
+        for item in known:
+            self.checked_select_value(item, category, node)
+        blocks.append(_TaskSelect(node, value, category, tuple(select_case_labels(node)),
+                                  captured_labels=() if checked_entry else None))
+
+    def task_select_labels_are_read_only(self, labels, scope):
+        pending = [source for _, source in labels]
+        while pending:
+            self.tick()
+            source = pending.pop()
+            kind = source['kind']
+            if kind in ('group', 'unary', 'binary', 'field', 'index'):
+                pending.extend(source['args'])
+            elif kind == 'name':
+                if source['value'] not in scope.types and source['value'] not in scope.constants:
+                    return False
+            elif kind not in ('literal', 'predefined', 'real_literal'):
+                return False
+        return True
 
     def next_task_case(self, blocks, flow, scope, selection):
         self.tick()
         if selection.index == len(selection.labels):
             node = selection.node
             blocks.pop()
-            if selection.match is not None:
+            if selection.captured_labels is not None:
+                refine = self.task_select_labels_are_read_only(selection.labels, scope)
+                self.run_task_select_paths(blocks, flow, scope, node, selection.selected,
+                                           selection.captured_labels, refine=refine)
+            elif selection.match is not None:
                 blocks.append((node['args'][1][selection.match][2], 0))
             elif node['has_else']:
                 blocks.append((node['alternate'], 0))
@@ -6937,15 +6973,43 @@ class _Analyzer(TeachDiscovery):
         if value is not None:
             self.capture_task_case(blocks, flow, selection, value)
 
+    def task_select_label_choices(self, value, selection, source):
+        kind = self.task_select_kind(value)
+        choices = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
+        if not choices and kind == 'BOOLEAN':
+            choices = (False, True)
+        if not choices and kind in INTEGRAL_TYPES:
+            bounds = integer_value_bounds(value)
+            if bounds is not None:
+                if bounds[1] - bounds[0] < MAX_SERVICE_CASES:
+                    choices = range(bounds[0], bounds[1] + 1)
+                else:
+                    selected = selection.selected
+                    selectors = (selected.constant,) if selected.constant is not UNKNOWN else scalar_options(selected)
+                    limits = integer_value_bounds(selected)
+                    if not selectors and limits is not None and limits[1] - limits[0] < MAX_SERVICE_CASES:
+                        selectors = range(limits[0], limits[1] + 1)
+                    if selectors:
+                        choices = project_integer_labels(bounds, selectors)
+        if not choices:
+            raise _TaskOrderUnknown()
+        self.tick(len(choices))
+        return tuple(dict.fromkeys(self.checked_select_value(item, selection.category, source) for item in choices))
+
     def capture_task_case(self, blocks, flow, selection, value):
-        if flow.stopped or flow.opaque or value.constant is UNKNOWN:
+        if flow.stopped or flow.opaque:
             raise _TaskOrderUnknown()
         index, label = selection.labels[selection.index]
+        # Later labels still run after a match, before entering the selected arm.
+        if selection.captured_labels is not None:
+            choices = self.task_select_label_choices(value, selection, label)
+            captured = (*selection.captured_labels, (index, choices))
+            blocks[-1] = replace(selection, index=selection.index + 1, captured_labels=captured)
+            return
         label_value = self.checked_select_value(value.constant, selection.category, label)
         match = selection.match
-        if match is None and selection.selected == label_value:
+        if match is None and selection.selected.constant == label_value:
             match = index
-        # Later labels still run after a match, before entering the selected arm.
         blocks[-1] = replace(selection, index=selection.index + 1, match=match)
 
     def checked_select_value(self, value, category, node):
