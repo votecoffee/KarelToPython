@@ -42,8 +42,20 @@ class UnknownFileBytes:
         return self.size
 
     def matches(self, target, width, code):
-        return (type(target) is rt.Reference and self.kind == target.spec[0]
-                and self.size == width and self.code == code)
+        if self.kind != target.spec[0] or self.size != width or self.code != code:
+            return False
+        if type(target) is rt.Reference:
+            return True
+        limits = self.scalar_choices or self.integer_bounds
+        if type(target) is not rt.ConfigFieldReference or target.spec != rt.INTEGER or not limits:
+            return False
+        # A checked INTEGER transport may still exceed the CONFIG turn domain.
+        try:
+            for value in limits:
+                target.validate(value)
+        except rt.KarelRuntimeError:
+            return False
+        return True
 
 
 def _binary_code(code, width, reverse):

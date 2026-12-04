@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.184443**.
+offline inspection and execution. The current build is **26.1204.184954**.
 
 ## Table of Contents
 
@@ -142,9 +142,9 @@ Memory file reads can carry finite selector choices into `SELECT`, and
 matching binary fields can carry integer bounds established before a write.
 Those choices and bounds can also drive scalar reads, assignments, and memory
 FILE `READ` destinations on ordinary arrays when every possible cell is in
-range. FILE `READ` also supports selecting an ordinary array row, plane, or
-structure element this way. Discovery keeps prior values as conditional inputs
-when a write can select another destination.
+range. FILE `READ` also supports selecting an array row, plane, or data record
+this way, including whole `POSITION` and `CONFIG` values. Discovery keeps prior
+values as conditional inputs when a write can select another destination.
 It tracks predefined routes, including default input and output, and
 source-declared FILE cells through attributes, open, seek, availability
 queries, idle cancellation, close, and reopen. Direct FILE arguments retain

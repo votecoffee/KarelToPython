@@ -644,6 +644,92 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(values['CELLS'][0][values['COL'] - 1], {'X': 41, 'Y': 73})
                 self.assertEqual((values['TAIL'], values['RESULT']), (29, expected))
 
+    def test_linked_binary_read_validates_every_position_in_a_bounded_row(self):
+        first = '1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,11.0,12.0,13.0,-8,1,2,TRUE,FALSE,TRUE,FALSE'
+        second = '0.0,1.0,0.0,-1.0,0.0,0.0,0.0,0.0,1.0,21.0,22.0,23.0,7,0,-8,FALSE,TRUE,FALSE,TRUE'
+        invalid = second.replace('0.0,0.0,1.0,21.0', '0.0,0.0,-1.0,21.0')
+        for may_fail in (False, True):
+            write_second = (f'IF corrupt THEN WRITE stream({invalid}) ELSE WRITE stream({second}) ENDIF '
+                            if may_fail else f'WRITE stream({second}) ')
+            main = self.module(
+                'MAIN', "OPEN FILE stream('WB','selector') "
+                        'IF choose THEN WRITE stream(1) ELSE WRITE stream(2) ENDIF '
+                        "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(row) CLOSE FILE stream "
+                        'bank[2,1].config_data.cfg_turn_no1=2 bank[2,2].location.x=95.0 head=77 tail=88 '
+                        f"OPEN FILE stream('WB','data') WRITE stream(11) WRITE stream({first}) "
+                        + write_second + "WRITE stream(55::2) CLOSE FILE stream OPEN FILE stream('RB','data') "
+                        'READ stream(head,bank[row],tail::2) pos=GET_FILE_POS(stream) CLOSE FILE stream '
+                        'SELECT bank[2,1].config_data.cfg_turn_no1 OF CASE(2): result=low CASE(-8): result=high ENDSELECT',
+                'VAR stream:FILE choose,corrupt:BOOLEAN bank:ARRAY[2,2] OF POSITION '
+                'row,head,tail,pos,result,low,high:INTEGER',
+            )
+            cases = ((False, False, 30), (False, True, None)) if may_fail else ((True, False, 20), (False, False, 30))
+            for choose, corrupt, expected in cases:
+                with self.subTest(may_fail=may_fail, choose=choose, corrupt=corrupt):
+                    context = dict(files={}, variables=[
+                        dict(program='MAIN', path=path, type=schema, value=value)
+                        for path, schema, value in [('CHOOSE', 'BOOLEAN', choose), ('CORRUPT', 'BOOLEAN', corrupt),
+                                                    ('LOW', 'INTEGER', 20), ('HIGH', 'INTEGER', 30)]
+                    ])
+                    doc = self.folder / f'bounded-position-row-{may_fail}-{choose}-{corrupt}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertEqual(report['complete'], not may_fail, [item['code'] for item in report['unresolved']])
+                    if not may_fail:
+                        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                         [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                    results = runner.run_document(doc)['results']
+                    values = results['programs']['MAIN']['values']
+                    if corrupt:
+                        self.assertEqual(results['status'], 'failed')
+                        self.assertIn('right-handed orientation', results['error']['message'])
+                        self.assertEqual((values['HEAD'], values['TAIL'], values['STREAM']['position']), (77, 88, 0))
+                        self.assertEqual(values['BANK'][1][0]['CONFIG_DATA']['CFG_TURN_NO1'], 2)
+                        self.assertEqual(values['BANK'][1][1]['LOCATION']['X'], 95.0)
+                    else:
+                        self.assertEqual(results['status'], 'completed', results['error'])
+                        self.assertEqual((values['HEAD'], values['TAIL'], values['POS'], values['RESULT']), (11, 55, 134, expected))
+                        selected = values['BANK'][values['ROW'] - 1]
+                        self.assertEqual((selected[0]['LOCATION']['X'], selected[1]['LOCATION']['X']), (11.0, 21.0))
+                        self.assertEqual((selected[0]['NORMAL']['X'], selected[1]['NORMAL']['Y']), (1.0, 1.0))
+
+    def test_linked_bounded_config_read_requires_proven_turn_bounds_for_editable_bytes(self):
+        for guarded in (True, False):
+            turn = ('IF (editable>=-8) AND (editable<=7) THEN WRITE stream(editable) ELSE WRITE stream(0) ENDIF '
+                    if guarded else 'WRITE stream(editable) ')
+            main = self.module(
+                'MAIN', "OPEN FILE stream('WB','selector') "
+                        'IF choose THEN WRITE stream(1) ELSE WRITE stream(2) ENDIF '
+                        "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(slot) CLOSE FILE stream "
+                        'configs[1].cfg_turn_no1=2 configs[2].cfg_turn_no1=3 first=77 last=88 '
+                        "OPEN FILE stream('WB','data') WRITE stream(11) " + turn +
+                        'WRITE stream(0,0,FALSE,TRUE,FALSE,TRUE,41) '
+                        "CLOSE FILE stream OPEN FILE stream('RB','data') READ stream(first,configs[slot],last) "
+                        'pos=GET_FILE_POS(stream) CLOSE FILE stream',
+                'VAR stream:FILE choose:BOOLEAN configs:ARRAY[2] OF CONFIG slot,editable,first,last,pos:INTEGER',
+            )
+            for editable in (-8, 7, 8):
+                with self.subTest(guarded=guarded, editable=editable):
+                    context = dict(files={}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False),
+                        dict(program='MAIN', path='EDITABLE', type='INTEGER', value=editable),
+                    ])
+                    doc = self.folder / f'bounded-config-{guarded}-{editable}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertEqual(report['complete'], guarded, [item['code'] for item in report['unresolved']])
+                    results = runner.run_document(doc)['results']
+                    values = results['programs']['MAIN']['values']
+                    if not guarded and editable == 8:
+                        self.assertEqual(results['status'], 'failed')
+                        self.assertIn('CONFIG turn numbers', results['error']['message'])
+                        self.assertEqual((values['FIRST'], values['LAST'], values['STREAM']['position']), (77, 88, 0))
+                        self.assertEqual(values['CONFIGS'][1]['CFG_TURN_NO1'], 3)
+                    else:
+                        self.assertEqual(results['status'], 'completed', results['error'])
+                        self.assertEqual((values['FIRST'], values['LAST'], values['POS']), (11, 41, 24))
+                        self.assertEqual(values['CONFIGS'][1]['CFG_TURN_NO1'], 0 if editable == 8 else editable)
+
     def test_linked_guarded_index_reads_a_scalar_for_binary_write(self):
         main = self.module(
             'MAIN', "OPEN FILE source('RB','seed') READ source(supplied) CLOSE FILE source "

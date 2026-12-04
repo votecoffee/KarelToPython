@@ -176,7 +176,8 @@ known boundaries before an untracked tail in a file proven ASCII. Discovery
 preserves finite selector choices from memory file reads and integer bounds
 through matching binary fields. Ordinary scalar array reads and assignments
 can use these choices and bounds directly. Memory FILE READ can also use them
-to select scalar cells, ordinary rows and planes, and structure elements.
+to select scalar cells, ordinary rows and planes, and data record elements.
+Discovery validates complete POSITION values and checked CONFIG turn fields.
 Discovery also tracks disjoint outputs for guarded ordinary FOR counters.
 Discovery tracks numbered handler activation within
 each invocation and follows emitted motion capture order.
@@ -192,8 +193,8 @@ document and reports changed, omitted and unresolved inputs.
    additional backends, additional FILE transports, and unresolved FILE capture
    selectors. For entry programs, retain more file state across unsupported
    operations and extend bounded computed selectors to by-reference arguments,
-   READ destinations with specialized validation, and resource accesses with
-   verifiable destinations.
+   resource READ destinations, and other resource accesses with verifiable
+   destinations.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model
    additional synchronization and handler rearming where order and targets

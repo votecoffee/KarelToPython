@@ -6096,7 +6096,7 @@ class _Analyzer(TeachDiscovery):
 
     def capture_task_read_choices(self, blocks, cells, flow):
         loc, *alternatives = cells
-        if not self.task_read_data_storage(loc.root_spec) or not self.task_read_data_storage(loc.spec, plain=True):
+        if not self.task_read_data_storage(loc.root_spec):
             raise _TaskOrderUnknown()
         # All candidates share a layout, so decode one instance of its fields.
         self.capture_task_read_leaves(blocks, (loc,), flow)
@@ -6120,13 +6120,13 @@ class _Analyzer(TeachDiscovery):
             return [target]
         return [field for field, _ in rt.capture_aggregate_read_target(target, (), line)]
 
-    def task_read_data_storage(self, spec, *, plain=False):
+    def task_read_data_storage(self, spec):
         kind = spec[0]
         if kind == 'ARRAY':
-            return self.task_read_data_storage(spec[2], plain=plain)
+            return self.task_read_data_storage(spec[2])
         if kind == 'STRUCTURE':
-            return all(self.task_read_data_storage(field, plain=plain) for _, field in spec[2])
-        return kind in SCALARS or (not plain and kind in ('JOINTPOS', *rt.DATA_RECORD_TYPES))
+            return all(self.task_read_data_storage(field) for _, field in spec[2])
+        return kind in SCALARS or kind in ('JOINTPOS', *rt.DATA_RECORD_TYPES)
 
     def finish_task_read(self, read, flow):
         outputs = flow.task_file_outputs

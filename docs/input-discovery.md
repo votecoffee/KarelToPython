@@ -1135,10 +1135,12 @@ For FILE `READ`, discovery captures possible destinations before evaluating
 format operands. The decoder consumes one field per destination and publishes
 the abstract writes in field order after validating the transfer. A bounded
 selector can also choose a row or plane of an ordinary array or an element
-whose structure contains scalar data. In that case the decoder consumes one
-instance of the aggregate's fields and updates those fields together in each
-possible destination. Resource-bearing aggregates and records with specialized
-validation remain unresolved when selected this way.
+that holds a data record. The decoder consumes one instance of the aggregate's
+fields and updates those fields together in each possible destination. Each
+whole `POSITION` still needs a valid orientation in every retained file
+variant. An editable binary `CONFIG` turn field needs proven values or bounds
+within the supported turn range. Resource-bearing destinations remain unresolved
+when selected this way.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named
