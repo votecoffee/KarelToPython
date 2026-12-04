@@ -1162,10 +1162,14 @@ positions. `GET_FILE_POS` and `BYTES_LEFT` retain finite results when each
 retained cursor or remaining length is exact. A later operation remains partial
 when discovery cannot prove its descriptor state on every path.
 Different descriptor lifecycles can retain unrelated handles and file images.
-`UNINIT` follows the possible open and closed states. A descriptor that is open
-on every path can close and reopen when all paths agree on its retained format
-settings. Named operations leave discovery partial if a possibly open handle
-could change their status or output.
+Direct `UNINIT` tests in checked `IF` guards and `SELECT` with read-only labels
+refine the descriptor for each branch. The operand can be a declared FILE cell
+or a fixed FILE array cell selected by bounded, simple subscripts. An open
+branch keeps the possible endpoints and their cursors. A closed branch can
+reopen the cell when its possible closed states agree on the retained format
+settings. A descriptor that is open on every path can close and reopen when all
+paths agree on the settings retained by CLOSE. Named operations leave discovery
+partial if a possibly open handle could change their status or output.
 When a descriptor is open on every path, discovery can retain up to eight
 endpoint states with their file images, format settings, and cursors within
 the memory-file analysis budget. `READ`, `WRITE`, seeks, and cursor queries

@@ -509,6 +509,8 @@ class _DescriptorChoices:
     # Common settings retained by CLOSE, if every candidate agrees.
     after_close: _MemoryOutput | None
     opened: tuple[_OpenDescriptor, ...] = ()
+    # Common settings among the candidates that are already closed.
+    closed_handle: _MemoryOutput | None = None
 
 
 @dataclass(frozen=True)
@@ -546,8 +548,15 @@ class MemoryOutputs:
                     continue
             left, right = self.descriptor_alternatives(key), other.descriptor_alternatives(key)
             after_close = left.after_close if left.after_close == right.after_close and not alias_mismatch else None
+            closed_handle = None
+            if not alias_mismatch:
+                if not right.may_be_closed or left.closed_handle == right.closed_handle:
+                    closed_handle = left.closed_handle
+                elif not left.may_be_closed:
+                    closed_handle = right.closed_handle
             opened = ()
-            if not alias_mismatch and left.opened and right.opened:
+            if (not alias_mismatch and (not left.open_names or left.opened)
+                    and (not right.open_names or right.opened)):
                 candidates = tuple(dict.fromkeys((*left.opened, *right.opened)))
                 if len(candidates) <= _MAX_IMAGE_ALTERNATIVES:
                     used_bytes = sum(case.image.retained_bytes for case in candidates)
@@ -558,7 +567,8 @@ class MemoryOutputs:
                         endpoint_bytes -= used_bytes
                         endpoint_spans -= used_spans
             choices[key] = _DescriptorChoices(left.open_names | right.open_names,
-                                              left.may_be_closed or right.may_be_closed, after_close, opened)
+                                              left.may_be_closed or right.may_be_closed, after_close,
+                                              opened, closed_handle)
 
         sizes, images = {}, {}
         byte_budget, span_budget = _MAX_IMAGE_BYTES, _MAX_IMAGE_SPANS
@@ -908,7 +918,8 @@ class MemoryOutputs:
         handle = self.handles.get(key, _FRESH_HANDLE)
         names = frozenset() if handle.closed else frozenset((handle.name,))
         opened = () if handle.closed else (_OpenDescriptor(handle, self.sizes[handle.name], self.images[handle.name]),)
-        return _DescriptorChoices(names, handle.closed, _FRESH_HANDLE.with_attributes(handle.format_handle()), opened)
+        retained = _FRESH_HANDLE.with_attributes(handle.format_handle())
+        return _DescriptorChoices(names, handle.closed, retained, opened, retained if handle.closed else None)
 
     def open_descriptor_states(self, key, *, tick):
         """Restore each open endpoint together with its cursor and file image."""
@@ -936,6 +947,26 @@ class MemoryOutputs:
         if choices.may_be_closed and choices.open_names:
             return Value(spec=['BOOLEAN'], scalar_choices=(False, True))
         return Value(choices.may_be_closed, spec=['BOOLEAN'])
+
+    def refine_uninit(self, key, closed):
+        choices = self.descriptor_choices.get(key)
+        if choices is None or not choices.may_be_closed or not choices.open_names:
+            return self
+        remaining = self.descriptor_choices.copy()
+        if closed:
+            if choices.closed_handle is None:
+                remaining[key] = _DescriptorChoices(frozenset(), True, None)
+            else:
+                del remaining[key]
+                return replace(self, handles=self.handles | {key: choices.closed_handle}, descriptor_choices=remaining)
+        else:
+            after_close = choices.after_close
+            if after_close is None and choices.opened:
+                settings = {_FRESH_HANDLE.with_attributes(case.handle.format_handle()) for case in choices.opened}
+                if len(settings) == 1:
+                    after_close = settings.pop()
+            remaining[key] = replace(choices, may_be_closed=False, after_close=after_close, closed_handle=None)
+        return replace(self, descriptor_choices=remaining)
 
     def close(self, key):
         output = self.descriptor(key)

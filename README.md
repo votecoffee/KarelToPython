@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.205450**.
+offline inspection and execution. The current build is **26.1204.210352**.
 
 ## Table of Contents
 
@@ -155,6 +155,8 @@ positions when descriptor states can be joined. Diverging lifecycles can keep
 unrelated descriptors and recover common settings after a close.
 When a descriptor is open on every path, discovery can follow reads, writes,
 and seeks through its retained endpoints with their own bytes and cursors.
+Direct `UNINIT` tests in `IF` and read-only `SELECT` cases distinguish open and
+closed states for declared FILE cells and bounded FILE array selections.
 Bounded selectors can pass PATH and queue storage by reference and retain
 possible results from `PATH_LEN` and queue `UNINIT`.
 Private collection arguments and detached returns can join when PATH layouts

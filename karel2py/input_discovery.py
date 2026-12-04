@@ -5416,6 +5416,33 @@ class _Analyzer(TeachDiscovery):
                 return number if value == '+' else -number
         return UNKNOWN
 
+    def task_file_guard_operand(self, predicate, scope):
+        while predicate['kind'] == 'group':
+            predicate = predicate['args'][0]
+        if (predicate['kind'] != 'call' or predicate['value'] != 'UNINIT'
+                or 'UNINIT' in self.plan['routines'] or len(predicate['args']) != 1):
+            return None
+        operand = predicate['args'][0]
+        while operand['kind'] == 'group':
+            operand = operand['args'][0]
+        if scope.reference_schema(operand, staged=True) != ['FILE'] or scope.predefined_file_alias(operand) is not None:
+            return None
+        if operand['kind'] == 'name':
+            return operand
+        if operand['kind'] != 'index':
+            return None
+        base = operand['args'][0]
+        while base['kind'] == 'group':
+            base = base['args'][0]
+        if base['kind'] != 'name':
+            return None
+        for index in operand['args'][1:]:
+            while index['kind'] == 'group':
+                index = index['args'][0]
+            if index['kind'] not in ('name', 'literal', 'predefined'):
+                return None
+        return operand
+
     def task_guard(self, predicate, scope, depth=0):
         if depth >= MAX_CALL_DEPTH:
             return None
@@ -5435,6 +5462,11 @@ class _Analyzer(TeachDiscovery):
             for variable, constant, comparison in candidates:
                 while variable['kind'] == 'group':
                     variable = variable['args'][0]
+                if comparison in ('=', '<>') and self.task_file_guard_operand(variable, scope) is not None:
+                    limit = self.task_guard_literal(constant, scope)
+                    if type(limit) is bool:
+                        test = GuardRead(variable)
+                        return test if limit == (comparison == '=') else GuardLogic('NOT', test)
                 schema = scope.types.get(variable['value']) if variable['kind'] == 'name' else None
                 if not schema or schema[0] not in INTEGRAL_TYPES:
                     continue
@@ -5444,12 +5476,53 @@ class _Analyzer(TeachDiscovery):
             return None
         if kind == 'name' and scope.types.get(operator) == ['BOOLEAN']:
             return GuardRead(predicate)
+        if self.task_file_guard_operand(predicate, scope) is not None:
+            return GuardRead(predicate)
         literal = self.task_guard_literal(predicate, scope)
         return literal if type(literal) is bool else None
+
+    def task_file_guard_paths(self, operand, flow, required):
+        outputs = flow.task_file_outputs
+        if outputs is None:
+            raise _TaskOrderUnknown()
+        while operand['kind'] == 'group':
+            operand = operand['args'][0]
+        if operand['kind'] == 'name':
+            loc = self.task_select_location(operand, flow)
+            if loc is None or loc.spec != ['FILE']:
+                raise _TaskOrderUnknown()
+            locations = ((loc, flow),)
+        else:
+            base, *indices = operand['args']
+            while base['kind'] == 'group':
+                base = base['args'][0]
+            root = self.slot(base['value'], base, flow)
+            shape = self.array_selection_shape(root, len(indices), allow_aggregate=True)
+            if shape is None:
+                raise _TaskOrderUnknown()
+            required = required.copy()
+            prior = self.required_input_observer
+            self.required_input_observer = required
+            try:
+                values = [self.expr(index, flow, False) for index in indices]
+            finally:
+                self.required_input_observer = prior
+            cells = self.array_choice_cells(root, shape, values, operand)
+            if cells is None:
+                raise _TaskOrderUnknown()
+            locations = self.task_index_choice_flows(cells, indices, flow)
+        for loc, candidate in locations:
+            for closed in scalar_options(outputs.uninit(loc.key)):
+                branch = candidate.copy()
+                branch.task_file_outputs = outputs.refine_uninit(loc.key, closed)
+                yield closed, branch, required
 
     def task_guard_read(self, test, flow, required):
         # Resolve storage only for operands that short-circuit evaluation reaches.
         source = test.source
+        if source['kind'] == 'call':
+            yield from self.task_file_guard_paths(source['args'][0], flow, required)
+            return
         loc = self.slot(source['value'], source, flow)
         if (loc is None or loc.kind not in ('local', 'variable') or loc.path_slot is not None
                 or loc.retains_path_record or not loc.spec):
@@ -7040,20 +7113,27 @@ class _Analyzer(TeachDiscovery):
     def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine):
         source, cases = node['args']
         location = self.task_select_location(source, flow) if refine else None
+        operand = self.task_file_guard_operand(source, scope) if refine else None
+        states = ((value, flow, set()),)
+        if operand is not None:
+            # Read-only labels leave the descriptor and simple subscripts stable.
+            states = ((_Value(closed, spec=['BOOLEAN']), branch, required)
+                      for closed, branch, required in self.task_file_guard_paths(operand, flow, set()))
 
         def arms():
-            for path in self.task_select_paths(node, value, labels):
-                if path.arm is None and not node['has_else']:
-                    raise _TaskOrderUnknown()
-                branch = flow.copy()
-                self.refine_task_select_value(branch, location, path)
-                if path.arm is None:
-                    body = node['alternate']
-                else:
-                    _, selected_labels, body = cases[path.arm]
-                    if refine:
-                        self.refine_task_matching_label(branch, selected_labels, path)
-                yield ((body, 0),), branch, set()
+            for selected, candidate, required in states:
+                for path in self.task_select_paths(node, selected, labels):
+                    if path.arm is None and not node['has_else']:
+                        raise _TaskOrderUnknown()
+                    branch = candidate.copy()
+                    self.refine_task_select_value(branch, location, path)
+                    if path.arm is None:
+                        body = node['alternate']
+                    else:
+                        _, selected_labels, body = cases[path.arm]
+                        if refine:
+                            self.refine_task_matching_label(branch, selected_labels, path)
+                    yield ((body, 0),), branch, required
 
         self.run_task_branches(blocks, flow, scope, arms())
 

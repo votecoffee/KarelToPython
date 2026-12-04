@@ -207,9 +207,10 @@ document and reports changed, omitted and unresolved inputs.
    conversions, FILE reads of untracked data, wildcard file management on
    additional backends, additional FILE transports, and unresolved FILE capture
    selectors. For entry programs, retain more file state across unsupported
-   operations. Retain more collection states after topology changes and refine
-   FILE branch state when paths disagree about whether a descriptor is open or
-   a file exists.
+   operations. Checked `UNINIT` guards now refine open and closed FILE states
+   for declared descriptors and bounded array selections. Carry branch state
+   through more indirect descriptor tests and named-file existence changes.
+   Retain more collection states after topology changes.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model
    additional synchronization and handler rearming where order and targets

@@ -3390,6 +3390,104 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(results['context']['files']['right']['hex'],
                                  '150000001600000017000000' if choose else '150000002900000017000000')
 
+    def test_linked_file_uninit_guard_preserves_open_endpoints_and_short_circuits(self):
+        main = self.module(
+            'MAIN', "IF choose THEN IF route THEN OPEN FILE stream('RB','left') "
+                    "ELSE OPEN FILE stream('RB','right') ENDIF ENDIF "
+                    'IF (UNINIT(stream)=FALSE) AND enabled THEN READ stream(result) '
+                    'ELSE result=fallback ENDIF '
+                    'IF NOT UNINIT(stream) THEN pos=GET_FILE_POS(stream) CLOSE FILE stream ELSE pos=0 ENDIF',
+            'VAR stream:FILE choose,route,enabled:BOOLEAN result,fallback,pos:INTEGER',
+        )
+        for choose, route, enabled, expected, position in (
+                (True, True, True, 11, 4), (True, False, True, 21, 4),
+                (True, False, False, 31, 0), (False, None, None, 31, 0)):
+            with self.subTest(choose=choose, route=route, enabled=enabled):
+                variables = [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=31)]
+                if choose:
+                    variables.extend((dict(program='MAIN', path='ROUTE', type='BOOLEAN', value=route),
+                                      dict(program='MAIN', path='ENABLED', type='BOOLEAN', value=enabled)))
+                context = dict(files={'left': {'hex': '0b000000'}, 'right': {'hex': '15000000'}}, variables=variables)
+                doc = self.folder / f'file-guard-{choose}-{route}-{enabled}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('ENABLED', 'conditional'),
+                                  ('FALLBACK', 'conditional'), ('ROUTE', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['RESULT'], values['POS']), (expected, position))
+
+    def test_linked_select_file_uninit_preserves_closed_format_for_reopen(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE stream('RB','binary') "
+                    'ELSE SET_FILE_ATR(stream,ATR_EOL,124) ENDIF '
+                    'SELECT UNINIT(stream) OF CASE(FALSE): READ stream(result) '
+                    "CASE(TRUE): OPEN FILE stream('RO','text') READ stream(result,CR) ENDSELECT "
+                    'pos=GET_FILE_POS(stream) CLOSE FILE stream',
+            'VAR stream:FILE choose:BOOLEAN result,pos:INTEGER',
+        )
+        for choose, expected, position in ((True, 41, 4), (False, 7, 2)):
+            with self.subTest(choose=choose):
+                context = dict(files={'binary': {'hex': '29000000'}, 'text': '7|'}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                ])
+                doc = self.folder / f'select-file-guard-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual(report['context_requirements'],
+                                 [{'service': 'files', 'address': 'binary'}, {'service': 'files', 'address': 'text'}])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['RESULT'], values['POS']), (expected, position))
+
+    def test_linked_file_uninit_guard_narrows_bounded_array_selector(self):
+        for guard in ('IF NOT UNINIT(bank[idx]) THEN READ bank[idx](result) ELSE result=fallback ENDIF',
+                      'SELECT UNINIT(bank[idx]) OF CASE(FALSE): READ bank[idx](result) '
+                      'CASE(TRUE): result=fallback ENDSELECT'):
+            main = self.module(
+                'MAIN', "OPEN FILE bank[1]('RB','payload') IF choose THEN idx=1 ELSE idx=3 ENDIF "
+                        + guard + ' CLOSE FILE bank[1]',
+                'VAR bank:ARRAY[3] OF FILE choose:BOOLEAN idx,result,fallback:INTEGER',
+            )
+            for choose, expected in ((True, 41), (False, 71)):
+                with self.subTest(guard=guard, choose=choose):
+                    context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                        dict(program='MAIN', path='FALLBACK', type='INTEGER', value=71),
+                    ])
+                    doc = self.folder / f'file-bank-{guard.split()[0]}-{choose}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",
+            'VAR stream:FILE choose:BOOLEAN result:INTEGER',
+        )
+        for choose, expected in ((True, 41), (False, 77)):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                ])
+                doc = self.folder / f'unguarded-file-read-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed' if choose else 'failed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_short_alternative_endpoint_keeps_read_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','left') ELSE OPEN FILE stream('RB','right') ENDIF "
