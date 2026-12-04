@@ -434,6 +434,102 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 78)
                 self.assertEqual(results['context']['files'], {'out': {'hex': data}})
 
+    def test_linked_text_reads_follow_each_image_and_cursor_to_eof(self):
+        for left, right, guard in (('7  41', '12 41', 'pos=6'), ('7 41', '123 41', 'ahead=4')):
+            main = self.module(
+                'MAIN', f"OPEN FILE stream('WO','out') IF choose THEN WRITE stream('{left}',CR) "
+                        f"ELSE WRITE stream('{right}',CR) ENDIF CLOSE FILE stream OPEN FILE stream('RO','out') "
+                        'READ stream(first) BYTES_AHEAD(stream,ahead,status) READ stream(last,CR) '
+                        'pos=GET_FILE_POS(stream) SET_FILE_POS(stream,-1,status) left_at_end=BYTES_LEFT(stream) '
+                        'CLOSE FILE stream '
+                        f'IF (last=41) AND (left_at_end=0) AND (status=0) AND ({guard}) '
+                        'THEN result=first+bias ELSE result=unused ENDIF',
+                'VAR stream:FILE choose:BOOLEAN first,last,pos,ahead,left_at_end,status,result,bias,unused:INTEGER',
+            )
+            for choose, data in ((True, left), (False, right)):
+                with self.subTest(left=left, right=right, choose=choose):
+                    context = dict(files={}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                        dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+                    ])
+                    doc = self.folder / f'text-{len(left)}-{choose}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('BIAS', 'required'), ('CHOOSE', 'required')])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    values = results['programs']['MAIN']['values']
+                    first = data.split()[0]
+                    self.assertEqual((values['RESULT'], values['LAST'], values['POS'], values['AHEAD'],
+                                      values['LEFT_AT_END'], values['STATUS']),
+                                     (int(first) + 1, 41, len(data) + 1, len(data) + 1 - len(first), 0, 0))
+
+    def test_linked_binary_reads_keep_multiple_offsets_for_one_image(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RWB','out') WRITE stream(7,41,41) "
+                    'IF choose THEN SET_FILE_POS(stream,0,status) ELSE SET_FILE_POS(stream,4,status) ENDIF '
+                    'IF reset_cursor THEN SET_FILE_POS(stream,0,status) ENDIF READ stream(first) READ stream(last) '
+                    'SET_FILE_POS(stream,0,status) READ stream(restarted) CLOSE FILE stream '
+                    'IF (last=41) AND (restarted=7) THEN result=first+bias ELSE result=unused ENDIF',
+            'VAR stream:FILE choose,reset_cursor:BOOLEAN first,last,restarted,status,result,bias,unused:INTEGER',
+        )
+        for choose, reset, expected in ((True, False, 8), (False, False, 42), (False, True, 8)):
+            with self.subTest(choose=choose, reset=reset):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='RESET_CURSOR', type='BOOLEAN', value=reset),
+                    dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+                ])
+                doc = self.folder / f'offsets-{choose}-{reset}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'required'), ('CHOOSE', 'required'), ('RESET_CURSOR', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_branch_seeks_remain_paired_with_their_binary_images(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RWB','out') "
+                    'IF choose THEN WRITE stream(99,41) SET_FILE_POS(stream,4,status) '
+                    'ELSE WRITE stream(41) SET_FILE_POS(stream,0,status) ENDIF '
+                    'READ stream(last) ahead=BYTES_LEFT(stream) CLOSE FILE stream '
+                    'IF (last=41) AND (ahead=0) THEN result=last+bias ELSE result=unused ENDIF',
+            'VAR stream:FILE choose:BOOLEAN last,ahead,status,result,bias,unused:INTEGER',
+        )
+        context = dict(files={}, variables=[
+            dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=True),
+            dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+        ])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('BIAS', 'required'), ('CHOOSE', 'required')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 42)
+
+    def test_linked_read_requires_every_retained_cursor_to_have_enough_bytes(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RWB','out') WRITE stream(7) "
+                    'IF choose THEN SET_FILE_POS(stream,-1,status) ELSE SET_FILE_POS(stream,0,status) ENDIF '
+                    'READ stream(value) CLOSE FILE stream',
+            'VAR stream:FILE choose:BOOLEAN value,status:INTEGER',
+        )
+        context = dict(files={}, variables=[dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False)])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertTrue(report['unresolved'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['VALUE'], 7)
+
     def test_linked_branch_file_join_does_not_hide_maybe_uninitialized_short(self):
         main = self.module(
             'MAIN', "OPEN FILE stream('WB','out') IF choose THEN WRITE stream(7::2) "

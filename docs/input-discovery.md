@@ -1071,11 +1071,15 @@ computed label independently when their values are correlated.
 When synchronous `IF` or `SELECT` arms rejoin, discovery can keep bounded
 alternative contents for memory files with compatible descriptors, names,
 and saved-file origins. Later binary and text reads validate each retained
-version. Common values stay known, and differing initialized values stay
-editable when every version reaches the same cursor. A binary read can
-use a common prefix even when file lengths differ. Checked seeks, named
-copies, and overwrites can use these images. A read that could yield an
-uninitialized value or run past the end stays partial.
+version at its possible cursors. Common values stay known and differing
+initialized values stay editable. Each version keeps its length and its
+resulting cursors so that sequential reads can continue even when token
+widths or lengths differ. Availability queries retain a common count when
+all versions have the same bytes left, and a checked seek can reset the
+cursor. Discovery keeps up to eight file versions and up to eight paired
+positions per open descriptor. A read stays partial if any possible cursor
+can run past the end or if only some versions yield an uninitialized value.
+Cursor-dependent writes require a common write position.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

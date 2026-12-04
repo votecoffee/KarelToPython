@@ -166,9 +166,10 @@ FILE descriptors and selected FILE ARRAY rows retain their identities across
 pauses. Discovery tracks their live memory FILE state when it can verify the
 operations. Checked entry programs follow memory FILE operations across
 reachable synchronous calls, including linked routines, selected rows,
-configured default routes, and supported file-name operations. They track
-source-written selector bytes and disjoint outputs for guarded ordinary FOR
-counters.
+configured default routes, and supported file-name operations. Subsequent text
+and binary reads preserve the cursor and length for each retained file version
+after a branch. Discovery also tracks source-written selector bytes and
+disjoint outputs for guarded ordinary FOR counters.
 Discovery tracks numbered handler activation within
 each invocation and follows emitted motion capture order.
 Refreshing a module set carries compatible owner-qualified values into a new
@@ -182,7 +183,8 @@ document and reports changed, omitted and unresolved inputs.
    conversions, FILE reads of untracked data, wildcard file management on
    additional backends, additional FILE transports, and unresolved FILE capture
    selectors. For entry programs, retain more file state across unsupported
-   operations and account for selectors driven by editable bytes.
+   operations, support writes with alternative cursor positions, and account
+   for selectors driven by editable bytes.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model
    additional synchronization and handler rearming where order and targets
