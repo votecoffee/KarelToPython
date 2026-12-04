@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.184954**.
+offline inspection and execution. The current build is **26.1204.185608**.
 
 ## Table of Contents
 
@@ -145,6 +145,9 @@ FILE `READ` destinations on ordinary arrays when every possible cell is in
 range. FILE `READ` also supports selecting an array row, plane, or data record
 this way, including whole `POSITION` and `CONFIG` values. Discovery keeps prior
 values as conditional inputs when a write can select another destination.
+Checked routines can also take a bounded scalar array cell by reference.
+Discovery keeps the selected cell bound while later arguments run and joins
+the possible writes and scalar return values after the call.
 It tracks predefined routes, including default input and output, and
 source-declared FILE cells through attributes, open, seek, availability
 queries, idle cancellation, close, and reopen. Direct FILE arguments retain

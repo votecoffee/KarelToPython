@@ -730,6 +730,78 @@ class SavedProjectTests(unittest.TestCase):
                         self.assertEqual((values['FIRST'], values['LAST'], values['POS']), (11, 41, 24))
                         self.assertEqual(values['CONFIGS'][1]['CFG_TURN_NO1'], 0 if editable == 8 else editable)
 
+    def test_linked_bounded_reference_is_captured_before_later_argument_updates_index(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','selector') "
+                    'IF choose THEN WRITE stream(1) ELSE WRITE stream(3) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(slot) CLOSE FILE stream "
+                    'update(items[slot],amount(slot),bias) result=items[1]+items[3]',
+            'VAR stream:FILE choose:BOOLEAN items:ARRAY[3] OF INTEGER slot,bias,result:INTEGER',
+            'ROUTINE update(cell,base,extra:INTEGER) FROM LIB ROUTINE amount(i:INTEGER):INTEGER FROM LIB',
+        )
+        library = self.module(
+            'LIB', '', '',
+            'ROUTINE update(cell,base,extra:INTEGER) BEGIN cell=base+extra END update '
+            'ROUTINE amount(i:INTEGER):INTEGER VAR n:INTEGER '
+            'BEGIN IF i=1 THEN n=41 ELSE n=71 ENDIF i=2 RETURN(n) END amount',
+        )
+        for choose, expected in ((True, 72), (False, 82)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+                    dict(program='MAIN', path='ITEMS', type=['ARRAY', 3, ['INTEGER']], value=[10, MISSING, 30]),
+                ])
+                doc = self.folder / f'bounded-procedure-reference-{choose}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'required'), ('CHOOSE', 'required'),
+                                  ('ITEMS[1]', 'conditional'), ('ITEMS[3]', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['ITEMS'][1], values['RESULT']), (2, MISSING, expected))
+
+    def test_linked_bounded_function_reference_preserves_aliases_result_and_file_effects(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','selector') "
+                    'IF choose THEN WRITE stream(1) ELSE WRITE stream(3) ENDIF '
+                    'IF far_column THEN WRITE stream(2) ELSE WRITE stream(1) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(row,col) CLOSE FILE stream "
+                    "OPEN FILE stream('WB','out') n=mutate(items[row,col],items[row,col],row,stream) CLOSE FILE stream "
+                    "OPEN FILE stream('RB','out') READ stream(decoded) CLOSE FILE stream "
+                    'SELECT decoded OF CASE(41): result=low+n CASE(73): result=high+n ENDSELECT',
+            'VAR stream:FILE choose,far_column:BOOLEAN items:ARRAY[3,2] OF INTEGER row,col,n,decoded,result,low,high:INTEGER',
+            'ROUTINE mutate(a,b,idx:INTEGER; dest:FILE):INTEGER FROM LIB',
+        )
+        library = self.module(
+            'LIB', '', '',
+            'ROUTINE mutate(a,b,idx:INTEGER; dest:FILE):INTEGER '
+            'BEGIN IF idx=1 THEN a=41 ELSE a=73 ENDIF WRITE dest(b) RETURN(b) END mutate',
+        )
+        for choose, far_column, answer, expected in ((True, True, 41, 46), (False, False, 73, 80)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FAR_COLUMN', type='BOOLEAN', value=far_column),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=5),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=7),
+                ])
+                doc = self.folder / f'bounded-function-reference-{choose}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FAR_COLUMN', 'required'),
+                                  ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual(values['ITEMS'][values['ROW'] - 1][values['COL'] - 1], answer)
+                self.assertEqual((values['N'], values['DECODED'], values['RESULT']), (answer, answer, expected))
+
     def test_linked_guarded_index_reads_a_scalar_for_binary_write(self):
         main = self.module(
             'MAIN', "OPEN FILE source('RB','seed') READ source(supplied) CLOSE FILE source "

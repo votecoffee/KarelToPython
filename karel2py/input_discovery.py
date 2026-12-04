@@ -243,6 +243,11 @@ class _TaskArguments:
 
 
 @dataclass(frozen=True)
+class _TaskCallResults:
+    values: list[_Value] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class _TaskQueueCall:
     call: dict
     actuals: tuple[_Location | _Value, ...] = ()
@@ -418,7 +423,7 @@ class _TaskCollectionWrite:
 
 
 _TaskValueConsumer = (dict | _TaskSelect | _TaskFixedSelect | _TaskForHeader | _TaskLoop | _TaskExpression |
-                      _TaskArguments | _TaskAssignment | _TaskSelection | _TaskResultSelection |
+                      _TaskArguments | _TaskCallResults | _TaskAssignment | _TaskSelection | _TaskResultSelection |
                       _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | _TaskQueueCall | _TaskCollectionWrite |
                       _TaskFile | _TaskNamedFile | _TaskRead | _TaskPathRead | _TaskPathCopy |
                       _TaskPathAssignment | _TaskPathLength |
@@ -5506,7 +5511,7 @@ class _Analyzer(TeachDiscovery):
 
     def run_task_guard(self, blocks, flow, rules, node, guard):
         paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
-        arms = ((node['body'] if selected else node['alternate'], branch, required)
+        arms = (((node['body'] if selected else node['alternate'], 0), branch, required)
                 for selected, branch, required in paths)
         self.run_task_branches(blocks, flow, rules, arms)
 
@@ -5517,10 +5522,10 @@ class _Analyzer(TeachDiscovery):
             if len(arms) > MAX_SERVICE_CASES:
                 raise _TaskOrderUnknown()
         if len(arms) == 1:
-            body, branch, required = arms[0]
+            frame, branch, required = arms[0]
             self.require_task_branch_inputs(required)
             flow.take(branch)
-            blocks.append((body, 0))
+            blocks.append(frame)
             return
         if not arms or self.task_branch_depth >= MAX_CALL_DEPTH:
             raise _TaskOrderUnknown()
@@ -5530,8 +5535,8 @@ class _Analyzer(TeachDiscovery):
         outcomes, required = [], []
         self.task_branch_depth += 1
         try:
-            for body, branch, inputs in arms:
-                fork = [*blocks, (body, 0)]
+            for frame, branch, inputs in arms:
+                fork = [*blocks, frame]
                 self.plan = caller_plan
                 self.frames = caller_frames.copy()
                 self.task_blocks = fork
@@ -6993,7 +6998,7 @@ class _Analyzer(TeachDiscovery):
                     _, selected_labels, body = cases[path.arm]
                     if refine:
                         self.refine_task_matching_label(branch, selected_labels, path)
-                yield body, branch, set()
+                yield (body, 0), branch, set()
 
         self.run_task_branches(blocks, flow, scope, arms())
 
@@ -7336,8 +7341,9 @@ class _Analyzer(TeachDiscovery):
             reading = selection.reading and not isinstance(consumer, (_TaskScalarUninit, _TaskArrayLength))
             assigning = isinstance(consumer, _TaskAssignment) and selection.assignment is not None
             read_target = isinstance(consumer, _TaskRead)
+            passing_reference = isinstance(consumer, _TaskArguments) and not selection.reading
             if (self.checked_entry_segment and len(self.task_roots) == 1 and not tail
-                    and (reading or assigning or read_target)):
+                    and (reading or assigning or read_target or passing_reference)):
                 shape = self.array_selection_shape(location, len(selection.indices), allow_aggregate=read_target)
                 if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
                     blocks.pop()
@@ -7352,6 +7358,8 @@ class _Analyzer(TeachDiscovery):
                         raise _TaskOrderUnknown()
                     if read_target:
                         self.capture_task_read_choices(blocks, cells, flow)
+                    elif passing_reference:
+                        self.capture_task_reference_choices(blocks, flow, scope, consumer, cells, operands)
                     else:
                         value = self.checked_task_scalar(cells[0].spec, selection.assignment, consumer.node)
                         self.write_array_choices(cells, value, flow, consumer.node)
@@ -7701,6 +7709,40 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return _Value(result)
 
+    def capture_task_reference_choices(self, blocks, flow, scope, arguments, cells, operands):
+        if len(cells) == 1:
+            blocks[-1] = replace(arguments, actuals=(*arguments.actuals, cells[0]))
+            return
+        spec = self.plan['routines'][arguments.call['value']]['result']
+        if arguments.consumer is not None and (not spec or spec[0] not in SCALARS):
+            raise _TaskOrderUnknown()
+        # Trailing direct indexes retain their values until argument capture completes.
+        selectors = []
+        for offset, index in enumerate(reversed(operands), 1):
+            while index['kind'] == 'group':
+                index = index['args'][0]
+            if index['kind'] not in ('name', 'literal', 'predefined'):
+                break
+            selector = self.task_select_location(index, flow)
+            if selector is not None and selector.spec[0] in INTEGRAL_TYPES:
+                selectors.append((offset, selector))
+        results = _TaskCallResults() if arguments.consumer is not None else None
+        blocks.pop()
+
+        def choices():
+            for cell in cells:
+                branch = flow.copy()
+                for offset, selector in reversed(selectors):
+                    self.refine_task_branch_value(branch, selector, (cell.parts[-offset][1],))
+                frame = replace(arguments, actuals=(*arguments.actuals, cell), consumer=results)
+                yield frame, branch, set()
+
+        self.run_task_branches(blocks, flow, scope, choices())
+        if results is not None:
+            if len(results.values) != len(cells):
+                raise _TaskOrderUnknown()
+            self.consume_task_value(blocks, flow, arguments.consumer, _merged_value(results.values, spec))
+
     def next_task_argument(self, blocks, flow, scope, arguments):
         self.tick()
         call, actuals = arguments.call, arguments.actuals
@@ -7815,7 +7857,9 @@ class _Analyzer(TeachDiscovery):
     def consume_task_value(self, blocks, flow, consumer, value):
         if flow.stopped or flow.opaque:
             raise _TaskOrderUnknown()
-        if isinstance(consumer, _TaskWrite):
+        if isinstance(consumer, _TaskCallResults):
+            consumer.values.append(value)
+        elif isinstance(consumer, _TaskWrite):
             kind = consumer.node['args'][consumer.index].get('write_type')
             if kind in TASK_DATA_AGGREGATES and consumer.aggregate is None:
                 self.capture_task_write_aggregate(blocks, consumer, value)
