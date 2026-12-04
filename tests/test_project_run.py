@@ -580,6 +580,70 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(results['status'], 'completed', results['error'])
         self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 68)
 
+    def test_linked_read_repeated_bounded_array_rows_preserves_operand_order(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','selector') "
+                    'IF choose THEN WRITE stream(1) ELSE WRITE stream(3) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(row) CLOSE FILE stream "
+                    "OPEN FILE stream('WB','data') WRITE stream(17,19,41,42,73) CLOSE FILE stream "
+                    "OPEN FILE stream('RB','data') READ stream(matrix[row],matrix[row],tail) "
+                    'pos=GET_FILE_POS(stream) CLOSE FILE stream '
+                    'IF pos=20 THEN result=matrix[1,1]+matrix[1,2]+matrix[3,1]+matrix[3,2]+tail '
+                    'ELSE result=unexpected ENDIF',
+            'VAR stream:FILE choose:BOOLEAN matrix:ARRAY[3,2] OF INTEGER row,tail,pos,result,unexpected:INTEGER',
+        )
+        for choose, expected in ((True, 217), (False, 177)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='MATRIX', type=['ARRAY', [3, 2], ['INTEGER']],
+                         value=[[10, 11], [MISSING, MISSING], [30, 31]]),
+                ])
+                doc = self.folder / f'bounded-read-rows-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('MATRIX[1][1]', 'conditional'), ('MATRIX[1][2]', 'conditional'),
+                                  ('MATRIX[3][1]', 'conditional'), ('MATRIX[3][2]', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual(values['MATRIX'][values['ROW'] - 1], [41, 42])
+                self.assertEqual((values['TAIL'], values['POS'], values['RESULT']), (73, 20, expected))
+
+    def test_linked_text_read_into_bounded_structure_elements_preserves_prior_values(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RB','seed') READ stream(supplied) CLOSE FILE stream "
+                    "OPEN FILE stream('WB','selector') "
+                    'IF (supplied>=1) AND (supplied<=2) THEN WRITE stream(supplied) ELSE WRITE stream(1) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(col) CLOSE FILE stream "
+                    'cells[1,2].x=17 cells[1,2].y=19 '
+                    "OPEN FILE source('WO','values') WRITE source(41,' ',73,CR,29,CR) CLOSE FILE source "
+                    "OPEN FILE source('RO','values') READ source(cells[1,col],CR,tail,CR) CLOSE FILE source "
+                    'SELECT cells[1,2].x OF CASE(17): result=low+tail CASE(41): result=high+tail ENDSELECT',
+            'TYPE point_t=STRUCTURE x:INTEGER y:INTEGER ENDSTRUCTURE '
+            'VAR stream,source:FILE cells:ARRAY[2,2] OF point_t supplied,col,tail,result,low,high:INTEGER',
+        )
+        for raw, expected in (('02000000', 59), ('63000000', 49)):
+            with self.subTest(raw=raw):
+                context = dict(files={'seed': {'hex': raw}}, variables=[
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=20),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=30),
+                ])
+                doc = self.folder / f'bounded-read-records-{raw}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('HIGH', 'conditional'), ('LOW', 'conditional')])
+                self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'seed'}])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual(values['CELLS'][0][values['COL'] - 1], {'X': 41, 'Y': 73})
+                self.assertEqual((values['TAIL'], values['RESULT']), (29, expected))
+
     def test_linked_guarded_index_reads_a_scalar_for_binary_write(self):
         main = self.module(
             'MAIN', "OPEN FILE source('RB','seed') READ source(supplied) CLOSE FILE source "

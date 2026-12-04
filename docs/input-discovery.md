@@ -1133,7 +1133,12 @@ value as a conditional input. A selection stays partial if any possible
 index is out of range or the number of combinations exceeds the limit.
 For FILE `READ`, discovery captures possible destinations before evaluating
 format operands. The decoder consumes one field per destination and publishes
-the abstract writes in field order after validating the transfer.
+the abstract writes in field order after validating the transfer. A bounded
+selector can also choose a row or plane of an ordinary array or an element
+whose structure contains scalar data. In that case the decoder consumes one
+instance of the aggregate's fields and updates those fields together in each
+possible destination. Resource-bearing aggregates and records with specialized
+validation remain unresolved when selected this way.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 import hashlib
-from itertools import product
+from itertools import groupby, product
 import math
 from pathlib import Path
 import re
@@ -362,6 +362,7 @@ class _TaskReadField:
     # Detached references carry runtime validators, including whole POSITION membership.
     target: rt.Reference | rt._PositionReadField
     alternatives: tuple[_Location, ...] = ()
+    choice_operand: int | None = None
 
     @property
     def spec(self):
@@ -6095,13 +6096,19 @@ class _Analyzer(TeachDiscovery):
 
     def capture_task_read_choices(self, blocks, cells, flow):
         loc, *alternatives = cells
-        if not self.task_read_data_storage(loc.root_spec):
+        if not self.task_read_data_storage(loc.root_spec) or not self.task_read_data_storage(loc.spec, plain=True):
             raise _TaskOrderUnknown()
-        # All candidates share one scalar schema and consume one FILE field.
+        # All candidates share a layout, so decode one instance of its fields.
         self.capture_task_read_leaves(blocks, (loc,), flow)
+        if not alternatives:
+            return
         read = blocks[-1]
-        field = replace(read.leaves[0], alternatives=tuple(alternatives))
-        blocks[-1] = replace(read, leaves=(field,))
+        other_leaves = [self.leaves(candidate) for candidate in alternatives]
+        if any(leaves is None or len(leaves) != len(read.leaves) for leaves in other_leaves):
+            raise _TaskOrderUnknown()
+        fields = tuple(replace(field, alternatives=tuple(locations), choice_operand=read.index)
+                       for field, *locations in zip(read.leaves, *other_leaves, strict=True))
+        blocks[-1] = replace(read, leaves=fields)
 
     def task_read_targets(self, loc, line, record_field):
         spec = tuple_spec(loc.spec)
@@ -6113,13 +6120,13 @@ class _Analyzer(TeachDiscovery):
             return [target]
         return [field for field, _ in rt.capture_aggregate_read_target(target, (), line)]
 
-    def task_read_data_storage(self, spec):
+    def task_read_data_storage(self, spec, *, plain=False):
         kind = spec[0]
         if kind == 'ARRAY':
-            return self.task_read_data_storage(spec[2])
+            return self.task_read_data_storage(spec[2], plain=plain)
         if kind == 'STRUCTURE':
-            return all(self.task_read_data_storage(field) for _, field in spec[2])
-        return kind in SCALARS or kind in ('JOINTPOS', *rt.DATA_RECORD_TYPES)
+            return all(self.task_read_data_storage(field, plain=plain) for _, field in spec[2])
+        return kind in SCALARS or (not plain and kind in ('JOINTPOS', *rt.DATA_RECORD_TYPES))
 
     def finish_task_read(self, read, flow):
         outputs = flow.task_file_outputs
@@ -6151,14 +6158,29 @@ class _Analyzer(TeachDiscovery):
             )
             # READ updates the logical entries and releases the buffer binding.
             flow.task_queues[key] = replace(snapshot, entries=entries, buffer=None)
-        # Bytes derived from saved input remain editable even after an overwrite.
+        self.publish_task_read_fields(read, values, flow, depends_on_saved)
+
+    def publish_task_read_fields(self, read, values, flow, depends_on_saved):
+        fields = []
         for (field, _), fact in zip(read.fields, values):
-            if isinstance(field, _TaskQueueField):
+            if isinstance(field, _TaskReadField):
+                # Bytes from saved input remain editable even after an overwrite.
+                if depends_on_saved:
+                    fact = replace(fact, constant=UNKNOWN, scalar_choices=(), integer_bounds=None)
+                fields.append((field, replace(fact, spec=field.spec)))
+        for operand, members in groupby(fields, key=lambda pair: pair[0].choice_operand):
+            if operand is None:
+                for field, fact in members:
+                    self.write(field.location, fact, flow, read.node)
                 continue
-            loc = field.location
-            if depends_on_saved:
-                fact = replace(fact, constant=UNKNOWN, scalar_choices=(), integer_bounds=None)
-            self.write_array_choices((loc, *field.alternatives), replace(fact, spec=loc.spec), flow, read.node)
+            choices, facts = zip(*members)
+            branches = []
+            for locations in zip(*((field.location, *field.alternatives) for field in choices), strict=True):
+                branch = flow.copy()
+                for loc, fact in zip(locations, facts, strict=True):
+                    self.write(loc, fact, branch, read.node)
+                branches.append(branch)
+            flow.take(_merge(branches))
 
     def validate_task_read_fields(self, read, flow):
         groups = {}
@@ -7167,14 +7189,16 @@ class _Analyzer(TeachDiscovery):
             return self.expr(node, flow, True, partial=not isinstance(consumer, _TaskWrite))
         raise _TaskOrderUnknown()
 
-    def scalar_array_shape(self, loc, rank):
+    def array_selection_shape(self, loc, rank, *, allow_aggregate=False):
         if (loc is None or loc.kind not in ('variable', 'local') or loc.named_data
                 or loc.path_slot is not None or loc.retains_path_record or not loc.spec or loc.spec[0] != 'ARRAY'):
             return None
         dimensions, member = _array_dimensions(loc.spec)
-        if rank == len(dimensions) and member[0] in SCALARS and all(type(size) is int for size in dimensions):
-            return dimensions
-        return None
+        if not 1 <= rank <= len(dimensions) or any(type(size) is not int for size in dimensions):
+            return None
+        if not allow_aggregate and (rank != len(dimensions) or member[0] not in SCALARS):
+            return None
+        return dimensions[:rank]
 
     def plain_scalar_array_selection(self, node, flow):
         while node['kind'] == 'group':
@@ -7187,7 +7211,7 @@ class _Analyzer(TeachDiscovery):
         if base['kind'] != 'name' or base['value'] in self.plan.get('port_types', {}):
             return None
         root = self.slot(base['value'], base, flow)
-        shape = self.scalar_array_shape(root, len(operands))
+        shape = self.array_selection_shape(root, len(operands))
         if shape is not None:
             return root, shape, operands
         return None
@@ -7314,7 +7338,7 @@ class _Analyzer(TeachDiscovery):
             read_target = isinstance(consumer, _TaskRead)
             if (self.checked_entry_segment and len(self.task_roots) == 1 and not tail
                     and (reading or assigning or read_target)):
-                shape = self.scalar_array_shape(location, len(selection.indices))
+                shape = self.array_selection_shape(location, len(selection.indices), allow_aggregate=read_target)
                 if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
                     blocks.pop()
                     if reading:
