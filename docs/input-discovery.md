@@ -1166,6 +1166,11 @@ Different descriptor lifecycles can retain unrelated handles and file images.
 on every path can close and reopen when all paths agree on its retained format
 settings. Named operations leave discovery partial if a possibly open handle
 could change their status or output.
+When a descriptor is open on every path, discovery can retain up to eight
+endpoint states with their file images, format settings, and cursors within
+the memory-file analysis budget. `READ`, `WRITE`, seeks, and cursor queries
+follow those states separately and join their effects after each operation.
+Any candidate that cannot complete a transfer leaves discovery partial.
 
 Checked routines can also borrow PATH or queue cells and supported bank
 components selected by a bounded index. The reference stays bound while

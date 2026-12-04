@@ -203,14 +203,6 @@ _FRESH_HANDLE = _MemoryOutput('', '', False, False, 0, closed=True)
 
 
 @dataclass(frozen=True)
-class _DescriptorChoices:
-    open_names: frozenset[str]
-    may_be_closed: bool
-    # Common settings retained by CLOSE, if every candidate agrees.
-    after_close: _MemoryOutput | None
-
-
-@dataclass(frozen=True)
 class _ByteSpan:
     start: int
     end: int
@@ -504,6 +496,22 @@ def join_read_values(first, second):
 
 
 @dataclass(frozen=True)
+class _OpenDescriptor:
+    handle: _MemoryOutput
+    size: int | object
+    image: _MemoryImage
+
+
+@dataclass(frozen=True)
+class _DescriptorChoices:
+    open_names: frozenset[str]
+    may_be_closed: bool
+    # Common settings retained by CLOSE, if every candidate agrees.
+    after_close: _MemoryOutput | None
+    opened: tuple[_OpenDescriptor, ...] = ()
+
+
+@dataclass(frozen=True)
 class MemoryOutputs:
     """Keep descriptor lifetimes and bounded file images across synchronized slices."""
 
@@ -522,8 +530,9 @@ class MemoryOutputs:
         if type(backend) is not MemoryFiles:
             return None
         compatible, choices = {}, {}
+        endpoint_bytes, endpoint_spans = _MAX_IMAGE_BYTES, _MAX_IMAGE_SPANS
         keys = self.handles.keys() | other.handles.keys() | self.descriptor_choices.keys() | other.descriptor_choices.keys()
-        for key in keys:
+        for key in sorted(keys, key=repr):
             tick()
             first, second = self.descriptor(key), other.descriptor(key)
             # An absent predefined alias has not captured its configured binding yet.
@@ -537,8 +546,19 @@ class MemoryOutputs:
                     continue
             left, right = self.descriptor_alternatives(key), other.descriptor_alternatives(key)
             after_close = left.after_close if left.after_close == right.after_close and not alias_mismatch else None
+            opened = ()
+            if not alias_mismatch and left.opened and right.opened:
+                candidates = tuple(dict.fromkeys((*left.opened, *right.opened)))
+                if len(candidates) <= _MAX_IMAGE_ALTERNATIVES:
+                    used_bytes = sum(case.image.retained_bytes for case in candidates)
+                    used_spans = sum(case.image.retained_spans for case in candidates)
+                    tick(used_spans + (used_bytes + 255) // 256)
+                    if used_bytes <= endpoint_bytes and used_spans <= endpoint_spans:
+                        opened = candidates
+                        endpoint_bytes -= used_bytes
+                        endpoint_spans -= used_spans
             choices[key] = _DescriptorChoices(left.open_names | right.open_names,
-                                              left.may_be_closed or right.may_be_closed, after_close)
+                                              left.may_be_closed or right.may_be_closed, after_close, opened)
 
         sizes, images = {}, {}
         byte_budget, span_budget = _MAX_IMAGE_BYTES, _MAX_IMAGE_SPANS
@@ -887,7 +907,27 @@ class MemoryOutputs:
             return choices
         handle = self.handles.get(key, _FRESH_HANDLE)
         names = frozenset() if handle.closed else frozenset((handle.name,))
-        return _DescriptorChoices(names, handle.closed, _FRESH_HANDLE.with_attributes(handle.format_handle()))
+        opened = () if handle.closed else (_OpenDescriptor(handle, self.sizes[handle.name], self.images[handle.name]),)
+        return _DescriptorChoices(names, handle.closed, _FRESH_HANDLE.with_attributes(handle.format_handle()), opened)
+
+    def open_descriptor_states(self, key, *, tick):
+        """Restore each open endpoint together with its cursor and file image."""
+        choices = self.descriptor_choices[key]
+        if choices.may_be_closed or not choices.opened:
+            return ()
+        remaining = self.descriptor_choices.copy()
+        del remaining[key]
+        states = []
+        for case in choices.opened:
+            name = case.handle.name
+            byte_budget, span_budget = self.image_budget(name, tick=tick)
+            if (self.busy(name) is True or case.image.retained_bytes > byte_budget
+                    or case.image.retained_spans > span_budget):
+                return ()
+            states.append(replace(self, handles=self.handles | {key: case.handle},
+                                  sizes=self.sizes | {name: case.size}, images=self.images | {name: case.image},
+                                  descriptor_choices=remaining))
+        return tuple(states)
 
     def uninit(self, key):
         choices = self.descriptor_choices.get(key)

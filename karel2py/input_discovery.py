@@ -5752,6 +5752,18 @@ class _Analyzer(TeachDiscovery):
         self.tick()
         node, key = pending.node, pending.key
         kind, args = node['kind'], node['args']
+        outputs = flow.task_file_outputs
+        needs_open = (kind in ('file_write', 'file_read', 'file_cancel') or kind == 'call'
+                      and node['value'] in ('GET_FILE_POS', 'BYTES_LEFT', 'BYTES_AHEAD', 'SET_FILE_POS'))
+        if outputs is not None and needs_open and key in outputs.descriptor_choices:
+            states = outputs.open_descriptor_states(key, tick=self.tick)
+            if not states:
+                raise _TaskOrderUnknown()
+            if len(states) == 1:
+                flow.task_file_outputs = states[0]
+            else:
+                self.run_task_file_endpoint_choices(blocks, flow, scope, pending, states)
+                return
         if kind == 'file_write':
             blocks[-1] = _TaskWrite(args[1], file_key=key)
             return
@@ -5806,6 +5818,23 @@ class _Analyzer(TeachDiscovery):
         if outputs is None:
             raise _TaskOrderUnknown()
         flow.task_file_outputs = outputs
+
+    def run_task_file_endpoint_choices(self, blocks, flow, scope, pending, states):
+        results = _TaskCallResults() if pending.consumer is not None else None
+        frame = replace(pending, consumer=results)
+        blocks.pop()
+
+        def arms():
+            for outputs in states:
+                branch = flow.copy()
+                branch.task_file_outputs = outputs
+                yield (frame,), branch, set()
+
+        self.run_task_branches(blocks, flow, scope, arms())
+        if results is not None:
+            if len(results.values) != len(states):
+                raise _TaskOrderUnknown()
+            self.consume_task_value(blocks, flow, pending.consumer, _merged_value(results.values, ['INTEGER']))
 
     def next_task_named_file(self, blocks, flow, scope, pending):
         self.tick()
