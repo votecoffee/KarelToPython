@@ -29,7 +29,8 @@ from .input_position_values import (
 )
 from .input_task_segments import (
     FILE_TASK_QUERIES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, bind_repeat_samples, bounded_child,
-    explicit_pause, file_task_procedure, named_file_task_procedure, path_copy_task_call, path_task_storage,
+    explicit_pause, file_list_continuation_end, file_task_procedure, named_file_task_procedure,
+    path_copy_task_call, path_task_storage,
     queue_task_call, queue_task_storage, staged_entry_rules,
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
@@ -5984,8 +5985,8 @@ class _Analyzer(TeachDiscovery):
                                         tick=self.tick, line=node.get('line'))
             if result is None:
                 raise _TaskOrderUnknown()
-            for page, present in result.items():
-                pages[page] = pages.get(page, present) & present
+            for page, presence in result.items():
+                pages[page] = pages.get(page, presence).intersect(presence)
             if len(pages) > MAX_SERVICE_CASES:
                 raise _TaskOrderUnknown()
         self.context('files', None)
@@ -5999,26 +6000,26 @@ class _Analyzer(TeachDiscovery):
 
         if len(pages) == 1:
             publish(next(iter(pages)), flow)
-        elif not self.run_task_file_list_branch(blocks, flow, scope, pages, publish):
+        elif not self.run_task_file_list_continuation(blocks, flow, scope, pages, publish):
             self.apply_service_cases(flow, pages, publish)
 
-    def run_task_file_list_branch(self, blocks, flow, scope, pages, publish):
+    def run_task_file_list_continuation(self, blocks, flow, scope, pages, publish):
         if (not self.checked_entry_segment or len(self.task_roots) != 1 or not blocks
                 or not isinstance(blocks[-1], tuple)):
             return False
         body, index = blocks[-1]
-        if index == len(body) or body[index]['kind'] not in ('if', 'select'):
+        end = file_list_continuation_end(self.plan, body, index, tick=self.tick)
+        if end == index:
             return False
-        # Keep the page, status, and count together through an immediate guard.
-        statement = (body[index],)
-        blocks[-1] = (body, index + 1)
+        continuation = body[index:end]
+        blocks[-1] = (body, end)
 
         def arms():
-            for page, present in pages.items():
+            for page, presence in pages.items():
                 branch = flow.copy()
-                branch.task_file_outputs = flow.task_file_outputs.refine_list_presence(present)
+                branch.task_file_outputs = flow.task_file_outputs.refine_list_presence(presence, tick=self.tick)
                 publish(page, branch)
-                yield ((statement, 0),), branch, set()
+                yield ((continuation, 0),), branch, set()
 
         self.run_task_branches(blocks, flow, scope, arms())
         return True

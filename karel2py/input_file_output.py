@@ -517,6 +517,15 @@ class _DescriptorChoices:
 
 
 @dataclass(frozen=True)
+class _ListingPresence:
+    present: frozenset[str] = frozenset()
+    absent: frozenset[str] = frozenset()
+
+    def intersect(self, other):
+        return _ListingPresence(self.present & other.present, self.absent & other.absent)
+
+
+@dataclass(frozen=True)
 class MemoryOutputs:
     """Keep descriptor lifetimes and bounded file images across synchronized slices."""
 
@@ -783,15 +792,17 @@ class MemoryOutputs:
         if type(backend) is not MemoryFiles or not _memory_name(pattern) or type(skip) is not int or type(form) is not int:
             return None
         if skip < 0 or form not in (0, 1, 2, 3, 4):
-            return {(2, ()): frozenset()}
+            return {(2, ()): _ListingPresence()}
         namespace = self.namespace(backend, tick=tick)
         matches = memory_file_list_matches(namespace, pattern, check=tick)
         matched = {name: namespace[name] for name in matches}
+        possible = self.maybe_missing.intersection(matched)
         pages = {}
         count = 0
         for visible in self.namespace_cases(matched, tick=tick):
             page_names = tuple(visible)[skip:skip + capacity]
-            present = self.maybe_missing.intersection(visible)
+            present = possible.intersection(visible)
+            presence = _ListingPresence(present, possible - present)
             options = self.listing_size_choices(visible, page_names, tick=tick) if form == 4 else ()
             if options is None:
                 return None
@@ -801,11 +812,20 @@ class MemoryOutputs:
                     return None
                 page = memory_file_list_page(page_names, dict(zip(page_names, sizes)), form, member, check=tick,
                                              line=line)
-                pages[page] = pages.get(page, present) & present
+                pages[page] = pages.get(page, presence).intersect(presence)
         return pages or None
 
-    def refine_list_presence(self, present):
-        return replace(self, maybe_missing=self.maybe_missing - present) if present else self
+    def refine_list_presence(self, presence, *, tick):
+        tick(len(presence.absent) * (len(self.handles) + len(self.descriptor_choices)))
+        # Keep names with possible open handles until those handles can be refined together.
+        absent = {name for name in presence.absent if self.busy(name) is False}
+        remaining = self.maybe_missing - presence.present - absent
+        if absent:
+            tick(len(self.images))
+            return replace(self, sizes=self.sizes | dict.fromkeys(absent),
+                           images={name: image for name, image in self.images.items() if name not in absent},
+                           maybe_missing=remaining)
+        return replace(self, maybe_missing=remaining) if remaining != self.maybe_missing else self
 
     def listing_size_choices(self, namespace, matches, *, tick):
         choices = []

@@ -1188,9 +1188,14 @@ known source can establish a definite destination.
 each set of arguments, discovery checks up to eight combinations of matching
 file presence and relevant metadata sizes. Each successful page updates its
 written rows and count. A failed page leaves both unchanged.
-In a checked entry program, the immediately following `IF` or `SELECT` can
-use each page together with its status, count, and any files proved present.
-This can prove a read-only open of a reported file inside the guard.
+In a checked entry program, discovery can keep each page with its status,
+count, and file presence for up to eight successive statements in the same
+block. This covers assignments, file operations, and checked branches and
+loops. A loop can use the count as its bound and open each listed file. A
+branch can also use a name proved absent if no retained handle may be open
+on that name. Writes and file changes take effect in source order within
+each case. The cases normally merge before another listing, a user routine
+call, a scheduler operation, or the end of the block.
 Wildcard management and `MOVE_FILE` still require the same plan across their
 possible namespaces. A read-only open of a name that may be missing at the
 point of use stays partial.

@@ -22,6 +22,11 @@ FILE_TASK_QUERIES = frozenset(('GET_FILE_POS', 'BYTES_LEFT', 'IO_STATUS'))
 FILE_TASK_PROCEDURES = frozenset(('SET_FILE_ATR', 'SET_FILE_POS', 'BYTES_AHEAD', 'CLR_IO_STAT'))
 NAMED_FILE_TASK_PROCEDURES = {'CHECK_NAME': 2, 'COPY_FILE': 5, 'DELETE_FILE': 3, 'RENAME_FILE': 4,
                               'FILE_LIST': 6, 'MOVE_FILE': 2, 'PRINT_FILE': 3, 'COMPARE_FILE': 6}
+_FILE_LIST_CONTINUATION_LIMIT = 8
+_FILE_LIST_CONTINUATION_STEPS = STRUCTURED_LOOPS | {
+    'assign', 'call', 'if', 'select', 'using', 'read', 'write_items',
+    'file_open', 'file_read', 'file_write', 'file_close', 'file_cancel',
+}
 _REPEAT_SAMPLE = object()
 
 
@@ -276,6 +281,38 @@ def _branches(node):
     if node['kind'] in STRUCTURED_LOOPS or node['kind'] == 'using':
         return (node['body'],)
     return ()
+
+
+def file_list_continuation_end(plan, body, start, *, tick):
+    """Keep a short sequence in the current block before a scheduling boundary."""
+    end = min(len(body), start + _FILE_LIST_CONTINUATION_LIMIT)
+    for index in range(start, end):
+        node = body[index]
+        if not _file_list_continuation_statement(plan, node, tick):
+            # An immediate checked branch can prove an unsupported arm unreachable.
+            return index + 1 if index == start and node['kind'] in ('if', 'select') else index
+    return end
+
+
+def _file_list_continuation_statement(plan, node, tick):
+    pending = [node]
+    while pending:
+        tick()
+        current = pending.pop()
+        kind = current['kind']
+        if kind not in _FILE_LIST_CONTINUATION_STEPS:
+            return False
+        if kind == 'call':
+            call = current['args'][0]
+            if (call['value'] == 'FILE_LIST' or not (
+                named_file_task_procedure(plan, call) or file_task_procedure(plan, call)
+                or queue_task_call(plan, call) or path_copy_task_call(plan, call)
+            )):
+                return False
+        if any(_routine_calls(plan, current, tick)):
+            return False
+        pending.extend(step for branch in _branches(current) for step in branch)
+    return True
 
 
 def _storage_schema(types, node):

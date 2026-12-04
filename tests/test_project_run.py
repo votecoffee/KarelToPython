@@ -3739,6 +3739,86 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(results['status'], 'completed', results['error'])
                 self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_file_list_keeps_rows_and_bounds_through_control_flow(self):
+        transfer = "OPEN FILE f('RB',names[idx]) READ f(reading) CLOSE FILE f total=total+reading+adjustment"
+        loops = {
+            'for': f'FOR idx=1 TO scan_count DO {transfer} ENDFOR',
+            'while': f'idx=1 WHILE idx<=scan_count DO {transfer} idx=idx+1 ENDWHILE',
+            'repeat': f'idx=1 IF scan_count>0 THEN REPEAT {transfer} idx=idx+1 UNTIL idx>scan_count ENDIF',
+        }
+        for loop, statement in loops.items():
+            main = self.module(
+                'MAIN', "IF choose THEN OPEN FILE seed('WB','maybe.bin') WRITE seed(41) CLOSE FILE seed ENDIF "
+                        "FILE_LIST('*.bin',0,0,names,count,s) scan_count=count total=0 "
+                        f'IF s<>0 THEN scan_count=0 ENDIF {statement} result=total+bias',
+                'VAR seed,f:FILE choose:BOOLEAN names:ARRAY[1] OF STRING[16] '
+                'count,s,scan_count,idx,reading,total,adjustment,result,bias:INTEGER',
+            )
+            for choose, expected in ((True, 53), (False, 5)):
+                with self.subTest(loop=loop, choose=choose):
+                    inputs = [('CHOOSE', 'BOOLEAN', choose), ('BIAS', 'INTEGER', 5)]
+                    if choose:
+                        inputs.append(('ADJUSTMENT', 'INTEGER', 7))
+                    context = dict(files={}, variables=[
+                        dict(program='MAIN', path=name, type=kind, value=value) for name, kind, value in inputs
+                    ])
+                    doc = self.folder / f'file-list-{loop}-{choose}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('ADJUSTMENT', 'conditional'), ('BIAS', 'required'), ('CHOOSE', 'required')])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    values = results['programs']['MAIN']['values']
+                    self.assertEqual((values['SCAN_COUNT'], values['RESULT']), (int(choose), expected))
+
+    def test_linked_file_list_preserves_proved_absence_and_later_row_updates(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE seed('WB','maybe.bin') WRITE seed(41) CLOSE FILE seed ENDIF "
+                    "FILE_LIST('*.bin',0,0,names,count,s) selected=count "
+                    "IF selected=1 THEN names[1]='replacement.dat' ENDIF WRITE(selected) "
+                    "IF selected=0 THEN DELETE_FILE('maybe.bin',FALSE,removed) "
+                    'IF removed=1 THEN result=fallback ELSE result=unexpected ENDIF ELSE '
+                    "OPEN FILE f('RB',names[1]) READ f(result) CLOSE FILE f ENDIF",
+            'VAR seed,f:FILE choose:BOOLEAN names:ARRAY[1] OF STRING[20] '
+            'count,s,selected,removed,result,fallback,unexpected:INTEGER',
+        )
+        for choose, expected in ((True, 29), (False, 17)):
+            with self.subTest(choose=choose):
+                context = dict(files={'replacement.dat': {'hex': '1d000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'file-list-consequence-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+                self.assertEqual(results['text_output'], f' {int(choose)}')
+
+    def test_linked_file_list_does_not_reuse_presence_after_removal(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE seed('WB','maybe.bin') WRITE seed(41) CLOSE FILE seed ENDIF "
+                    "FILE_LIST('*.bin',0,0,names,count,s) DELETE_FILE('maybe.bin',FALSE,removed) "
+                    "result=17 IF count=1 THEN OPEN FILE f('RB',names[1]) READ f(result) CLOSE FILE f ENDIF",
+            'VAR seed,f:FILE choose:BOOLEAN names:ARRAY[1] OF STRING[16] count,s,removed,result:INTEGER',
+        )
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)])
+                doc = self.folder / f'file-list-removed-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'failed' if choose else 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 17)
+                self.assertEqual(results['context']['files'], {})
+
     def test_linked_file_list_counts_only_matching_names_against_case_budget(self):
         create = ' '.join(f"OPEN FILE f('WB','maybe{index}.bin') CLOSE FILE f" for index in range(4))
         for pattern, complete in (('*.log', True), ('*.bin', False)):
