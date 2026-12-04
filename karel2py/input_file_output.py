@@ -10,7 +10,9 @@ from .extended import MemoryFiles
 from .file_io import FileHandle, binary_format, binary_read_fields, set_file_attribute
 from .fileops import binary_comparison_bounds, comparison_report, memory_file_list_page, memory_move_plan
 from .input_file_patterns import memory_wildcard_plan
-from .input_value_conversions import UNKNOWN, Value
+from .input_value_conversions import (
+    INTEGER_DOMAINS, UNKNOWN, Value, integer_value_bounds, merge_scalar_choices, scalar_options,
+)
 from .serial_io import serial_address
 
 
@@ -33,6 +35,8 @@ class UnknownFileBytes:
     size: int
     kind: str | None = None
     code: str | None = None
+    scalar_choices: tuple[int, ...] = ()
+    integer_bounds: tuple[int, int] | None = None
 
     def __len__(self):
         return self.size
@@ -46,7 +50,7 @@ def _binary_code(code, width, reverse):
     return '>' + code[1:] if reverse and width > 1 and code is not None else code
 
 
-def editable_binary_piece(kind, formats, line, *, reverse, checked):
+def editable_binary_piece(kind, formats, line, *, reverse, checked, value=None):
     if kind == 'STRING' and not formats:
         return None
     width, code = binary_format(kind, formats, line)
@@ -54,7 +58,13 @@ def editable_binary_piece(kind, formats, line, *, reverse, checked):
         return None
     # A fixed width can be tracked for an unchecked expression, but it
     # cannot prove a valid typed read (for example INTEGER's MAXINT).
-    return UnknownFileBytes(width, kind, _binary_code(code, width, reverse)) if checked else UnknownFileBytes(width)
+    if not checked:
+        return UnknownFileBytes(width)
+    choices, bounds = (), None
+    if kind in INTEGER_DOMAINS and value is not None:
+        choices = scalar_options(value)
+        bounds = integer_value_bounds(value)
+    return UnknownFileBytes(width, kind, _binary_code(code, width, reverse), choices, bounds)
 
 
 @dataclass(frozen=True)
@@ -443,7 +453,7 @@ class _MemoryImage:
             field = editable.get(position)
             stop = position + width
             if field is not None and field.matches(target, width, code):
-                values.append(UNKNOWN)
+                values.append(field)
             else:
                 raw = (data[position - start:stop - start] if data is not None
                        else self.read_from_cursor(saved, cursor, position, stop, tick=tick))
@@ -457,13 +467,19 @@ class _MemoryImage:
 def join_read_values(first, second):
     joined = []
     for old, new in zip(first, second):
-        same = type(old) is type(new) and (old.hex() == new.hex() if type(old) is float else old == new)
-        if same:
-            joined.append(old)
-        elif old is rt.UNINITIALIZED or new is rt.UNINITIALIZED:
+        if old.uninitialized != new.uninitialized:
             return None
+        left, right = old.constant, new.constant
+        same = type(left) is type(right) and (left.hex() == right.hex() if type(left) is float else left == right)
+        if old.uninitialized or (left is not UNKNOWN and same):
+            joined.append(old)
         else:
-            joined.append(UNKNOWN)
+            choices = merge_scalar_choices((scalar_options(old), scalar_options(new)))
+            left_bounds, right_bounds = integer_value_bounds(old), integer_value_bounds(new)
+            bounds = None
+            if left_bounds is not None and right_bounds is not None:
+                bounds = min(left_bounds[0], right_bounds[0]), max(left_bounds[1], right_bounds[1])
+            joined.append(Value(spec=old.spec, scalar_choices=choices, integer_bounds=bounds))
     return tuple(joined)
 
 
@@ -930,14 +946,24 @@ class MemoryOutputs:
                             return None
                 end = start + reader.offset
             for target, value in zip(targets, values):
-                if value is UNKNOWN:
+                if type(value) is UnknownFileBytes:
                     rt._validate_read_target(target, line)
                 else:
                     rt._validate_read_value(target, value, line)
-            values = rt._prepare_read_values(targets, values, line)
-            checked = tuple(UNKNOWN if value is UNKNOWN else rt.checked(target.spec, value, line)
-                            for target, value in zip(targets, values))
-            return checked, end
+            raw = [UNKNOWN if type(value) is UnknownFileBytes else value for value in values]
+            prepared = rt._prepare_read_values(targets, raw, line)
+            checked = []
+            for target, original, value in zip(targets, values, prepared):
+                spec = target.spec
+                if type(original) is UnknownFileBytes:
+                    checked.append(Value(spec=spec, scalar_choices=original.scalar_choices,
+                                         integer_bounds=original.integer_bounds))
+                else:
+                    result = rt.checked(spec, value, line)
+                    uninitialized = result is rt.UNINITIALIZED
+                    checked.append(Value(UNKNOWN if uninitialized else result, complete=not uninitialized,
+                                         spec=spec, uninitialized=uninitialized))
+            return tuple(checked), end
 
         checked = None
         ends = []

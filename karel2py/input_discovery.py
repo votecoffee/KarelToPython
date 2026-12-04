@@ -5368,10 +5368,14 @@ class _Analyzer(TeachDiscovery):
             if explicit_pause(node):
                 self.tick()
                 return _Suspension(tuple(blocks), child.copy())
-            if self.checked_entry_segment and len(self.task_roots) == 1 and scope is not None and node['kind'] == 'if':
-                guard = self.task_guard(node['args'][0], scope)
-                if guard is not None:
-                    self.run_task_guard(blocks, child, rules, node, guard)
+            if self.checked_entry_segment and len(self.task_roots) == 1 and scope is not None:
+                if node['kind'] == 'if':
+                    guard = self.task_guard(node['args'][0], scope)
+                    if guard is not None:
+                        self.run_task_guard(blocks, child, rules, node, guard)
+                        continue
+                elif node['kind'] == 'select':
+                    self.start_task_statement(blocks, child, scope, node)
                     continue
             if scope is None or scope.statement(node):
                 self.statement(node, child, not self.checked_entry_segment)
@@ -6123,20 +6127,19 @@ class _Analyzer(TeachDiscovery):
             self.context('files', saved_name)
         for key, (snapshot, offset) in queue_groups.items():
             entries = tuple(
-                (entry_id, UNKNOWN if depends_on_saved else values[offset + index])
+                (entry_id, UNKNOWN if depends_on_saved else values[offset + index].constant)
                 for index, (entry_id, _) in enumerate(snapshot.entries)
             )
             # READ updates the logical entries and releases the buffer binding.
             flow.task_queues[key] = replace(snapshot, entries=entries, buffer=None)
         # Bytes derived from saved input remain editable even after an overwrite.
-        for (field, _), value in zip(read.fields, values):
+        for (field, _), fact in zip(read.fields, values):
             if isinstance(field, _TaskQueueField):
                 continue
             loc = field.location
-            uninitialized = value is rt.UNINITIALIZED
-            constant = UNKNOWN if depends_on_saved or uninitialized else value
-            fact = _Value(constant, complete=not uninitialized, spec=loc.spec, uninitialized=uninitialized)
-            self.write(loc, fact, flow, read.node)
+            if depends_on_saved:
+                fact = replace(fact, constant=UNKNOWN, scalar_choices=(), integer_bounds=None)
+            self.write(loc, replace(fact, spec=loc.spec), flow, read.node)
 
     def validate_task_read_fields(self, read, flow):
         groups = {}
@@ -6832,7 +6835,8 @@ class _Analyzer(TeachDiscovery):
                 if value.constant is UNKNOWN:
                     if value.complete and output is not None and output.binary:
                         checked = bool(value.spec and value.spec[0] == kind)
-                        piece = editable_binary_piece(kind, formats, line, reverse=output.reverse, checked=checked)
+                        piece = editable_binary_piece(kind, formats, line, reverse=output.reverse,
+                                                      checked=checked, value=value)
                         if piece is not None:
                             return (piece,)
                     raise _TaskOrderUnknown()

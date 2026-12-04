@@ -328,6 +328,125 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'seed'}])
         self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('BIAS', 'required')])
 
+    def test_linked_file_read_keeps_noncontiguous_selector_choices(self):
+        for binary in (True, False):
+            write_mode, read_mode = ('WB', 'RB') if binary else ('WO', 'RO')
+            delimiter = '' if binary else ',CR'
+            main = self.module(
+                'MAIN', f"OPEN FILE stream('{write_mode}','out') "
+                        f'IF choose THEN WRITE stream(1{delimiter}) ELSE WRITE stream(3{delimiter}) ENDIF '
+                        f"CLOSE FILE stream OPEN FILE stream('{read_mode}','out') "
+                        f'READ stream(slot{delimiter}) CLOSE FILE stream '
+                        'items[1]=10 items[3]=30 '
+                        'SELECT slot OF CASE(1): result=items[slot]+low CASE(3): result=items[slot]+high ENDSELECT',
+                'VAR stream:FILE choose:BOOLEAN items:ARRAY[3] OF INTEGER slot,result,low,high:INTEGER',
+            )
+            for choose, expected in ((True, 11), (False, 32)):
+                with self.subTest(binary=binary, choose=choose):
+                    context = dict(files={}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                        dict(program='MAIN', path='LOW', type='INTEGER', value=1),
+                        dict(program='MAIN', path='HIGH', type='INTEGER', value=2),
+                    ])
+                    doc = self.folder / f'file-selector-{binary}-{choose}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_selector_keeps_guards_on_editable_bytes_through_copy(self):
+        main = self.module(
+            'MAIN', "OPEN FILE source('RB','seed') READ source(supplied) CLOSE FILE source "
+                    "OPEN FILE stream('WB','out') "
+                    'IF (supplied>=1) AND (supplied<=2) THEN WRITE stream(supplied) ELSE WRITE stream(1) ENDIF '
+                    "CLOSE FILE stream COPY_FILE('out','copy',FALSE,FALSE,status) "
+                    "OPEN FILE stream('RB','copy') READ stream(slot) CLOSE FILE stream "
+                    'items[1]=10 items[2]=20 '
+                    'SELECT slot OF CASE(1): result=items[slot]+low CASE(2): result=items[slot]+high ENDSELECT',
+            'VAR stream,source:FILE items:ARRAY[2] OF INTEGER supplied,slot,status,result,low,high:INTEGER',
+        )
+        for raw, expected_slot, expected in (('01000000', 1, 11), ('02000000', 2, 22), ('63000000', 1, 11)):
+            with self.subTest(raw=raw):
+                context = dict(files={'seed': {'hex': raw}}, variables=[
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=1),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=2),
+                ])
+                doc = self.folder / f'guarded-file-selector-{raw}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('HIGH', 'conditional'), ('LOW', 'conditional')])
+                self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'seed'}])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['RESULT']), (expected_slot, expected))
+
+    def test_linked_file_selector_does_not_use_seed_bytes_as_fixed_choices(self):
+        main = self.module(
+            'MAIN', "OPEN FILE source('RB','seed') READ source(slot) CLOSE FILE source "
+                    'SELECT slot OF CASE(1): result=17 CASE(2): result=29 ENDSELECT',
+            'VAR source:FILE slot,result:INTEGER',
+        )
+        prepared = self.create(main, discover=True, context=dict(files={'seed': {'hex': '01000000'}}))
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertTrue(report['unresolved'])
+        self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'seed'}])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 17)
+
+    def test_linked_text_file_selects_named_destinations_from_a_read(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WO','routes') "
+                    "IF choose THEN WRITE stream('left',CR) ELSE WRITE stream('right',CR) ENDIF "
+                    "CLOSE FILE stream OPEN FILE stream('RO','routes') READ stream(target,CR) CLOSE FILE stream "
+                    "SELECT target OF CASE('left'): OPEN FILE stream('WB',target) WRITE stream(low) CLOSE FILE stream "
+                    "CASE('right'): OPEN FILE stream('WB',target) WRITE stream(high) CLOSE FILE stream ENDSELECT",
+            'VAR stream:FILE choose:BOOLEAN target:STRING[5] low,high:INTEGER',
+        )
+        for choose, name, data in ((True, 'left', '01000000'), (False, 'right', '02000000')):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=1),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=2),
+                ])
+                doc = self.folder / f'named-file-selector-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                names = results['context']['files']
+                self.assertEqual(set(names), {name, 'routes'})
+                self.assertEqual(names[name], {'hex': data})
+
+    def test_linked_partial_binary_overwrite_invalidates_selector_facts(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RWB','out') "
+                    'IF (supplied>=1) AND (supplied<=2) THEN WRITE stream(supplied) ELSE WRITE stream(1) ENDIF '
+                    'SET_FILE_POS(stream,0,status) WRITE stream(3::1) SET_FILE_POS(stream,0,status) '
+                    'READ stream(slot) CLOSE FILE stream SELECT slot OF CASE(1): result=17 CASE(2): result=29 ENDSELECT',
+            'VAR stream:FILE supplied,slot,status,result:INTEGER',
+        )
+        context = dict(files={}, variables=[dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=2)])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertTrue(report['unresolved'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'failed')
+        self.assertIn('No match in CASE', results['error']['message'])
+
     def test_linked_binary_write_keeps_neighboring_bytes_and_recovers_overwritten_field(self):
         main = self.module(
             'MAIN', "OPEN FILE stream('RWB','out') WRITE stream(77,editable,41) pos=GET_FILE_POS(stream) "

@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.180215**.
+offline inspection and execution. The current build is **26.1204.180940**.
 
 ## Table of Contents
 
@@ -138,6 +138,8 @@ integer guards. Reads can continue from those cursors when discovery can
 verify the untouched bytes after every possible report end. For a file proven
 ASCII, text reads can also use complete records and fields with known boundaries
 before an untracked tail.
+Memory file reads can carry finite selector choices into `SELECT`, and
+matching binary fields can carry integer bounds established before a write.
 It tracks predefined routes, including default input and output, and
 source-declared FILE cells through attributes, open, seek, availability
 queries, idle cancellation, close, and reopen. Direct FILE arguments retain

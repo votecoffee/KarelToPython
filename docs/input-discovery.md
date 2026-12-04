@@ -1114,6 +1114,14 @@ and a known cursor after it, including the LF in a possible CRLF pair.
 A potentially non-ASCII tail keeps discovery partial because runtime text
 reads decode the entire remainder.
 
+Memory file reads can carry up to eight distinct Boolean, string, or integer
+values into later `SELECT` cases. If integer values exceed that limit, discovery can
+keep their bounds. An integer guard can also constrain a later write and
+reread of the same checked binary field, including after a named copy. A
+partial overwrite discards that field's bounds. Bytes from an editable
+saved file remain editable, so discovery cannot use the saved sample alone
+to narrow a selector.
+
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named
 ARRAY components passed by reference keep their caller's cells. Grouped
