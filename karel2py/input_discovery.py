@@ -5780,7 +5780,8 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         self.tick(len(outputs.handles) + len(outputs.sizes))
         try:
-            captured = outputs.capture(alias, self.saved_bindings.memory_files, bindings[alias], node.get('line'))
+            captured = outputs.capture(alias, self.saved_bindings.memory_files, bindings[alias], node.get('line'),
+                                       tick=self.tick)
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
         if captured is None:
@@ -5883,7 +5884,7 @@ class _Analyzer(TeachDiscovery):
             mode, name = pending.values
             backend = getattr(self.saved_bindings, 'memory_files', None)
             try:
-                outputs = outputs.open(key, backend, name, mode, node.get('line'))
+                outputs = outputs.open(key, backend, name, mode, node.get('line'), tick=self.tick)
             except rt.KarelRuntimeError:
                 raise _TaskOrderUnknown() from None
         else:
@@ -5956,7 +5957,7 @@ class _Analyzer(TeachDiscovery):
                         self.context('files', address)
         except (rt.KarelRuntimeError, ValueError):
             raise _TaskOrderUnknown() from None
-        self.write(status, _Value(code, spec=['INTEGER']), flow, node)
+        self.write(status, code if isinstance(code, _Value) else _Value(code, spec=['INTEGER']), flow, node)
         blocks.pop()
 
     def apply_task_file_list(self, node, operands, status, flow, backend, outputs):

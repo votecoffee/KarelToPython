@@ -1176,6 +1176,18 @@ the memory-file analysis budget. `READ`, `WRITE`, seeks, and cursor queries
 follow those states separately and join their effects after each operation.
 Any candidate that cannot complete a transfer leaves discovery partial.
 
+Conditional creation or deletion keeps the file image and size for the paths
+where the file exists. Checks on unrelated names can continue after the join.
+A successful create-capable open makes the target present on every path.
+Append modes keep the contents and cursor for the existing and newly created
+file cases. An unlocked exact-name `DELETE_FILE` makes the target absent on
+every path and can report either success or missing-file status. An eligible
+exact-name `PRINT_FILE` also retains both statuses. An overwriting copy from a
+known source can establish a definite destination.
+`FILE_LIST`, wildcard management, and `MOVE_FILE` compare up to eight
+namespace configurations and use the result when all agree. A read-only
+open of a possibly missing name or a listing whose page varies stays partial.
+
 Checked routines can also borrow PATH or queue cells and supported bank
 components selected by a bounded index. The reference stays bound while
 later arguments run. Direct `PATH_LEN` and queue `UNINIT` keep the results

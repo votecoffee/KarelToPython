@@ -1,7 +1,7 @@
 """Plan checked memory FILE transfers without opening or writing a backend."""
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
-from itertools import groupby
+from itertools import groupby, product
 import struct
 
 from . import runtime as rt
@@ -20,6 +20,7 @@ FileKey = str | tuple
 _MAX_IMAGE_BYTES = 64 * 1024
 _MAX_IMAGE_SPANS = 256
 _MAX_IMAGE_ALTERNATIVES = 8
+_MAX_NAMESPACE_CASES = 8
 _MAX_CURSOR_READ_STARTS = 32
 # A cursor at EOF follows its file image's length, even when that length is unknown.
 _EOF = None
@@ -524,9 +525,11 @@ class MemoryOutputs:
     # payload shadows those bytes when a write exceeds the retention budget.
     images: dict[str, _MemoryImage] = field(default_factory=dict)
     descriptor_choices: dict[FileKey, _DescriptorChoices] = field(default_factory=dict)
+    # Sizes and images for these names describe only the states where they exist.
+    maybe_missing: frozenset[str] = frozenset()
 
     def join(self, other, backend, *, tick):
-        """Join file images when both branches still describe the same named files."""
+        """Join descriptor state and the images available for each live name."""
         if self == other:
             return self
         if type(backend) is not MemoryFiles:
@@ -570,18 +573,34 @@ class MemoryOutputs:
                                               left.may_be_closed or right.may_be_closed, after_close,
                                               opened, closed_handle)
 
-        sizes, images = {}, {}
+        namespace = self.join_namespace(other, backend, tick=tick)
+        if namespace is None:
+            return None
+        sizes, images, maybe_missing = namespace
+        handles = {}
+        for key, (first, second) in compatible.items():
+            if first.position is not UNKNOWN and first.position == second.position:
+                handles[key] = first
+            elif first.closed:
+                handles[key] = replace(first, position=UNKNOWN, positions=())
+            else:
+                name = first.name
+                handles[key] = self.join_positions(first, second, other, images[name], sizes[name])
+        return MemoryOutputs(handles, sizes, images, choices, maybe_missing)
+
+    def join_namespace(self, other, backend, *, tick):
+        sizes, images, maybe_missing = {}, {}, set()
         byte_budget, span_budget = _MAX_IMAGE_BYTES, _MAX_IMAGE_SPANS
         for name in sorted(self.sizes.keys() | other.sizes.keys()):
             tick()
-            first_size, second_size = self.size_of(backend, name), other.size_of(backend, name)
-            if first_size is None or second_size is None:
-                if first_size is not second_size:
-                    return None
+            left, right = self.named_image(backend, name), other.named_image(backend, name)
+            if left is None and right is None:
                 sizes[name] = None
                 continue
-            first = self.images.get(name, _MemoryImage(saved_name=name, saved_size=first_size))
-            second = other.images.get(name, _MemoryImage(saved_name=name, saved_size=second_size))
+            if left is None or right is None or name in self.maybe_missing or name in other.maybe_missing:
+                maybe_missing.add(name)
+            first_size, first = left or right
+            second_size, second = right or left
             if (first.saved_name, first.saved_size) != (second.saved_name, second.saved_size):
                 return None
             lo, hi = first.extent(first_size)
@@ -597,16 +616,7 @@ class MemoryOutputs:
             byte_budget -= image.retained_bytes
             span_budget -= image.retained_spans
             sizes[name], images[name] = size, image
-        handles = {}
-        for key, (first, second) in compatible.items():
-            if first.position is not UNKNOWN and first.position == second.position:
-                handles[key] = first
-            elif first.closed:
-                handles[key] = replace(first, position=UNKNOWN, positions=())
-            else:
-                name = first.name
-                handles[key] = self.join_positions(first, second, other, images[name], sizes[name])
-        return MemoryOutputs(handles, sizes, images, choices)
+        return sizes, images, frozenset(maybe_missing)
 
     def join_positions(self, first, second, other, image, size):
         name = first.name
@@ -621,14 +631,14 @@ class MemoryOutputs:
                 candidates.setdefault(variant, set()).update(row)
         return first.with_image_positions(image.sized_variants(size), candidates)
 
-    def capture(self, alias, backend, binding, line):
+    def capture(self, alias, backend, binding, line, *, tick):
         if alias in self.descriptor_choices:
             return None
         if alias in self.handles:
             return self
-        return self.open(alias, backend, binding['name'], binding['mode'], line, binding.get('attributes'))
+        return self.open(alias, backend, binding['name'], binding['mode'], line, binding.get('attributes'), tick=tick)
 
-    def open(self, key, backend, name, mode, line, attributes=None):
+    def open(self, key, backend, name, mode, line, attributes=None, *, tick):
         prior = self.descriptor(key)
         if (type(backend) is not MemoryFiles or prior is None or not prior.closed or not _memory_name(name)
                 or type(mode) is not str or self.busy(name) is not False):
@@ -641,24 +651,40 @@ class MemoryOutputs:
         backend._check(name, b'')
         mode, handle.binary = backend._access_mode(handle, mode, line)
         size = self.size_of(backend, name)
-        if size is None and mode in ('R', 'UD'):
+        if (size is None or name in self.maybe_missing) and mode in ('R', 'UD'):
             return None
         images = self.images
         if mode == 'W' or size is None:
             size = 0
             images = images | {name: _MemoryImage(ascii_only=True)}
+        elif name in self.maybe_missing:
+            present = images[name]
+            maximum = present.extent(size)[1]
+            empty = replace(present.forget_bytes(), uncertain_extent=(0, 0), ascii_only=True)
+            image = replace(present, uncertain_extent=(0, maximum))
+            image = image.keep_variants((*present.sized_variants(size), empty),
+                                        *self.image_budget(name, tick=tick), tick=tick)
+            size = UNKNOWN if maximum else 0
+            images = images | {name: image}
         elif name not in images:
             images = images | {name: _MemoryImage(saved_name=name, saved_size=size)}
         position = _EOF if mode in ('A', 'AP') or size == 0 else 0
         output = replace(prior, name=name, mode=mode, position=position, closed=False,
                          append_ready=False, positions=()).with_attributes(handle)
-        return replace(self, handles=self.handles | {key: output}, sizes=self.sizes | {name: size}, images=images)
+        return replace(self, handles=self.handles | {key: output}, sizes=self.sizes | {name: size}, images=images,
+                       maybe_missing=self.maybe_missing - {name})
 
     def size_of(self, backend, name):
         if name in self.sizes:
             return self.sizes[name]
         initial = backend.files.get(name)
         return len(initial) if initial is not None else None
+
+    def named_image(self, backend, name):
+        size = self.size_of(backend, name)
+        if size is None:
+            return None
+        return size, self.images.get(name, _MemoryImage(saved_name=name, saved_size=size))
 
     def busy(self, name):
         """Return None when the retained descriptor states disagree about a lock."""
@@ -709,11 +735,19 @@ class MemoryOutputs:
             return self, 1, ()
 
         dependencies = self.saved_dependencies(backend, names)
-        if not deleting and self.size_of(backend, target) is not None and not (copying and flags[0]):
-            return self, 2, dependencies
+        status = 0
+        if source in self.maybe_missing:
+            if not deleting:
+                return None
+            status = Value(spec=['INTEGER'], scalar_choices=(0, 1))
+        if not deleting and not (copying and flags[0]):
+            if target in self.maybe_missing:
+                return None
+            if self.size_of(backend, target) is not None:
+                return self, 2, dependencies
         changes = ((source, None if deleting else target),)
         updated = self.apply_file_changes(backend, changes, copying=copying, tick=tick)
-        return updated, 0, dependencies
+        return updated, status, dependencies
 
     def namespace(self, backend, *, tick):
         tick(len(backend.files) + len(self.sizes))
@@ -721,11 +755,33 @@ class MemoryOutputs:
         namespace.update(self.sizes)
         return {name: size for name, size in namespace.items() if size is not None}
 
+    def stable_namespace_result(self, namespace, evaluate, *, tick):
+        """Use a catalog result only if every bounded presence combination agrees."""
+        if not self.maybe_missing:
+            return evaluate(namespace)
+        if (1 << len(self.maybe_missing)) > _MAX_NAMESPACE_CASES:
+            return None
+        optional = sorted(self.maybe_missing)
+        result = evaluate(namespace)
+        if result is None:
+            return None
+        for absent in product((False, True), repeat=len(optional)):
+            if any(absent):
+                missing = {name for name, omit in zip(optional, absent) if omit}
+                tick(len(namespace))
+                if evaluate({name: size for name, size in namespace.items() if name not in missing}) != result:
+                    return None
+        return result
+
     def list_page(self, backend, pattern, skip, form, capacity, member, *, tick, line):
         if type(backend) is not MemoryFiles or not _memory_name(pattern) or type(skip) is not int or type(form) is not int:
             return None
-        return memory_file_list_page(self.namespace(backend, tick=tick), pattern, skip, form, capacity, member,
-                                     check=tick, line=line)
+        return self.stable_namespace_result(
+            self.namespace(backend, tick=tick),
+            lambda namespace: memory_file_list_page(namespace, pattern, skip, form, capacity, member,
+                                                     check=tick, line=line),
+            tick=tick,
+        )
 
     def manage_wildcard(self, backend, operation, operands, *, tick):
         tick(len(self.handles) + len(self.descriptor_choices))
@@ -733,11 +789,16 @@ class MemoryOutputs:
         busy = {handle.name.casefold() for handle in self.handles.values() if not handle.closed}
         # The wildcard copy byte cap needs an upper bound even for unknown sizes.
         bounded_sizes = {name: backend.limit if size is UNKNOWN else size for name, size in namespace.items()}
-        plan = memory_wildcard_plan(operation, operands, bounded_sizes, busy, tick=tick)
         # Extra locks can block the plan but never change its successful destinations.
         additional = {name.casefold() for name in self.possible_open_names()} - busy
-        if additional and memory_wildcard_plan(operation, operands, bounded_sizes, busy | additional, tick=tick) != plan:
-            return None
+
+        def evaluate(namespace):
+            plan = memory_wildcard_plan(operation, operands, namespace, busy, tick=tick)
+            if additional and memory_wildcard_plan(operation, operands, namespace, busy | additional, tick=tick) != plan:
+                return None
+            return plan
+
+        plan = self.stable_namespace_result(bounded_sizes, evaluate, tick=tick)
         if plan is None:
             return None
         status, changes = plan
@@ -755,9 +816,16 @@ class MemoryOutputs:
         namespace = self.namespace(backend, tick=tick)
         open_names = [handle.name for handle in self.handles.values() if not handle.closed]
         tick(len(self.handles) + len(self.descriptor_choices))
-        plan = memory_move_plan(specification, namespace, open_names, check=tick)
         additional = self.possible_open_names() - set(open_names)
-        if additional and memory_move_plan(specification, namespace, [*open_names, *additional], check=tick) != plan:
+
+        def evaluate(names):
+            plan = memory_move_plan(specification, names, open_names, check=tick)
+            if additional and memory_move_plan(specification, names, [*open_names, *additional], check=tick) != plan:
+                return None
+            return plan
+
+        plan = self.stable_namespace_result(namespace, evaluate, tick=tick)
+        if plan is None:
             return None
         code, changes = plan
         if code:
@@ -768,7 +836,7 @@ class MemoryOutputs:
         dependencies = (None, *self.saved_dependencies(backend, (source for source, _ in changes)))
         return self.apply_file_changes(backend, changes, copying=False, tick=tick), 0, dependencies
 
-    def named_snapshot(self, backend, name):
+    def named_snapshot(self, backend, name, *, allow_missing=False):
         if not _memory_name(name):
             return None
         backend._check(name, b'')
@@ -777,16 +845,18 @@ class MemoryOutputs:
             return None
         if busy:
             return 3, None, None
-        size = self.size_of(backend, name)
-        if size is None:
+        if not allow_missing and name in self.maybe_missing:
+            return None
+        snapshot = self.named_image(backend, name)
+        if snapshot is None:
             return 1, None, None
-        image = self.images.get(name, _MemoryImage(saved_name=name, saved_size=size))
+        size, image = snapshot
         return 0, size, image
 
     def print_file(self, backend, name, nowait, *, tick):
         if type(nowait) is not bool:
             return None
-        snapshot = self.named_snapshot(backend, name)
+        snapshot = self.named_snapshot(backend, name, allow_missing=True)
         if snapshot is None:
             return None
         code, size, image = snapshot
@@ -802,7 +872,8 @@ class MemoryOutputs:
             # Discovery validates the text without making any console or FILE writes.
             tick((len(data) + 253) // 254)
         dependencies = (image.saved_name,) if image.saved_name is not None else ()
-        return self, 0, dependencies
+        code = Value(spec=['INTEGER'], scalar_choices=(0, 1)) if name in self.maybe_missing else 0
+        return self, code, dependencies
 
     def compare(self, backend, left, right, file_key, ascii_flag, line, *, tick):
         if type(backend) is not MemoryFiles or type(ascii_flag) is not bool:
@@ -878,6 +949,7 @@ class MemoryOutputs:
 
     def apply_file_changes(self, backend, changes, *, copying, tick):
         sizes, images = self.sizes.copy(), self.images.copy()
+        maybe_missing = set(self.maybe_missing)
         if copying:
             byte_budget, span_budget = self.image_budget(None, tick=tick)
         for source, target in changes:
@@ -901,10 +973,12 @@ class MemoryOutputs:
                         image = image.forget_bytes()
                 images[target] = image
                 sizes[target] = source_size
+                maybe_missing.discard(target)
             if not copying:
                 sizes[source] = None
                 images.pop(source, None)
-        return replace(self, sizes=sizes, images=images)
+                maybe_missing.discard(source)
+        return replace(self, sizes=sizes, images=images, maybe_missing=frozenset(maybe_missing))
 
     def descriptor(self, key):
         if key in self.descriptor_choices:
@@ -937,7 +1011,7 @@ class MemoryOutputs:
                 return ()
             states.append(replace(self, handles=self.handles | {key: case.handle},
                                   sizes=self.sizes | {name: case.size}, images=self.images | {name: case.image},
-                                  descriptor_choices=remaining))
+                                  descriptor_choices=remaining, maybe_missing=self.maybe_missing - {name}))
         return tuple(states)
 
     def uninit(self, key):

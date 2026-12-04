@@ -3488,6 +3488,124 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(results['status'], 'completed' if choose else 'failed', results['error'])
                 self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_optional_file_guard_and_delete_keep_other_transfers_precise(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE opt('WB','opt.bin') WRITE opt(19) CLOSE FILE opt "
+                    "OPEN FILE opt('RB','opt.bin') ENDIF "
+                    'IF NOT UNINIT(opt) THEN READ opt(head) CLOSE FILE opt ELSE head=0 ENDIF '
+                    "OPEN FILE seed('RB','steady.bin') READ seed(n) CLOSE FILE seed "
+                    "DELETE_FILE('opt.bin',FALSE,gone) FILE_LIST('*.bin',0,0,names,count,s) "
+                    "IF (count=1) AND (s=0) AND (names[1]='steady.bin') THEN "
+                    'IF gone=0 THEN result=n+head+low ELSE result=n+high ENDIF '
+                    'ELSE result=unexpected ENDIF',
+            'VAR opt,seed:FILE choose:BOOLEAN names:ARRAY[2] OF STRING[16] '
+            'head,n,gone,count,s,result,low,high,unexpected:INTEGER',
+        )
+        for choose, deleted, expected in ((True, 0, 65), (False, 1, 48)):
+            with self.subTest(choose=choose):
+                context = dict(files={'steady.bin': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=5),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=7),
+                ])
+                doc = self.folder / f'optional-file-delete-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['GONE'], values['COUNT'], values['RESULT']), (deleted, 1, expected))
+                self.assertEqual(results['context']['files'], {'steady.bin': {'hex': '29000000'}})
+
+    def test_linked_optional_file_preserves_stable_batch_plans_and_overwrite(self):
+        main = self.module(
+            'MAIN', "IF choose THEN DELETE_FILE('maybe.dat',FALSE,deleted) ELSE deleted=1 ENDIF "
+                    "COPY_FILE('*.log','*.saved',FALSE,FALSE,copied) MOVE_FILE('RD:jobs/*.kl',moved) "
+                    "FILE_LIST('*.saved',0,0,names,count,s) PRINT_FILE('maybe.dat',FALSE,printed) "
+                    "COPY_FILE('steady.dat','maybe.dat',TRUE,FALSE,replaced) "
+                    "OPEN FILE f('RO','maybe.dat') READ f(n) CLOSE FILE f "
+                    "IF (copied=0) AND (moved=0) AND (count=1) AND (s=0) AND (replaced=0) "
+                    "AND (names[1]='fixed.saved') THEN "
+                    'IF printed=0 THEN result=n+old ELSE result=n+missing ENDIF ELSE result=unexpected ENDIF',
+            'VAR choose:BOOLEAN f:FILE names:ARRAY[2] OF STRING[16] '
+            'deleted,copied,moved,count,s,printed,replaced,n,result,old,missing,unexpected:INTEGER',
+        )
+        for choose, printed, expected in ((True, 1, 47), (False, 0, 44)):
+            with self.subTest(choose=choose):
+                context = dict(files={'fixed.log': 'log', 'RD:jobs/a.kl': 'job', 'steady.dat': '41', 'maybe.dat': 'old'},
+                               variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='OLD', type='INTEGER', value=3),
+                    dict(program='MAIN', path='MISSING', type='INTEGER', value=6),
+                ])
+                doc = self.folder / f'optional-file-batches-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('MISSING', 'conditional'), ('OLD', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['PRINTED'], values['RESULT']), (printed, expected))
+                self.assertEqual(results['text_output'], '' if choose else 'old')
+                files = results['context']['files']
+                self.assertEqual(files['fixed.saved']['hex'], '6c6f67')
+                self.assertEqual(files['FR:jobs/a.kl']['hex'], '6a6f62')
+                self.assertNotIn('RD:jobs/a.kl', files)
+                self.assertEqual(files['maybe.dat']['hex'], '3431')
+
+    def test_linked_optional_file_append_creates_and_then_truncate_drops_old_bytes(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE seed('WB','maybe') WRITE seed(19) CLOSE FILE seed ENDIF "
+                    "OPEN FILE f('AB','maybe') WRITE f(41) pos=GET_FILE_POS(f) CLOSE FILE f "
+                    "OPEN FILE f('RB','maybe') READ f(head) CLOSE FILE f "
+                    "OPEN FILE f('WB','maybe') WRITE f(7) CLOSE FILE f "
+                    "OPEN FILE f('RB','maybe') READ f(last) CLOSE FILE f "
+                    'IF last=7 THEN SELECT pos OF CASE(8): result=head+high CASE(4): result=head+low ENDSELECT '
+                    'ELSE result=unexpected ENDIF',
+            'VAR seed,f:FILE choose:BOOLEAN head,last,pos,result,high,low,unexpected:INTEGER',
+        )
+        for choose, head, pos, expected in ((True, 19, 8, 24), (False, 41, 4, 44)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=5),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=3),
+                ])
+                doc = self.folder / f'optional-file-append-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['HEAD'], values['POS'], values['RESULT']), (head, pos, expected))
+                self.assertEqual(results['context']['files']['maybe']['hex'], '07000000')
+
+    def test_linked_optional_file_keeps_disagreeing_pages_and_read_opens_partial(self):
+        for statement in ("FILE_LIST('*.bin',0,0,names,count,s)", "OPEN FILE f('RB','maybe.bin') READ f(n) CLOSE FILE f"):
+            main = self.module(
+                'MAIN', "IF choose THEN OPEN FILE f('WB','maybe.bin') WRITE f(19) CLOSE FILE f ENDIF " + statement,
+                'VAR f:FILE choose:BOOLEAN names:ARRAY[2] OF STRING[16] count,s,n:INTEGER',
+            )
+            listing = statement.startswith('FILE_LIST')
+            for choose in (True, False):
+                with self.subTest(statement=statement, choose=choose):
+                    context = dict(files={}, variables=[dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)])
+                    doc = self.folder / f'optional-file-partial-{listing}-{choose}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed' if listing or choose else 'failed', results['error'])
+                    if listing:
+                        self.assertEqual(results['programs']['MAIN']['values']['COUNT'], int(choose))
+
     def test_linked_short_alternative_endpoint_keeps_read_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','left') ELSE OPEN FILE stream('RB','right') ENDIF "
