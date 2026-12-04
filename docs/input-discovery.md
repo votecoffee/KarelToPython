@@ -1105,10 +1105,12 @@ can recover an exact cursor when reads reach the same record boundary.
 An absolute seek uses the absolute file image. Discovery stays partial if
 any candidate read needs untracked bytes or exceeds the file length.
 
-For a file proven ASCII, text discovery can read complete records before a
-tail with untracked contents or length. It checks the configured record
-terminator and leaves a trailing CR unresolved if an untracked LF could
-follow it. Each requested field and `CR` must fit in the proved records.
+For a file proven ASCII, text discovery can read complete records and fields
+with known boundaries before a tail with untracked contents or length. A
+number can end at known whitespace, and a fixed-width field can end at its
+declared width. Discovery checks that a possible escaped quote cannot extend
+a quoted field. A requested `CR` still requires a known record terminator
+and a known cursor after it, including the LF in a possible CRLF pair.
 A potentially non-ASCII tail keeps discovery partial because runtime text
 reads decode the entire remainder.
 

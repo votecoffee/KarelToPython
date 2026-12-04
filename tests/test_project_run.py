@@ -1049,6 +1049,92 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(results['status'], 'failed', results['error'])
         self.assertEqual(results['programs']['MAIN']['values']['FIRST'], MISSING)
 
+    def test_linked_text_prefix_reads_delimited_tokens_and_fixed_fields(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RW','report') WRITE stream('17 ABC') "
+                    "COMPARE_FILE('a','b',stream,FALSE,diff,status) SET_FILE_POS(stream,0,status) "
+                    'READ stream(n,label::4) pos=GET_FILE_POS(stream) CLOSE FILE stream '
+                    "IF (n=17) AND (label=' ABC') AND (pos=6) THEN result=n+bias ELSE result=unused ENDIF",
+            'VAR stream:FILE n,diff,status,pos,result,bias,unused:INTEGER label:STRING[4]',
+        )
+        context = dict(files={'a': 'x', 'b': 'y'}, variables=[
+            dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+        ])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('BIAS', 'required')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        values = results['programs']['MAIN']['values']
+        self.assertEqual((values['RESULT'], values['LABEL'], values['POS']), (18, ' ABC', 6))
+
+    def test_linked_text_prefix_does_not_end_a_number_at_unknown_bytes(self):
+        main = self.module(
+            'MAIN', "OPEN FILE writer('WO','report') WRITE writer('17') CLOSE FILE writer "
+                    "OPEN FILE writer('AB','report') WRITE writer(supplied::2) CLOSE FILE writer "
+                    "OPEN FILE reader('RO','report') READ reader(n) CLOSE FILE reader",
+            'VAR writer,reader:FILE n:INTEGER supplied:STRING[2]',
+        )
+        for supplied, expected in (('  ', 17), ('34', 1734)):
+            with self.subTest(supplied=supplied):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='SUPPLIED', type=['STRING', 2], value=supplied),
+                ])
+                doc = self.folder / f'numeric-prefix-{expected}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertTrue(report['unresolved'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['N'], expected)
+
+    def test_linked_text_prefix_distinguishes_a_cr_delimiter_from_a_consumed_cr(self):
+        for control, complete, expected_pos in (('', True, 2), (',CR', False, 4)):
+            main = self.module(
+                'MAIN', "SET_FILE_ATR(writer,ATR_EOL,13) OPEN FILE writer('WO','report') "
+                        "WRITE writer('17',CR) CLOSE FILE writer OPEN FILE writer('AB','report') "
+                        "WRITE writer(supplied::2) CLOSE FILE writer OPEN FILE reader('RO','report') "
+                        f'READ reader(n{control}) pos=GET_FILE_POS(reader) CLOSE FILE reader',
+                'VAR writer,reader:FILE n,pos:INTEGER supplied:STRING[2]',
+            )
+            with self.subTest(control=control):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='SUPPLIED', type=['STRING', 2], value='\nX'),
+                ])
+                doc = self.folder / f'cr-prefix-{complete}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertEqual(report['complete'], complete, report['unresolved'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['N'], values['POS']), (17, expected_pos))
+
+    def test_linked_text_prefix_distinguishes_fixed_width_quotes_from_an_escape(self):
+        for width, separator, complete, expected in ((4, '', True, 'A'),
+                                                     (0, "WRITE writer(' ') ", True, 'A'),
+                                                     (0, '', False, "A'B")):
+            main = self.module(
+                'MAIN', "OPEN FILE writer('WO','report') WRITE writer('A'::0::2) "
+                        f'{separator}CLOSE FILE writer '
+                        "OPEN FILE writer('AB','report') WRITE writer(supplied::3) CLOSE FILE writer "
+                        f"OPEN FILE reader('RO','report') READ reader(label::{width}::2) CLOSE FILE reader",
+                'VAR writer,reader:FILE supplied,label:STRING[8]',
+            )
+            with self.subTest(width=width, separator=bool(separator)):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='SUPPLIED', type=['STRING', 8], value="'B'"),
+                ])
+                doc = self.folder / f'quote-prefix-{width}-{bool(separator)}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertEqual(report['complete'], complete, report['unresolved'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['LABEL'], expected)
+
     def test_linked_branch_file_join_does_not_hide_maybe_uninitialized_short(self):
         main = self.module(
             'MAIN', "OPEN FILE stream('WB','out') IF choose THEN WRITE stream(7::2) "

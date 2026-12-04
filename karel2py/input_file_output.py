@@ -98,16 +98,6 @@ def _ascii_payload(payload):
     return all(type(piece) is str or type(piece) is bytes and piece.isascii() for piece in payload.pieces)
 
 
-def _complete_text_records(data, terminator):
-    if terminator not in (None, 10, 13):
-        last = data.rfind(bytes((terminator,)))
-    else:
-        # A trailing CR may begin a CRLF pair in the untracked suffix.
-        last_cr = data.rfind(b'\r', 0, len(data) - data.endswith(b'\r'))
-        last = max(data.rfind(b'\n'), last_cr)
-    return data[:last + 1]
-
-
 def _memory_name(name):
     return (type(name) is str and not name.upper().startswith(('PIP:', 'KB:', 'WD:'))
             and not serial_address(name) and not message_address(name))
@@ -422,7 +412,7 @@ class _MemoryImage:
             start = min(end, span.end)
         return max(start, min(end, saved_end))
 
-    def read_text(self, saved, cursor, start, terminator, *, tick):
+    def read_text(self, saved, cursor, start, *, tick):
         minimum, maximum = self.uncertain_extent
         if start > minimum:
             return None
@@ -434,11 +424,7 @@ class _MemoryImage:
             return None
         end = self.known_text_end(saved, cursor, start, minimum, tick=tick)
         data = self.read_from_cursor(saved, cursor, start, end, tick=tick)
-        if data:
-            records = _complete_text_records(data, terminator)
-            if records:
-                return records.decode('ascii'), False
-        return None
+        return (data.decode('ascii'), False) if data else None
 
     def read_binary(self, saved, cursor, start, end, targets, fields, reverse, *, tick):
         data = self.read_from_cursor(saved, cursor, start, end, tick=tick)
@@ -910,8 +896,11 @@ class MemoryOutputs:
             width = sum(width for width, _ in fields)
         else:
             attributes = dict(output.attributes)
+            terminator = attributes.get('eol')
+            field_mode = attributes.get('field', False)
             target_specs = [dict(type=target.spec[0], type_spec=target.spec, format_specifiers=controls)
                             for target, controls in zip(targets, formats)]
+            request = dict(targets=target_specs, line_breaks=breaks)
 
         def decode(variant, cursor, start):
             minimum, maximum = variant.uncertain_extent
@@ -923,14 +912,22 @@ class MemoryOutputs:
                 if values is None:
                     return None
             else:
-                terminator = attributes.get('eol')
-                capture = variant.read_text(saved, cursor, start, terminator, tick=tick)
+                capture = variant.read_text(saved, cursor, start, tick=tick)
                 if capture is None:
                     return None
                 text, final = capture
-                reader = rt.TextInput(text, terminator=terminator, field_mode=attributes.get('field', False),
-                                      final=final)
-                values = reader(dict(targets=target_specs, line_breaks=breaks))
+                options = dict(terminator=terminator, field_mode=field_mode, final=final)
+                reader = rt.TextInput(text, **options)
+                values = reader(request)
+                if not final and reader.offset == len(text):
+                    if terminator in (None, 10, 13) and text.endswith('\r'):
+                        return None  # The consumed CR may be followed by LF.
+                    if text.endswith("'"):
+                        # A following quote may escape the apparent closing quote.
+                        tick(len(text) + 1)
+                        probe = rt.TextInput(text + "'", **options)
+                        if probe(request) != values or probe.offset != reader.offset:
+                            return None
                 end = start + reader.offset
             for target, value in zip(targets, values):
                 if value is UNKNOWN:
