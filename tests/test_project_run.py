@@ -874,12 +874,64 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(data[end - 4:end], b'*\0\0\0')
         self.assertEqual(len(data), 105)
 
-    def test_linked_interior_comparison_read_at_variable_cursor_stays_partial(self):
+    def test_linked_interior_comparison_can_read_and_write_the_untouched_suffix(self):
         main = self.module(
             'MAIN', f"OPEN FILE stream('WB','report') WRITE stream('{'Z' * 140}') CLOSE FILE stream "
                     "OPEN FILE stream('UDB','report') COMPARE_FILE('a','b',stream,FALSE,diff,status) "
-                    'READ stream(next_char::1) CLOSE FILE stream',
-            'VAR stream:FILE diff,status:INTEGER next_char:STRING[1]',
+                    'READ stream(head::1) READ stream(pair::2) '
+                    "WRITE stream('M') READ stream(tail::1) CLOSE FILE stream "
+                    "IF (head='Z') AND (pair='ZZ') AND (tail='Z') THEN result=diff+bias ELSE result=unused ENDIF",
+            'VAR stream:FILE diff,status,result,bias,unused:INTEGER head,tail:STRING[1] pair:STRING[2]',
+        )
+        for data, expected in (('x', 3), ('y', 4)):
+            with self.subTest(data=data):
+                context = dict(files={'a': 'x', 'b': data}, variables=[
+                    dict(program='MAIN', path='BIAS', type='INTEGER', value=3),
+                ])
+                doc = self.folder / f'interior-read-{data}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('BIAS', 'required')])
+                self.assertEqual(report['context_requirements'],
+                                 [{'service': 'files', 'address': name} for name in ('a', 'b')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['RESULT'], values['HEAD'], values['PAIR'], values['TAIL']),
+                                 (expected, 'Z', 'ZZ', 'Z'))
+                raw = bytes.fromhex(results['context']['files']['report']['hex'])
+                end = raw.index(b'\n') + 1
+                self.assertEqual(raw[end:], b'ZZZM' + b'Z' * (136 - end))
+
+    def test_linked_interior_comparison_text_read_converges_at_record_boundary(self):
+        main = self.module(
+            'MAIN', f"OPEN FILE stream('WO','report') WRITE stream('{'Z' * 112}',CR,'41',CR) CLOSE FILE stream "
+                    "OPEN FILE stream('UD','report') COMPARE_FILE('a','b',stream,FALSE,diff,status) "
+                    'READ stream(head::1,CR) pos=GET_FILE_POS(stream) READ stream(n,CR) '
+                    'left=BYTES_LEFT(stream) CLOSE FILE stream '
+                    "IF (head='Z') AND (pos=113) AND (n=41) AND (left=0) "
+                    'THEN result=n+bias ELSE result=unused ENDIF',
+            'VAR stream:FILE diff,status,pos,n,left,result,bias,unused:INTEGER head:STRING[1]',
+        )
+        context = dict(files={'a': 'x', 'b': 'y'}, variables=[
+            dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+        ])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('BIAS', 'required')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        values = results['programs']['MAIN']['values']
+        self.assertEqual((values['RESULT'], values['POS'], values['LEFT']), (42, 113, 0))
+
+    def test_linked_interior_comparison_read_fails_discovery_if_any_cursor_could_cross_eof(self):
+        main = self.module(
+            'MAIN', f"OPEN FILE stream('WB','report') WRITE stream('{'Z' * 105}') CLOSE FILE stream "
+                    "OPEN FILE stream('UDB','report') COMPARE_FILE('a','b',stream,FALSE,diff,status) "
+                    'READ stream(chars::2) CLOSE FILE stream',
+            'VAR stream:FILE diff,status:INTEGER chars:STRING[2]',
         )
         prepared = self.create(main, discover=True, context=dict(files={'a': 'x', 'b': 'y'}))
         report = prepared['inputs']['template']['discovery']
@@ -887,7 +939,40 @@ class SavedProjectTests(unittest.TestCase):
         self.assertTrue(report['unresolved'])
         results = runner.run_document(self.document)['results']
         self.assertEqual(results['status'], 'completed', results['error'])
-        self.assertEqual(results['programs']['MAIN']['values']['NEXT_CHAR'], 'Z')
+        self.assertEqual(results['programs']['MAIN']['values']['CHARS'], 'ZZ')
+
+    def test_linked_interior_comparison_does_not_recover_untracked_suffix_bytes(self):
+        main = self.module(
+            'MAIN', f"OPEN FILE stream('RWB','report') WRITE stream('{'Z' * 140}') "
+                    'SET_FILE_POS(stream,100,status) WRITE stream(supplied) SET_FILE_POS(stream,0,status) '
+                    "COMPARE_FILE('a','b',stream,FALSE,diff,status) READ stream(head::1) CLOSE FILE stream",
+            'VAR stream:FILE diff,status,supplied:INTEGER head:STRING[1]',
+        )
+        context = dict(files={'a': 'x', 'b': 'y'}, variables=[
+            dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=42),
+        ])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertTrue(report['unresolved'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['HEAD'], 'Z')
+
+    def test_linked_absolute_seek_cannot_use_variable_cursor_suffix(self):
+        main = self.module(
+            'MAIN', f"OPEN FILE stream('RWB','report') WRITE stream('{'Z' * 140}') SET_FILE_POS(stream,0,status) "
+                    "COMPARE_FILE('a','b',stream,FALSE,diff,status) SET_FILE_POS(stream,95,status) "
+                    'READ stream(head::1) CLOSE FILE stream',
+            'VAR stream:FILE diff,status:INTEGER head:STRING[1]',
+        )
+        prepared = self.create(main, discover=True, context=dict(files={'a': 'x', 'b': 'y'}))
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertTrue(report['unresolved'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['HEAD'], 'Z')
 
     def test_linked_branch_file_join_does_not_hide_maybe_uninitialized_short(self):
         main = self.module(

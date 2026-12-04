@@ -1097,9 +1097,13 @@ keeps the cursor's possible range. Follow-up writes and reports check capacity
 at the latest possible starting offset. Bytes outside the possible write
 region keep their previous values. `GET_FILE_POS`, `BYTES_AHEAD`, and
 `BYTES_LEFT` supply integer bounds for supported guards on those values.
-A read at an unresolved cursor still requires a checked seek to a known
-position. Discovery stays partial when a write position, required length,
-or enough capacity cannot be proved.
+Discovery can also retain the original bytes around a variable cursor.
+Those bytes are available from the end of the actual write, so a binary or
+text read can proceed when every possible start yields a valid read.
+Discovery checks up to 32 starts per read. It keeps matching values and
+can recover an exact cursor when reads reach the same record boundary.
+An absolute seek uses the absolute file image. Discovery stays partial if
+any candidate read needs untracked bytes or exceeds the file length.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

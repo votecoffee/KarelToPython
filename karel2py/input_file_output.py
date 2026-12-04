@@ -18,6 +18,7 @@ FileKey = str | tuple
 _MAX_IMAGE_BYTES = 64 * 1024
 _MAX_IMAGE_SPANS = 256
 _MAX_IMAGE_ALTERNATIVES = 8
+_MAX_CURSOR_READ_STARTS = 32
 # A cursor at EOF follows its file image's length, even when that length is unknown.
 _EOF = None
 _FILE_ATTRIBUTES = ('eol', 'xml', 'field', 'passall', 'noecho', 'interactive',
@@ -100,12 +101,15 @@ def _memory_name(name):
 class _CursorRange:
     minimum: int
     maximum: int
+    # Pre-write bytes at the low end of the range. They are still valid
+    # when read at or after this choice's actual cursor.
+    unwritten: bytes = b''
 
 
 def _cursor_key(cursor):
     if type(cursor) is _CursorRange:
-        return cursor.minimum, cursor.maximum
-    return (-1, -1) if cursor is _EOF else (cursor, cursor)
+        return cursor.minimum, cursor.maximum, cursor.unwritten
+    return (-1, -1, b'') if cursor is _EOF else (cursor, cursor, b'')
 
 
 @dataclass(frozen=True)
@@ -221,7 +225,9 @@ class _MemoryImage:
     def cursor_bounds(self, position):
         if position is _EOF:
             return self.uncertain_extent
-        return _cursor_key(position)
+        if type(position) is _CursorRange:
+            return position.minimum, position.maximum
+        return position, position
 
     def absolute_position(self, position):
         minimum, maximum = self.cursor_bounds(position)
@@ -320,10 +326,15 @@ class _MemoryImage:
         changed = self._replace_spans(before, (_ByteSpan(start, max_end, None),), after, span_budget, tick=tick)
         return changed.with_write_extent(min_end, max_end)
 
-    def cursor_after_write(self, start, min_end, max_end):
+    def cursor_after_write(self, saved, start, min_end, max_end, *, tick):
         if start is _EOF or min_end >= self.uncertain_extent[1]:
             return _EOF
-        return min_end if min_end == max_end else _CursorRange(min_end, max_end)
+        if min_end == max_end:
+            return min_end
+        unwritten = b''
+        if max_end <= self.uncertain_extent[0] and max_end - min_end < _MAX_CURSOR_READ_STARTS:
+            unwritten = self.read_from_cursor(saved, start, min_end, max_end, tick=tick) or b''
+        return _CursorRange(min_end, max_end, unwritten)
 
     def spans_in_range(self, start, end):
         left = bisect_right(self.spans, start, key=lambda span: span.end)
@@ -363,13 +374,24 @@ class _MemoryImage:
         tick(length)
         return b"".join(chunks)
 
-    def read_binary(self, saved, start, end, targets, fields, reverse, *, tick):
-        data = self.read_range(saved, start, end, tick=tick)
+    def read_from_cursor(self, saved, cursor, start, end, *, tick):
+        if type(cursor) is _CursorRange and cursor.unwritten:
+            first = start - cursor.minimum
+            prefix = cursor.unwritten[first:end - cursor.minimum]
+            if first >= 0 and prefix:
+                tick(len(prefix))
+                rest = self.read_range(saved, start + len(prefix), end, tick=tick)
+                return None if rest is None else prefix + rest
+        return self.read_range(saved, start, end, tick=tick)
+
+    def read_binary(self, saved, cursor, start, end, targets, fields, reverse, *, tick):
+        data = self.read_from_cursor(saved, cursor, start, end, tick=tick)
         editable = {}
         if data is None:
             spans = self.spans_in_range(start, end)
             tick(len(spans) + len(fields))
-            editable = {span.start: span.field for span in spans if span.field is not None}
+            window_end = cursor.minimum + len(cursor.unwritten) if type(cursor) is _CursorRange else start
+            editable = {span.start: span.field for span in spans if span.field is not None and span.start >= window_end}
             if not editable:
                 return None
         values = []
@@ -382,7 +404,7 @@ class _MemoryImage:
                 values.append(UNKNOWN)
             else:
                 raw = (data[position - start:stop - start] if data is not None
-                       else self.read_range(saved, position, stop, tick=tick))
+                       else self.read_from_cursor(saved, cursor, position, stop, tick=tick))
                 if raw is None:
                     return None
                 values.append(raw.decode('ascii') if code is None else struct.unpack(code, raw)[0])
@@ -687,7 +709,7 @@ class MemoryOutputs:
                     changed = variant.overwrite_comparison(first, prefix, min_end, max_end, *site_budget, tick=tick)
                 else:
                     changed = variant.overwrite_at_range(first, min_end, max_end, site_budget[1], tick=tick)
-                position = variant.cursor_after_write(start, min_end, max_end)
+                position = variant.cursor_after_write(None, start, min_end, max_end, tick=tick)
                 changes.append((changed, position))
             updated = self.publish_write(file_key, output, changes, bool(min_size), *budget, tick=tick)
             return updated, 0, UNKNOWN, dependencies
@@ -793,6 +815,7 @@ class MemoryOutputs:
         budget = self.image_budget(output.name, tick=tick)
         site_budget = tuple(limit // len(sites) for limit in budget)
         handle = output.format_handle()
+        saved = backend.files.get(self.images[output.name].saved_name)
         changes = []
         for variant, start, first, last in sites:
             min_end, max_end = first + width, last + width
@@ -802,7 +825,8 @@ class MemoryOutputs:
                 changed = variant.overwrite(first, max_end, payloads, handle, *site_budget, tick=tick)
             else:
                 changed = variant.overwrite_at_range(first, min_end, max_end, site_budget[1], tick=tick)
-            changes.append((changed, variant.cursor_after_write(start, min_end, max_end)))
+            position = variant.cursor_after_write(saved, start, min_end, max_end, tick=tick)
+            changes.append((changed, position))
         return self.publish_write(key, output, changes, bool(width), *budget, tick=tick)
 
     def read(self, key, backend, targets, formats, breaks, line, *, tick):
@@ -829,19 +853,19 @@ class MemoryOutputs:
             target_specs = [dict(type=target.spec[0], type_spec=target.spec, format_specifiers=controls)
                             for target, controls in zip(targets, formats)]
 
-        def decode(variant, start):
+        def decode(variant, cursor, start):
             minimum, maximum = variant.uncertain_extent
             if fields is not None:
                 end = start + width
                 if end > minimum:
                     return None
-                values = variant.read_binary(saved, start, end, targets, fields, output.reverse, tick=tick)
+                values = variant.read_binary(saved, cursor, start, end, targets, fields, output.reverse, tick=tick)
                 if values is None:
                     return None
             else:
                 if minimum != maximum or start > minimum:
                     return None
-                data = variant.read_range(saved, start, minimum, tick=tick)
+                data = variant.read_from_cursor(saved, cursor, start, minimum, tick=tick)
                 if data is None:
                     return None
                 reader = rt.TextInput(data.decode('ascii'), terminator=attributes.get('eol'),
@@ -860,20 +884,30 @@ class MemoryOutputs:
 
         checked = None
         ends = []
+        budget = _MAX_CURSOR_READ_STARTS
         for variant, offsets in zip(variants, positions):
             stops = []
             for offset in offsets:
-                start = variant.absolute_position(offset)
-                if start is UNKNOWN:
+                first, last = variant.cursor_bounds(offset)
+                budget -= last - first + 1
+                if budget < 0:
                     return None
-                batch = decode(variant, start)
-                if batch is None:
-                    return None
-                values, stop = batch
-                checked = values if checked is None else join_read_values(checked, values)
-                if checked is None:
-                    return None
-                stops.append(_EOF if stop == variant.uncertain_extent[1] else stop)
+                following = []
+                for start in range(first, last + 1):
+                    batch = decode(variant, offset, start)
+                    if batch is None:
+                        return None
+                    values, stop = batch
+                    checked = values if checked is None else join_read_values(checked, values)
+                    if checked is None:
+                        return None
+                    following.append(stop)
+                minimum, maximum = min(following), max(following)
+                if minimum == maximum:
+                    stops.append(_EOF if minimum == variant.uncertain_extent[1] else minimum)
+                else:
+                    unwritten = offset.unwritten[minimum - first:] if type(offset) is _CursorRange else b''
+                    stops.append(_CursorRange(minimum, maximum, unwritten))
             ends.append(stops)
         handle = output.at_positions(ends)
         updated = replace(self, handles=self.handles | {key: handle})

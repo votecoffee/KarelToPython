@@ -170,8 +170,9 @@ configured default routes, and supported file-name operations. Text and binary
 transfers after a branch use the cursor and length of each retained file version,
 including mixed absolute and EOF cursors during updates, bounded appends, and
 comparison report writes. Interior comparison reports retain cursor ranges for
-later writes and integer guards. Discovery also tracks source-written selector
-bytes and disjoint outputs for guarded ordinary FOR counters.
+later writes and integer guards. Reads can follow those ranges through verified
+untouched bytes. Discovery also tracks source-written selector bytes and
+disjoint outputs for guarded ordinary FOR counters.
 Discovery tracks numbered handler activation within
 each invocation and follows emitted motion capture order.
 Refreshing a module set carries compatible owner-qualified values into a new
@@ -185,8 +186,8 @@ document and reports changed, omitted and unresolved inputs.
    conversions, FILE reads of untracked data, wildcard file management on
    additional backends, additional FILE transports, and unresolved FILE capture
    selectors. For entry programs, retain more file state across unsupported
-   operations, resolve reads at variable cursors when the bytes relative to
-   the cursor can be proved, and account for selectors driven by editable bytes.
+   operations, recover text reads from a proved record prefix when the file's
+   remaining length is uncertain, and account for selectors driven by editable bytes.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model
    additional synchronization and handler rearming where order and targets
