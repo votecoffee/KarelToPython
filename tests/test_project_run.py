@@ -3274,6 +3274,87 @@ class SavedProjectTests(unittest.TestCase):
                         self.assertEqual(values['BANK'][0]['entries'], [[1, 17 if choose else 10]])
                         self.assertEqual(values['BANK'][2]['entries'], [[1, 30], [2, 31]] if choose else [[1, 17], [2, 19]])
 
+    def test_linked_alternative_open_handles_preserve_unrelated_file_operations(self):
+        main = self.module(
+            'MAIN', "OPEN FILE selector('WB','choice') "
+                    'IF choose THEN WRITE selector(1) ELSE WRITE selector(3) ENDIF '
+                    "CLOSE FILE selector OPEN FILE selector('RB','choice') READ selector(slot) CLOSE FILE selector "
+                    "OPEN FILE bank[slot]('RB','seed') missing=UNINIT(bank[1]) "
+                    "OPEN FILE stable('RWB','steady') WRITE stable(41) SET_FILE_POS(stable,0,status) "
+                    "READ stable(n) CLOSE FILE stable COPY_FILE('steady','copied',FALSE,FALSE,status) "
+                    'SELECT missing OF CASE(FALSE): result=n+low CASE(TRUE): result=n+high ENDSELECT',
+            'VAR selector,stable:FILE bank:ARRAY[3] OF FILE choose,missing:BOOLEAN '
+            'slot,n,status,result,low,high:INTEGER',
+        )
+        for choose, expected in ((True, 46), (False, 48)):
+            with self.subTest(choose=choose):
+                context = dict(files={'seed': {'hex': '17000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=5),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=7),
+                ])
+                doc = self.folder / f'alternative-open-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['MISSING'], values['N'], values['STATUS'], values['RESULT']),
+                                 (not choose, 41, 0, expected))
+                self.assertEqual(results['context']['files']['copied']['hex'], '29000000')
+
+    def test_linked_close_reconciles_different_file_names_with_equal_attributes(self):
+        for close_in_branch in (True, False):
+            close_action = 'CLOSE FILE stream ' if close_in_branch else ''
+            after_branch = '' if close_in_branch else 'CLOSE FILE stream '
+            main = self.module(
+                'MAIN', f"IF choose THEN OPEN FILE stream('RB','left') {close_action}"
+                        f"ELSE OPEN FILE stream('RB','right') {close_action}ENDIF " + after_branch +
+                        "missing=UNINIT(stream) OPEN FILE stream('RB','payload') READ stream(n) CLOSE FILE stream "
+                        'IF missing THEN result=n+bias ELSE result=unexpected ENDIF',
+                'VAR stream:FILE choose,missing:BOOLEAN n,result,bias,unexpected:INTEGER',
+            )
+            for choose in (True, False):
+                with self.subTest(close_in_branch=close_in_branch, choose=choose):
+                    context = dict(files={name: {'hex': '29000000'} for name in ('left', 'right', 'payload')}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                        dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+                    ])
+                    doc = self.folder / f'closed-descriptor-{close_in_branch}-{choose}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('BIAS', 'required'), ('CHOOSE', 'required')])
+                    self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'payload'}])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    values = results['programs']['MAIN']['values']
+                    self.assertEqual((values['MISSING'], values['N'], values['RESULT']), (True, 41, 42))
+
+    def test_linked_possible_open_name_keeps_deletion_status_partial(self):
+        for name in ('left', 'le*'):
+            main = self.module(
+                'MAIN', "IF choose THEN OPEN FILE stream('RB','left') ELSE OPEN FILE stream('RB','right') ENDIF "
+                        f"DELETE_FILE('{name}',FALSE,status) CLOSE FILE stream",
+                'VAR stream:FILE choose:BOOLEAN status:INTEGER',
+            )
+            for choose, expected in ((True, 3), (False, 0)):
+                with self.subTest(name=name, choose=choose):
+                    context = dict(files={'left': 'a', 'right': 'b'}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    ])
+                    doc = self.folder / f'possible-file-lock-{name == "left"}-{choose}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    self.assertEqual(results['programs']['MAIN']['values']['STATUS'], expected)
+                    self.assertEqual('left' in results['context']['files'], choose)
+
     def test_linked_default_file_read_keeps_dependency_when_selector_is_editable(self):
         lib = self.module('LIB', declarations='\n%CRTDEVICE\nVAR status:INTEGER',
                           routines='ROUTINE receive(v:INTEGER) BEGIN READ(v) END receive')

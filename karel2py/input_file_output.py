@@ -203,6 +203,14 @@ _FRESH_HANDLE = _MemoryOutput('', '', False, False, 0, closed=True)
 
 
 @dataclass(frozen=True)
+class _DescriptorChoices:
+    open_names: frozenset[str]
+    may_be_closed: bool
+    # Common settings retained by CLOSE, if every candidate agrees.
+    after_close: _MemoryOutput | None
+
+
+@dataclass(frozen=True)
 class _ByteSpan:
     start: int
     end: int
@@ -505,19 +513,32 @@ class MemoryOutputs:
     # Unchanged offsets can use the saved bytes. An explicit span with no
     # payload shadows those bytes when a write exceeds the retention budget.
     images: dict[str, _MemoryImage] = field(default_factory=dict)
+    descriptor_choices: dict[FileKey, _DescriptorChoices] = field(default_factory=dict)
 
     def join(self, other, backend, *, tick):
         """Join file images when both branches still describe the same named files."""
         if self == other:
             return self
-        if type(backend) is not MemoryFiles or self.handles.keys() != other.handles.keys():
+        if type(backend) is not MemoryFiles:
             return None
-        handles = {}
-        for key, first in self.handles.items():
+        compatible, choices = {}, {}
+        keys = self.handles.keys() | other.handles.keys() | self.descriptor_choices.keys() | other.descriptor_choices.keys()
+        for key in keys:
             tick()
-            second = other.handles[key]
-            if replace(first, position=second.position, positions=second.positions) != second:
-                return None
+            first, second = self.descriptor(key), other.descriptor(key)
+            # An absent predefined alias has not captured its configured binding yet.
+            alias_mismatch = type(key) is str and (key in self.handles) != (key in other.handles)
+            if first is not None and second is not None and not alias_mismatch:
+                if first.closed and second.closed:
+                    first = _FRESH_HANDLE.with_attributes(first.format_handle())
+                    second = _FRESH_HANDLE.with_attributes(second.format_handle())
+                if replace(first, position=second.position, positions=second.positions) == second:
+                    compatible[key] = first, second
+                    continue
+            left, right = self.descriptor_alternatives(key), other.descriptor_alternatives(key)
+            after_close = left.after_close if left.after_close == right.after_close and not alias_mismatch else None
+            choices[key] = _DescriptorChoices(left.open_names | right.open_names,
+                                              left.may_be_closed or right.may_be_closed, after_close)
 
         sizes, images = {}, {}
         byte_budget, span_budget = _MAX_IMAGE_BYTES, _MAX_IMAGE_SPANS
@@ -546,8 +567,8 @@ class MemoryOutputs:
             byte_budget -= image.retained_bytes
             span_budget -= image.retained_spans
             sizes[name], images[name] = size, image
-        for key, first in self.handles.items():
-            second = other.handles[key]
+        handles = {}
+        for key, (first, second) in compatible.items():
             if first.position is not UNKNOWN and first.position == second.position:
                 handles[key] = first
             elif first.closed:
@@ -555,7 +576,7 @@ class MemoryOutputs:
             else:
                 name = first.name
                 handles[key] = self.join_positions(first, second, other, images[name], sizes[name])
-        return MemoryOutputs(handles, sizes, images)
+        return MemoryOutputs(handles, sizes, images, choices)
 
     def join_positions(self, first, second, other, image, size):
         name = first.name
@@ -571,14 +592,16 @@ class MemoryOutputs:
         return first.with_image_positions(image.sized_variants(size), candidates)
 
     def capture(self, alias, backend, binding, line):
+        if alias in self.descriptor_choices:
+            return None
         if alias in self.handles:
             return self
         return self.open(alias, backend, binding['name'], binding['mode'], line, binding.get('attributes'))
 
     def open(self, key, backend, name, mode, line, attributes=None):
         prior = self.descriptor(key)
-        if (type(backend) is not MemoryFiles or not prior.closed or not _memory_name(name)
-                or type(mode) is not str or self.busy(name)):
+        if (type(backend) is not MemoryFiles or prior is None or not prior.closed or not _memory_name(name)
+                or type(mode) is not str or self.busy(name) is not False):
             return None
         handle = prior.format_handle()
         for attribute, value in (attributes or {}).items():
@@ -599,7 +622,7 @@ class MemoryOutputs:
         position = _EOF if mode in ('A', 'AP') or size == 0 else 0
         output = replace(prior, name=name, mode=mode, position=position, closed=False,
                          append_ready=False, positions=()).with_attributes(handle)
-        return MemoryOutputs(self.handles | {key: output}, self.sizes | {name: size}, images)
+        return replace(self, handles=self.handles | {key: output}, sizes=self.sizes | {name: size}, images=images)
 
     def size_of(self, backend, name):
         if name in self.sizes:
@@ -608,7 +631,15 @@ class MemoryOutputs:
         return len(initial) if initial is not None else None
 
     def busy(self, name):
-        return any(output.name == name and not output.closed for output in self.handles.values())
+        """Return None when the retained descriptor states disagree about a lock."""
+        if any(output.name == name and not output.closed for output in self.handles.values()):
+            return True
+        if any(name in choices.open_names for choices in self.descriptor_choices.values()):
+            return None
+        return False
+
+    def possible_open_names(self):
+        return {name for choices in self.descriptor_choices.values() for name in choices.open_names}
 
     def image_budget(self, name, *, tick):
         others = [image for path, image in self.images.items() if path != name]
@@ -638,8 +669,11 @@ class MemoryOutputs:
             if copying:
                 backend._check(source, b'')
             backend._check(target, b'')
-        if any(self.busy(name) for name in names):
+        busy = [self.busy(name) for name in names]
+        if any(state is True for state in busy):
             return self, 3, ()
+        if any(state is None for state in busy):
+            return None
         source_size = self.size_of(backend, source)
         if source_size is None:
             return self, 1, ()
@@ -664,12 +698,16 @@ class MemoryOutputs:
                                      check=tick, line=line)
 
     def manage_wildcard(self, backend, operation, operands, *, tick):
-        tick(len(self.handles))
+        tick(len(self.handles) + len(self.descriptor_choices))
         namespace = self.namespace(backend, tick=tick)
         busy = {handle.name.casefold() for handle in self.handles.values() if not handle.closed}
         # The wildcard copy byte cap needs an upper bound even for unknown sizes.
         bounded_sizes = {name: backend.limit if size is UNKNOWN else size for name, size in namespace.items()}
         plan = memory_wildcard_plan(operation, operands, bounded_sizes, busy, tick=tick)
+        # Extra locks can block the plan but never change its successful destinations.
+        additional = {name.casefold() for name in self.possible_open_names()} - busy
+        if additional and memory_wildcard_plan(operation, operands, bounded_sizes, busy | additional, tick=tick) != plan:
+            return None
         if plan is None:
             return None
         status, changes = plan
@@ -686,8 +724,12 @@ class MemoryOutputs:
             return None
         namespace = self.namespace(backend, tick=tick)
         open_names = [handle.name for handle in self.handles.values() if not handle.closed]
-        tick(len(self.handles))
-        code, changes = memory_move_plan(specification, namespace, open_names, check=tick)
+        tick(len(self.handles) + len(self.descriptor_choices))
+        plan = memory_move_plan(specification, namespace, open_names, check=tick)
+        additional = self.possible_open_names() - set(open_names)
+        if additional and memory_move_plan(specification, namespace, [*open_names, *additional], check=tick) != plan:
+            return None
+        code, changes = plan
         if code:
             return self, code, (None,)
         for source, target in changes:
@@ -700,7 +742,10 @@ class MemoryOutputs:
         if not _memory_name(name):
             return None
         backend._check(name, b'')
-        if self.busy(name):
+        busy = self.busy(name)
+        if busy is None:
+            return None
+        if busy:
             return 3, None, None
         size = self.size_of(backend, name)
         if size is None:
@@ -733,7 +778,7 @@ class MemoryOutputs:
         if type(backend) is not MemoryFiles or type(ascii_flag) is not bool:
             return None
         output = self.descriptor(file_key)
-        if output.closed or output.mode == 'R':
+        if output is None or output.closed or output.mode == 'R':
             return None
         sources = []
         for name in (left, right):
@@ -832,10 +877,38 @@ class MemoryOutputs:
         return replace(self, sizes=sizes, images=images)
 
     def descriptor(self, key):
+        if key in self.descriptor_choices:
+            return None
         return self.handles.get(key, _FRESH_HANDLE)
+
+    def descriptor_alternatives(self, key):
+        choices = self.descriptor_choices.get(key)
+        if choices is not None:
+            return choices
+        handle = self.handles.get(key, _FRESH_HANDLE)
+        names = frozenset() if handle.closed else frozenset((handle.name,))
+        return _DescriptorChoices(names, handle.closed, _FRESH_HANDLE.with_attributes(handle.format_handle()))
+
+    def uninit(self, key):
+        choices = self.descriptor_choices.get(key)
+        if choices is None:
+            return Value(self.descriptor(key).closed, spec=['BOOLEAN'])
+        if choices.may_be_closed and choices.open_names:
+            return Value(spec=['BOOLEAN'], scalar_choices=(False, True))
+        return Value(choices.may_be_closed, spec=['BOOLEAN'])
 
     def close(self, key):
         output = self.descriptor(key)
+        if output is None:
+            choices = self.descriptor_choices[key]
+            if choices.may_be_closed:
+                return None
+            remaining = self.descriptor_choices.copy()
+            if choices.after_close is None:
+                remaining[key] = _DescriptorChoices(frozenset(), True, None)
+                return replace(self, descriptor_choices=remaining)
+            del remaining[key]
+            return replace(self, handles=self.handles | {key: choices.after_close}, descriptor_choices=remaining)
         if output.closed:
             return None
         return replace(self, handles=self.handles | {key: replace(output, position=0, closed=True, positions=())})
@@ -867,11 +940,12 @@ class MemoryOutputs:
         name = output.name
         append_ready = output.append_ready or (output.mode == 'AP' and nonempty)
         handle = replace(output.with_image_positions(image.variants(), positions), append_ready=append_ready)
-        return MemoryOutputs(self.handles | {key: handle}, self.sizes | {name: size}, self.images | {name: image})
+        return replace(self, handles=self.handles | {key: handle}, sizes=self.sizes | {name: size},
+                       images=self.images | {name: image})
 
     def write(self, key, backend, pieces, line, *, tick):
         output = self.descriptor(key)
-        if type(backend) is not MemoryFiles or output.closed:
+        if type(backend) is not MemoryFiles or output is None or output.closed:
             return None
         sites = self.write_sites(output)
         if sites is None:
@@ -906,7 +980,7 @@ class MemoryOutputs:
     def read(self, key, backend, targets, formats, breaks, line, *, tick):
         """Validate the whole READ for every retained image before publishing facts."""
         output = self.descriptor(key)
-        if (type(backend) is not MemoryFiles or output.closed or output.mode in ('W', 'A')
+        if (type(backend) is not MemoryFiles or output is None or output.closed or output.mode in ('W', 'A')
                 or output.mode == 'AP' and not output.append_ready or dict(output.attributes).get('xml')):
             return None
         image = self.images[output.name]
@@ -1011,7 +1085,7 @@ class MemoryOutputs:
 
     def set_attribute(self, key, attribute, value, line):
         output = self.descriptor(key)
-        if not output.closed:
+        if output is None or not output.closed:
             return None
         handle = output.format_handle()
         set_file_attribute(handle, attribute, value, line=line)
@@ -1019,7 +1093,7 @@ class MemoryOutputs:
 
     def seek(self, key, requested):
         output = self.descriptor(key)
-        if output.closed or dict(output.attributes).get('xml'):
+        if output is None or output.closed or dict(output.attributes).get('xml'):
             return None
         if requested < -1:
             return self, 2
@@ -1038,7 +1112,7 @@ class MemoryOutputs:
         if name == 'IO_STATUS':
             return Value(0, spec=['INTEGER'])
         output = self.descriptor(key)
-        if output.closed:
+        if output is None or output.closed:
             return None
         variants = self.images[output.name].sized_variants(self.sizes[output.name])
         positions = output.position_choices(len(variants))

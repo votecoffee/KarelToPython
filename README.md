@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.203932**.
+offline inspection and execution. The current build is **26.1204.204740**.
 
 ## Table of Contents
 
@@ -151,7 +151,8 @@ selected reference or value while later arguments run and joins possible writes
 and compatible return values after the call.
 Bounded FILE array selectors also work for checked memory-file operations and
 for FILE cells or rows passed by reference. Discovery retains possible cursor
-positions when the descriptor states can be joined.
+positions when descriptor states can be joined. Diverging lifecycles can keep
+unrelated descriptors and recover common settings after a close.
 Bounded selectors can pass PATH and queue storage by reference and retain
 possible results from `PATH_LEN` and queue `UNINIT`.
 Private collection arguments and detached returns can join when PATH layouts

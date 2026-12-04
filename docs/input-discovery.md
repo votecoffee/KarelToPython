@@ -1161,6 +1161,11 @@ Compatible descriptor states can join with distinct file images and cursor
 positions. `GET_FILE_POS` and `BYTES_LEFT` retain finite results when each
 retained cursor or remaining length is exact. A later operation remains partial
 when discovery cannot prove its descriptor state on every path.
+Different descriptor lifecycles can retain unrelated handles and file images.
+`UNINIT` follows the possible open and closed states. A descriptor that is open
+on every path can close and reopen when all paths agree on its retained format
+settings. Named operations leave discovery partial if a possibly open handle
+could change their status or output.
 
 Checked routines can also borrow PATH or queue cells and supported bank
 components selected by a bounded index. The reference stays bound while

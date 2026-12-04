@@ -5778,7 +5778,7 @@ class _Analyzer(TeachDiscovery):
             return
         if kind == 'call':
             if node['value'] == 'UNINIT':
-                result = _Value(outputs.descriptor(key).closed, spec=['BOOLEAN'])
+                result = outputs.uninit(key)
             else:
                 result = outputs.query(key, node['value'])
                 if result is None:
@@ -5788,7 +5788,8 @@ class _Analyzer(TeachDiscovery):
         if kind == 'file_cancel':
             # Checked memory transfers start after selectors and formats and run to completion
             # within the same slice. An idle cancellation preserves the cursor and leaves status zero.
-            if outputs.descriptor(key).closed:
+            descriptor = outputs.descriptor(key)
+            if descriptor is None or descriptor.closed:
                 raise _TaskOrderUnknown()
             return
 
@@ -6231,6 +6232,8 @@ class _Analyzer(TeachDiscovery):
             if outputs is None:
                 raise _TaskOrderUnknown()
             output = outputs.descriptor(write.file_key)
+            if output is None:
+                raise _TaskOrderUnknown()
         items = write.node['args']
         if write.index == len(items):
             if not 1 <= write.rendered_pieces <= 1024:
