@@ -5757,10 +5757,9 @@ class _Analyzer(TeachDiscovery):
             if node['value'] == 'UNINIT':
                 result = _Value(outputs.descriptor(key).closed, spec=['BOOLEAN'])
             else:
-                value = outputs.query(key, node['value'])
-                if value is None:
+                result = outputs.query(key, node['value'])
+                if result is None:
                     raise _TaskOrderUnknown()
-                result = _Value(value, spec=['INTEGER'])
             self.consume_task_value(blocks, flow, pending.consumer, result)
             return
         if kind == 'file_cancel':
@@ -5876,7 +5875,7 @@ class _Analyzer(TeachDiscovery):
             count = outputs.query(key, 'BYTES_LEFT')
             if available.key == status.key or count is None:
                 raise _TaskOrderUnknown()
-            self.write(available, _Value(count, spec=['INTEGER']), flow, node)
+            self.write(available, count, flow, node)
             self.write(status, _Value(0, spec=['INTEGER']), flow, node)
             return
 

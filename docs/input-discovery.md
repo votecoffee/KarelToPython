@@ -1092,8 +1092,14 @@ zero when every retained cursor is at EOF, even when `GET_FILE_POS` is unknown.
 
 `UD` updates must fit within every version at its own cursor. `COMPARE_FILE`
 reports also follow the retained destination offsets when their exact size
-or upper bound fits. Discovery stays partial when a write position,
-required length, or enough capacity cannot be proved.
+or upper bound fits. If a variable-length report ends inside a file, discovery
+keeps the cursor's possible range. Follow-up writes and reports check capacity
+at the latest possible starting offset. Bytes outside the possible write
+region keep their previous values. `GET_FILE_POS`, `BYTES_AHEAD`, and
+`BYTES_LEFT` supply integer bounds for supported guards on those values.
+A read at an unresolved cursor still requires a checked seek to a known
+position. Discovery stays partial when a write position, required length,
+or enough capacity cannot be proved.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

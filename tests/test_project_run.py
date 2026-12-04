@@ -815,6 +815,80 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(results['status'], 'completed', results['error'])
         self.assertTrue(bytes.fromhex(results['context']['files']['report']['hex']).startswith(b'XAG'))
 
+    def test_linked_interior_comparison_bounds_follow_in_place_writes_and_queries(self):
+        pad = 'Z' * 240
+        main = self.module(
+            'MAIN', f"OPEN FILE stream('WB','report') WRITE stream('{pad}') CLOSE FILE stream "
+                    "OPEN FILE stream('UDB','report') COMPARE_FILE('a','b',stream,FALSE,diff,status) "
+                    'first_pos=GET_FILE_POS(stream) BYTES_AHEAD(stream,ahead,status) '
+                    "COMPARE_FILE('a','a',stream,FALSE,equal,status) WRITE stream(supplied) "
+                    'last_pos=GET_FILE_POS(stream) SET_FILE_POS(stream,239,status) READ stream(last::1) '
+                    'CLOSE FILE stream '
+                    "IF (first_pos>=91) AND (first_pos<=104) AND (ahead>=136) AND (ahead<=149) AND (equal=0) "
+                    'AND (last_pos>=180) AND (last_pos<=210) THEN '
+                    "IF last='Z' THEN result=diff+bias ELSE result=unused ENDIF ELSE result=unused ENDIF",
+            'VAR stream:FILE last:STRING[1] '
+            'diff,status,first_pos,ahead,equal,last_pos,result,supplied,bias,unused:INTEGER',
+        )
+        for data, expected in (('x', 3), ('y', 4)):
+            with self.subTest(data=data):
+                context = dict(files={'a': 'x', 'b': data}, variables=[
+                    dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=42),
+                    dict(program='MAIN', path='BIAS', type='INTEGER', value=3),
+                ])
+                doc = self.folder / f'interior-compare-{data}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'required'), ('SUPPLIED', 'required')])
+                self.assertEqual(report['context_requirements'],
+                                 [{'service': 'files', 'address': name} for name in ('a', 'b')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual(values['RESULT'], expected)
+                raw = bytes.fromhex(results['context']['files']['report']['hex'])
+                first = values['FIRST_POS']
+                last = values['LAST_POS']
+                self.assertEqual(json.loads(raw[:first])['first_difference'], expected - 3)
+                self.assertEqual(json.loads(raw[first:last - 4])['first_difference'], 0)
+                self.assertEqual(raw[last - 4:last], b'*\0\0\0')
+                self.assertEqual(raw[last:], b'Z' * (240 - last))
+
+    def test_linked_interior_comparison_does_not_assume_worst_case_write_fits(self):
+        main = self.module(
+            'MAIN', f"OPEN FILE stream('WB','report') WRITE stream('{'Z' * 105}') CLOSE FILE stream "
+                    "OPEN FILE stream('UDB','report') COMPARE_FILE('a','b',stream,FALSE,diff,status) "
+                    'WRITE stream(42) pos=GET_FILE_POS(stream) CLOSE FILE stream',
+            'VAR stream:FILE diff,status,pos:INTEGER',
+        )
+        prepared = self.create(main, discover=True, context=dict(files={'a': 'x', 'b': 'y'}))
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertTrue(report['unresolved'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        end = results['programs']['MAIN']['values']['POS']
+        data = bytes.fromhex(results['context']['files']['report']['hex'])
+        self.assertEqual(data[end - 4:end], b'*\0\0\0')
+        self.assertEqual(len(data), 105)
+
+    def test_linked_interior_comparison_read_at_variable_cursor_stays_partial(self):
+        main = self.module(
+            'MAIN', f"OPEN FILE stream('WB','report') WRITE stream('{'Z' * 140}') CLOSE FILE stream "
+                    "OPEN FILE stream('UDB','report') COMPARE_FILE('a','b',stream,FALSE,diff,status) "
+                    'READ stream(next_char::1) CLOSE FILE stream',
+            'VAR stream:FILE diff,status:INTEGER next_char:STRING[1]',
+        )
+        prepared = self.create(main, discover=True, context=dict(files={'a': 'x', 'b': 'y'}))
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertTrue(report['unresolved'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['NEXT_CHAR'], 'Z')
+
     def test_linked_branch_file_join_does_not_hide_maybe_uninitialized_short(self):
         main = self.module(
             'MAIN', "OPEN FILE stream('WB','out') IF choose THEN WRITE stream(7::2) "

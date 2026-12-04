@@ -10,7 +10,7 @@ from .extended import MemoryFiles
 from .file_io import FileHandle, binary_format, binary_read_fields, set_file_attribute
 from .fileops import binary_comparison_bounds, comparison_report, memory_file_list_page, memory_move_plan
 from .input_file_patterns import memory_wildcard_plan
-from .input_value_conversions import UNKNOWN
+from .input_value_conversions import UNKNOWN, Value
 from .serial_io import serial_address
 
 
@@ -97,6 +97,18 @@ def _memory_name(name):
 
 
 @dataclass(frozen=True)
+class _CursorRange:
+    minimum: int
+    maximum: int
+
+
+def _cursor_key(cursor):
+    if type(cursor) is _CursorRange:
+        return cursor.minimum, cursor.maximum
+    return (-1, -1) if cursor is _EOF else (cursor, cursor)
+
+
+@dataclass(frozen=True)
 class _MemoryOutput:
     name: str
     mode: str
@@ -107,7 +119,7 @@ class _MemoryOutput:
     append_ready: bool = False
     attributes: tuple[tuple[str, int | bool | None], ...] = ()
     # One tuple of possible offsets per retained image, in image order.
-    positions: tuple[tuple[int | None, ...], ...] = ()
+    positions: tuple[tuple[int | _CursorRange | None, ...], ...] = ()
 
     def position_choices(self, count):
         if self.position is not UNKNOWN:
@@ -117,8 +129,7 @@ class _MemoryOutput:
         return None
 
     def at_positions(self, positions):
-        rows = tuple(tuple(sorted(set(row), key=lambda offset: -1 if offset is _EOF else offset))
-                     for row in positions)
+        rows = tuple(tuple(sorted(set(row), key=_cursor_key)) for row in positions)
         distinct = {offset for row in rows for offset in row}
         if len(distinct) == 1:
             return replace(self, position=distinct.pop(), positions=())
@@ -207,11 +218,14 @@ class _MemoryImage:
         extent = self.extent(size)
         return (self,) if extent == self.uncertain_extent else (replace(self, uncertain_extent=extent),)
 
-    def absolute_position(self, position):
+    def cursor_bounds(self, position):
         if position is _EOF:
-            minimum, maximum = self.uncertain_extent
-            return minimum if minimum == maximum else UNKNOWN
-        return position
+            return self.uncertain_extent
+        return _cursor_key(position)
+
+    def absolute_position(self, position):
+        minimum, maximum = self.cursor_bounds(position)
+        return minimum if minimum == maximum else UNKNOWN
 
     @property
     def retained_bytes(self):
@@ -299,16 +313,17 @@ class _MemoryImage:
         changed = self._replace_spans(before, changes, after, span_budget, tick=tick)
         return changed.with_write_extent(min_end, end)
 
-    def append_at_unknown_end(self, min_width, max_width, span_budget, *, tick):
-        if max_width == 0:
-            return self
-        minimum, maximum = self.uncertain_extent
-        end = maximum + max_width
-        before, after = self._outside(minimum, end, tick=tick)
-        # The original prefix is stable. Beyond it the append's placement
-        # varies, including any spans already written at uncertain offsets.
-        changed = self._replace_spans(before, (_ByteSpan(minimum, end, None),), after, span_budget, tick=tick)
-        return changed.with_write_extent(minimum + min_width, end)
+    def overwrite_at_range(self, start, min_end, max_end, span_budget, *, tick):
+        before, after = self._outside(start, max_end, tick=tick)
+        # The whole possible write region shadows previous bytes. The
+        # contents outside those offsets stay available for later reads.
+        changed = self._replace_spans(before, (_ByteSpan(start, max_end, None),), after, span_budget, tick=tick)
+        return changed.with_write_extent(min_end, max_end)
+
+    def cursor_after_write(self, start, min_end, max_end):
+        if start is _EOF or min_end >= self.uncertain_extent[1]:
+            return _EOF
+        return min_end if min_end == max_end else _CursorRange(min_end, max_end)
 
     def spans_in_range(self, start, end):
         left = bisect_right(self.spans, start, key=lambda span: span.end)
@@ -642,9 +657,9 @@ class MemoryOutputs:
         if sites is None:
             return None
         if output.mode == 'UD':
-            capacity = min(max(0, variant.uncertain_extent[0] - last) for variant, _, last in sites)
+            capacity = min(max(0, variant.uncertain_extent[0] - last) for variant, _, _, last in sites)
         else:
-            capacity = min(backend.limit - last for _, _, last in sites)
+            capacity = min(backend.limit - last for _, _, _, last in sites)
         eol = output.format_handle().eol
         if left == right and not ascii_flag:
             # A closed file compared with itself is equal for any input bytes.
@@ -666,14 +681,13 @@ class MemoryOutputs:
             budget = self.image_budget(output.name, tick=tick)
             site_budget = tuple(limit // len(sites) for limit in budget)
             changes = []
-            for variant, first, last in sites:
-                if first != last:
-                    changed = variant.append_at_unknown_end(min_size, max_size, site_budget[1], tick=tick)
-                    position = _EOF
+            for variant, start, first, last in sites:
+                min_end, max_end = first + min_size, last + max_size
+                if first == last:
+                    changed = variant.overwrite_comparison(first, prefix, min_end, max_end, *site_budget, tick=tick)
                 else:
-                    changed = variant.overwrite_comparison(first, prefix, first + min_size, first + max_size,
-                                                           *site_budget, tick=tick)
-                    position = _EOF if first + min_size >= variant.uncertain_extent[1] else UNKNOWN
+                    changed = variant.overwrite_at_range(first, min_end, max_end, site_budget[1], tick=tick)
+                position = variant.cursor_after_write(start, min_end, max_end)
                 changes.append((changed, position))
             updated = self.publish_write(file_key, output, changes, bool(min_size), *budget, tick=tick)
             return updated, 0, UNKNOWN, dependencies
@@ -739,7 +753,7 @@ class MemoryOutputs:
         positions = ((_EOF,),) * len(variants) if output.appends_at_end else output.position_choices(len(variants))
         if positions is None:
             return None
-        return tuple((variant, *variant.uncertain_extent) if start is _EOF else (variant, start, start)
+        return tuple((variant, start, *variant.cursor_bounds(start))
                      for variant, offsets in zip(variants, positions) for start in offsets)
 
     def publish_write(self, key, output, changes, nonempty, byte_budget, span_budget, *, tick):
@@ -771,24 +785,24 @@ class MemoryOutputs:
             return None
         payloads = _write_payloads(pieces, line)
         width = sum(payload.size for payload in payloads)
-        for variant, first, last in sites:
-            # An interval start is tied to this version's EOF. Validate its
-            # upper endpoint for the backend limit and for an in-place UD write.
-            current_size = last if first != last else variant.uncertain_extent[0]
+        for variant, start, _, last in sites:
+            # Validate capacity at the largest write offset. Only an EOF
+            # start is known to move in step with this version's length.
+            current_size = last if start is _EOF else variant.uncertain_extent[0]
             backend._write_start(replace(output, position=last), current_size, width, line)
         budget = self.image_budget(output.name, tick=tick)
         site_budget = tuple(limit // len(sites) for limit in budget)
         handle = output.format_handle()
         changes = []
-        for variant, first, last in sites:
-            if first != last:
-                changed = variant.append_at_unknown_end(width, width, site_budget[1], tick=tick)
-                changes.append((changed, _EOF))
+        for variant, start, first, last in sites:
+            min_end, max_end = first + width, last + width
+            if not width:
+                changed = variant
+            elif first == last:
+                changed = variant.overwrite(first, max_end, payloads, handle, *site_budget, tick=tick)
             else:
-                end = first + width
-                changed = variant.overwrite(first, end, payloads, handle, *site_budget, tick=tick)
-                position = _EOF if end == changed.uncertain_extent[1] else end
-                changes.append((changed, position))
+                changed = variant.overwrite_at_range(first, min_end, max_end, site_budget[1], tick=tick)
+            changes.append((changed, variant.cursor_after_write(start, min_end, max_end)))
         return self.publish_write(key, output, changes, bool(width), *budget, tick=tick)
 
     def read(self, key, backend, targets, formats, breaks, line, *, tick):
@@ -893,25 +907,27 @@ class MemoryOutputs:
     def query(self, key, name):
         # The modeled lifecycle and successful writes leave IO_STATUS at zero.
         if name == 'IO_STATUS':
-            return 0
+            return Value(0, spec=['INTEGER'])
         output = self.descriptor(key)
         if output.closed:
             return None
-        if name == 'GET_FILE_POS' and type(output.position) is int:
-            return output.position
-        if name != 'GET_FILE_POS' and output.position is _EOF:
-            return 0
         variants = self.images[output.name].sized_variants(self.sizes[output.name])
         positions = output.position_choices(len(variants))
         if positions is None:
-            return UNKNOWN
-        if name == 'GET_FILE_POS':
-            values = {image.absolute_position(offset) for image, offsets in zip(variants, positions)
-                      for offset in offsets}
-        else:
-            values = set()
-            for image, offsets in zip(variants, positions):
-                minimum, maximum = image.uncertain_extent
-                for offset in offsets:
-                    values.add(0 if offset is _EOF else minimum - offset if minimum == maximum else UNKNOWN)
-        return values.pop() if len(values) == 1 else UNKNOWN
+            return Value(spec=['INTEGER'])
+        bounds = []
+        for image, offsets in zip(variants, positions):
+            for offset in offsets:
+                first, last = image.cursor_bounds(offset)
+                if name == 'GET_FILE_POS':
+                    bounds.append((first, last))
+                elif offset is _EOF:
+                    bounds.append((0, 0))
+                else:
+                    minimum, maximum = image.uncertain_extent
+                    bounds.append((max(0, minimum - last), maximum - first))
+        minimum = min(lo for lo, _ in bounds)
+        maximum = max(hi for _, hi in bounds)
+        if minimum == maximum:
+            return Value(minimum, spec=['INTEGER'])
+        return Value(spec=['INTEGER'], integer_bounds=(minimum, maximum))
