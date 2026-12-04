@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 import hashlib
+from itertools import product
 import math
 from pathlib import Path
 import re
@@ -272,7 +273,7 @@ class _TaskSelection:
     consumer: '_TaskValueConsumer | _TaskCollectionValue'
     reading: bool = False
     assignment: '_Value | _TaskQueueValue | None' = None
-    indices: tuple[object, ...] = ()
+    indices: 'tuple[_Value, ...]' = ()
     path_generation: int | None = None
     read_record_field: tuple[str, str] | None = None
 
@@ -1931,6 +1932,17 @@ class _Analyzer(TeachDiscovery):
                 if selected.spec and not selected.complete and (not partial or selected.spec[0] in SCALARS):
                     self.unresolved_at('derived-value', 'Selected routine result has unproven data', node)
                 return selected
+            if kind == 'index' and not path_io and not raw_scalar and self.checked_entry_segment and len(self.task_roots) == 1:
+                base = args[0]
+                while base['kind'] == 'group':
+                    base = base['args'][0]
+                if base['kind'] == 'name':
+                    root = self.slot(base['value'], base, flow)
+                    shape = self.scalar_array_read_shape(root, len(args) - 1)
+                    if shape is not None:
+                        with self.capture_operands():
+                            indices = [self.expr(index, flow, conditional) for index in args[1:]]
+                        return self.read_array_choices(root, shape, indices, node, flow, conditional)
             loc=self.locate(node,flow,conditional,path_io=path_io)
             if loc:
                 return self.read(loc, node, flow, conditional, partial=partial, path_io=path_io,
@@ -7147,14 +7159,53 @@ class _Analyzer(TeachDiscovery):
             return self.expr(node, flow, True, partial=not isinstance(consumer, _TaskWrite))
         raise _TaskOrderUnknown()
 
-    def read_task_scalar(self, loc, node, flow):
+    def scalar_array_read_shape(self, loc, rank):
+        if (loc is None or loc.kind not in ('variable', 'local') or loc.named_data
+                or loc.path_slot is not None or loc.retains_path_record or not loc.spec or loc.spec[0] != 'ARRAY'):
+            return None
+        dimensions, member = _array_dimensions(loc.spec)
+        if rank == len(dimensions) and member[0] in SCALARS and all(type(size) is int for size in dimensions):
+            return dimensions
+        return None
+
+    def read_array_choices(self, loc, shape, indices, node, flow, conditional, *, staged=False):
+        _, member = _array_dimensions(loc.spec)
+        options, count = [], 1
+        for value, size in zip(indices, shape):
+            choices = scalar_options(value)
+            if not choices:
+                bounds = integer_value_bounds(value)
+                if bounds is not None and 1 <= bounds[0] <= bounds[1] <= size:
+                    choices = range(bounds[0], bounds[1] + 1)
+            if not choices or not isinstance(choices, range) and any(
+                    type(index) is not int or not 1 <= index <= size for index in choices):
+                self.unresolved_at('dynamic-address', f'Possible indexes for {loc.path} must fit 1..{size}', node)
+                return _Value(complete=False, spec=member)
+            count *= len(choices)
+            if count > MAX_SERVICE_CASES:
+                self.unresolved_at('dynamic-address', f'Too many possible index combinations for {loc.path}', node)
+                return _Value(complete=False, spec=member)
+            options.append(choices)
+        values = []
+        for indices in product(*options):
+            self.tick()
+            cell = loc
+            for index in indices:
+                cell = self.child(cell, 'index', index, node)
+            if staged:
+                values.append(self.read_task_scalar(cell, node, flow, conditional=conditional or count > 1))
+            else:
+                values.append(self.read(cell, node, flow, conditional or count > 1))
+        return values[0] if count == 1 else _merged_value(values, member)
+
+    def read_task_scalar(self, loc, node, flow, *, conditional=None):
         key = loc.key
         # BYTE has a distinct initial marker that scalar UNINIT cannot test.
         missing_byte = (loc.spec == ['BYTE'] and key not in flow.defined
                         and (key in flow.assigned or loc.kind == 'local' and key not in flow.maybe))
         if missing_byte or self.leaf_uninitialized(loc, flow):
             raise _TaskOrderUnknown()
-        return self.read(loc, node, flow, not self.checked_entry_segment)
+        return self.read(loc, node, flow, not self.checked_entry_segment if conditional is None else conditional)
 
     def start_task_selection(self, blocks, flow, node, consumer, *, reading=False, assignment=None):
         root, selectors = node, []
@@ -7211,6 +7262,16 @@ class _Analyzer(TeachDiscovery):
                 if value is not None:
                     self.consume_task_value(blocks, flow, selection, value)
                 return
+            if (self.checked_entry_segment and len(self.task_roots) == 1 and selection.reading and not tail
+                    and not isinstance(selection.consumer, (_TaskScalarUninit, _TaskArrayLength))):
+                shape = self.scalar_array_read_shape(location, len(selection.indices))
+                if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
+                    value = self.read_array_choices(location, shape, selection.indices, node, flow, False, staged=True)
+                    if not value.complete:
+                        raise _TaskOrderUnknown()
+                    blocks.pop()
+                    self.consume_task_value(blocks, flow, selection.consumer, value)
+                    return
             archived = None
             if (selection.path_generation is not None
                     and selection.path_generation != self.path_descriptor_generation(location, flow)):
@@ -7218,7 +7279,8 @@ class _Analyzer(TeachDiscovery):
                 if archived is None:
                     raise _TaskOrderUnknown()
             # A flat index list selects the PATH cell after all indices run.
-            for position, index in enumerate(selection.indices, 1):
+            for position, value in enumerate(selection.indices, 1):
+                index = value.constant
                 if type(index) is not int:
                     raise _TaskOrderUnknown()
                 if location.spec[0] == 'PATH':
@@ -7711,7 +7773,7 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             blocks[-1] = replace(consumer, samples=(*consumer.samples, value))
         elif isinstance(consumer, _TaskSelection):
-            blocks[-1] = replace(consumer, indices=(*consumer.indices, value.constant))
+            blocks[-1] = replace(consumer, indices=(*consumer.indices, value))
         elif isinstance(consumer, _TaskResultSelection):
             if not consumer.values:
                 if isinstance(value, _TaskQueueValue):

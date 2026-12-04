@@ -1115,12 +1115,19 @@ A potentially non-ASCII tail keeps discovery partial because runtime text
 reads decode the entire remainder.
 
 Memory file reads can carry up to eight distinct Boolean, string, or integer
-values into later `SELECT` cases. If integer values exceed that limit, discovery can
-keep their bounds. An integer guard can also constrain a later write and
+values into later `SELECT` cases. Discovery can keep bounds when there are
+more integer values. An integer guard can also constrain a later write and
 reread of the same checked binary field, including after a named copy. A
 partial overwrite discards that field's bounds. Bytes from an editable
 saved file remain editable, so discovery cannot use the saved sample alone
 to narrow a selector.
+
+An ordinary scalar array read, including a flat multidimensional subscript,
+can use finite index choices or small integer ranges directly. Discovery
+checks up to 24 index combinations. It marks read-before-write cells as
+conditional when another cell could be selected. An access stays partial
+if any possible index is out of range or the combination count exceeds the
+limit.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

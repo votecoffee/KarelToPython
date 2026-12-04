@@ -174,8 +174,9 @@ later writes and integer guards. Reads can follow those ranges through verified
 untouched bytes. Text reads can also consume complete records and fields with
 known boundaries before an untracked tail in a file proven ASCII. Discovery
 preserves finite selector choices from memory file reads and integer bounds
-through matching binary fields. It also tracks disjoint outputs for guarded
-ordinary FOR counters.
+through matching binary fields. Ordinary scalar array reads can use these
+choices and bounds directly. Discovery also tracks disjoint outputs for
+guarded ordinary FOR counters.
 Discovery tracks numbered handler activation within
 each invocation and follows emitted motion capture order.
 Refreshing a module set carries compatible owner-qualified values into a new
@@ -189,8 +190,8 @@ document and reports changed, omitted and unresolved inputs.
    conversions, FILE reads of untracked data, wildcard file management on
    additional backends, additional FILE transports, and unresolved FILE capture
    selectors. For entry programs, retain more file state across unsupported
-   operations and follow direct computed selectors driven by editable bytes
-   when their possible destinations can be verified.
+   operations and extend bounded computed selectors to writes and resource
+   accesses with verifiable destinations.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model
    additional synchronization and handler rearming where order and targets
