@@ -20,6 +20,7 @@ from .file_io import MAX_PATH_IO_FIELDS, path_io_field_count, path_io_indexes
 from .fileops import check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
+from .input_guards import GuardLogic, GuardRead, REVERSED_COMPARISONS, comparison_paths, guard_paths
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
     POSITION_CLEARED, POSITION_GETTERS, POSITION_MODIFIED, POSITION_SERVICES, POSITION_SETTERS,
@@ -60,11 +61,11 @@ from .inspection import (
     program_list_page, variable_list_page,
 )
 from .input_value_conversions import (
-    MAX_SERVICE_CASES, ORDERED_INTEGER_COMPARISONS, SCALARS, UNKNOWN, Value as _Value,
+    MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
     array_dimensions as _array_dimensions,
     array_prefix_addresses, array_prefix_values, convert_value_facts, detached_facts, editable_aggregate_fields,
     integer_operator_result, integer_value_bounds, materialized_value, merge_scalar_choices, operand_cases,
-    scalar_options, split_integer_comparison, stored_value as _stored_value,
+    scalar_options, stored_value as _stored_value,
     variable_array_prefix_size, variable_transfer_policy,
 )
 from .schema_conversion import DATA_AGGREGATE_CONVERTERS, MODEL_CONVERSIONS, pythonic_schema_conversion
@@ -752,7 +753,7 @@ class _Analyzer(TeachDiscovery):
         self.checked_child_segment = False
         self.checked_entry_segment = False
         self.task_blocks = ()
-        self.integer_branch_depth = 0
+        self.guard_branch_depth = 0
         self.entry_initial_queues = {}
         self.capture_values = {}
         self.track_handlers = track_handlers
@@ -5359,9 +5360,9 @@ class _Analyzer(TeachDiscovery):
                 self.tick()
                 return _Suspension(tuple(blocks), child.copy())
             if self.checked_entry_segment and len(self.task_roots) == 1 and scope is not None and node['kind'] == 'if':
-                guard = self.task_integer_guard(node['args'][0], child)
+                guard = self.task_guard(node['args'][0], scope)
                 if guard is not None:
-                    self.run_task_integer_guard(blocks, child, rules, node, guard)
+                    self.run_task_guard(blocks, child, rules, node, guard)
                     continue
             if scope is None or scope.statement(node):
                 self.statement(node, child, not self.checked_entry_segment)
@@ -5369,7 +5370,7 @@ class _Analyzer(TeachDiscovery):
             self.start_task_statement(blocks, child, scope, node)
         return None
 
-    def task_integer_guard_literal(self, node, flow):
+    def task_guard_literal(self, node, scope):
         while node['kind'] == 'group':
             node = node['args'][0]
         kind, value = node['kind'], node['value']
@@ -5377,126 +5378,177 @@ class _Analyzer(TeachDiscovery):
             return value
         if kind == 'predefined':
             return PREDEFINED_CONSTANTS.get(value, UNKNOWN)
-        if kind == 'name' and self.slot(value, node, flow) is None:
+        if kind == 'name' and value not in scope.types:
             return self.constant(value)
         if kind == 'unary' and value in ('+', '-'):
-            number = self.task_integer_guard_literal(node['args'][0], flow)
+            number = self.task_guard_literal(node['args'][0], scope)
             if type(number) is int:
                 return number if value == '+' else -number
         return UNKNOWN
 
-    def task_integer_guard(self, predicate, flow):
+    def task_guard(self, predicate, scope, depth=0):
+        if depth >= MAX_CALL_DEPTH:
+            return None
+        self.tick()
         while predicate['kind'] == 'group':
             predicate = predicate['args'][0]
-        operator = predicate['value']
-        if predicate['kind'] != 'binary' or operator not in ORDERED_INTEGER_COMPARISONS:
+        kind, operator = predicate['kind'], predicate['value']
+        if kind == 'unary' and operator == 'NOT':
+            operand = self.task_guard(predicate['args'][0], scope, depth + 1)
+            return GuardLogic(operator, operand) if operand is not None else None
+        if kind == 'binary' and operator in ('AND', 'OR') and predicate.get('evaluation') == 'short-circuit':
+            left, right = (self.task_guard(operand, scope, depth + 1) for operand in predicate['args'])
+            return GuardLogic(operator, left, right) if left is not None and right is not None else None
+        if kind == 'binary' and operator in REVERSED_COMPARISONS:
+            left, right = predicate['args']
+            candidates = ((left, right, operator), (right, left, REVERSED_COMPARISONS[operator]))
+            for variable, constant, comparison in candidates:
+                while variable['kind'] == 'group':
+                    variable = variable['args'][0]
+                schema = scope.types.get(variable['value']) if variable['kind'] == 'name' else None
+                if not schema or schema[0] not in INTEGRAL_TYPES:
+                    continue
+                limit = self.task_guard_literal(constant, scope)
+                if type(limit) is int and integer_value_bounds(_Value(limit)) is not None:
+                    return GuardRead(variable, comparison, limit)
             return None
-        left, right = predicate['args']
-        candidates = ((left, right, operator), (right, left, ORDERED_INTEGER_COMPARISONS[operator]))
-        for variable, constant, comparison in candidates:
-            while variable['kind'] == 'group':
-                variable = variable['args'][0]
-            if variable['kind'] != 'name':
-                continue
-            location = self.slot(variable['value'], variable, flow)
-            if (location is None or location.kind not in ('local', 'variable') or location.parts
-                    or location.path_slot is not None or location.spec[0] not in INTEGRAL_TYPES):
-                continue
-            limit = self.task_integer_guard_literal(constant, flow)
-            if type(limit) is not int or integer_value_bounds(_Value(limit)) is None:
-                continue
-            self.tick()
-            fact = self.read(location, variable, flow, False)
-            bounds = integer_value_bounds(fact)
-            if bounds is None:
-                raise _TaskOrderUnknown()
-            return location, split_integer_comparison(bounds, comparison, limit)
-        return None
+        if kind == 'name' and scope.types.get(operator) == ['BOOLEAN']:
+            return GuardRead(predicate)
+        literal = self.task_guard_literal(predicate, scope)
+        return literal if type(literal) is bool else None
 
-    def refine_task_integer_guard(self, flow, location, bounds):
+    def task_guard_read(self, test, flow, required):
+        # Resolve storage only for operands that short-circuit evaluation reaches.
+        source = test.source
+        loc = self.slot(source['value'], source, flow)
+        if (loc is None or loc.kind not in ('local', 'variable') or loc.path_slot is not None
+                or loc.retains_path_record or not loc.spec):
+            raise _TaskOrderUnknown()
+        observed = required.copy()
+        prior = self.required_input_observer
+        self.required_input_observer = observed
+        try:
+            fact = self.read(loc, source, flow, False)
+        finally:
+            self.required_input_observer = prior
+
+        known = scalar_options(fact)
+        if test.comparison is None:
+            if not fact.complete or fact.uninitialized or fact.spec != ['BOOLEAN']:
+                raise _TaskOrderUnknown()
+            for selected in known or (True, False):
+                if type(selected) is not bool:
+                    raise _TaskOrderUnknown()
+                branch = flow.copy()
+                self.refine_task_guard(branch, loc, (selected,))
+                yield selected, branch, observed
+            return
+        bounds = integer_value_bounds(fact)
+        if bounds is None:
+            raise _TaskOrderUnknown()
+        for selected, interval in comparison_paths(bounds, test.comparison, test.limit):
+            lower, upper = interval
+            choices = tuple(item for item in known if lower <= item <= upper)
+            if known and not choices:
+                continue
+            branch = flow.copy()
+            self.refine_task_guard(branch, loc, choices, interval)
+            yield selected, branch, observed
+
+    def refine_task_guard(self, flow, location, choices, interval=None):
         key = location.key
-        lower, upper = bounds
         flow.defined.add(key)
         flow.uninitialized.discard(key)
         flow.constants.pop(key, None)
-        choices = tuple(value for value in flow.scalar_choices.pop(key, ()) if type(value) is int and lower <= value <= upper)
+        flow.scalar_choices.pop(key, None)
         flow.integer_bounds.pop(key, None)
-        if lower == upper or len(choices) == 1:
-            flow.constants[key] = choices[0] if choices else lower
+        if len(choices) == 1:
+            flow.constants[key] = choices[0]
         elif choices:
             flow.scalar_choices[key] = choices
+        elif interval[0] == interval[1]:
+            flow.constants[key] = interval[0]
         else:
-            flow.integer_bounds[key] = bounds
+            flow.integer_bounds[key] = interval
 
-    def run_task_integer_guard(self, blocks, flow, rules, node, guard):
-        location, intervals = guard
-        arms = [(body, bounds) for body, bounds in zip((node['body'], node['alternate']), intervals)
-                if bounds is not None]
+    def require_task_guard_inputs(self, required):
+        observer = self.required_input_observer
+        if observer is None:
+            for key in required:
+                self.inputs[key]['certainty'] = 'required'
+        else:
+            observer.update(required)
+
+    def run_task_guard(self, blocks, flow, rules, node, guard):
+        arms = []
+        for selected, branch, required in guard_paths(guard, flow, set(), self.task_guard_read, self.tick):
+            body = node['body'] if selected else node['alternate']
+            arms.append((body, branch, required))
+            if len(arms) > MAX_SERVICE_CASES:
+                raise _TaskOrderUnknown()
         if len(arms) == 1:
-            body, bounds = arms[0]
-            self.refine_task_integer_guard(flow, location, bounds)
+            body, branch, required = arms[0]
+            self.require_task_guard_inputs(required)
+            flow.take(branch)
             blocks.append((body, 0))
             return
-        if self.integer_branch_depth >= MAX_CALL_DEPTH:
+        if not arms or self.guard_branch_depth >= MAX_CALL_DEPTH:
             raise _TaskOrderUnknown()
 
         caller_plan, caller_frames, caller_blocks = self.plan, self.frames, self.task_blocks
         caller_observer = self.required_input_observer
         outcomes, required = [], []
-        self.integer_branch_depth += 1
+        self.guard_branch_depth += 1
         try:
-            for body, bounds in arms:
-                branch = flow.copy()
-                self.refine_task_integer_guard(branch, location, bounds)
+            for body, branch, inputs in arms:
                 fork = [*blocks, (body, 0)]
                 self.plan = caller_plan
                 self.frames = caller_frames.copy()
                 self.task_blocks = fork
-                self.required_input_observer = set()
+                self.required_input_observer = inputs.copy()
                 result = self.scheduled_segment(fork, branch, rules, stop_depth=len(blocks))
                 if result is not None or fork != blocks or branch.stopped or branch.opaque or branch.task_order_unknown:
                     raise _TaskOrderUnknown()
                 outcomes.append(branch)
                 required.append(self.required_input_observer)
         finally:
-            self.integer_branch_depth -= 1
+            self.guard_branch_depth -= 1
             self.plan, self.frames, self.task_blocks = caller_plan, caller_frames, caller_blocks
             self.required_input_observer = caller_observer
 
         joined = _merge(outcomes)
-        self.merge_task_integer_guard_queues(outcomes, joined)
-        common = set.intersection(*required)
-        if caller_observer is None:
-            for key in common:
-                self.inputs[key]['certainty'] = 'required'
-        else:
-            caller_observer.update(common)
+        self.merge_task_guard_queues(outcomes, joined)
+        self.require_task_guard_inputs(set.intersection(*required))
         flow.take(joined)
 
-    def merge_task_integer_guard_queues(self, outcomes, joined):
-        left, right = (flow.task_queues for flow in outcomes)
-        for key in (left.keys() | right.keys()) - joined.task_queues.keys():
+    def merge_task_guard_queues(self, outcomes, joined):
+        queues = [flow.task_queues for flow in outcomes]
+        for key in set().union(*queues) - joined.task_queues.keys():
             initial = self.entry_initial_queues.get(key, UNKNOWN)
-            first, last = left.get(key, initial), right.get(key, initial)
-            if first == last:
-                joined.task_queues[key] = first
-                continue
-            # A missing fact here cannot be reloaded from the saved context.
-            joined.task_queues[key] = UNKNOWN
-            if not isinstance(first, _TaskQueue) or not isinstance(last, _TaskQueue):
-                continue
-            if (first.generation != last.generation or first.sequence != last.sequence
-                    or first.buffer is not None and last.buffer not in (None, first.buffer)
-                    or len(first.entries) != len(last.entries)):
-                continue
-            self.tick(len(first.entries))
-            entries = []
-            for (entry, old), (other, new) in zip(first.entries, last.entries):
-                if entry != other:
+            current = queues[0].get(key, initial)
+            for facts in queues[1:]:
+                current = self.join_task_guard_queue(current, facts.get(key, initial))
+                if current is UNKNOWN:
                     break
-                entries.append((entry, old if old == new else UNKNOWN))
-            else:
-                joined.task_queues[key] = replace(first, entries=tuple(entries), buffer=first.buffer or last.buffer)
+            # An uncertain state cannot be reloaded from the saved context.
+            joined.task_queues[key] = current
+
+    def join_task_guard_queue(self, first, last):
+        if first == last:
+            return first
+        if not isinstance(first, _TaskQueue) or not isinstance(last, _TaskQueue):
+            return UNKNOWN
+        if (first.generation != last.generation or first.sequence != last.sequence
+                or first.buffer is not None and last.buffer not in (None, first.buffer)
+                or len(first.entries) != len(last.entries)):
+            return UNKNOWN
+        self.tick(len(first.entries))
+        entries = []
+        for (entry, old), (other, new) in zip(first.entries, last.entries):
+            if entry != other:
+                return UNKNOWN
+            entries.append((entry, old if old == new else UNKNOWN))
+        return replace(first, entries=tuple(entries), buffer=first.buffer or last.buffer)
 
     def start_task_statement(self, blocks, flow, scope, node):
         self.tick()

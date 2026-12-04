@@ -1,0 +1,57 @@
+"""Explore checked Boolean guards in source order."""
+
+from dataclasses import dataclass
+
+
+REVERSED_COMPARISONS = {'<': '>', '<=': '>=', '>': '<', '>=': '<=', '=': '=', '<>': '<>'}
+
+
+@dataclass(frozen=True)
+class GuardRead:
+    source: dict
+    comparison: str | None = None
+    limit: int | None = None
+
+
+@dataclass(frozen=True)
+class GuardLogic:
+    operator: str
+    left: object
+    right: object = None
+
+
+def comparison_paths(bounds, operator, limit):
+    """Yield feasible truth values and corresponding inclusive integer intervals."""
+    lower, upper = bounds
+    if operator in ('=', '<>'):
+        equal = operator == '='
+        intervals = ((equal, limit, limit), (not equal, lower, limit - 1), (not equal, limit + 1, upper))
+    elif operator in ('<', '<='):
+        last = limit - (operator == '<')
+        intervals = ((True, lower, last), (False, last + 1, upper))
+    else:
+        first = limit + (operator == '>')
+        intervals = ((True, first, upper), (False, lower, first - 1))
+    for selected, lo, hi in intervals:
+        lo, hi = max(lo, lower), min(hi, upper)
+        if lo <= hi:
+            yield selected, (lo, hi)
+
+
+def guard_paths(guard, flow, required, read, tick):
+    """Yield each feasible path and the inputs its evaluated operands read."""
+    tick()
+    if isinstance(guard, GuardRead):
+        yield from read(guard, flow, required)
+    elif type(guard) is bool:
+        yield guard, flow, required
+    elif guard.operator == 'NOT':
+        for selected, branch, inputs in guard_paths(guard.left, flow, required, read, tick):
+            yield not selected, branch, inputs
+    else:
+        skip_rhs = guard.operator == 'OR'
+        for selected, branch, inputs in guard_paths(guard.left, flow, required, read, tick):
+            if selected == skip_rhs:
+                yield selected, branch, inputs
+            else:
+                yield from guard_paths(guard.right, branch, inputs, read, tick)

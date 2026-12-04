@@ -1034,11 +1034,15 @@ original entries and reports a miss. `COPY_QUEUE` follows known alternatives and
 editable BYTE controls. Signed controls can use proven nonnegative ranges
 from expressions such as `n MOD 256`, `n AND 255`, or `ABS` of an initialized
 SHORT. These ranges survive checked scalar assignments, linked INTEGER
-results, and branches that all establish a range. A synchronous entry or linked
-routine also follows a simple ordered comparison between a named integer
-and a constant. For example, `IF skip >= 0 THEN` permits the guarded copy,
-and a branch that assigns zero only for negative values permits a later copy.
-Discovery preserves queue state across the join when entry IDs, sequence,
+results, and branches that all establish a range. Synchronous entries and
+linked routines follow checked `IF` guards built from Boolean variables,
+integer comparisons with constants, short-circuit `AND` and `OR`, and Boolean `NOT`.
+A guard can use captured ordinary ARRAY cells passed by reference to a routine.
+For example, `IF (selector >= 0) AND (skip >= 0) THEN` permits a guarded copy.
+If the first comparison can fail, a skip read confined to the second
+comparison is conditional. A branch that assigns zero only for negative
+values permits a later copy. Discovery follows a bounded number of guard
+paths and preserves queue state across the join when entry IDs, sequence,
 and backing storage agree. A later use of a queue whose state diverged
 remains partial. Copy discovery considers
 only matching queue IDs and the possible miss, even when the integer range

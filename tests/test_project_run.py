@@ -952,6 +952,97 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual((values['COUNT'], values['STATUS'], values['RESULT']), (count, 0, result))
                 self.assertEqual(results['programs']['LIB']['values']['QUEUE']['entries'], queue['entries'])
 
+    def test_linked_compound_guard_uses_both_bounds_and_short_circuits_inputs(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(7,queue,backing,entry,status) '
+                    'APPEND_QUEUE(11,queue,backing,entry,status) '
+                    'IF enabled AND (selector>=0) AND (skip>=0) THEN '
+                    'COPY_QUEUE(queue,backing,selector,skip,copied,count,status) result=count+bias '
+                    'ELSE result=fallback ENDIF',
+            'VAR queue:QUEUE_TYPE backing,copied:ARRAY[2] OF INTEGER enabled:BOOLEAN '
+            'selector,skip,entry,status,count,result,bias,fallback:INTEGER',
+        )
+        for enabled, selector, skip, result in (
+            (False, None, None, 90), (True, -1, None, 90),
+            (True, 0, -1, 90), (True, 0, 1, 4),
+        ):
+            with self.subTest(enabled=enabled, selector=selector, skip=skip):
+                variables = [('ENABLED', 'BOOLEAN', enabled), ('BIAS', 'INTEGER', 3),
+                             ('FALLBACK', 'INTEGER', 90)]
+                if selector is not None:
+                    variables.append(('SELECTOR', 'INTEGER', selector))
+                if skip is not None:
+                    variables.append(('SKIP', 'INTEGER', skip))
+                context = dict(variables=[dict(program='MAIN', path=path, type=kind, value=value)
+                                          for path, kind, value in variables])
+                doc = self.folder / (f'{selector}-{skip}.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'conditional'), ('ENABLED', 'required'), ('FALLBACK', 'conditional'),
+                                  ('SELECTOR', 'conditional'), ('SKIP', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual(values['RESULT'], result)
+                if result == 4:
+                    self.assertEqual((values['COUNT'], values['COPIED'][0]), (1, 11))
+
+    def test_linked_negated_disjunction_retains_separate_copy_paths(self):
+        main = self.module(
+            'MAIN', 'copied[1]=90 '
+                    'IF (NOT ((selector<>0) OR (skip<0))) OR ((selector>0) AND (skip=0)) THEN '
+                    'COPY_QUEUE(queue,backing,selector,skip,copied,count,status) result=copied[1]+shared '
+                    'ELSE result=shared count=0 ENDIF '
+                    'COPY_QUEUE(queue,backing,0,0,head,head_count,status)',
+            'VAR queue:QUEUE_TYPE backing,copied:ARRAY[2] OF INTEGER head:ARRAY[1] OF INTEGER '
+            'selector,skip,count,status,head_count,shared,result:INTEGER',
+        )
+        queue = dict(initialized=True, sequence=2, entries=[[1, 7], [2, 11]])
+        for selector, skip, count, result in ((-1, None, 0, 5), (0, 1, 1, 16), (2, 0, 1, 16), (2, 2, 0, 5)):
+            with self.subTest(selector=selector, skip=skip):
+                variables = [('QUEUE', 'QUEUE_TYPE', queue), ('SELECTOR', 'INTEGER', selector),
+                             ('SHARED', 'INTEGER', 5)]
+                if skip is not None:
+                    variables.append(('SKIP', 'INTEGER', skip))
+                context = dict(variables=[dict(program='MAIN', path=path, type=kind, value=value)
+                                          for path, kind, value in variables])
+                doc = self.folder / (f'{selector}-{skip}.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('SELECTOR', 'required'), ('SHARED', 'required'), ('SKIP', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['COUNT'], values['RESULT'], values['HEAD']), (count, result, [7]))
+                self.assertEqual(values['QUEUE']['entries'], queue['entries'])
+
+    def test_linked_guard_refines_array_cells_passed_by_reference(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(7,queue,backing,entry,status) '
+                    'check(queue,backing,copied,controls[1],controls[2],count,status)',
+            'VAR queue:QUEUE_TYPE backing,copied,controls:ARRAY[2] OF INTEGER entry,count,status:INTEGER',
+            'ROUTINE check(q:QUEUE_TYPE; b,a:ARRAY[*] OF INTEGER; selector,skip,n,s:INTEGER) FROM LIB',
+        )
+        lib = self.module(
+            'LIB', routines=('ROUTINE check(q:QUEUE_TYPE; b,a:ARRAY[*] OF INTEGER; selector,skip,n,s:INTEGER) '
+                             'BEGIN IF (selector>=0) AND (skip>=0) THEN COPY_QUEUE(q,b,selector,skip,a,n,s) '
+                             'ELSE n=0 ENDIF END check'),
+        )
+        context = dict(variables=[dict(program='MAIN', path='CONTROLS', type=['ARRAY', 2, ['INTEGER']], value=[1, 0])])
+        prepared = self.create(main, lib, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('CONTROLS[1]', 'required'), ('CONTROLS[2]', 'conditional')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        values = results['programs']['MAIN']['values']
+        self.assertEqual((values['COUNT'], values['COPIED'][0]), (1, 7))
+
     def test_linked_integer_guard_clamps_signed_value_before_copy(self):
         main = self.module(
             'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(7,queue,backing,entry,status) '
