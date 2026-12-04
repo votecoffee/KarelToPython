@@ -1163,6 +1163,12 @@ positions. `GET_FILE_POS` and `BYTES_LEFT` retain finite results when each
 retained cursor or remaining length is exact. A later operation remains partial
 when discovery cannot prove its descriptor state on every path.
 
+Checked routines can also borrow PATH or queue cells and supported bank
+components selected by a bounded index. The reference stays bound while
+later arguments run. Direct `PATH_LEN` and queue `UNINIT` keep the results
+from each verified candidate. A later collection operation remains partial
+if the possible node layouts or queue topologies cannot be joined.
+
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named
 ARRAY components passed by reference keep their caller's cells. Grouped

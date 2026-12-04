@@ -7354,10 +7354,10 @@ class _Analyzer(TeachDiscovery):
             read_target = isinstance(consumer, _TaskRead)
             passing_reference = isinstance(consumer, _TaskArguments) and not selection.reading
             file_receiver = isinstance(consumer, _TaskFile) and consumer.key is None
-            if (self.checked_entry_segment and len(self.task_roots) == 1 and not tail
-                    and (reading or assigning or read_target or passing_reference or file_receiver)):
-                shape = self.array_selection_shape(location, len(selection.indices),
-                                                   allow_aggregate=reading or read_target or passing_reference or file_receiver)
+            collection_query = isinstance(consumer, (_TaskPathLength, _TaskQueueUninit))
+            allow_aggregate = reading or read_target or passing_reference or file_receiver or collection_query
+            if self.checked_entry_segment and len(self.task_roots) == 1 and not tail and (allow_aggregate or assigning):
+                shape = self.array_selection_shape(location, len(selection.indices), allow_aggregate=allow_aggregate)
                 if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
                     blocks.pop()
                     if reading:
@@ -7376,6 +7376,9 @@ class _Analyzer(TeachDiscovery):
                         self.capture_task_read_choices(blocks, cells, flow)
                     elif passing_reference or file_receiver:
                         self.capture_task_reference_choices(blocks, flow, scope, consumer, cells, operands)
+                    elif collection_query:
+                        values = [self.task_selected_collection_query(cell, flow, consumer) for cell in cells]
+                        self.consume_task_value(blocks, flow, consumer.consumer, _merged_value(values))
                     else:
                         value = self.checked_task_scalar(cells[0].spec, selection.assignment, consumer.node)
                         self.write_array_choices(cells, value, flow, consumer.node)
@@ -7481,16 +7484,9 @@ class _Analyzer(TeachDiscovery):
             else:
                 value = self.capture_task_path_value(loc, selection.node, flow)
             self.consume_task_value(blocks, flow, consumer.consumer, value)
-        elif isinstance(consumer, _TaskPathLength):
-            count = self.known_path_count(loc, flow, False) if loc.spec[0] == 'PATH' else None
-            if count is None:
-                raise _TaskOrderUnknown()
-            self.consume_task_value(blocks, flow, consumer.consumer, _Value(count, spec=['INTEGER']))
-        elif isinstance(consumer, _TaskQueueUninit):
-            if loc.spec != ['QUEUE_TYPE']:
-                raise _TaskOrderUnknown()
-            missing = self.task_queue_state(loc, flow, allow_uninitialized=True) is None
-            self.consume_task_value(blocks, flow, consumer.consumer, _Value(missing, spec=['BOOLEAN']))
+        elif isinstance(consumer, (_TaskPathLength, _TaskQueueUninit)):
+            value = self.task_selected_collection_query(loc, flow, consumer)
+            self.consume_task_value(blocks, flow, consumer.consumer, value)
         elif isinstance(consumer, _TaskFile):
             if consumer.key is None and loc.spec == ['FILE']:
                 self.consume_task_value(blocks, flow, consumer, loc)
@@ -7721,11 +7717,21 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return _Value(result)
 
+    def task_selected_collection_query(self, loc, flow, query):
+        if isinstance(query, _TaskPathLength) and loc.spec[0] == 'PATH':
+            count = self.known_path_count(loc, flow, False)
+            if count is not None:
+                return _Value(count, spec=['INTEGER'])
+        elif isinstance(query, _TaskQueueUninit) and loc.spec == ['QUEUE_TYPE']:
+            missing = self.task_queue_state(loc, flow, allow_uninitialized=True) is None
+            return _Value(missing, spec=['BOOLEAN'])
+        raise _TaskOrderUnknown()
+
     def capture_task_reference_choices(self, blocks, flow, scope, pending, cells, operands):
         receiver_spec = cells[0].spec
         argument = isinstance(pending, _TaskArguments)
         if argument:
-            if rt.file_storage_type(tuple_spec(receiver_spec)):
+            if task_resource_storage(receiver_spec):
                 self.checked_task_resource_schema(receiver_spec)
             elif not self.task_read_data_storage(receiver_spec):
                 raise _TaskOrderUnknown()

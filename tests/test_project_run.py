@@ -3017,6 +3017,87 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(results['context']['files']['right']['hex'],
                                  '150000001600000017000000' if choose else '150000002c00000017000000')
 
+    def test_linked_bounded_path_bank_reference_and_length_keep_selected_storage(self):
+        types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=node_t row_t=ARRAY[2] OF route_t ')
+        main = self.module(
+            'MAIN', "OPEN FILE selector('WB','choice') "
+                    'IF choose THEN WRITE selector(1) ELSE WRITE selector(3) ENDIF '
+                    "CLOSE FILE selector OPEN FILE selector('RB','choice') READ selector(slot) CLOSE FILE selector "
+                    'APPEND_NODE(bank[1,2],status) bank[1,2,1].amount=10 '
+                    'APPEND_NODE(bank[3,2],status) bank[3,2,1].amount=30 '
+                    'APPEND_NODE(bank[3,2],status) bank[3,2,2].amount=33 '
+                    'n=PATH_LEN(bank[slot,2]) paint(bank[slot],retarget(slot)) '
+                    'IF PATH_LEN(bank[3,2])=2 THEN SELECT n OF CASE(1): result=low CASE(2): result=high ENDSELECT '
+                    'ELSE result=unexpected ENDIF',
+            types+'VAR selector:FILE choose:BOOLEAN bank:ARRAY[3] OF row_t slot,status,n,result,low,high,unexpected:INTEGER',
+            'ROUTINE paint(v:row_t; amount:INTEGER) FROM LIB ROUTINE retarget(r:INTEGER):INTEGER FROM LIB',
+        )
+        library = self.module('LIB', '', types,
+                              'ROUTINE paint(v:row_t; amount:INTEGER) BEGIN v[2,1].amount=amount END paint '
+                              'ROUTINE retarget(r:INTEGER):INTEGER BEGIN r=2 RETURN(41) END retarget')
+        for choose, n, expected in ((True, 1, 20), (False, 2, 30)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=20),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=30),
+                ])
+                doc = self.folder / f'bounded-path-bank-{choose}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['N'], values['RESULT']), (2, n, expected))
+                self.assertEqual([node['AMOUNT'] for node in values['BANK'][0][1]['nodes']], [41] if choose else [10])
+                self.assertEqual([node['AMOUNT'] for node in values['BANK'][2][1]['nodes']], [30, 33] if choose else [41, 33])
+
+    def test_linked_bounded_queue_reference_and_uninit_preserve_compatible_topology(self):
+        types = 'TYPE row_t=ARRAY[2] OF INTEGER '
+        main = self.module(
+            'MAIN', "OPEN FILE selector('WB','choice') "
+                    'IF choose THEN WRITE selector(1) ELSE WRITE selector(3) ENDIF '
+                    "CLOSE FILE selector OPEN FILE selector('RB','choice') READ selector(slot) CLOSE FILE selector "
+                    'INIT_QUEUE(bank[1]) INIT_QUEUE(bank[3]) INIT_QUEUE(probe[1]) '
+                    'APPEND_QUEUE(10,bank[1],buffer[1],key,status) APPEND_QUEUE(30,bank[3],buffer[3],key,status) '
+                    'missing=UNINIT(probe[slot]) edit(bank[slot],buffer[slot],retarget(slot)) '
+                    'COPY_QUEUE(bank[1],buffer[1],0,0,copied,count,status) '
+                    'IF (count=1) AND (status=0) THEN '
+                    'SELECT missing OF CASE(FALSE): result=low CASE(TRUE): result=high ENDSELECT '
+                    'ELSE result=unexpected ENDIF',
+            types+'VAR selector:FILE choose,missing:BOOLEAN bank,probe:ARRAY[3] OF QUEUE_TYPE '
+            'buffer:ARRAY[3] OF row_t copied:row_t slot,key,status,count,result,low,high,unexpected:INTEGER',
+            'ROUTINE edit(q:QUEUE_TYPE; b:row_t; v:INTEGER) FROM LIB ROUTINE retarget(r:INTEGER):INTEGER FROM LIB',
+        )
+        library = self.module('LIB', '', types,
+                              'ROUTINE edit(q:QUEUE_TYPE; b:row_t; v:INTEGER) VAR st:INTEGER '
+                              'BEGIN MODIFY_QUEUE(v,1,q,b,st) END edit '
+                              'ROUTINE retarget(r:INTEGER):INTEGER BEGIN r=2 RETURN(41) END retarget')
+        for choose, expected in ((True, 20), (False, 30)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=20),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=30),
+                ])
+                doc = self.folder / f'bounded-queue-reference-{choose}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['MISSING'], values['COUNT'], values['RESULT']),
+                                 (2, not choose, 1, expected))
+                self.assertEqual(values['BANK'][0]['entries'], [[1, 41 if choose else 10]])
+                self.assertEqual(values['BANK'][2]['entries'], [[1, 30 if choose else 41]])
+
     def test_linked_default_file_read_keeps_dependency_when_selector_is_editable(self):
         lib = self.module('LIB', declarations='\n%CRTDEVICE\nVAR status:INTEGER',
                           routines='ROUTINE receive(v:INTEGER) BEGIN READ(v) END receive')
