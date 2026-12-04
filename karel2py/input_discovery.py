@@ -1933,16 +1933,12 @@ class _Analyzer(TeachDiscovery):
                     self.unresolved_at('derived-value', 'Selected routine result has unproven data', node)
                 return selected
             if kind == 'index' and not path_io and not raw_scalar and self.checked_entry_segment and len(self.task_roots) == 1:
-                base = args[0]
-                while base['kind'] == 'group':
-                    base = base['args'][0]
-                if base['kind'] == 'name':
-                    root = self.slot(base['value'], base, flow)
-                    shape = self.scalar_array_read_shape(root, len(args) - 1)
-                    if shape is not None:
-                        with self.capture_operands():
-                            indices = [self.expr(index, flow, conditional) for index in args[1:]]
-                        return self.read_array_choices(root, shape, indices, node, flow, conditional)
+                selection = self.plain_scalar_array_selection(node, flow)
+                if selection is not None:
+                    root, shape, operands = selection
+                    with self.capture_operands():
+                        indices = [self.expr(index, flow, conditional) for index in operands]
+                    return self.read_array_choices(root, shape, indices, node, flow, conditional)
             loc=self.locate(node,flow,conditional,path_io=path_io)
             if loc:
                 return self.read(loc, node, flow, conditional, partial=partial, path_io=path_io,
@@ -7159,7 +7155,7 @@ class _Analyzer(TeachDiscovery):
             return self.expr(node, flow, True, partial=not isinstance(consumer, _TaskWrite))
         raise _TaskOrderUnknown()
 
-    def scalar_array_read_shape(self, loc, rank):
+    def scalar_array_shape(self, loc, rank):
         if (loc is None or loc.kind not in ('variable', 'local') or loc.named_data
                 or loc.path_slot is not None or loc.retains_path_record or not loc.spec or loc.spec[0] != 'ARRAY'):
             return None
@@ -7168,8 +7164,23 @@ class _Analyzer(TeachDiscovery):
             return dimensions
         return None
 
-    def read_array_choices(self, loc, shape, indices, node, flow, conditional, *, staged=False):
-        _, member = _array_dimensions(loc.spec)
+    def plain_scalar_array_selection(self, node, flow):
+        while node['kind'] == 'group':
+            node = node['args'][0]
+        if node['kind'] != 'index':
+            return None
+        base, *operands = node['args']
+        while base['kind'] == 'group':
+            base = base['args'][0]
+        if base['kind'] != 'name' or base['value'] in self.plan.get('port_types', {}):
+            return None
+        root = self.slot(base['value'], base, flow)
+        shape = self.scalar_array_shape(root, len(operands))
+        if shape is not None:
+            return root, shape, operands
+        return None
+
+    def array_choice_cells(self, loc, shape, indices, node):
         options, count = [], 1
         for value, size in zip(indices, shape):
             choices = scalar_options(value)
@@ -7180,23 +7191,46 @@ class _Analyzer(TeachDiscovery):
             if not choices or not isinstance(choices, range) and any(
                     type(index) is not int or not 1 <= index <= size for index in choices):
                 self.unresolved_at('dynamic-address', f'Possible indexes for {loc.path} must fit 1..{size}', node)
-                return _Value(complete=False, spec=member)
+                return None
             count *= len(choices)
             if count > MAX_SERVICE_CASES:
                 self.unresolved_at('dynamic-address', f'Too many possible index combinations for {loc.path}', node)
-                return _Value(complete=False, spec=member)
+                return None
             options.append(choices)
-        values = []
-        for indices in product(*options):
+        cells = []
+        for indexes in product(*options):
             self.tick()
             cell = loc
-            for index in indices:
+            for index in indexes:
                 cell = self.child(cell, 'index', index, node)
+            cells.append(cell)
+        return cells
+
+    def read_array_choices(self, loc, shape, indices, node, flow, conditional, *, staged=False):
+        _, member = _array_dimensions(loc.spec)
+        cells = self.array_choice_cells(loc, shape, indices, node)
+        if cells is None:
+            return _Value(complete=False, spec=member)
+        values = []
+        conditional = conditional or len(cells) > 1
+        for cell in cells:
             if staged:
-                values.append(self.read_task_scalar(cell, node, flow, conditional=conditional or count > 1))
+                values.append(self.read_task_scalar(cell, node, flow, conditional=conditional))
             else:
-                values.append(self.read(cell, node, flow, conditional or count > 1))
-        return values[0] if count == 1 else _merged_value(values, member)
+                values.append(self.read(cell, node, flow, conditional))
+        return values[0] if len(values) == 1 else _merged_value(values, member)
+
+    def write_array_choices(self, cells, value, flow, node):
+        if len(cells) == 1:
+            self.write(cells[0], value, flow, node)
+            return
+        # Each path updates one cell and keeps all other cells' prior facts.
+        branches = []
+        for cell in cells:
+            branch = flow.copy()
+            self.write(cell, value, branch, node)
+            branches.append(branch)
+        flow.take(_merge(branches))
 
     def read_task_scalar(self, loc, node, flow, *, conditional=None):
         key = loc.key
@@ -7262,15 +7296,24 @@ class _Analyzer(TeachDiscovery):
                 if value is not None:
                     self.consume_task_value(blocks, flow, selection, value)
                 return
-            if (self.checked_entry_segment and len(self.task_roots) == 1 and selection.reading and not tail
-                    and not isinstance(selection.consumer, (_TaskScalarUninit, _TaskArrayLength))):
-                shape = self.scalar_array_read_shape(location, len(selection.indices))
+            consumer = selection.consumer
+            reading = selection.reading and not isinstance(consumer, (_TaskScalarUninit, _TaskArrayLength))
+            assigning = isinstance(consumer, _TaskAssignment) and selection.assignment is not None
+            if self.checked_entry_segment and len(self.task_roots) == 1 and not tail and (reading or assigning):
+                shape = self.scalar_array_shape(location, len(selection.indices))
                 if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
-                    value = self.read_array_choices(location, shape, selection.indices, node, flow, False, staged=True)
-                    if not value.complete:
-                        raise _TaskOrderUnknown()
                     blocks.pop()
-                    self.consume_task_value(blocks, flow, selection.consumer, value)
+                    if assigning:
+                        cells = self.array_choice_cells(location, shape, selection.indices, node)
+                        if cells is None or self.variable_path_storage(location, flow, False) is not True:
+                            raise _TaskOrderUnknown()
+                        value = self.checked_task_scalar(cells[0].spec, selection.assignment, consumer.node)
+                        self.write_array_choices(cells, value, flow, consumer.node)
+                    else:
+                        value = self.read_array_choices(location, shape, selection.indices, node, flow, False, staged=True)
+                        if not value.complete:
+                            raise _TaskOrderUnknown()
+                        self.consume_task_value(blocks, flow, consumer, value)
                     return
             archived = None
             if (selection.path_generation is not None
@@ -8676,6 +8719,17 @@ class _Analyzer(TeachDiscovery):
             if 'path_array_conversion_type' in node:
                 value = self.convert_path_array_value(node['path_array_conversion_type'], value, args[1], flow)
                 if flow.stopped and not flow.opaque:
+                    return
+            if self.checked_entry_segment and len(self.task_roots) == 1 and not geometry:
+                selection = self.plain_scalar_array_selection(args[0], flow)
+                if selection is not None:
+                    root, shape, operands = selection
+                    with self.capture_operands():
+                        indices = [self.expr(index, flow, conditional) for index in operands]
+                    if not flow.stopped or flow.opaque:
+                        cells = self.array_choice_cells(root, shape, indices, args[0])
+                        if cells is not None:
+                            self.write_array_choices(cells, value, flow, node)
                     return
             target = self.locate(args[0], flow, conditional)
             if flow.stopped and not flow.opaque:

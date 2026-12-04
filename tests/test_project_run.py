@@ -413,6 +413,83 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(results['status'], 'completed', results['error'])
                 self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_array_writes_keep_old_values_conditional(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','selector') "
+                    'IF choose THEN WRITE stream(1) ELSE WRITE stream(3) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(slot) CLOSE FILE stream "
+                    'items[slot]=41 result=items[1]+items[3]',
+            'VAR stream:FILE choose:BOOLEAN items:ARRAY[3] OF INTEGER slot,result:INTEGER',
+        )
+        for choose, expected in ((True, 71), (False, 51)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='ITEMS', type=['ARRAY', 3, ['INTEGER']], value=[10, MISSING, 30]),
+                ])
+                doc = self.folder / f'direct-array-write-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('ITEMS[1]', 'conditional'), ('ITEMS[3]', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_staged_multidimensional_array_write_retains_prior_values(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RB','seed') READ stream(supplied) CLOSE FILE stream "
+                    "OPEN FILE stream('WB','selector') "
+                    'IF (supplied>=1) AND (supplied<=2) THEN WRITE stream(supplied) ELSE WRITE stream(1) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(row) CLOSE FILE stream "
+                    'trace=0 matrix[2,3]=17 matrix[row,observe(trace)]=prepare(trace) '
+                    'SELECT matrix[2,3] OF CASE(17): result=low CASE(41): result=high ENDSELECT',
+            'VAR stream:FILE matrix:ARRAY[2,3] OF INTEGER supplied,row,trace,result,low,high:INTEGER',
+            'ROUTINE prepare(v:INTEGER):INTEGER FROM LIB ROUTINE observe(v:INTEGER):INTEGER FROM LIB',
+        )
+        library = self.module(
+            'LIB', '', '',
+            'ROUTINE prepare(v:INTEGER):INTEGER BEGIN v=5 RETURN(41) END prepare '
+            'ROUTINE observe(v:INTEGER):INTEGER BEGIN IF v=5 THEN RETURN(3) ELSE RETURN(2) ENDIF END observe',
+        )
+        for raw, expected_row, expected in (('02000000', 2, 30), ('63000000', 1, 20)):
+            with self.subTest(raw=raw):
+                context = dict(files={'seed': {'hex': raw}}, variables=[
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=20),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=30),
+                ])
+                doc = self.folder / f'staged-array-write-{raw}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('HIGH', 'conditional'), ('LOW', 'conditional')])
+                self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'seed'}])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['ROW'], values['TRACE'], values['RESULT']), (expected_row, 5, expected))
+
+    def test_linked_array_write_stays_partial_if_any_selector_can_be_out_of_range(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','selector') "
+                    'IF choose THEN WRITE stream(0) ELSE WRITE stream(1) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(slot) CLOSE FILE stream "
+                    'items[slot]=41 result=items[1]',
+            'VAR stream:FILE choose:BOOLEAN items:ARRAY[1] OF INTEGER slot,result:INTEGER',
+        )
+        context = dict(files={}, variables=[dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False)])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertIn('dynamic-address', [item['code'] for item in report['unresolved']])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('CHOOSE', 'required'), ('ITEMS[1]', 'required')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 41)
+
     def test_linked_guarded_index_reads_a_scalar_for_binary_write(self):
         main = self.module(
             'MAIN', "OPEN FILE source('RB','seed') READ source(supplied) CLOSE FILE source "
