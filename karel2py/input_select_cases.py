@@ -1,5 +1,6 @@
 """Find possible outcomes of a checked SELECT with bounded label choices."""
 
+from collections import defaultdict
 from dataclasses import dataclass
 
 
@@ -41,8 +42,62 @@ def first_match_arms(labels):
     return possible
 
 
-def select_paths(labels, *, choices=(), bounds=None, string_capacity=None):
+def active_first_match_arms(labels, active, certain):
+    arms = []
+    for index in sorted(active):
+        arm = labels[index][0]
+        if not arms or arms[-1] != arm:
+            arms.append(arm)
+        if index in certain:
+            return tuple(arms)
+    return (*arms, None)
+
+
+def integer_range_paths(labels, bounds, tick):
+    """Sweep the clipped label endpoints without enumerating integer values."""
+    lower, upper = bounds
+    starts, ends = defaultdict(set), defaultdict(set)
+    certain = set()
+    for index, (_, values) in enumerate(labels):
+        if isinstance(values, range):
+            intervals = ((values.start, values.stop - 1),)
+            singleton = values.stop - values.start == 1
+        else:
+            intervals = ((int(value), int(value)) for value in values
+                         if lower <= value <= upper and int(value) == value)
+            singleton = len(values) == 1
+        if singleton:
+            certain.add(index)
+        for first, last in intervals:
+            first, last = max(first, lower), min(last, upper)
+            if first <= last:
+                starts[first].add(index)
+                ends[last + 1].add(index)
+
+    active = set()
+    previous = None
+    first = lower
+    points = {lower, upper + 1} | starts.keys() | ends.keys()
+    for point in sorted(points)[:-1]:
+        active.difference_update(ends.get(point, ()))
+        active.update(starts.get(point, ()))
+        if tick is not None:
+            tick(1 + len(active))
+        arms = active_first_match_arms(labels, active, certain)
+        if previous is not None and arms != previous:
+            for arm in previous:
+                yield SelectPath(arm, interval=(first, point - 1))
+            first = point
+        previous = arms
+    for arm in previous:
+        yield SelectPath(arm, interval=(first, upper))
+
+
+def select_paths(labels, *, choices=(), bounds=None, string_capacity=None, tick=None):
     """Partition the selector domain by possible first matches and ELSE ranges."""
+    if bounds is not None and any(isinstance(values, range) for _, values in labels):
+        yield from integer_range_paths(labels, bounds, tick)
+        return
     first_matches = first_match_arms(labels)
     if choices:
         for value in choices:

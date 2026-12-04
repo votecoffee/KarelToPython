@@ -98,8 +98,9 @@ nonnegative ranges proved by expressions or checked `IF` guards. The synchronous
 entry model follows short-circuit Boolean guards, including equality tests,
 into pinned routines and retains compatible queue state across the join.
 Checked `SELECT` follows queue and memory FILE cases with editable selectors
-and fixed or bounded computed labels. It preserves selector capture before
-label effects, first-match order, and conditional inputs.
+and fixed or computed labels. It handles wide integer ranges as intervals,
+preserves selector capture before label effects, and keeps first-match order
+and conditional inputs.
 Predefined memory FILE aliases and declared FILE cells support text and binary
 output in checked child slices. Declaration-based OPEN captures the receiver
 before its mode and name. Attribute, seek, and availability calls retain

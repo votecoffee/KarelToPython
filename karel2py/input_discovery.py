@@ -215,7 +215,7 @@ class _TaskSelect:
     labels: tuple[tuple[int, dict], ...]
     index: int = 0
     match: int | None = None
-    captured_labels: tuple[tuple[int, tuple], ...] | None = None
+    captured_labels: tuple[tuple[int, tuple | range], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -6885,7 +6885,7 @@ class _Analyzer(TeachDiscovery):
             bounds = integer_value_bounds(value)
             if bounds is None:
                 raise _TaskOrderUnknown()
-            return select_paths(labels, bounds=bounds)
+            return select_paths(labels, bounds=bounds, tick=self.tick)
         return select_paths(labels)
 
     def run_task_fixed_select(self, blocks, flow, selection, value):
@@ -6895,25 +6895,50 @@ class _Analyzer(TeachDiscovery):
                   for arm, source, label in selection.labels]
         self.run_task_select_paths(blocks, flow, selection.scope, selection.node, value, labels, refine=True)
 
-    def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine):
-        source, cases = node['args']
+    def task_select_location(self, source, flow):
         while source['kind'] == 'group':
             source = source['args'][0]
-        location = self.slot(source['value'], source, flow) if refine and source['kind'] == 'name' else None
-        if (location is not None and (location.kind not in ('local', 'variable')
-                                     or location.path_slot is not None or location.retains_path_record)):
-            location = None
+        if source['kind'] != 'name':
+            return None
+        loc = self.slot(source['value'], source, flow)
+        if (loc is None or loc.kind not in ('local', 'variable') or loc.path_slot is not None
+                or loc.retains_path_record or not loc.spec):
+            return None
+        return loc
+
+    def refine_task_select_value(self, flow, location, path):
+        if (location is not None and location.spec[0] != 'NUMERIC'
+                and (path.choices or path.interval is not None)):
+            choices = tuple(float(item) for item in path.choices) if location.spec == ['REAL'] else path.choices
+            self.refine_task_branch_value(flow, location, choices, path.interval)
+
+    def refine_task_matching_label(self, flow, labels, path):
+        if len(labels) != 1:
+            return
+        loc = self.task_select_location(labels[0], flow)
+        if loc is None or loc.spec[0] not in INTEGRAL_TYPES:
+            return
+        if path.interval is not None:
+            self.refine_task_branch_value(flow, loc, (), path.interval)
+        elif path.choices and all(type(item) in (int, float) and int(item) == item for item in path.choices):
+            self.refine_task_branch_value(flow, loc, tuple(map(int, path.choices)))
+
+    def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine):
+        source, cases = node['args']
+        location = self.task_select_location(source, flow) if refine else None
 
         def arms():
             for path in self.task_select_paths(node, value, labels):
                 if path.arm is None and not node['has_else']:
                     raise _TaskOrderUnknown()
                 branch = flow.copy()
-                if (location is not None and location.spec[0] != 'NUMERIC'
-                        and (path.choices or path.interval is not None)):
-                    choices = tuple(float(item) for item in path.choices) if location.spec == ['REAL'] else path.choices
-                    self.refine_task_branch_value(branch, location, choices, path.interval)
-                body = node['alternate'] if path.arm is None else cases[path.arm][2]
+                self.refine_task_select_value(branch, location, path)
+                if path.arm is None:
+                    body = node['alternate']
+                else:
+                    _, selected_labels, body = cases[path.arm]
+                    if refine:
+                        self.refine_task_matching_label(branch, selected_labels, path)
                 yield body, branch, set()
 
         self.run_task_branches(blocks, flow, scope, arms())
@@ -6991,6 +7016,11 @@ class _Analyzer(TeachDiscovery):
                         selectors = range(limits[0], limits[1] + 1)
                     if selectors:
                         choices = project_integer_labels(bounds, selectors)
+                    elif limits is not None:
+                        self.tick()
+                        self.checked_select_value(bounds[0], selection.category, source)
+                        self.checked_select_value(bounds[1], selection.category, source)
+                        return range(bounds[0], bounds[1] + 1)
         if not choices:
             raise _TaskOrderUnknown()
         self.tick(len(choices))
