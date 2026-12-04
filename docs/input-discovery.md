@@ -1081,13 +1081,14 @@ positions per open descriptor. A read stays partial if any possible cursor
 can run past the end or if only some versions yield an uninitialized value.
 
 Text and binary writes use each retained cursor and check capacity before
-updating the images. Append modes use each version's end of file even after
-a seek. A write after `SET_FILE_POS(file,-1,status)` can also use the end
-of file in a writable non-append mode. If the length is only bounded,
-discovery checks capacity at the upper bound and preserves the known prefix.
-Bytes written at a variable offset remain unresolved for absolute reads.
-At end of file, `BYTES_AHEAD` and `BYTES_LEFT` return zero even when
-`GET_FILE_POS` is still unknown.
+updating the images. A branch can leave a mix of fixed offsets and EOF
+positions, with each EOF tied to the length of its file version. Append modes
+use that version's EOF even after a seek. A write after
+`SET_FILE_POS(file,-1,status)` can also use EOF in a writable non-append
+mode. When the length is only bounded, discovery checks capacity at the upper
+bound and preserves the known prefix. Bytes written at a variable offset
+remain unresolved for absolute reads. `BYTES_AHEAD` and `BYTES_LEFT` return
+zero when every retained cursor is at EOF, even when `GET_FILE_POS` is unknown.
 
 `UD` updates must fit within every version at its own cursor. `COMPARE_FILE`
 reports also follow the retained destination offsets when their exact size

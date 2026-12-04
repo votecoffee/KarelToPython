@@ -727,10 +727,79 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(first[3:], second)
         self.assertEqual(json.loads(second)['first_difference'], 1)
 
-    def test_linked_bounded_cursor_join_does_not_assume_eof_after_absolute_seek(self):
+    def test_linked_bounded_cursor_join_keeps_absolute_and_eof_writes(self):
         main = self.module(
             'MAIN', "OPEN FILE stream('RWB','report') WRITE stream('TAG') "
                     "COMPARE_FILE('a','b',stream,FALSE,diff,status) "
+                    'IF choose THEN SET_FILE_POS(stream,-1,status) ELSE SET_FILE_POS(stream,0,status) ENDIF '
+                    "WRITE stream('X') WRITE stream('Y') remaining=BYTES_LEFT(stream) "
+                    'pos=GET_FILE_POS(stream) SET_FILE_POS(stream,2,status) READ stream(neighbor::1) '
+                    'CLOSE FILE stream '
+                    "IF neighbor='G' THEN "
+                    'IF remaining=0 THEN result=at_end ELSE result=at_start ENDIF ELSE result=unused ENDIF',
+            'VAR stream:FILE choose:BOOLEAN neighbor:STRING[1] '
+            'diff,status,remaining,pos,result,at_end,at_start,unused:INTEGER',
+        )
+        for choose, expected in ((True, 12), (False, 24)):
+            with self.subTest(choose=choose):
+                context = dict(files={'a': 'x', 'b': 'y'}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='AT_END', type='INTEGER', value=12),
+                    dict(program='MAIN', path='AT_START', type='INTEGER', value=24),
+                ])
+                doc = self.folder / f'mixed-write-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('AT_END', 'conditional'), ('AT_START', 'conditional'), ('CHOOSE', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                data = bytes.fromhex(results['context']['files']['report']['hex'])
+                self.assertEqual((values['RESULT'], values['NEIGHBOR']), (expected, 'G'))
+                self.assertEqual(values['POS'], len(data) if choose else 2)
+                self.assertEqual(values['REMAINING'], len(data) - values['POS'])
+                self.assertTrue(data.startswith(b'TAG{' if choose else b'XYG{'))
+                if choose:
+                    self.assertTrue(data.endswith(b'XY'))
+
+    def test_linked_comparison_keeps_mixed_cursor_destinations_for_later_write(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RWB','report') WRITE stream('TAG') "
+                    "COMPARE_FILE('a','b',stream,FALSE,diff,status) "
+                    'IF choose THEN SET_FILE_POS(stream,-1,status) ELSE SET_FILE_POS(stream,0,status) ENDIF '
+                    "COMPARE_FILE('a','a',stream,FALSE,equal,status) WRITE stream('Q') CLOSE FILE stream "
+                    'IF (equal=0) AND (status=0) THEN result=diff+bias ELSE result=unused ENDIF',
+            'VAR stream:FILE choose:BOOLEAN diff,equal,status,result,bias,unused:INTEGER',
+        )
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                context = dict(files={'a': 'x', 'b': 'y'}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='BIAS', type='INTEGER', value=2),
+                ])
+                doc = self.folder / f'mixed-compare-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'required'), ('CHOOSE', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 3)
+                data = bytes.fromhex(results['context']['files']['report']['hex'])
+                self.assertTrue(data.startswith(b'TAG{' if choose else b'{'))
+                record_start = data.find(b'\n') + 1 if choose else 0
+                record_end = data.index(b'\n', record_start) + 1
+                self.assertEqual(json.loads(data[record_start:record_end])['first_difference'], 0)
+                self.assertEqual(data[record_end:record_end + 1], b'Q')
+
+    def test_linked_mixed_cursor_update_stays_partial_when_eof_cannot_fit(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RWB','report') WRITE stream('TAG') "
+                    "COMPARE_FILE('a','b',stream,FALSE,diff,status) CLOSE FILE stream "
+                    "OPEN FILE stream('UDB','report') "
                     'IF choose THEN SET_FILE_POS(stream,-1,status) ELSE SET_FILE_POS(stream,0,status) ENDIF '
                     "WRITE stream('X') CLOSE FILE stream",
             'VAR stream:FILE choose:BOOLEAN diff,status:INTEGER',

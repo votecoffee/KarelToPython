@@ -18,6 +18,8 @@ FileKey = str | tuple
 _MAX_IMAGE_BYTES = 64 * 1024
 _MAX_IMAGE_SPANS = 256
 _MAX_IMAGE_ALTERNATIVES = 8
+# A cursor at EOF follows its file image's length, even when that length is unknown.
+_EOF = None
 _FILE_ATTRIBUTES = ('eol', 'xml', 'field', 'passall', 'noecho', 'interactive',
                     'pipe_wait', 'pipe_overflow', 'read_timeout_ms')
 _FULL_BINARY_WIDTH = {'BYTE': 1, 'SHORT': 2, 'BOOLEAN': 1, 'INTEGER': 4, 'REAL': 8}
@@ -105,9 +107,7 @@ class _MemoryOutput:
     append_ready: bool = False
     attributes: tuple[tuple[str, int | bool | None], ...] = ()
     # One tuple of possible offsets per retained image, in image order.
-    positions: tuple[tuple[int, ...], ...] = ()
-    # The cursor can be at EOF even when the numeric position is unknown.
-    at_end: bool = False
+    positions: tuple[tuple[int | None, ...], ...] = ()
 
     def position_choices(self, count):
         if self.position is not UNKNOWN:
@@ -117,13 +117,28 @@ class _MemoryOutput:
         return None
 
     def at_positions(self, positions):
-        rows = tuple(tuple(sorted(set(row))) for row in positions)
+        rows = tuple(tuple(sorted(set(row), key=lambda offset: -1 if offset is _EOF else offset))
+                     for row in positions)
         distinct = {offset for row in rows for offset in row}
         if len(distinct) == 1:
             return replace(self, position=distinct.pop(), positions=())
         if sum(map(len, rows)) > _MAX_IMAGE_ALTERNATIVES:
             rows = ()
         return replace(self, position=UNKNOWN, positions=rows)
+
+    def with_image_positions(self, variants, choices):
+        offsets = {offset for row in choices.values() for offset in row}
+        if len(offsets) == 1:
+            return replace(self, position=next(iter(offsets)), positions=())
+        if UNKNOWN not in offsets and choices.keys() == set(variants):
+            handle = self.at_positions(choices[variant] for variant in variants)
+            if handle.positions:
+                return handle
+        # Image retention can discard the correspondence while a position
+        # that is numerically the same on every path is still known.
+        numeric = {variant.absolute_position(offset) for variant, row in choices.items() for offset in row}
+        position = next(iter(numeric)) if len(numeric) == 1 else UNKNOWN
+        return replace(self, position=position, positions=())
 
     def format_handle(self):
         handle = FileHandle()
@@ -191,6 +206,12 @@ class _MemoryImage:
             return self.alternatives
         extent = self.extent(size)
         return (self,) if extent == self.uncertain_extent else (replace(self, uncertain_extent=extent),)
+
+    def absolute_position(self, position):
+        if position is _EOF:
+            minimum, maximum = self.uncertain_extent
+            return minimum if minimum == maximum else UNKNOWN
+        return position
 
     @property
     def retained_bytes(self):
@@ -388,7 +409,7 @@ class MemoryOutputs:
         for key, first in self.handles.items():
             tick()
             second = other.handles[key]
-            if replace(first, position=second.position, positions=second.positions, at_end=second.at_end) != second:
+            if replace(first, position=second.position, positions=second.positions) != second:
                 return None
 
         sizes, images = {}, {}
@@ -420,7 +441,6 @@ class MemoryOutputs:
             sizes[name], images[name] = size, image
         for key, first in self.handles.items():
             second = other.handles[key]
-            first = replace(first, at_end=first.at_end and second.at_end)
             if first.position is not UNKNOWN and first.position == second.position:
                 handles[key] = first
             elif first.closed:
@@ -441,11 +461,7 @@ class MemoryOutputs:
                 return unknown
             for variant, row in zip(variants, positions):
                 candidates.setdefault(variant, set()).update(row)
-        variants = image.sized_variants(size)
-        # If bytes were discarded, the merged image no longer identifies the paths.
-        if candidates.keys() != set(variants):
-            return unknown
-        return first.at_positions(candidates[variant] for variant in variants)
+        return first.with_image_positions(image.sized_variants(size), candidates)
 
     def capture(self, alias, backend, binding, line):
         if alias in self.handles:
@@ -473,12 +489,9 @@ class MemoryOutputs:
             images = images | {name: _MemoryImage()}
         elif name not in images:
             images = images | {name: _MemoryImage(saved_name=name, saved_size=size)}
-        append = mode in ('A', 'AP')
-        position = size if append else 0
+        position = _EOF if mode in ('A', 'AP') or size == 0 else 0
         output = replace(prior, name=name, mode=mode, position=position, closed=False,
-                         append_ready=False, positions=(), at_end=append or size == 0).with_attributes(handle)
-        if position is UNKNOWN:
-            output = self.end_positions(output, images[name], size)
+                         append_ready=False, positions=()).with_attributes(handle)
         return MemoryOutputs(self.handles | {key: output}, self.sizes | {name: size}, images)
 
     def size_of(self, backend, name):
@@ -656,12 +669,12 @@ class MemoryOutputs:
             for variant, first, last in sites:
                 if first != last:
                     changed = variant.append_at_unknown_end(min_size, max_size, site_budget[1], tick=tick)
-                    at_end = True
+                    position = _EOF
                 else:
                     changed = variant.overwrite_comparison(first, prefix, first + min_size, first + max_size,
                                                            *site_budget, tick=tick)
-                    at_end = first + min_size >= variant.uncertain_extent[1]
-                changes.append((changed, UNKNOWN, at_end))
+                    position = _EOF if first + min_size >= variant.uncertain_extent[1] else UNKNOWN
+                changes.append((changed, position))
             updated = self.publish_write(file_key, output, changes, bool(min_size), *budget, tick=tick)
             return updated, 0, UNKNOWN, dependencies
         count, report = comparison_report(left, right, *data, ascii_flag, capacity, eol, line, check=tick)
@@ -718,23 +731,22 @@ class MemoryOutputs:
         output = self.descriptor(key)
         if output.closed:
             return None
-        return replace(self, handles=self.handles | {key: replace(output, closed=True, positions=(), at_end=False)})
+        return replace(self, handles=self.handles | {key: replace(output, position=0, closed=True, positions=())})
 
     def write_sites(self, output):
         """Resolve the write offsets, using EOF bounds when the cursor follows the file length."""
         variants = self.images[output.name].sized_variants(self.sizes[output.name])
-        if output.appends_at_end or output.at_end:
-            return tuple((variant, *variant.uncertain_extent) for variant in variants)
-        positions = output.position_choices(len(variants))
+        positions = ((_EOF,),) * len(variants) if output.appends_at_end else output.position_choices(len(variants))
         if positions is None:
             return None
-        return tuple((variant, start, start) for variant, offsets in zip(variants, positions) for start in offsets)
+        return tuple((variant, *variant.uncertain_extent) if start is _EOF else (variant, start, start)
+                     for variant, offsets in zip(variants, positions) for start in offsets)
 
     def publish_write(self, key, output, changes, nonempty, byte_budget, span_budget, *, tick):
         # A single image may have several cursors, and separate images may
         # become identical after a write. Coalesce by the updated image.
         positions = {}
-        for variant, end, _ in changes:
+        for variant, end in changes:
             positions.setdefault(variant, set()).add(end)
         if len(positions) == 1:
             image = next(iter(positions))
@@ -746,14 +758,8 @@ class MemoryOutputs:
             image = image.keep_variants(positions, byte_budget, span_budget, tick=tick)
         size = extent[0] if extent[0] == extent[1] else UNKNOWN
         name = output.name
-        variants = image.variants()
-        offsets = {end for row in positions.values() for end in row}
-        position = next(iter(offsets)) if len(offsets) == 1 else UNKNOWN
         append_ready = output.append_ready or (output.mode == 'AP' and nonempty)
-        handle = replace(output, position=position, positions=(), append_ready=append_ready,
-                         at_end=all(at_end for _, _, at_end in changes))
-        if len(offsets) > 1 and UNKNOWN not in offsets and positions.keys() == set(variants):
-            handle = handle.at_positions(positions[variant] for variant in variants)
+        handle = replace(output.with_image_positions(image.variants(), positions), append_ready=append_ready)
         return MemoryOutputs(self.handles | {key: handle}, self.sizes | {name: size}, self.images | {name: image})
 
     def write(self, key, backend, pieces, line, *, tick):
@@ -777,11 +783,12 @@ class MemoryOutputs:
         for variant, first, last in sites:
             if first != last:
                 changed = variant.append_at_unknown_end(width, width, site_budget[1], tick=tick)
-                changes.append((changed, UNKNOWN, True))
+                changes.append((changed, _EOF))
             else:
                 end = first + width
                 changed = variant.overwrite(first, end, payloads, handle, *site_budget, tick=tick)
-                changes.append((changed, end, end == changed.uncertain_extent[1]))
+                position = _EOF if end == changed.uncertain_extent[1] else end
+                changes.append((changed, position))
         return self.publish_write(key, output, changes, bool(width), *budget, tick=tick)
 
     def read(self, key, backend, targets, formats, breaks, line, *, tick):
@@ -841,7 +848,10 @@ class MemoryOutputs:
         ends = []
         for variant, offsets in zip(variants, positions):
             stops = []
-            for start in offsets:
+            for offset in offsets:
+                start = variant.absolute_position(offset)
+                if start is UNKNOWN:
+                    return None
                 batch = decode(variant, start)
                 if batch is None:
                     return None
@@ -849,11 +859,9 @@ class MemoryOutputs:
                 checked = values if checked is None else join_read_values(checked, values)
                 if checked is None:
                     return None
-                stops.append(stop)
+                stops.append(_EOF if stop == variant.uncertain_extent[1] else stop)
             ends.append(stops)
-        at_end = all(stop == variant.uncertain_extent[1]
-                     for variant, stops in zip(variants, ends) for stop in stops)
-        handle = replace(output.at_positions(ends), at_end=at_end)
+        handle = output.at_positions(ends)
         updated = replace(self, handles=self.handles | {key: handle})
         # Keep values from seeded files editable even after an overwrite.
         return updated, checked, image.saved_name
@@ -870,28 +878,17 @@ class MemoryOutputs:
         output = self.descriptor(key)
         if output.closed or dict(output.attributes).get('xml'):
             return None
-        length = self.sizes[output.name]
         if requested < -1:
             return self, 2
         image = self.images[output.name]
-        if requested == -1:
-            handle = self.end_positions(output, image, length)
-            return replace(self, handles=self.handles | {key: handle}), 0
-        minimum, maximum = image.extent(length)
+        minimum, maximum = image.extent(self.sizes[output.name])
         if requested > maximum:
             return self, 2
         if requested > minimum:
             return None
-        handle = replace(output, position=requested, positions=(), at_end=requested == maximum)
+        position = _EOF if requested in (-1, maximum) else requested
+        handle = replace(output, position=position, positions=())
         return replace(self, handles=self.handles | {key: handle}), 0
-
-    @staticmethod
-    def end_positions(output, image, size):
-        variants = image.sized_variants(size)
-        output = replace(output, at_end=True)
-        if any(lo != hi for lo, hi in (variant.uncertain_extent for variant in variants)):
-            return replace(output, position=UNKNOWN, positions=())
-        return output.at_positions((variant.uncertain_extent[0],) for variant in variants)
 
     def query(self, key, name):
         # The modeled lifecycle and successful writes leave IO_STATUS at zero.
@@ -900,14 +897,21 @@ class MemoryOutputs:
         output = self.descriptor(key)
         if output.closed:
             return None
-        if name == 'GET_FILE_POS':
+        if name == 'GET_FILE_POS' and type(output.position) is int:
             return output.position
-        if output.at_end:
+        if name != 'GET_FILE_POS' and output.position is _EOF:
             return 0
         variants = self.images[output.name].sized_variants(self.sizes[output.name])
         positions = output.position_choices(len(variants))
-        if positions is None or any(lo != hi for lo, hi in (image.uncertain_extent for image in variants)):
+        if positions is None:
             return UNKNOWN
-        counts = {image.uncertain_extent[0] - offset for image, offsets in zip(variants, positions)
-                  for offset in offsets}
-        return counts.pop() if len(counts) == 1 else UNKNOWN
+        if name == 'GET_FILE_POS':
+            values = {image.absolute_position(offset) for image, offsets in zip(variants, positions)
+                      for offset in offsets}
+        else:
+            values = set()
+            for image, offsets in zip(variants, positions):
+                minimum, maximum = image.uncertain_extent
+                for offset in offsets:
+                    values.add(0 if offset is _EOF else minimum - offset if minimum == maximum else UNKNOWN)
+        return values.pop() if len(values) == 1 else UNKNOWN
