@@ -1059,4 +1059,5 @@ class MemoryOutputs:
         maximum = max(hi for _, hi in bounds)
         if minimum == maximum:
             return Value(minimum, spec=['INTEGER'])
-        return Value(spec=['INTEGER'], integer_bounds=(minimum, maximum))
+        choices = merge_scalar_choices((lo,) if lo == hi else () for lo, hi in bounds)
+        return Value(spec=['INTEGER'], scalar_choices=choices, integer_bounds=(minimum, maximum))

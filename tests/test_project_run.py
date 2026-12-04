@@ -2940,6 +2940,83 @@ class SavedProjectTests(unittest.TestCase):
         streams = results['programs']['LIB']['values']['STREAMS']
         self.assertEqual((streams[0][0]['file'], streams[1][0]['position']), (None, 4))
 
+    def test_linked_bounded_file_row_reference_keeps_descriptors_after_index_changes(self):
+        main = self.module(
+            'MAIN', "OPEN FILE selector('WB','choice') "
+                    'IF choose THEN WRITE selector(1) ELSE WRITE selector(3) ENDIF '
+                    "CLOSE FILE selector OPEN FILE selector('RB','choice') READ selector(row) CLOSE FILE selector "
+                    "OPEN FILE bank[1,1]('RWB','a1') WRITE bank[1,1](11) SET_FILE_POS(bank[1,1],0,status) "
+                    "OPEN FILE bank[1,2]('RWB','a2') WRITE bank[1,2](12) SET_FILE_POS(bank[1,2],0,status) "
+                    "OPEN FILE bank[3,1]('RWB','c1') WRITE bank[3,1](31) SET_FILE_POS(bank[3,1],0,status) "
+                    "OPEN FILE bank[3,2]('RWB','c2') WRITE bank[3,2](32) SET_FILE_POS(bank[3,2],0,status) "
+                    'n=combine(bank[row],retarget(row)) '
+                    'SELECT n OF CASE(24): result=low CASE(64): result=high ENDSELECT',
+            'VAR selector:FILE bank:ARRAY[3,2] OF FILE choose:BOOLEAN row,status,n,result,low,high:INTEGER',
+            'ROUTINE combine(files:ARRAY[*] OF FILE; bias:INTEGER):INTEGER FROM LIB '
+            'ROUTINE retarget(r:INTEGER):INTEGER FROM LIB',
+        )
+        library = self.module(
+            'LIB', '', '',
+            'ROUTINE combine(files:ARRAY[*] OF FILE; bias:INTEGER):INTEGER VAR a,b:INTEGER '
+            'BEGIN READ files[1](a) READ files[2](b) RETURN(a+b+bias) END combine '
+            'ROUTINE retarget(r:INTEGER):INTEGER BEGIN r=2 RETURN(1) END retarget',
+        )
+        for choose, number, expected in ((True, 24, 90), (False, 64, 91)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=90),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=91),
+                ])
+                doc = self.folder / f'bounded-file-row-reference-{choose}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['ROW'], values['N'], values['RESULT']), (2, number, expected))
+                self.assertEqual([cell['position'] for cell in values['BANK'][0]], [4, 4] if choose else [0, 0])
+                self.assertEqual([cell['position'] for cell in values['BANK'][2]], [0, 0] if choose else [4, 4])
+
+    def test_linked_direct_bounded_file_operations_keep_cursor_choices(self):
+        main = self.module(
+            'MAIN', "OPEN FILE selector('WB','choice') "
+                    'IF choose THEN WRITE selector(1) ELSE WRITE selector(3) ENDIF '
+                    "CLOSE FILE selector OPEN FILE selector('RB','choice') READ selector(slot) CLOSE FILE selector "
+                    "OPEN FILE bank[1]('RWB','left') WRITE bank[1](11,12,13) SET_FILE_POS(bank[1],0,status) "
+                    "OPEN FILE bank[3]('RWB','right') WRITE bank[3](21,22,23) SET_FILE_POS(bank[3],0,status) "
+                    'remaining=BYTES_LEFT(bank[slot]) READ bank[slot](picked) pos=GET_FILE_POS(bank[1]) '
+                    'SELECT pos OF CASE(0): extra=at_start CASE(4): extra=after_read ENDSELECT '
+                    'READ bank[1](next_left) WRITE bank[slot](44) '
+                    'IF remaining=12 THEN result=picked+next_left+extra ELSE result=unexpected ENDIF',
+            'VAR selector:FILE bank:ARRAY[3] OF FILE choose:BOOLEAN '
+            'slot,status,remaining,picked,pos,extra,at_start,after_read,next_left,result,unexpected:INTEGER',
+        )
+        for choose, picked, cursor, expected in ((True, 11, 4, 24), (False, 21, 0, 34)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='AT_START', type='INTEGER', value=2),
+                    dict(program='MAIN', path='AFTER_READ', type='INTEGER', value=1),
+                ])
+                doc = self.folder / f'bounded-direct-file-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('AFTER_READ', 'conditional'), ('AT_START', 'conditional'), ('CHOOSE', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['PICKED'], values['POS'], values['RESULT']), (picked, cursor, expected))
+                self.assertEqual(results['context']['files']['left']['hex'],
+                                 '0b0000000c0000002c000000' if choose else '0b0000000c0000000d000000')
+                self.assertEqual(results['context']['files']['right']['hex'],
+                                 '150000001600000017000000' if choose else '150000002c00000017000000')
+
     def test_linked_default_file_read_keeps_dependency_when_selector_is_editable(self):
         lib = self.module('LIB', declarations='\n%CRTDEVICE\nVAR status:INTEGER',
                           routines='ROUTINE receive(v:INTEGER) BEGIN READ(v) END receive')

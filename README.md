@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.190425**.
+offline inspection and execution. The current build is **26.1204.190936**.
 
 ## Table of Contents
 
@@ -149,6 +149,9 @@ Checked routines can also take bounded array selections as references or
 private values according to the call's passing rules. Discovery keeps the
 selected reference or value while later arguments run and joins possible writes
 and compatible return values after the call.
+Bounded FILE array selectors also work for checked memory-file operations and
+for FILE cells or rows passed by reference. Discovery retains possible cursor
+positions when the descriptor states can be joined.
 It tracks predefined routes, including default input and output, and
 source-declared FILE cells through attributes, open, seek, availability
 queries, idle cancellation, close, and reopen. Direct FILE arguments retain

@@ -181,6 +181,8 @@ Discovery validates complete POSITION values and checked CONFIG turn fields.
 Checked routines can receive bounded scalar cells, data records, and named
 ARRAY elements by reference, and capture private ARRAY prefixes passed by value.
 Discovery joins compatible scalar and data aggregate returns.
+Bounded FILE array selectors can bind reference arguments or direct memory-file
+operations. Discovery tracks compatible file effects and cursor alternatives.
 Discovery also tracks disjoint outputs for guarded ordinary FOR counters.
 Discovery tracks numbered handler activation within
 each invocation and follows emitted motion capture order.
@@ -195,9 +197,9 @@ document and reports changed, omitted and unresolved inputs.
    conversions, FILE reads of untracked data, wildcard file management on
    additional backends, additional FILE transports, and unresolved FILE capture
    selectors. For entry programs, retain more file state across unsupported
-   operations and extend bounded computed selectors to resource arguments and
-   results, resource READ destinations, and other resource accesses with
-   verifiable destinations.
+   operations and extend bounded computed selectors to PATH and queue reference
+   arguments, resource results, and resource READ destinations. Retain more
+   descriptor states when selected FILE operations produce different lifecycles.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model
    additional synchronization and handler rearming where order and targets

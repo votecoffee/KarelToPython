@@ -7353,10 +7353,11 @@ class _Analyzer(TeachDiscovery):
             assigning = isinstance(consumer, _TaskAssignment) and selection.assignment is not None
             read_target = isinstance(consumer, _TaskRead)
             passing_reference = isinstance(consumer, _TaskArguments) and not selection.reading
+            file_receiver = isinstance(consumer, _TaskFile) and consumer.key is None
             if (self.checked_entry_segment and len(self.task_roots) == 1 and not tail
-                    and (reading or assigning or read_target or passing_reference)):
+                    and (reading or assigning or read_target or passing_reference or file_receiver)):
                 shape = self.array_selection_shape(location, len(selection.indices),
-                                                   allow_aggregate=reading or read_target or passing_reference)
+                                                   allow_aggregate=reading or read_target or passing_reference or file_receiver)
                 if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
                     blocks.pop()
                     if reading:
@@ -7373,7 +7374,7 @@ class _Analyzer(TeachDiscovery):
                         raise _TaskOrderUnknown()
                     if read_target:
                         self.capture_task_read_choices(blocks, cells, flow)
-                    elif passing_reference:
+                    elif passing_reference or file_receiver:
                         self.capture_task_reference_choices(blocks, flow, scope, consumer, cells, operands)
                     else:
                         value = self.checked_task_scalar(cells[0].spec, selection.assignment, consumer.node)
@@ -7720,14 +7721,29 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return _Value(result)
 
-    def capture_task_reference_choices(self, blocks, flow, scope, arguments, cells, operands):
-        if not self.task_read_data_storage(cells[0].spec):
-            raise _TaskOrderUnknown()
+    def capture_task_reference_choices(self, blocks, flow, scope, pending, cells, operands):
+        receiver_spec = cells[0].spec
+        argument = isinstance(pending, _TaskArguments)
+        if argument:
+            if rt.file_storage_type(tuple_spec(receiver_spec)):
+                self.checked_task_resource_schema(receiver_spec)
+            elif not self.task_read_data_storage(receiver_spec):
+                raise _TaskOrderUnknown()
+            spec = self.plan['routines'][pending.call['value']]['result']
+        else:
+            if receiver_spec != ['FILE']:
+                raise _TaskOrderUnknown()
+            spec = ['BOOLEAN'] if pending.node.get('value') == 'UNINIT' else ['INTEGER']
+
+        def captured(cell, consumer):
+            if argument:
+                return replace(pending, actuals=(*pending.actuals, cell), consumer=consumer)
+            return replace(pending, key=cell.key, consumer=consumer)
+
         if len(cells) == 1:
-            blocks[-1] = replace(arguments, actuals=(*arguments.actuals, cells[0]))
+            blocks[-1] = captured(cells[0], pending.consumer)
             return
-        spec = self.plan['routines'][arguments.call['value']]['result']
-        if arguments.consumer is not None and (not spec or not self.task_read_data_storage(spec)):
+        if pending.consumer is not None and (not spec or not self.task_read_data_storage(spec)):
             raise _TaskOrderUnknown()
         # Trailing direct indexes retain their values until argument capture completes.
         selectors = []
@@ -7739,7 +7755,7 @@ class _Analyzer(TeachDiscovery):
             selector = self.task_select_location(index, flow)
             if selector is not None and selector.spec[0] in INTEGRAL_TYPES:
                 selectors.append((offset, selector))
-        results = _TaskCallResults() if arguments.consumer is not None else None
+        results = _TaskCallResults() if pending.consumer is not None else None
         blocks.pop()
 
         def choices():
@@ -7747,8 +7763,7 @@ class _Analyzer(TeachDiscovery):
                 branch = flow.copy()
                 for offset, selector in reversed(selectors):
                     self.refine_task_branch_value(branch, selector, (cell.parts[-offset][1],))
-                frame = replace(arguments, actuals=(*arguments.actuals, cell), consumer=results)
-                yield frame, branch, set()
+                yield captured(cell, results), branch, set()
 
         self.run_task_branches(blocks, flow, scope, choices())
         if results is not None:
@@ -7758,7 +7773,7 @@ class _Analyzer(TeachDiscovery):
                 if any(value.spec != results.values[0].spec for value in results.values):
                     raise _TaskOrderUnknown()
                 self.tick(sum(len(value.facts) for value in results.values))
-            self.consume_task_value(blocks, flow, arguments.consumer, _merged_value(results.values, spec))
+            self.consume_task_value(blocks, flow, pending.consumer, _merged_value(results.values, spec))
 
     def next_task_argument(self, blocks, flow, scope, arguments):
         self.tick()

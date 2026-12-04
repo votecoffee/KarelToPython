@@ -1155,6 +1155,14 @@ concrete schema across the possibilities. Missing scalar fields can remain
 missing in the returned copy. Checked integer addition and subtraction can
 retain small sets of field values for later selectors and `SELECT` cases.
 
+A bounded FILE array selector can bind a FILE cell or row passed by reference.
+Direct memory-file operations also follow each possible FILE cell. Discovery
+captures the descriptor before evaluating later arguments or transfer operands.
+Compatible descriptor states can join with distinct file images and cursor
+positions. `GET_FILE_POS` and `BYTES_LEFT` retain finite results when each
+retained cursor or remaining length is exact. A later operation remains partial
+when discovery cannot prove its descriptor state on every path.
+
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named
 ARRAY components passed by reference keep their caller's cells. Grouped
