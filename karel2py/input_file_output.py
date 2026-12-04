@@ -8,7 +8,9 @@ from . import runtime as rt
 from .communications import message_address
 from .extended import MemoryFiles
 from .file_io import FileHandle, binary_format, binary_read_fields, set_file_attribute
-from .fileops import binary_comparison_bounds, comparison_report, memory_file_list_page, memory_move_plan
+from .fileops import (
+    binary_comparison_bounds, comparison_report, memory_file_list_matches, memory_file_list_page, memory_move_plan,
+)
 from .input_file_patterns import memory_wildcard_plan
 from .input_value_conversions import (
     INTEGER_DOMAINS, UNKNOWN, Value, integer_value_bounds, merge_scalar_choices, scalar_options,
@@ -755,33 +757,76 @@ class MemoryOutputs:
         namespace.update(self.sizes)
         return {name: size for name, size in namespace.items() if size is not None}
 
-    def stable_namespace_result(self, namespace, evaluate, *, tick):
-        """Use a catalog result only if every bounded presence combination agrees."""
-        if not self.maybe_missing:
-            return evaluate(namespace)
-        if (1 << len(self.maybe_missing)) > _MAX_NAMESPACE_CASES:
-            return None
-        optional = sorted(self.maybe_missing)
-        result = evaluate(namespace)
-        if result is None:
-            return None
+    def namespace_cases(self, namespace, *, tick):
+        """Yield the namespaces allowed by the bounded file-presence facts."""
+        optional = sorted(self.maybe_missing & namespace.keys())
+        if (1 << len(optional)) > _MAX_NAMESPACE_CASES:
+            return
+        yield namespace
         for absent in product((False, True), repeat=len(optional)):
             if any(absent):
                 missing = {name for name, omit in zip(optional, absent) if omit}
                 tick(len(namespace))
-                if evaluate({name: size for name, size in namespace.items() if name not in missing}) != result:
-                    return None
+                yield {name: size for name, size in namespace.items() if name not in missing}
+
+    def stable_namespace_result(self, namespace, evaluate, *, tick):
+        """Use a mutating plan only if every bounded presence combination agrees."""
+        result = None
+        for case in self.namespace_cases(namespace, tick=tick):
+            candidate = evaluate(case)
+            if candidate is None or result is not None and result != candidate:
+                return None
+            result = candidate
         return result
 
-    def list_page(self, backend, pattern, skip, form, capacity, member, *, tick, line):
+    def list_pages(self, backend, pattern, skip, form, capacity, member, *, tick, line):
         if type(backend) is not MemoryFiles or not _memory_name(pattern) or type(skip) is not int or type(form) is not int:
             return None
-        return self.stable_namespace_result(
-            self.namespace(backend, tick=tick),
-            lambda namespace: memory_file_list_page(namespace, pattern, skip, form, capacity, member,
-                                                     check=tick, line=line),
-            tick=tick,
-        )
+        if skip < 0 or form not in (0, 1, 2, 3, 4):
+            return {(2, ()): frozenset()}
+        namespace = self.namespace(backend, tick=tick)
+        matches = memory_file_list_matches(namespace, pattern, check=tick)
+        matched = {name: namespace[name] for name in matches}
+        pages = {}
+        count = 0
+        for visible in self.namespace_cases(matched, tick=tick):
+            page_names = tuple(visible)[skip:skip + capacity]
+            present = self.maybe_missing.intersection(visible)
+            options = self.listing_size_choices(visible, page_names, tick=tick) if form == 4 else ()
+            if options is None:
+                return None
+            for sizes in product(*options):
+                count += 1
+                if count > _MAX_NAMESPACE_CASES:
+                    return None
+                page = memory_file_list_page(page_names, dict(zip(page_names, sizes)), form, member, check=tick,
+                                             line=line)
+                pages[page] = pages.get(page, present) & present
+        return pages or None
+
+    def refine_list_presence(self, present):
+        return replace(self, maybe_missing=self.maybe_missing - present) if present else self
+
+    def listing_size_choices(self, namespace, matches, *, tick):
+        choices = []
+        count = 1
+        for name in matches:
+            tick()
+            size = namespace[name]
+            if type(size) is int:
+                choices.append((size,))
+                continue
+            lengths = set()
+            for image in self.images[name].sized_variants(size):
+                minimum, maximum = image.uncertain_extent
+                if maximum - minimum >= _MAX_NAMESPACE_CASES:
+                    return None
+                lengths.update(range(minimum, maximum + 1))
+            count *= len(lengths)
+            if count > _MAX_NAMESPACE_CASES:
+                return None
+            choices.append(tuple(sorted(lengths)))
+        return choices
 
     def manage_wildcard(self, backend, operation, operands, *, tick):
         tick(len(self.handles) + len(self.descriptor_choices))

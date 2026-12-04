@@ -209,9 +209,11 @@ document and reports changed, omitted and unresolved inputs.
    selectors. For entry programs, retain more file state across unsupported
    operations. Checked `UNINIT` guards now refine open and closed FILE states
    for declared descriptors and bounded array selections. Conditional file
-   existence preserves unrelated transfers and consistent catalog operations.
-   Carry branch state through more indirect descriptor tests, differing
-   catalog results, and file images with different saved origins.
+   existence preserves unrelated transfers. Bounded `FILE_LIST` pages retain
+   their status and count through an immediate checked branch. Carry those
+   relationships across intervening statements and loops. Extend coverage
+   for indirect descriptor tests, differing mutating file plans, and file
+   images with different saved origins.
    Retain more collection states after topology changes.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model

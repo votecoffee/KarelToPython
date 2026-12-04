@@ -914,20 +914,19 @@ def _file_list_page(matches, skip, form, capacity, member, metadata, *, check, l
     return 0, tuple(prepared)
 
 
-def memory_file_list_page(namespace, pattern, skip, form, capacity, member, *, check, line):
-    """Prepare a page using the modeled memory FILE names and sizes."""
-    if skip < 0 or form not in (0, 1, 2, 3, 4):
-        return 2, ()
+def memory_file_list_matches(namespace, pattern, *, check):
+    """Find names in the modeled memory catalog using runtime ordering."""
     normalized = _file_name_separators(pattern)
     if any(c in normalized.rpartition('/')[0] for c in '*?'):
         folder, matcher = _wildcard_source(normalized)
         candidates = _directory_namespace_entries(namespace, folder, check)
-        matches = list(_matching_directory_entries(candidates, folder, matcher, check))
-    else:
-        matches = sorted(name for name in _listing_entries(namespace, check) if fnmatch.fnmatchcase(name, pattern))
-    if form == 4 and any(type(namespace[name]) is not int for name in matches[skip:skip + capacity]):
-        return None
-    return _file_list_page(matches, skip, form, capacity, member, lambda name: (0, namespace[name], ' '*15),
+        return list(_matching_directory_entries(candidates, folder, matcher, check))
+    return sorted(name for name in _listing_entries(namespace, check) if fnmatch.fnmatchcase(name, pattern))
+
+
+def memory_file_list_page(matches, sizes, form, member, *, check, line):
+    """Format a selected page using the memory FILE metadata contract."""
+    return _file_list_page(matches, 0, form, len(matches), member, lambda name: (0, sizes[name], ' '*15),
                            check=check, line=line)
 
 

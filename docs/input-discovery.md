@@ -1184,9 +1184,16 @@ file cases. An unlocked exact-name `DELETE_FILE` makes the target absent on
 every path and can report either success or missing-file status. An eligible
 exact-name `PRINT_FILE` also retains both statuses. An overwriting copy from a
 known source can establish a definite destination.
-`FILE_LIST`, wildcard management, and `MOVE_FILE` compare up to eight
-namespace configurations and use the result when all agree. A read-only
-open of a possibly missing name or a listing whose page varies stays partial.
+`FILE_LIST` tracks bounded choices for the pattern, skip, and format. For
+each set of arguments, discovery checks up to eight combinations of matching
+file presence and relevant metadata sizes. Each successful page updates its
+written rows and count. A failed page leaves both unchanged.
+In a checked entry program, the immediately following `IF` or `SELECT` can
+use each page together with its status, count, and any files proved present.
+This can prove a read-only open of a reported file inside the guard.
+Wildcard management and `MOVE_FILE` still require the same plan across their
+possible namespaces. A read-only open of a name that may be missing at the
+point of use stays partial.
 
 Checked routines can also borrow PATH or queue cells and supported bank
 components selected by a bounded index. The reference stays bound while

@@ -3588,23 +3588,176 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual((values['HEAD'], values['POS'], values['RESULT']), (head, pos, expected))
                 self.assertEqual(results['context']['files']['maybe']['hex'], '07000000')
 
-    def test_linked_optional_file_keeps_disagreeing_pages_and_read_opens_partial(self):
-        for statement in ("FILE_LIST('*.bin',0,0,names,count,s)", "OPEN FILE f('RB','maybe.bin') READ f(n) CLOSE FILE f"):
+    def test_linked_optional_file_read_open_stays_partial(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE f('WB','maybe.bin') WRITE f(19) CLOSE FILE f ENDIF "
+                    "OPEN FILE f('RB','maybe.bin') READ f(n) CLOSE FILE f",
+            'VAR f:FILE choose:BOOLEAN n:INTEGER',
+        )
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)])
+                doc = self.folder / f'optional-file-partial-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed' if choose else 'failed', results['error'])
+
+    def test_linked_file_list_preserves_unwritten_rows_across_varying_pages(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE f('WB','maybe.bin') CLOSE FILE f ENDIF names[2]='keep' "
+                    "FILE_LIST('*.bin',0,0,names,count,s) "
+                    "IF (s=0) AND (names[1]='fixed.bin') THEN SELECT names[2] OF "
+                    "CASE('keep'): result=low CASE('maybe.bin'): result=high ENDSELECT ELSE result=unexpected ENDIF",
+            'VAR f:FILE choose:BOOLEAN names:ARRAY[2] OF STRING[16] count,s,result,low,high,unexpected:INTEGER',
+        )
+        for choose, row, count, expected in ((True, 'maybe.bin', 2, 41), (False, 'keep', 1, 17)):
+            with self.subTest(choose=choose):
+                context = dict(files={'fixed.bin': ''}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=17),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=41),
+                ])
+                doc = self.folder / f'file-list-varying-page-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': None}])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['NAMES'], values['COUNT'], values['RESULT']), (['fixed.bin', row], count, expected))
+
+    def test_linked_file_list_uses_bounded_pattern_skip_and_form(self):
+        main = self.module(
+            'MAIN', "IF logs THEN mask='*.log' ELSE mask='*.dat' ENDIF "
+                    'IF first_page THEN offset=0 ELSE offset=1 ENDIF '
+                    "IF valid THEN style=0 ELSE style=7 ENDIF names[1]='prior' names[2]='tail' count=77 "
+                    'FILE_LIST(mask,offset,style,names,count,s) '
+                    'SELECT s OF CASE(0): SELECT count OF CASE(0): result=empty_page CASE(1): result=listed '
+                    'ENDSELECT CASE(2): result=bad_page ENDSELECT',
+            'VAR logs,first_page,valid:BOOLEAN mask:STRING[12] names:ARRAY[2] OF STRING[16] '
+            'offset,style,count,s,result,empty_page,listed,bad_page:INTEGER',
+        )
+        for logs, first, valid, row, count, code, expected in (
+                (True, True, True, 'alpha.log', 1, 0, 41), (False, True, True, 'beta.dat', 1, 0, 41),
+                (True, False, True, 'prior', 0, 0, 17), (False, False, False, 'prior', 77, 2, 61)):
+            with self.subTest(logs=logs, first=first, valid=valid):
+                inputs = (('LOGS', 'BOOLEAN', logs), ('FIRST_PAGE', 'BOOLEAN', first), ('VALID', 'BOOLEAN', valid),
+                          ('EMPTY_PAGE', 'INTEGER', 17), ('LISTED', 'INTEGER', 41), ('BAD_PAGE', 'INTEGER', 61))
+                context = dict(files={'alpha.log': '', 'beta.dat': ''}, variables=[
+                    dict(program='MAIN', path=name, type=kind, value=value) for name, kind, value in inputs
+                ])
+                doc = self.folder / f'file-list-controls-{logs}-{first}-{valid}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(item['path'], item['certainty']) for item in report['inputs']],
+                                 [('BAD_PAGE', 'conditional'), ('EMPTY_PAGE', 'conditional'), ('FIRST_PAGE', 'required'),
+                                  ('LISTED', 'conditional'), ('LOGS', 'required'), ('VALID', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['NAMES'], values['COUNT'], values['S'], values['RESULT']),
+                                 ([row, 'tail'], count, code, expected))
+
+    def test_linked_file_list_retains_finite_size_metadata(self):
+        small = f"{'item':<8}.{'dat':<11}{1:<5}" + ' ' * 15
+        large = f"{'item':<8}.{'dat':<11}{8:<5}" + ' ' * 15
+        main = self.module(
+            'MAIN', "OPEN FILE f('WB','item.dat') IF choose THEN WRITE f(19::1) ELSE WRITE f(23,24) ENDIF CLOSE FILE f "
+                    "FILE_LIST('*.dat',0,4,names,count,s) "
+                    f"SELECT names[1] OF CASE('{small}'): result=low CASE('{large}'): result=high ENDSELECT",
+            'VAR f:FILE choose:BOOLEAN names:ARRAY[1] OF STRING[40] count,s,result,low,high:INTEGER',
+        )
+        for choose, row, expected in ((True, small, 17), (False, large, 41)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=17),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=41),
+                ])
+                doc = self.folder / f'file-list-possible-sizes-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(item['path'], item['certainty']) for item in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['NAMES'], values['COUNT'], values['S'], values['RESULT']), ([row], 1, 0, expected))
+
+    def test_linked_file_list_failure_keeps_entire_buffer_and_count(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE f('WB','oversized.bin') CLOSE FILE f ENDIF "
+                    "names[1]='prior' names[2]='tail' count=77 FILE_LIST('*.bin',0,0,names,count,s) "
+                    "SELECT names[1] OF CASE('prior'): result=failed_case CASE('a.bin'): result=good_case ENDSELECT",
+            'VAR f:FILE choose:BOOLEAN names:ARRAY[2] OF STRING[8] count,s,result,good_case,failed_case:INTEGER',
+        )
+        for choose, row, count, code, expected in ((True, 'prior', 77, 3, 17), (False, 'a.bin', 1, 0, 41)):
+            with self.subTest(choose=choose):
+                context = dict(files={'a.bin': ''}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FAILED_CASE', type='INTEGER', value=17),
+                    dict(program='MAIN', path='GOOD_CASE', type='INTEGER', value=41),
+                ])
+                doc = self.folder / f'file-list-rejected-page-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(item['path'], item['certainty']) for item in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FAILED_CASE', 'conditional'), ('GOOD_CASE', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['NAMES'], values['COUNT'], values['S'], values['RESULT']),
+                                 ([row, 'tail'], count, code, expected))
+
+    def test_linked_file_list_guard_can_open_a_reported_optional_file(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE seed('WB','maybe.bin') WRITE seed(41) CLOSE FILE seed ENDIF "
+                    "FILE_LIST('*.bin',0,0,names,count,s) IF (s=0) AND (count=1) THEN "
+                    "OPEN FILE f('RB',names[1]) READ f(result) CLOSE FILE f ELSE result=fallback ENDIF",
+            'VAR seed,f:FILE choose:BOOLEAN names:ARRAY[1] OF STRING[16] count,s,result,fallback:INTEGER',
+        )
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'file-list-guarded-open-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_list_counts_only_matching_names_against_case_budget(self):
+        create = ' '.join(f"OPEN FILE f('WB','maybe{index}.bin') CLOSE FILE f" for index in range(4))
+        for pattern, complete in (('*.log', True), ('*.bin', False)):
             main = self.module(
-                'MAIN', "IF choose THEN OPEN FILE f('WB','maybe.bin') WRITE f(19) CLOSE FILE f ENDIF " + statement,
-                'VAR f:FILE choose:BOOLEAN names:ARRAY[2] OF STRING[16] count,s,n:INTEGER',
+                'MAIN', f'IF choose THEN {create} ENDIF ' + f"FILE_LIST('{pattern}',0,0,names,count,s)",
+                'VAR f:FILE choose:BOOLEAN names:ARRAY[4] OF STRING[16] count,s:INTEGER',
             )
-            listing = statement.startswith('FILE_LIST')
             for choose in (True, False):
-                with self.subTest(statement=statement, choose=choose):
-                    context = dict(files={}, variables=[dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)])
-                    doc = self.folder / f'optional-file-partial-{listing}-{choose}.run.json'
+                with self.subTest(pattern=pattern, choose=choose):
+                    context = dict(files={'a.log': ''}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    ])
+                    doc = self.folder / f'file-list-case-budget-{complete}-{choose}.run.json'
                     prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
-                    self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertEqual(report['complete'], complete, [item['code'] for item in report['unresolved']])
                     results = runner.run_document(doc)['results']
-                    self.assertEqual(results['status'], 'completed' if listing or choose else 'failed', results['error'])
-                    if listing:
-                        self.assertEqual(results['programs']['MAIN']['values']['COUNT'], int(choose))
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    self.assertEqual(results['programs']['MAIN']['values']['COUNT'], 1 if complete else 4 * int(choose))
 
     def test_linked_short_alternative_endpoint_keeps_read_partial(self):
         main = self.module(

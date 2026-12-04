@@ -5944,7 +5944,9 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 backend = getattr(self.saved_bindings, 'memory_files', None)
                 if node['value'] == 'FILE_LIST':
-                    code = self.apply_task_file_list(node, operands, status, flow, backend, outputs)
+                    blocks.pop()
+                    self.apply_task_file_list(blocks, scope, node, operands, status, flow, backend, outputs)
+                    return
                 elif node['value'] == 'COMPARE_FILE':
                     code = self.apply_task_file_comparison(node, operands, status, flow, backend, outputs)
                 else:
@@ -5960,21 +5962,66 @@ class _Analyzer(TeachDiscovery):
         self.write(status, code if isinstance(code, _Value) else _Value(code, spec=['INTEGER']), flow, node)
         blocks.pop()
 
-    def apply_task_file_list(self, node, operands, status, flow, backend, outputs):
-        pattern, skip, form, names, count = operands
+    def apply_task_file_list(self, blocks, scope, node, operands, status, flow, backend, outputs):
+        *controls, names, count = operands
         if count.key == status.key:
             raise _TaskOrderUnknown()
         capacity, width = self.catalog_buffer(names)
-        result = outputs.list_page(backend, pattern, skip, form, capacity, ('STRING', width),
-                                   tick=self.tick, line=node.get('line'))
-        if result is None:
-            raise _TaskOrderUnknown()
-        code, values = result
+        alternatives, combinations = [], 1
+        for value in controls:
+            choices = scalar_options(value)
+            if not choices:
+                bounds = integer_value_bounds(value)
+                if bounds is not None and bounds[1] - bounds[0] < MAX_SERVICE_CASES:
+                    choices = range(bounds[0], bounds[1] + 1)
+            combinations *= len(choices)
+            if not choices or combinations > MAX_SERVICE_CASES:
+                raise _TaskOrderUnknown()
+            alternatives.append(choices)
+        pages = {}
+        for pattern, skip, form in product(*alternatives):
+            result = outputs.list_pages(backend, pattern, skip, form, capacity, ('STRING', width),
+                                        tick=self.tick, line=node.get('line'))
+            if result is None:
+                raise _TaskOrderUnknown()
+            for page, present in result.items():
+                pages[page] = pages.get(page, present) & present
+            if len(pages) > MAX_SERVICE_CASES:
+                raise _TaskOrderUnknown()
         self.context('files', None)
-        if code == 0:
-            self.write_task_array_prefix(names, values, flow, node)
-            self.write(count, _Value(len(values), spec=['INTEGER']), flow, node)
-        return code
+
+        def publish(page, branch):
+            code, values = page
+            if code == 0:
+                self.write_task_array_prefix(names, values, branch, node)
+                self.write(count, _Value(len(values), spec=['INTEGER']), branch, node)
+            self.write(status, _Value(code, spec=['INTEGER']), branch, node)
+
+        if len(pages) == 1:
+            publish(next(iter(pages)), flow)
+        elif not self.run_task_file_list_branch(blocks, flow, scope, pages, publish):
+            self.apply_service_cases(flow, pages, publish)
+
+    def run_task_file_list_branch(self, blocks, flow, scope, pages, publish):
+        if (not self.checked_entry_segment or len(self.task_roots) != 1 or not blocks
+                or not isinstance(blocks[-1], tuple)):
+            return False
+        body, index = blocks[-1]
+        if index == len(body) or body[index]['kind'] not in ('if', 'select'):
+            return False
+        # Keep the page, status, and count together through an immediate guard.
+        statement = (body[index],)
+        blocks[-1] = (body, index + 1)
+
+        def arms():
+            for page, present in pages.items():
+                branch = flow.copy()
+                branch.task_file_outputs = flow.task_file_outputs.refine_list_presence(present)
+                publish(page, branch)
+                yield ((statement, 0),), branch, set()
+
+        self.run_task_branches(blocks, flow, scope, arms())
+        return True
 
     def apply_task_file_comparison(self, node, operands, status, flow, backend, outputs):
         left, right, handle, ascii_flag, count = operands
@@ -8136,6 +8183,8 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             key = value.root if value.kind == 'predefined-file' else value.key
             blocks[-1] = replace(consumer, key=key)
+        elif isinstance(consumer, _TaskNamedFile) and consumer.node['value'] == 'FILE_LIST':
+            blocks[-1] = replace(consumer, values=(*consumer.values, value))
         elif isinstance(consumer, (_TaskPathRead, _TaskFile, _TaskNamedFile)):
             blocks[-1] = replace(consumer, values=(*consumer.values, value.constant))
         elif isinstance(consumer, _TaskRead):
