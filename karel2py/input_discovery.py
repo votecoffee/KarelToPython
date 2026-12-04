@@ -7247,19 +7247,23 @@ class _Analyzer(TeachDiscovery):
             cells.append(cell)
         return cells
 
-    def read_array_choices(self, loc, shape, indices, node, flow, conditional, *, staged=False):
-        _, member = _array_dimensions(loc.spec)
+    def read_array_choices(self, loc, shape, indices, node, flow, conditional, *, consumer=None):
         cells = self.array_choice_cells(loc, shape, indices, node)
         if cells is None:
+            if consumer is not None:
+                raise _TaskOrderUnknown()
+            _, member = _array_dimensions(loc.spec)
             return _Value(complete=False, spec=member)
         values = []
         conditional = conditional or len(cells) > 1
         for cell in cells:
-            if staged:
-                values.append(self.read_task_scalar(cell, node, flow, conditional=conditional))
+            if consumer is not None:
+                if self.variable_path_storage(cell, flow, conditional) is not True:
+                    raise _TaskOrderUnknown()
+                values.append(self.read_task_selected_value(cell, node, flow, consumer, conditional))
             else:
                 values.append(self.read(cell, node, flow, conditional))
-        return values[0] if len(values) == 1 else _merged_value(values, member)
+        return values[0] if len(values) == 1 else _merged_value(values, cells[0].spec)
 
     def write_array_choices(self, cells, value, flow, node):
         if len(cells) == 1:
@@ -7281,6 +7285,13 @@ class _Analyzer(TeachDiscovery):
         if missing_byte or self.leaf_uninitialized(loc, flow):
             raise _TaskOrderUnknown()
         return self.read(loc, node, flow, not self.checked_entry_segment if conditional is None else conditional)
+
+    def read_task_selected_value(self, loc, node, flow, consumer, conditional):
+        if loc.spec[0] not in TASK_DATA_AGGREGATES:
+            return self.read_task_scalar(loc, node, flow, conditional=conditional)
+        writing = isinstance(consumer, _TaskWrite)
+        self.task_data_schema(loc.spec, max_leaves=1024 if writing else MAX_FACTS)
+        return self.read(loc, node, flow, conditional, partial=not writing)
 
     def start_task_selection(self, blocks, flow, node, consumer, *, reading=False, assignment=None):
         root, selectors = node, []
@@ -7344,12 +7355,16 @@ class _Analyzer(TeachDiscovery):
             passing_reference = isinstance(consumer, _TaskArguments) and not selection.reading
             if (self.checked_entry_segment and len(self.task_roots) == 1 and not tail
                     and (reading or assigning or read_target or passing_reference)):
-                shape = self.array_selection_shape(location, len(selection.indices), allow_aggregate=read_target)
+                shape = self.array_selection_shape(location, len(selection.indices),
+                                                   allow_aggregate=reading or read_target or passing_reference)
                 if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
                     blocks.pop()
                     if reading:
-                        value = self.read_array_choices(location, shape, selection.indices, node, flow, False, staged=True)
-                        if not value.complete:
+                        value = self.read_array_choices(location, shape, selection.indices, node, flow, False,
+                                                        consumer=consumer)
+                        if value.spec[0] in TASK_DATA_AGGREGATES:
+                            self.checked_task_data_capture(value)
+                        elif not value.complete:
                             raise _TaskOrderUnknown()
                         self.consume_task_value(blocks, flow, consumer, value)
                         return
@@ -7421,12 +7436,8 @@ class _Analyzer(TeachDiscovery):
                 if task_resource_storage(loc.spec):
                     self.checked_task_resource_schema(loc.spec)
                 value = _Value(spec=loc.spec)
-            elif loc.spec[0] in TASK_DATA_AGGREGATES:
-                writing = isinstance(consumer, _TaskWrite)
-                self.task_data_schema(loc.spec, max_leaves=1024 if writing else MAX_FACTS)
-                value = self.read(loc, selection.node, flow, not self.checked_entry_segment, partial=not writing)
             else:
-                value = self.read_task_scalar(loc, selection.node, flow)
+                value = self.read_task_selected_value(loc, selection.node, flow, consumer, not self.checked_entry_segment)
             self.consume_task_value(blocks, flow, consumer, value)
         elif isinstance(consumer, _TaskRepeatCapture):
             self.consume_task_value(blocks, flow, consumer, loc)
@@ -7710,11 +7721,13 @@ class _Analyzer(TeachDiscovery):
         return _Value(result)
 
     def capture_task_reference_choices(self, blocks, flow, scope, arguments, cells, operands):
+        if not self.task_read_data_storage(cells[0].spec):
+            raise _TaskOrderUnknown()
         if len(cells) == 1:
             blocks[-1] = replace(arguments, actuals=(*arguments.actuals, cells[0]))
             return
         spec = self.plan['routines'][arguments.call['value']]['result']
-        if arguments.consumer is not None and (not spec or spec[0] not in SCALARS):
+        if arguments.consumer is not None and (not spec or not self.task_read_data_storage(spec)):
             raise _TaskOrderUnknown()
         # Trailing direct indexes retain their values until argument capture completes.
         selectors = []
@@ -7741,6 +7754,10 @@ class _Analyzer(TeachDiscovery):
         if results is not None:
             if len(results.values) != len(cells):
                 raise _TaskOrderUnknown()
+            if spec[0] in TASK_DATA_AGGREGATES:
+                if any(value.spec != results.values[0].spec for value in results.values):
+                    raise _TaskOrderUnknown()
+                self.tick(sum(len(value.facts) for value in results.values))
             self.consume_task_value(blocks, flow, arguments.consumer, _merged_value(results.values, spec))
 
     def next_task_argument(self, blocks, flow, scope, arguments):

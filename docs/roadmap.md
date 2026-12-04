@@ -178,8 +178,9 @@ through matching binary fields. Ordinary scalar array reads and assignments
 can use these choices and bounds directly. Memory FILE READ can also use them
 to select scalar cells, ordinary rows and planes, and data record elements.
 Discovery validates complete POSITION values and checked CONFIG turn fields.
-Checked procedures and scalar functions can also receive bounded scalar array
-cells by reference, with later arguments evaluated after the reference binds.
+Checked routines can receive bounded scalar cells, data records, and named
+ARRAY elements by reference, and capture private ARRAY prefixes passed by value.
+Discovery joins compatible scalar and data aggregate returns.
 Discovery also tracks disjoint outputs for guarded ordinary FOR counters.
 Discovery tracks numbered handler activation within
 each invocation and follows emitted motion capture order.
@@ -194,9 +195,9 @@ document and reports changed, omitted and unresolved inputs.
    conversions, FILE reads of untracked data, wildcard file management on
    additional backends, additional FILE transports, and unresolved FILE capture
    selectors. For entry programs, retain more file state across unsupported
-   operations and extend bounded computed selectors to aggregate references,
-   routines with aggregate results, resource READ destinations, and other
-   resource accesses with verifiable destinations.
+   operations and extend bounded computed selectors to resource arguments and
+   results, resource READ destinations, and other resource accesses with
+   verifiable destinations.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model
    additional synchronization and handler rearming where order and targets

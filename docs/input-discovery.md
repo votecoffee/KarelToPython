@@ -1142,13 +1142,18 @@ variant. An editable binary `CONFIG` turn field needs proven values or bounds
 within the supported turn range. Resource-bearing destinations remain unresolved
 when selected this way.
 
-A checked procedure or scalar function can take a bounded scalar array cell
-by reference. Discovery captures the cell before evaluating later arguments,
-then follows the remaining arguments and call for each possible cell. Direct
+A checked routine can take a bounded scalar cell, data record, or named ARRAY
+element by reference. Discovery captures the location before evaluating later
+arguments and follows the rest of the call for each possible selection. Direct
 index variables retain their captured values on each path until source code
-changes them. This lets repeated references use the same selected cell and
+changes them. This lets repeated references use the same selected storage and
 keeps read-before-write inputs conditional when only some choices need them.
-Discovery joins scalar results and checked memory FILE effects after the call.
+Flat ARRAY row and plane arguments passed by value capture private data before
+later arguments run. Discovery joins checked memory FILE effects and scalar or
+data aggregate results after the call. Aggregate results must have the same
+concrete schema across the possibilities. Missing scalar fields can remain
+missing in the returned copy. Checked integer addition and subtraction can
+retain small sets of field values for later selectors and `SELECT` cases.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

@@ -802,6 +802,109 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(values['ITEMS'][values['ROW'] - 1][values['COL'] - 1], answer)
                 self.assertEqual((values['N'], values['DECODED'], values['RESULT']), (answer, answer, expected))
 
+    def test_linked_bounded_record_references_merge_detached_results(self):
+        types = 'TYPE packet_t=STRUCTURE code:INTEGER amount:INTEGER tag:INTEGER spare:INTEGER ENDSTRUCTURE '
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','selector') "
+                    'IF choose THEN WRITE stream(1) ELSE WRITE stream(3) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(slot) CLOSE FILE stream "
+                    'bank[1].tag=110 bank[3].tag=310 received=mutate(bank[slot],bank[slot],slot) '
+                    'SELECT received.code OF CASE(41): result=received.amount+low '
+                    'CASE(73): result=received.amount+high ENDSELECT',
+            types+'VAR stream:FILE choose:BOOLEAN bank:ARRAY[3] OF packet_t received:packet_t slot,result,low,high:INTEGER',
+            'ROUTINE mutate(a,b:packet_t; idx:INTEGER):packet_t FROM LIB',
+        )
+        library = self.module(
+            'LIB', '', types,
+            'ROUTINE mutate(a,b:packet_t; idx:INTEGER):packet_t '
+            'BEGIN IF idx=1 THEN a.code=41 ELSE a.code=73 ENDIF a.amount=5 RETURN(b) END mutate',
+        )
+        for choose, code, tag, expected in ((True, 41, 110, 25), (False, 73, 310, 35)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=20),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=30),
+                ])
+                doc = self.folder / f'bounded-record-result-{choose}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BANK[1]', 'conditional'), ('BANK[3]', 'conditional'),
+                                  ('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual(values['RECEIVED'], {'CODE': code, 'AMOUNT': 5, 'TAG': tag, 'SPARE': MISSING})
+                self.assertEqual(values['BANK'][values['SLOT']-1], values['RECEIVED'])
+                self.assertEqual(values['RESULT'], expected)
+
+    def test_linked_bounded_flat_array_row_is_a_private_argument(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','selector') "
+                    'IF choose THEN WRITE stream(1) ELSE WRITE stream(3) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(slot) CLOSE FILE stream "
+                    'matrix[1,1]=17 matrix[3,1]=31 snapshot(matrix[slot],seen) '
+                    'IF (matrix[1,1]=17) AND (matrix[3,1]=31) THEN '
+                    'SELECT seen OF CASE(18): result=low CASE(32): result=high ENDSELECT '
+                    'ELSE result=unexpected ENDIF',
+            'VAR stream:FILE choose:BOOLEAN matrix:ARRAY[3,2] OF INTEGER slot,seen,result,low,high,unexpected:INTEGER',
+            'ROUTINE snapshot(v:ARRAY[2] OF INTEGER; n:INTEGER) FROM LIB',
+        )
+        library = self.module('LIB', '', '',
+                              'ROUTINE snapshot(v:ARRAY[2] OF INTEGER; n:INTEGER) BEGIN n=v[1]+1 v[1]=99 END snapshot')
+        for choose, seen, expected in ((True, 18, 20), (False, 32, 30)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=20),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=30),
+                ])
+                doc = self.folder / f'bounded-private-row-{choose}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional'),
+                                  ('MATRIX[1]', 'conditional'), ('MATRIX[3]', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['MATRIX'][0][0], values['MATRIX'][2][0], values['SEEN'], values['RESULT']),
+                                 (17, 31, seen, expected))
+
+    def test_linked_bounded_named_array_reference_preserves_return_shape(self):
+        types = 'TYPE row_t=ARRAY[2] OF INTEGER '
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','selector') "
+                    'IF choose THEN WRITE stream(1) ELSE WRITE stream(2) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','selector') READ stream(slot) CLOSE FILE stream "
+                    'table[1,1]=17 table[2,1]=31 received=mutate_row(table[slot]) '
+                    'SELECT received[1] OF CASE(17): result=received[2]+low CASE(31): result=received[2]+high ENDSELECT',
+            types+'VAR stream:FILE choose:BOOLEAN table:ARRAY[2] OF row_t received:row_t slot,result,low,high:INTEGER',
+            'ROUTINE mutate_row(v:row_t):row_t FROM LIB',
+        )
+        library = self.module('LIB', '', types, 'ROUTINE mutate_row(v:row_t):row_t BEGIN v[2]=41 RETURN(v) END mutate_row')
+        for choose, first, expected in ((True, 17, 61), (False, 31, 71)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=20),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=30),
+                ])
+                doc = self.folder / f'bounded-named-array-result-{choose}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['TABLE'][values['SLOT'] - 1], values['RECEIVED'], values['RESULT']),
+                                 ([first, 41], [first, 41], expected))
+
     def test_linked_guarded_index_reads_a_scalar_for_binary_write(self):
         main = self.module(
             'MAIN', "OPEN FILE source('RB','seed') READ source(supplied) CLOSE FILE source "

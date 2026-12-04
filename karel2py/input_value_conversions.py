@@ -70,7 +70,7 @@ def integer_value_bounds(value):
 
 
 def integer_operator_result(operator, values):
-    """Retain bounds for integer operations that are safe throughout the operands' ranges."""
+    """Retain bounds and small exact choice sets for checked integer operations."""
     limits = [integer_value_bounds(value) for value in values]
     if any(limit is None for limit in limits):
         return None
@@ -102,7 +102,18 @@ def integer_operator_result(operator, values):
         return None
     if lo == hi:
         return Value(lo, spec=['INTEGER'])
-    return Value(spec=['INTEGER'], integer_bounds=(lo, hi))
+    choices = ()
+    if operator in ('+', '-') and hi < upper:
+        # A set containing MAXINT cannot be carried through INTEGER storage.
+        options = [scalar_options(value) for value in values]
+        if 1 <= math.prod(map(len, options)) <= MAX_SERVICE_CASES:
+            sign = 1 if operator == '+' else -1
+            if len(options) == 1:
+                results = (sign * value for value in options[0])
+            else:
+                results = (left + sign * right for left, right in product(*options))
+            choices = merge_scalar_choices((result,) for result in results)
+    return Value(spec=['INTEGER'], scalar_choices=choices, integer_bounds=(lo, hi))
 
 
 def operand_cases(values, indices):
