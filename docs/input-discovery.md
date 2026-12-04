@@ -1139,8 +1139,7 @@ that holds a data record. The decoder consumes one instance of the aggregate's
 fields and updates those fields together in each possible destination. Each
 whole `POSITION` still needs a valid orientation in every retained file
 variant. An editable binary `CONFIG` turn field needs proven values or bounds
-within the supported turn range. Resource-bearing destinations remain unresolved
-when selected this way.
+within the supported turn range.
 
 A checked routine can take a bounded scalar cell, data record, or named ARRAY
 element by reference. Discovery captures the location before evaluating later
@@ -1173,6 +1172,14 @@ results from checked routines. PATH snapshots need matching schemas and node
 counts for every cell. Queue snapshots need matching initialization, entry IDs
 and sequence numbers. They retain common values and can move to a fresh
 backing buffer. The original storage keeps its own values and bindings.
+
+A memory FILE `READ` can target a bounded PATH or queue selection, including
+supported bank components and PATH ranges. Discovery captures the selected
+receiver before evaluating later bounds or format operands. It validates the
+entire batch for each possible layout and retains the resulting cursor options.
+A candidate with an invalid layout or insufficient data leaves discovery
+partial. The runtime validates the batch before applying transfer writes or
+advancing the cursor.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

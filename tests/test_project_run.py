@@ -3187,6 +3187,93 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertEqual(values['BANK'][0][0]['entries'], [[1, 17], [2, 19]])
                     self.assertEqual(values['BANK'][2][0]['entries'], [[1, 17], [2, 31]])
 
+    def test_linked_bounded_path_range_read_keeps_receiver_and_per_choice_cursor(self):
+        types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'head_t=STRUCTURE total:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t PATHHEADER=head_t ')
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','choice') "
+                    'IF choose THEN WRITE stream(1) ELSE WRITE stream(3) ENDIF '
+                    "CLOSE FILE stream OPEN FILE stream('RB','choice') READ stream(slot) CLOSE FILE stream "
+                    'bank[1].total=90 bank[3].total=93 '
+                    'APPEND_NODE(bank[1],status) APPEND_NODE(bank[3],status) APPEND_NODE(bank[3],status) '
+                    'bank[1,1].amount=10 bank[3,1].amount=30 bank[3,2].amount=31 '
+                    "OPEN FILE stream('RWB','data') WRITE stream(7,11,22,33,44) SET_FILE_POS(stream,0,status) "
+                    'READ stream(head,bank[slot,retarget(slot)..0],tail) pos=GET_FILE_POS(stream) '
+                    'SELECT pos OF CASE(16): result=tail+low CASE(20): result=tail+high ENDSELECT',
+            types+'VAR stream:FILE choose:BOOLEAN bank:ARRAY[3] OF route_t slot,status,head,tail,pos,result,low,high:INTEGER',
+            'ROUTINE retarget(i:INTEGER):INTEGER FROM LIB',
+        )
+        library = self.module('LIB', '', '',
+                              'ROUTINE retarget(i:INTEGER):INTEGER VAR n:INTEGER '
+                              'BEGIN IF i=1 THEN n=1 ELSE n=2 ENDIF i=2 RETURN(n) END retarget')
+        for choose, pos, tail, expected in ((True, 16, 33, 53), (False, 20, 44, 74)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=20),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=30),
+                ])
+                doc = self.folder / f'bounded-path-read-{choose}.run.json'
+                prepared = create_project_document([main, library], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['HEAD'], values['TAIL'], values['POS'], values['RESULT']),
+                                 (2, 7, tail, pos, expected))
+                selected = values['BANK'][0 if choose else 2]
+                self.assertEqual(selected['data'], {'TOTAL': 22 if choose else 33})
+                self.assertEqual([entry['AMOUNT'] for entry in selected['nodes']], [11] if choose else [22, 11])
+
+    def test_linked_bounded_queue_read_validates_the_whole_batch_for_each_layout(self):
+        for truncated in (False, True):
+            payload = '7,17,19' if truncated else '7,17,19,41'
+            main = self.module(
+                'MAIN', "OPEN FILE stream('WB','choice') "
+                        'IF choose THEN WRITE stream(1) ELSE WRITE stream(3) ENDIF '
+                        "CLOSE FILE stream OPEN FILE stream('RB','choice') READ stream(slot) CLOSE FILE stream "
+                        'INIT_QUEUE(bank[1]) INIT_QUEUE(bank[3]) head=77 tail=88 '
+                        'APPEND_QUEUE(10,bank[1],first_buf,key,status) APPEND_QUEUE(30,bank[3],last_buf,key,status) '
+                        'APPEND_QUEUE(31,bank[3],last_buf,key,status) '
+                        f"OPEN FILE stream('RWB','data') WRITE stream({payload}) SET_FILE_POS(stream,0,status) "
+                        'READ stream(head,bank[slot],tail) pos=GET_FILE_POS(stream) '
+                        'COPY_QUEUE(bank[1],first_buf,0,0,copy,count,status) '
+                        'IF count=1 THEN SELECT pos OF CASE(12): result=tail+low CASE(16): result=tail+high ENDSELECT '
+                        'ELSE result=unexpected ENDIF',
+                'VAR stream:FILE choose:BOOLEAN bank:ARRAY[3] OF QUEUE_TYPE first_buf,last_buf,copy:ARRAY[2] OF INTEGER '
+                'slot,key,status,head,tail,pos,count,result,low,high,unexpected:INTEGER',
+            )
+            for choose in (True, False):
+                with self.subTest(truncated=truncated, choose=choose):
+                    context = dict(files={}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                        dict(program='MAIN', path='LOW', type='INTEGER', value=20),
+                        dict(program='MAIN', path='HIGH', type='INTEGER', value=30),
+                    ])
+                    doc = self.folder / f'bounded-queue-read-{truncated}-{choose}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertEqual(report['complete'], not truncated, [item['code'] for item in report['unresolved']])
+                    if not truncated:
+                        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                         [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                    results = runner.run_document(doc)['results']
+                    values = results['programs']['MAIN']['values']
+                    if truncated and not choose:
+                        self.assertEqual(results['status'], 'failed')
+                        self.assertEqual((values['HEAD'], values['TAIL'], values['STREAM']['position']), (77, 88, 0))
+                        self.assertEqual(values['BANK'][0]['entries'], [[1, 10]])
+                        self.assertEqual(values['BANK'][2]['entries'], [[1, 30], [2, 31]])
+                    else:
+                        self.assertEqual(results['status'], 'completed', results['error'])
+                        self.assertEqual((values['HEAD'], values['TAIL'], values['POS'], values['COUNT'], values['RESULT']),
+                                         (7, 19, 12, 1, 39) if choose else (7, 41, 16, 1, 71))
+                        self.assertEqual(values['BANK'][0]['entries'], [[1, 17 if choose else 10]])
+                        self.assertEqual(values['BANK'][2]['entries'], [[1, 30], [2, 31]] if choose else [[1, 17], [2, 19]])
+
     def test_linked_default_file_read_keeps_dependency_when_selector_is_editable(self):
         lib = self.module('LIB', declarations='\n%CRTDEVICE\nVAR status:INTEGER',
                           routines='ROUTINE receive(v:INTEGER) BEGIN READ(v) END receive')

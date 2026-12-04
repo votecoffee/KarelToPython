@@ -5511,9 +5511,13 @@ class _Analyzer(TeachDiscovery):
 
     def run_task_guard(self, blocks, flow, rules, node, guard):
         paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
-        arms = (((node['body'] if selected else node['alternate'], 0), branch, required)
-                for selected, branch, required in paths)
-        self.run_task_branches(blocks, flow, rules, arms)
+
+        def arms():
+            for selected, branch, required in paths:
+                body = node['body'] if selected else node['alternate']
+                yield ((body, 0),), branch, required
+
+        self.run_task_branches(blocks, flow, rules, arms())
 
     def run_task_branches(self, blocks, flow, rules, candidates):
         arms = []
@@ -5522,10 +5526,10 @@ class _Analyzer(TeachDiscovery):
             if len(arms) > MAX_SERVICE_CASES:
                 raise _TaskOrderUnknown()
         if len(arms) == 1:
-            frame, branch, required = arms[0]
+            frames, branch, required = arms[0]
             self.require_task_branch_inputs(required)
             flow.take(branch)
-            blocks.append(frame)
+            blocks.extend(frames)
             return
         if not arms or self.task_branch_depth >= MAX_CALL_DEPTH:
             raise _TaskOrderUnknown()
@@ -5535,8 +5539,8 @@ class _Analyzer(TeachDiscovery):
         outcomes, required = [], []
         self.task_branch_depth += 1
         try:
-            for frame, branch, inputs in arms:
-                fork = [*blocks, frame]
+            for frames, branch, inputs in arms:
+                fork = [*blocks, *frames]
                 self.plan = caller_plan
                 self.frames = caller_frames.copy()
                 self.task_blocks = fork
@@ -6114,6 +6118,20 @@ class _Analyzer(TeachDiscovery):
         fields = tuple(replace(field, alternatives=tuple(locations), choice_operand=read.index)
                        for field, *locations in zip(read.leaves, *other_leaves, strict=True))
         blocks[-1] = replace(read, leaves=fields)
+
+    def run_task_resource_read_choices(self, blocks, flow, scope, selection, cells, operands):
+        # Collection layout can change the width of the entire transfer.
+        # Keep earlier operands and decode the rest of the READ once per choice.
+        depth = 2 if isinstance(selection.consumer, _TaskPathRead) else 1
+        read_frames = tuple(blocks[-depth:])
+        del blocks[-depth:]
+
+        def arms():
+            for cell, branch in self.task_index_choice_flows(cells, operands, flow):
+                selected = replace(selection, location=cell, selectors=(), indices=())
+                yield (*read_frames, selected), branch, set()
+
+        self.run_task_branches(blocks, flow, scope, arms())
 
     def task_read_targets(self, loc, line, record_field):
         spec = tuple_spec(loc.spec)
@@ -7003,7 +7021,7 @@ class _Analyzer(TeachDiscovery):
                     _, selected_labels, body = cases[path.arm]
                     if refine:
                         self.refine_task_matching_label(branch, selected_labels, path)
-                yield (body, 0), branch, set()
+                yield ((body, 0),), branch, set()
 
         self.run_task_branches(blocks, flow, scope, arms())
 
@@ -7356,7 +7374,7 @@ class _Analyzer(TeachDiscovery):
             consumer = selection.consumer
             reading = selection.reading and not isinstance(consumer, (_TaskScalarUninit, _TaskArrayLength))
             assigning = isinstance(consumer, _TaskAssignment) and selection.assignment is not None
-            read_target = isinstance(consumer, _TaskRead)
+            read_target = isinstance(consumer, (_TaskRead, _TaskPathRead))
             passing_reference = isinstance(consumer, _TaskArguments) and not selection.reading
             file_receiver = isinstance(consumer, _TaskFile) and consumer.key is None
             collection_query = isinstance(consumer, (_TaskPathLength, _TaskQueueUninit))
@@ -7380,7 +7398,13 @@ class _Analyzer(TeachDiscovery):
                     if cells is None or self.variable_path_storage(location, flow, False) is not True:
                         raise _TaskOrderUnknown()
                     if read_target:
-                        self.capture_task_read_choices(blocks, cells, flow)
+                        target = cells[0].spec
+                        if path_task_storage(target) or queue_task_storage(target):
+                            self.run_task_resource_read_choices(blocks, flow, scope, selection, cells, operands)
+                        elif isinstance(consumer, _TaskRead):
+                            self.capture_task_read_choices(blocks, cells, flow)
+                        else:
+                            raise _TaskOrderUnknown()
                     elif passing_reference or file_receiver:
                         self.capture_task_reference_choices(blocks, flow, scope, consumer, cells, operands)
                     elif collection_query:
@@ -7735,6 +7759,23 @@ class _Analyzer(TeachDiscovery):
             return _Value(missing, spec=['BOOLEAN'])
         raise _TaskOrderUnknown()
 
+    def task_index_choice_flows(self, cells, operands, flow):
+        # A later computed index may change an earlier index variable.
+        selectors = []
+        for offset, index in enumerate(reversed(operands), 1):
+            while index['kind'] == 'group':
+                index = index['args'][0]
+            if index['kind'] not in ('name', 'literal', 'predefined'):
+                break
+            selector = self.task_select_location(index, flow)
+            if selector is not None and selector.spec[0] in INTEGRAL_TYPES:
+                selectors.append((offset, selector))
+        for cell in cells:
+            branch = flow.copy()
+            for offset, selector in reversed(selectors):
+                self.refine_task_branch_value(branch, selector, (cell.parts[-offset][1],))
+            yield cell, branch
+
     def capture_task_reference_choices(self, blocks, flow, scope, pending, cells, operands):
         receiver_spec = cells[0].spec
         argument = isinstance(pending, _TaskArguments)
@@ -7760,27 +7801,11 @@ class _Analyzer(TeachDiscovery):
         if pending.consumer is not None and (not spec or not (
                 self.task_read_data_storage(spec) or path_task_storage(spec) or queue_task_storage(spec))):
             raise _TaskOrderUnknown()
-        # Trailing direct indexes retain their values until argument capture completes.
-        selectors = []
-        for offset, index in enumerate(reversed(operands), 1):
-            while index['kind'] == 'group':
-                index = index['args'][0]
-            if index['kind'] not in ('name', 'literal', 'predefined'):
-                break
-            selector = self.task_select_location(index, flow)
-            if selector is not None and selector.spec[0] in INTEGRAL_TYPES:
-                selectors.append((offset, selector))
         results = _TaskCallResults() if pending.consumer is not None else None
         blocks.pop()
-
-        def choices():
-            for cell in cells:
-                branch = flow.copy()
-                for offset, selector in reversed(selectors):
-                    self.refine_task_branch_value(branch, selector, (cell.parts[-offset][1],))
-                yield captured(cell, results), branch, set()
-
-        self.run_task_branches(blocks, flow, scope, choices())
+        arms = (((captured(cell, results),), branch, set())
+                for cell, branch in self.task_index_choice_flows(cells, operands, flow))
+        self.run_task_branches(blocks, flow, scope, arms)
         if results is not None:
             if len(results.values) != len(cells):
                 raise _TaskOrderUnknown()
