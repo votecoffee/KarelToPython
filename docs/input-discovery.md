@@ -1081,11 +1081,18 @@ positions per open descriptor. A read stays partial if any possible cursor
 can run past the end or if only some versions yield an uninitialized value.
 
 Text and binary writes use each retained cursor and check capacity before
-updating the images. Append modes use each version's proven end of file,
-even after a seek. `UD` updates must fit within every version at its own
-cursor. `COMPARE_FILE` reports also follow the retained destination offsets
-when their exact size or upper bound fits. Discovery stays partial when a
-write position, required length, or enough capacity cannot be proved.
+updating the images. Append modes use each version's end of file even after
+a seek. A write after `SET_FILE_POS(file,-1,status)` can also use the end
+of file in a writable non-append mode. If the length is only bounded,
+discovery checks capacity at the upper bound and preserves the known prefix.
+Bytes written at a variable offset remain unresolved for absolute reads.
+At end of file, `BYTES_AHEAD` and `BYTES_LEFT` return zero even when
+`GET_FILE_POS` is still unknown.
+
+`UD` updates must fit within every version at its own cursor. `COMPARE_FILE`
+reports also follow the retained destination offsets when their exact size
+or upper bound fits. Discovery stays partial when a write position,
+required length, or enough capacity cannot be proved.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

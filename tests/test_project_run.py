@@ -659,6 +659,93 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 2)
         self.assertEqual(bytes.fromhex(results['context']['files']['report']['hex']), ('AA' + pad).encode('ascii'))
 
+    def test_linked_bounded_append_preserves_prefix_and_end_across_branches(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RW','report') WRITE stream('TAG!') "
+                    "COMPARE_FILE('a','b',stream,FALSE,diff,status) before_close=BYTES_LEFT(stream) "
+                    "CLOSE FILE stream OPEN FILE stream('AP','report') on_open=BYTES_LEFT(stream) "
+                    'SET_FILE_POS(stream,0,status) '
+                    "IF choose THEN WRITE stream('ABC',CR) ELSE WRITE stream('YZ',CR) ENDIF "
+                    'BYTES_AHEAD(stream,ahead,status) end_pos=GET_FILE_POS(stream) CLOSE FILE stream '
+                    "OPEN FILE stream('RB','report') READ stream(head::4) "
+                    'SET_FILE_POS(stream,-1,status) after_seek=BYTES_LEFT(stream) CLOSE FILE stream '
+                    "IF (before_close=0) AND (on_open=0) AND (ahead=0) AND (after_seek=0) AND (head='TAG!') "
+                    'THEN result=diff+bias ELSE result=unused ENDIF',
+            'VAR stream:FILE choose:BOOLEAN head:STRING[4] '
+            'diff,status,end_pos,before_close,on_open,ahead,after_seek,result,bias,unused:INTEGER',
+        )
+        for choose, data, suffix, expected in ((True, 'x', b'ABC\n', 3), (False, 'y', b'YZ\n', 4)):
+            with self.subTest(choose=choose):
+                context = dict(files={'a': 'x', 'b': data}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='BIAS', type='INTEGER', value=3),
+                ])
+                doc = self.folder / f'bounded-append-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'required'), ('CHOOSE', 'required')])
+                self.assertEqual(report['context_requirements'],
+                                 [{'service': 'files', 'address': name} for name in ('a', 'b')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                file_bytes = bytes.fromhex(results['context']['files']['report']['hex'])
+                self.assertEqual((values['RESULT'], values['END_POS'], values['AHEAD']), (expected, len(file_bytes), 0))
+                self.assertTrue(file_bytes.startswith(b'TAG!'))
+                self.assertTrue(file_bytes.endswith(suffix))
+                self.assertEqual(json.loads(file_bytes[4:-len(suffix)])['first_difference'], expected - 3)
+
+    def test_linked_bounded_eof_seek_allows_binary_write_and_another_report(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RWB','report') WRITE stream('XYZ') "
+                    "COMPARE_FILE('a','b',stream,FALSE,first_diff,status) "
+                    'SET_FILE_POS(stream,-1,status) WRITE stream(supplied) after_write=BYTES_LEFT(stream) '
+                    "COMPARE_FILE('a','b',stream,FALSE,second_diff,status) after_report=BYTES_LEFT(stream) "
+                    'SET_FILE_POS(stream,0,status) READ stream(head::3) CLOSE FILE stream '
+                    "IF (after_write=0) AND (after_report=0) AND (head='XYZ') "
+                    'THEN result=first_diff+second_diff+bias ELSE result=unused ENDIF',
+            'VAR stream:FILE head:STRING[3] '
+            'first_diff,second_diff,status,after_write,after_report,result,bias,unused,supplied:INTEGER',
+        )
+        context = dict(files={'a': 'x', 'b': 'y'}, variables=[
+            dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=42),
+            dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+        ])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('BIAS', 'required'), ('SUPPLIED', 'required')])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 3)
+        file_bytes = bytes.fromhex(results['context']['files']['report']['hex'])
+        first, second = file_bytes.split(b'*\0\0\0')
+        self.assertTrue(first.startswith(b'XYZ'))
+        self.assertEqual(first[3:], second)
+        self.assertEqual(json.loads(second)['first_difference'], 1)
+
+    def test_linked_bounded_cursor_join_does_not_assume_eof_after_absolute_seek(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RWB','report') WRITE stream('TAG') "
+                    "COMPARE_FILE('a','b',stream,FALSE,diff,status) "
+                    'IF choose THEN SET_FILE_POS(stream,-1,status) ELSE SET_FILE_POS(stream,0,status) ENDIF '
+                    "WRITE stream('X') CLOSE FILE stream",
+            'VAR stream:FILE choose:BOOLEAN diff,status:INTEGER',
+        )
+        context = dict(files={'a': 'x', 'b': 'y'}, variables=[
+            dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False),
+        ])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertTrue(report['unresolved'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertTrue(bytes.fromhex(results['context']['files']['report']['hex']).startswith(b'XAG'))
+
     def test_linked_branch_file_join_does_not_hide_maybe_uninitialized_short(self):
         main = self.module(
             'MAIN', "OPEN FILE stream('WB','out') IF choose THEN WRITE stream(7::2) "
