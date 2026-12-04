@@ -213,14 +213,9 @@ class _MemoryImage:
             return replace(unique[0], uncertain_extent=self.uncertain_extent)
         return replace(self, spans=(), alternatives=unique, saved_available=False)
 
-    def edit_variants(self, edit, min_end, max_end, byte_budget, span_budget, *, tick):
-        width = len(self.alternatives)
-        edited = []
-        for image in self.alternatives:
-            lo, hi = image.uncertain_extent
-            changed = edit(image, byte_budget // width, span_budget // width)
-            edited.append(replace(changed, uncertain_extent=(max(lo, min_end), max(hi, max_end))))
-        return self.keep_variants(edited, byte_budget, span_budget, tick=tick)
+    def with_write_extent(self, min_end, max_end):
+        minimum, maximum = self.uncertain_extent
+        return replace(self, uncertain_extent=(max(minimum, min_end), max(maximum, max_end)))
 
     def _outside(self, start, end, *, tick):
         before, after = [], []
@@ -245,13 +240,8 @@ class _MemoryImage:
         return replace(self, spans=tuple(spans))
 
     def overwrite(self, start, end, payloads, handle, byte_budget, span_budget, *, tick):
-        if self.alternatives:
-            return self.edit_variants(
-                lambda image, byte_cap, span_cap: image.overwrite(
-                    start, end, payloads, handle, byte_cap, span_cap, tick=tick,
-                ),
-                end, end, byte_budget, span_budget, tick=tick,
-            )
+        if start == end:
+            return self
         before, after = self._outside(start, end, tick=tick)
         retained = sum(len(span.data) for span in (*before, *after) if span.data is not None)
         changes = []
@@ -271,16 +261,10 @@ class _MemoryImage:
             stop = start + payload.size
             changes.append(_ByteSpan(start, stop, data, field))
             start = stop
-        return self._replace_spans(before, changes, after, span_budget, tick=tick)
+        changed = self._replace_spans(before, changes, after, span_budget, tick=tick)
+        return changed.with_write_extent(end, end)
 
     def overwrite_comparison(self, start, prefix, min_end, end, byte_budget, span_budget, *, tick):
-        if self.alternatives:
-            return self.edit_variants(
-                lambda image, byte_cap, span_cap: image.overwrite_comparison(
-                    start, prefix, min_end, end, byte_cap, span_cap, tick=tick,
-                ),
-                min_end, end, byte_budget, span_budget, tick=tick,
-            )
         before, after = self._outside(start, end, tick=tick)
         retained = sum(len(span.data) for span in (*before, *after) if span.data is not None)
         if retained + len(prefix) <= byte_budget and span_budget:
@@ -289,7 +273,8 @@ class _MemoryImage:
             changes = (_ByteSpan(start, split, prefix), _ByteSpan(split, end, None))
         else:
             changes = (_ByteSpan(start, end, None),)
-        return self._replace_spans(before, changes, after, span_budget, tick=tick)
+        changed = self._replace_spans(before, changes, after, span_budget, tick=tick)
+        return changed.with_write_extent(min_end, end)
 
     def spans_in_range(self, start, end):
         left = bisect_right(self.spans, start, key=lambda span: span.end)
@@ -625,13 +610,11 @@ class MemoryOutputs:
                 return self, code, None, ()
             sources.append((size, image))
         dependencies = tuple(sorted({image.saved_name for _, image in sources if image.saved_name is not None}))
-        size = self.sizes[output.name]
-        image = self.images[output.name]
-        min_extent, max_extent = image.extent(size)
-        start = size if output.appends_at_end else output.position
-        limit = min_extent if output.mode == 'UD' else backend.limit
-        if start is UNKNOWN:
+        sites = self.write_sites(output)
+        if sites is None:
             return None
+        capacity = min((variant.uncertain_extent[0] if output.mode == 'UD' else backend.limit) - start
+                       for variant, start in sites)
         eol = output.format_handle().eol
         if left == right and not ascii_flag:
             # A closed file compared with itself is equal for any input bytes.
@@ -643,27 +626,21 @@ class MemoryOutputs:
         if None in data:
             # Editable data can invalidate ASCII decoding or the start/capacity
             # derived from a seeded destination's cursor and length.
-            if ascii_flag or image.saved_name is not None:
+            if ascii_flag or self.images[output.name].saved_name is not None:
                 return None
             max_offset = max(backend.limit if source.saved_name is not None else source.extent(length)[1]
                              for length, source in sources)
             prefix, min_size, max_size = binary_comparison_bounds(left, right, max_offset, eol)
-            if max_size > limit - start:
+            if max_size > capacity:
                 return None
-            end = start + max_size
-            extent = max(min_extent, start + min_size), max(max_extent, end)
-            size = extent[0] if extent[0] == extent[1] else UNKNOWN
-            byte_budget, span_budget = self.image_budget(output.name, tick=tick)
-            tick(image.retained_spans)
-            image = image.overwrite_comparison(start, prefix, start + min_size, end,
-                                               byte_budget, span_budget, tick=tick)
-            image = replace(image, uncertain_extent=extent)
-            handle = replace(output, position=UNKNOWN, positions=(),
-                             append_ready=output.mode == 'AP' or output.append_ready)
-            updated = replace(self, handles=self.handles | {file_key: handle}, sizes=self.sizes | {output.name: size},
-                              images=self.images | {output.name: image})
+            budget = self.image_budget(output.name, tick=tick)
+            site_budget = tuple(limit // len(sites) for limit in budget)
+            changes = [(variant.overwrite_comparison(start, prefix, start + min_size, start + max_size,
+                                                     *site_budget, tick=tick), UNKNOWN)
+                       for variant, start in sites]
+            updated = self.publish_write(file_key, output, changes, bool(min_size), *budget, tick=tick)
             return updated, 0, UNKNOWN, dependencies
-        count, report = comparison_report(left, right, *data, ascii_flag, limit - start, eol, line, check=tick)
+        count, report = comparison_report(left, right, *data, ascii_flag, capacity, eol, line, check=tick)
         updated = self.write(file_key, backend, [report], line, tick=tick)
         return None if updated is None else (updated, 0, count, dependencies)
 
@@ -719,32 +696,61 @@ class MemoryOutputs:
             return None
         return replace(self, handles=self.handles | {key: replace(output, closed=True, positions=())})
 
+    def write_sites(self, output):
+        """Resolve a write offset for each possible file image and cursor."""
+        variants = self.images[output.name].sized_variants(self.sizes[output.name])
+        if output.appends_at_end:
+            lengths = [variant.uncertain_extent for variant in variants]
+            if any(minimum != maximum for minimum, maximum in lengths):
+                return None
+            return tuple((variant, length) for variant, (length, _) in zip(variants, lengths))
+        positions = output.position_choices(len(variants))
+        if positions is None:
+            return None
+        return tuple((variant, start) for variant, offsets in zip(variants, positions) for start in offsets)
+
+    def publish_write(self, key, output, changes, nonempty, byte_budget, span_budget, *, tick):
+        # A single image may have several cursors, and separate images may
+        # become identical after a write. Coalesce by the updated image.
+        positions = {}
+        for variant, end in changes:
+            positions.setdefault(variant, set()).add(end)
+        if len(positions) == 1:
+            image = next(iter(positions))
+            extent = image.uncertain_extent
+        else:
+            extent = (min(variant.uncertain_extent[0] for variant in positions),
+                      max(variant.uncertain_extent[1] for variant in positions))
+            image = replace(self.images[output.name], uncertain_extent=extent)
+            image = image.keep_variants(positions, byte_budget, span_budget, tick=tick)
+        size = extent[0] if extent[0] == extent[1] else UNKNOWN
+        name = output.name
+        variants = image.variants()
+        offsets = {end for row in positions.values() for end in row}
+        position = next(iter(offsets)) if len(offsets) == 1 else UNKNOWN
+        append_ready = output.append_ready or (output.mode == 'AP' and nonempty)
+        handle = replace(output, position=position, positions=(), append_ready=append_ready)
+        if len(offsets) > 1 and UNKNOWN not in offsets and positions.keys() == set(variants):
+            handle = handle.at_positions(positions[variant] for variant in variants)
+        return MemoryOutputs(self.handles | {key: handle}, self.sizes | {name: size}, self.images | {name: image})
+
     def write(self, key, backend, pieces, line, *, tick):
         output = self.descriptor(key)
-        if output.closed:
+        if type(backend) is not MemoryFiles or output.closed:
+            return None
+        sites = self.write_sites(output)
+        if sites is None:
             return None
         payloads = _write_payloads(pieces, line)
         width = sum(payload.size for payload in payloads)
-        name = output.name
-        prior_size = self.sizes[name]
-        if output.position is UNKNOWN or (prior_size is UNKNOWN and output.appends_at_end):
-            return None
-        image = self.images[name]
-        minimum, maximum = image.extent(prior_size)
-        if prior_size is UNKNOWN and output.mode == 'UD' and output.position + width > minimum:
-            return None
-        start = backend._write_start(output, minimum, width, line)
-        end = start + width
-        extent = max(minimum, end), max(maximum, end)
-        size = extent[0] if extent[0] == extent[1] else UNKNOWN
-        images = self.images
-        if width:
-            byte_budget, span_budget = self.image_budget(name, tick=tick)
-            tick(image.retained_spans)
-            modified = image.overwrite(start, end, payloads, output.format_handle(), byte_budget, span_budget, tick=tick)
-            images = images | {name: replace(modified, uncertain_extent=extent)}
-        handle = replace(output, position=end, append_ready=output.append_ready or (output.mode == 'AP' and width > 0))
-        return MemoryOutputs(self.handles | {key: handle}, self.sizes | {name: size}, images)
+        starts = [(variant, backend._write_start(replace(output, position=start), variant.uncertain_extent[0],
+                                                 width, line)) for variant, start in sites]
+        budget = self.image_budget(output.name, tick=tick)
+        site_budget = tuple(limit // len(sites) for limit in budget)
+        handle = output.format_handle()
+        changes = [(variant.overwrite(start, start + width, payloads, handle, *site_budget, tick=tick), start + width)
+                   for variant, start in starts]
+        return self.publish_write(key, output, changes, bool(width), *budget, tick=tick)
 
     def read(self, key, backend, targets, formats, breaks, line, *, tick):
         """Validate the whole READ for every retained image before publishing facts."""
