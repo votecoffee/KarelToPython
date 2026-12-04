@@ -60,10 +60,11 @@ from .inspection import (
     program_list_page, variable_list_page,
 )
 from .input_value_conversions import (
-    MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value, array_dimensions as _array_dimensions,
+    MAX_SERVICE_CASES, ORDERED_INTEGER_COMPARISONS, SCALARS, UNKNOWN, Value as _Value,
+    array_dimensions as _array_dimensions,
     array_prefix_addresses, array_prefix_values, convert_value_facts, detached_facts, editable_aggregate_fields,
     integer_operator_result, integer_value_bounds, materialized_value, merge_scalar_choices, operand_cases,
-    scalar_options, stored_value as _stored_value,
+    scalar_options, split_integer_comparison, stored_value as _stored_value,
     variable_array_prefix_size, variable_transfer_policy,
 )
 from .schema_conversion import DATA_AGGREGATE_CONVERTERS, MODEL_CONVERSIONS, pythonic_schema_conversion
@@ -751,6 +752,8 @@ class _Analyzer(TeachDiscovery):
         self.checked_child_segment = False
         self.checked_entry_segment = False
         self.task_blocks = ()
+        self.integer_branch_depth = 0
+        self.entry_initial_queues = {}
         self.capture_values = {}
         self.track_handlers = track_handlers
         self.saw_handler = False
@@ -5282,8 +5285,8 @@ class _Analyzer(TeachDiscovery):
         owner = self.frames[-1]['key'][0] if self.frames else self.task_roots[-1]
         return self.linked_plans[owner]
 
-    def scheduled_segment(self, blocks, child, rules):
-        while blocks and not (child.stopped and not child.opaque):
+    def scheduled_segment(self, blocks, child, rules, *, stop_depth=0):
+        while len(blocks) > stop_depth and not (child.stopped and not child.opaque):
             frame = blocks[-1]
             if isinstance(frame, _TaskRoutine):
                 self.finish_task_routine(blocks, child)
@@ -5355,11 +5358,145 @@ class _Analyzer(TeachDiscovery):
             if explicit_pause(node):
                 self.tick()
                 return _Suspension(tuple(blocks), child.copy())
+            if self.checked_entry_segment and len(self.task_roots) == 1 and scope is not None and node['kind'] == 'if':
+                guard = self.task_integer_guard(node['args'][0], child)
+                if guard is not None:
+                    self.run_task_integer_guard(blocks, child, rules, node, guard)
+                    continue
             if scope is None or scope.statement(node):
                 self.statement(node, child, not self.checked_entry_segment)
                 continue
             self.start_task_statement(blocks, child, scope, node)
         return None
+
+    def task_integer_guard_literal(self, node, flow):
+        while node['kind'] == 'group':
+            node = node['args'][0]
+        kind, value = node['kind'], node['value']
+        if kind == 'literal':
+            return value
+        if kind == 'predefined':
+            return PREDEFINED_CONSTANTS.get(value, UNKNOWN)
+        if kind == 'name' and self.slot(value, node, flow) is None:
+            return self.constant(value)
+        if kind == 'unary' and value in ('+', '-'):
+            number = self.task_integer_guard_literal(node['args'][0], flow)
+            if type(number) is int:
+                return number if value == '+' else -number
+        return UNKNOWN
+
+    def task_integer_guard(self, predicate, flow):
+        while predicate['kind'] == 'group':
+            predicate = predicate['args'][0]
+        operator = predicate['value']
+        if predicate['kind'] != 'binary' or operator not in ORDERED_INTEGER_COMPARISONS:
+            return None
+        left, right = predicate['args']
+        candidates = ((left, right, operator), (right, left, ORDERED_INTEGER_COMPARISONS[operator]))
+        for variable, constant, comparison in candidates:
+            while variable['kind'] == 'group':
+                variable = variable['args'][0]
+            if variable['kind'] != 'name':
+                continue
+            location = self.slot(variable['value'], variable, flow)
+            if (location is None or location.kind not in ('local', 'variable') or location.parts
+                    or location.path_slot is not None or location.spec[0] not in INTEGRAL_TYPES):
+                continue
+            limit = self.task_integer_guard_literal(constant, flow)
+            if type(limit) is not int or integer_value_bounds(_Value(limit)) is None:
+                continue
+            self.tick()
+            fact = self.read(location, variable, flow, False)
+            bounds = integer_value_bounds(fact)
+            if bounds is None:
+                raise _TaskOrderUnknown()
+            return location, split_integer_comparison(bounds, comparison, limit)
+        return None
+
+    def refine_task_integer_guard(self, flow, location, bounds):
+        key = location.key
+        lower, upper = bounds
+        flow.defined.add(key)
+        flow.uninitialized.discard(key)
+        flow.constants.pop(key, None)
+        choices = tuple(value for value in flow.scalar_choices.pop(key, ()) if type(value) is int and lower <= value <= upper)
+        flow.integer_bounds.pop(key, None)
+        if lower == upper or len(choices) == 1:
+            flow.constants[key] = choices[0] if choices else lower
+        elif choices:
+            flow.scalar_choices[key] = choices
+        else:
+            flow.integer_bounds[key] = bounds
+
+    def run_task_integer_guard(self, blocks, flow, rules, node, guard):
+        location, intervals = guard
+        arms = [(body, bounds) for body, bounds in zip((node['body'], node['alternate']), intervals)
+                if bounds is not None]
+        if len(arms) == 1:
+            body, bounds = arms[0]
+            self.refine_task_integer_guard(flow, location, bounds)
+            blocks.append((body, 0))
+            return
+        if self.integer_branch_depth >= MAX_CALL_DEPTH:
+            raise _TaskOrderUnknown()
+
+        caller_plan, caller_frames, caller_blocks = self.plan, self.frames, self.task_blocks
+        caller_observer = self.required_input_observer
+        outcomes, required = [], []
+        self.integer_branch_depth += 1
+        try:
+            for body, bounds in arms:
+                branch = flow.copy()
+                self.refine_task_integer_guard(branch, location, bounds)
+                fork = [*blocks, (body, 0)]
+                self.plan = caller_plan
+                self.frames = caller_frames.copy()
+                self.task_blocks = fork
+                self.required_input_observer = set()
+                result = self.scheduled_segment(fork, branch, rules, stop_depth=len(blocks))
+                if result is not None or fork != blocks or branch.stopped or branch.opaque or branch.task_order_unknown:
+                    raise _TaskOrderUnknown()
+                outcomes.append(branch)
+                required.append(self.required_input_observer)
+        finally:
+            self.integer_branch_depth -= 1
+            self.plan, self.frames, self.task_blocks = caller_plan, caller_frames, caller_blocks
+            self.required_input_observer = caller_observer
+
+        joined = _merge(outcomes)
+        self.merge_task_integer_guard_queues(outcomes, joined)
+        common = set.intersection(*required)
+        if caller_observer is None:
+            for key in common:
+                self.inputs[key]['certainty'] = 'required'
+        else:
+            caller_observer.update(common)
+        flow.take(joined)
+
+    def merge_task_integer_guard_queues(self, outcomes, joined):
+        left, right = (flow.task_queues for flow in outcomes)
+        for key in (left.keys() | right.keys()) - joined.task_queues.keys():
+            initial = self.entry_initial_queues.get(key, UNKNOWN)
+            first, last = left.get(key, initial), right.get(key, initial)
+            if first == last:
+                joined.task_queues[key] = first
+                continue
+            # A missing fact here cannot be reloaded from the saved context.
+            joined.task_queues[key] = UNKNOWN
+            if not isinstance(first, _TaskQueue) or not isinstance(last, _TaskQueue):
+                continue
+            if (first.generation != last.generation or first.sequence != last.sequence
+                    or first.buffer is not None and last.buffer not in (None, first.buffer)
+                    or len(first.entries) != len(last.entries)):
+                continue
+            self.tick(len(first.entries))
+            entries = []
+            for (entry, old), (other, new) in zip(first.entries, last.entries):
+                if entry != other:
+                    break
+                entries.append((entry, old if old == new else UNKNOWN))
+            else:
+                joined.task_queues[key] = replace(first, entries=tuple(entries), buffer=first.buffer or last.buffer)
 
     def start_task_statement(self, blocks, flow, scope, node):
         self.tick()
@@ -6371,11 +6508,15 @@ class _Analyzer(TeachDiscovery):
     def task_queue_state(self, loc, flow, *, allow_uninitialized=False):
         if loc.key in flow.task_queues:
             queue = flow.task_queues[loc.key]
-            if queue is None and not allow_uninitialized:
+            if queue is UNKNOWN or queue is None and not allow_uninitialized:
                 raise _TaskOrderUnknown()
             return queue
         load = getattr(self.saved_bindings, 'queue_topology', None)
         linked_entry = self.checked_entry_segment and len(self.task_roots) == 1 and loc.owner in self.linked_plans
+        if linked_entry and loc.key in self.entry_initial_queues:
+            queue = self.entry_initial_queues[loc.key]
+            flow.task_queues[loc.key] = queue
+            return queue
         if loc.kind == 'local':
             topology = None
         elif loc.kind == 'variable' and load is not None and (loc.owner == self.task_roots[-1] or linked_entry):
@@ -6391,6 +6532,8 @@ class _Analyzer(TeachDiscovery):
         _, sequence, entry_ids = topology
         self.serial += 1
         queue = _TaskQueue(self.serial, tuple((entry_id, UNKNOWN) for entry_id in entry_ids), sequence)
+        if linked_entry:
+            self.entry_initial_queues[loc.key] = queue
         flow.task_queues[loc.key] = queue
         return queue
 

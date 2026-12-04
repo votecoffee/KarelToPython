@@ -105,6 +105,21 @@ def integer_operator_result(operator, values):
     return Value(spec=['INTEGER'], integer_bounds=(lo, hi))
 
 
+ORDERED_INTEGER_COMPARISONS = {'<': '>', '<=': '>=', '>': '<', '>=': '<='}
+
+
+def split_integer_comparison(bounds, operator, limit):
+    """Return intervals for the true and false outcomes of an ordered comparison."""
+    lower, upper = bounds
+    if operator in ('<', '<='):
+        last = limit - (operator == '<')
+        left, right = (lower, min(upper, last)), (max(lower, last + 1), upper)
+    else:
+        first = limit + (operator == '>')
+        left, right = (max(lower, first), upper), (lower, min(upper, first - 1))
+    return tuple(interval if interval[0] <= interval[1] else None for interval in (left, right))
+
+
 def operand_cases(values, indices):
     """Expand only bounded input operands, leaving other facts unknown."""
     from itertools import product

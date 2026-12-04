@@ -93,8 +93,10 @@ insertion, modification, copy, and retrieval. An editable `MODIFY_QUEUE`
 selector keeps per-entry value facts and ordered IDs without enumerating its
 matches. Discovery uses BYTE and SHORT limits for entry ID edits. It tracks
 guaranteed and conditional `COPY_QUEUE` writes when many start positions are
-possible from known choices, editable BYTE controls, or signed expressions
-with proven nonnegative ranges.
+possible from known choices, editable BYTE controls, or signed values with
+nonnegative ranges proved by expressions or simple ordered `IF` comparisons.
+The synchronous entry model follows these comparisons into pinned routines
+and retains compatible queue state across the join.
 Predefined memory FILE aliases and declared FILE cells support text and binary
 output in checked child slices. Declaration-based OPEN captures the receiver
 before its mode and name. Attribute, seek, and availability calls retain

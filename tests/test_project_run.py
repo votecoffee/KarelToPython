@@ -913,6 +913,92 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(results['status'], 'failed')
                 self.assertIn(message, results['error']['message'])
 
+    def test_linked_integer_guard_follows_conditional_copy_in_routine(self):
+        main = self.module(
+            'MAIN', 'maybe_copy(queue,backing,copied,skip,count,tag,status) '
+                    'COPY_QUEUE(queue,backing,0,0,head,n,status) result=copied[1]+head[1]+tag',
+            'VAR queue FROM LIB:QUEUE_TYPE backing,copied:ARRAY[2] OF INTEGER head:ARRAY[1] OF INTEGER '
+            'skip,count,tag,status,n,result:INTEGER',
+            'ROUTINE maybe_copy(q:QUEUE_TYPE; b,a:ARRAY[*] OF INTEGER; skip,n,tag,s:INTEGER) FROM LIB',
+        )
+        lib = self.module(
+            'LIB', declarations='VAR queue:QUEUE_TYPE positive,negative,common:INTEGER',
+            routines=('ROUTINE maybe_copy(q:QUEUE_TYPE; b,a:ARRAY[*] OF INTEGER; skip,n,tag,s:INTEGER) '
+                      'BEGIN IF skip>=0 THEN COPY_QUEUE(q,b,0,skip,a,n,s) tag=positive+common '
+                      'ELSE n=0 tag=negative+common ENDIF END maybe_copy'),
+        )
+        queue = dict(initialized=True, sequence=2, entries=[[1, 10], [2, 20]])
+        for skip, count, result in ((-1, 0, 115), (0, 2, 26), (3, 0, 106)):
+            with self.subTest(skip=skip):
+                context = dict(variables=[
+                    dict(program='LIB', path='QUEUE', type='QUEUE_TYPE', value=queue),
+                    dict(program='LIB', path='POSITIVE', type='INTEGER', value=1),
+                    dict(program='LIB', path='NEGATIVE', type='INTEGER', value=10),
+                    dict(program='LIB', path='COMMON', type='INTEGER', value=5),
+                    dict(program='MAIN', path='SKIP', type='INTEGER', value=skip),
+                    dict(program='MAIN', path='COPIED', type=['ARRAY', 2, ['INTEGER']], value=[90, 91]),
+                ])
+                doc = self.folder / (str(skip)+'.run.json')
+                prepared = create_project_document([main, lib], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['program'], row['path'], row['certainty']) for row in report['inputs']],
+                                 [('LIB', 'COMMON', 'required'), ('LIB', 'NEGATIVE', 'conditional'),
+                                  ('LIB', 'POSITIVE', 'conditional'), ('MAIN', 'COPIED[1]', 'conditional'),
+                                  ('MAIN', 'SKIP', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['COUNT'], values['STATUS'], values['RESULT']), (count, 0, result))
+                self.assertEqual(results['programs']['LIB']['values']['QUEUE']['entries'], queue['entries'])
+
+    def test_linked_integer_guard_clamps_signed_value_before_copy(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) APPEND_QUEUE(7,queue,backing,entry,status) '
+                    'IF zero>skip THEN skip=0 ENDIF '
+                    'copied[1]=90 COPY_QUEUE(queue,backing,0,skip,copied,count,status) '
+                    'IF skip<0 THEN result=unused ELSE result=copied[1] ENDIF',
+            'CONST zero=0 VAR queue:QUEUE_TYPE backing,copied:ARRAY[1] OF INTEGER '
+            'skip,entry,count,status,result,unused:INTEGER',
+        )
+        for skip, count, result in ((-10, 1, 7), (2, 0, 90)):
+            with self.subTest(skip=skip):
+                context = dict(variables=[dict(program='MAIN', path='SKIP', type='INTEGER', value=skip)])
+                doc = self.folder / (str(skip)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('SKIP', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['COUNT'], values['STATUS'], values['RESULT']), (count, 0, result))
+
+    def test_linked_integer_guard_does_not_reuse_uncertain_saved_queue_state(self):
+        cases = (
+            ('DELETE_QUEUE(1,queue,backing,status)', 'backing', 'completed', 1),
+            ('COPY_QUEUE(queue,backing,0,0,copied,count,status)', 'other', 'failed', None),
+        )
+        for index, (guarded, source, outcome, expected) in enumerate(cases):
+            with self.subTest(guarded=guarded):
+                main = self.module(
+                    'MAIN', f'IF choose>0 THEN {guarded} ENDIF '
+                            f'COPY_QUEUE(queue,{source},0,0,copied,count,status)',
+                    'VAR queue:QUEUE_TYPE backing,other,copied:ARRAY[2] OF INTEGER choose,count,status:INTEGER',
+                )
+                queue = dict(initialized=True, sequence=2, entries=[[1, 10], [2, 20]])
+                context = dict(variables=[dict(program='MAIN', path='QUEUE', type='QUEUE_TYPE', value=queue),
+                                          dict(program='MAIN', path='CHOOSE', type='INTEGER', value=1)])
+                doc = self.folder / (str(index)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], outcome)
+                if expected is not None:
+                    self.assertEqual(results['programs']['MAIN']['values']['COUNT'], expected)
+                else:
+                    self.assertIn('original backing ARRAY', results['error']['message'])
+
     def test_linked_queue_copy_requires_nonnegative_controls(self):
         for control in ('selector', 'skip'):
             with self.subTest(control=control):
