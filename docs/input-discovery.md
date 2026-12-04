@@ -1122,14 +1122,18 @@ partial overwrite discards that field's bounds. Bytes from an editable
 saved file remain editable, so discovery cannot use the saved sample alone
 to narrow a selector.
 
-In a checked entry program, ordinary scalar array reads and assignments can
-use finite index choices or small integer ranges, including flat
-multidimensional subscripts. Discovery checks up to 24 index combinations.
+In a checked entry program, ordinary scalar array reads, assignments, and
+memory FILE `READ` destinations can use finite index choices or small integer
+ranges, including flat multidimensional subscripts. Discovery checks up to 24
+index combinations per selector.
 A read can need any of the candidate cells. A write to multiple possible
 destinations keeps each cell's prior value on the paths that select a
 different destination. A later read can therefore still need the prior
 value as a conditional input. A selection stays partial if any possible
 index is out of range or the number of combinations exceeds the limit.
+For FILE `READ`, discovery captures possible destinations before evaluating
+format operands. The decoder consumes one field per destination and publishes
+the abstract writes in field order after validating the transfer.
 
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named

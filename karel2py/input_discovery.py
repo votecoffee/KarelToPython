@@ -361,6 +361,7 @@ class _TaskReadField:
     location: _Location
     # Detached references carry runtime validators, including whole POSITION membership.
     target: rt.Reference | rt._PositionReadField
+    alternatives: tuple[_Location, ...] = ()
 
     @property
     def spec(self):
@@ -6092,6 +6093,16 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         blocks[-1] = replace(blocks[-1], leaves=tuple(leaves))
 
+    def capture_task_read_choices(self, blocks, cells, flow):
+        loc, *alternatives = cells
+        if not self.task_read_data_storage(loc.root_spec):
+            raise _TaskOrderUnknown()
+        # All candidates share one scalar schema and consume one FILE field.
+        self.capture_task_read_leaves(blocks, (loc,), flow)
+        read = blocks[-1]
+        field = replace(read.leaves[0], alternatives=tuple(alternatives))
+        blocks[-1] = replace(read, leaves=(field,))
+
     def task_read_targets(self, loc, line, record_field):
         spec = tuple_spec(loc.spec)
         if record_field is not None:
@@ -6147,13 +6158,14 @@ class _Analyzer(TeachDiscovery):
             loc = field.location
             if depends_on_saved:
                 fact = replace(fact, constant=UNKNOWN, scalar_choices=(), integer_bounds=None)
-            self.write(loc, replace(fact, spec=loc.spec), flow, read.node)
+            self.write_array_choices((loc, *field.alternatives), replace(fact, spec=loc.spec), flow, read.node)
 
     def validate_task_read_fields(self, read, flow):
         groups = {}
         for offset, (field, _) in enumerate(read.fields):
             if isinstance(field, _TaskReadField):
-                if self.variable_path_storage(field.location, flow, False) is not True:
+                if any(self.variable_path_storage(loc, flow, False) is not True
+                       for loc in (field.location, *field.alternatives)):
                     raise _TaskOrderUnknown()
             elif field.index == 0:
                 key, snapshot = field.location.key, field.snapshot
@@ -7299,21 +7311,26 @@ class _Analyzer(TeachDiscovery):
             consumer = selection.consumer
             reading = selection.reading and not isinstance(consumer, (_TaskScalarUninit, _TaskArrayLength))
             assigning = isinstance(consumer, _TaskAssignment) and selection.assignment is not None
-            if self.checked_entry_segment and len(self.task_roots) == 1 and not tail and (reading or assigning):
+            read_target = isinstance(consumer, _TaskRead)
+            if (self.checked_entry_segment and len(self.task_roots) == 1 and not tail
+                    and (reading or assigning or read_target)):
                 shape = self.scalar_array_shape(location, len(selection.indices))
                 if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
                     blocks.pop()
-                    if assigning:
-                        cells = self.array_choice_cells(location, shape, selection.indices, node)
-                        if cells is None or self.variable_path_storage(location, flow, False) is not True:
-                            raise _TaskOrderUnknown()
-                        value = self.checked_task_scalar(cells[0].spec, selection.assignment, consumer.node)
-                        self.write_array_choices(cells, value, flow, consumer.node)
-                    else:
+                    if reading:
                         value = self.read_array_choices(location, shape, selection.indices, node, flow, False, staged=True)
                         if not value.complete:
                             raise _TaskOrderUnknown()
                         self.consume_task_value(blocks, flow, consumer, value)
+                        return
+                    cells = self.array_choice_cells(location, shape, selection.indices, node)
+                    if cells is None or self.variable_path_storage(location, flow, False) is not True:
+                        raise _TaskOrderUnknown()
+                    if read_target:
+                        self.capture_task_read_choices(blocks, cells, flow)
+                    else:
+                        value = self.checked_task_scalar(cells[0].spec, selection.assignment, consumer.node)
+                        self.write_array_choices(cells, value, flow, consumer.node)
                     return
             archived = None
             if (selection.path_generation is not None
