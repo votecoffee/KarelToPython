@@ -6928,6 +6928,152 @@ END CHILD
         self.assertEqual(values['NAMES'],[row,'keep'])
         self.assertEqual(result['context']['files'],{'new.dat':{'hex':'1317'}})
 
+    def test_file_list_keeps_bounded_pages_and_loop_results_across_two_pauses(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR seed,f:FILE choose:BOOLEAN names:ARRAY[1] OF STRING[16]
+    count,s,bound,idx,reading,total,extra,fallback,result:INTEGER
+BEGIN
+  IF choose THEN
+    OPEN FILE seed('WB','maybe.bin')
+    WRITE seed(41)
+    CLOSE FILE seed
+  ENDIF
+  FILE_LIST('*.bin',0,0,names,count,s)
+  bound=count
+  PAUSE
+  total=0
+  FOR idx=1 TO bound DO
+    OPEN FILE f('RB',names[idx])
+    READ f(reading)
+    CLOSE FILE f
+    total=total+reading
+  ENDFOR
+  PAUSE
+  IF count=1 THEN
+    result=total+extra
+  ELSE
+    result=fallback
+  ENDIF
+  WRITE(result)
+END CHILD
+"""
+        for choose, expected in ((True, 46), (False, 17)):
+            with self.subTest(choose=choose):
+                supplied = [('CHOOSE', 'BOOLEAN', choose)]
+                supplied.append(('EXTRA', 'INTEGER', 5) if choose else ('FALLBACK', 'INTEGER', 17))
+                variables = [dict(program='CHILD', path=name, type=kind, value=value) for name, kind, value in supplied]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], files={}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                            for name in ('CHOOSE', 'EXTRA', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation',
+                                              'task-wait', 'task-continuation'])
+                self.assertIn({'service': 'files', 'address': None}, report['context_requirements'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['COUNT'], values['TOTAL'], values['RESULT']),
+                                 (int(choose), 41 if choose else 0, expected))
+
+    def test_file_list_keeps_local_pages_but_reads_live_files_after_other_task(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  RUN_TASK('MUTATOR',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[3]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR seed,f:FILE choose:BOOLEAN names:ARRAY[1] OF STRING[16]
+    count,s,n,result,fresh,stale:INTEGER
+BEGIN
+  IF choose THEN
+    OPEN FILE seed('WB','maybe.bin')
+    WRITE seed(41)
+    CLOSE FILE seed
+  ENDIF
+  FILE_LIST('*.bin',0,0,names,count,s)
+  PAUSE
+  result=17
+  IF count=1 THEN
+    OPEN FILE f('RB',names[1])
+    READ f(n)
+    CLOSE FILE f
+    IF n=77 THEN
+      result=fresh
+    ELSE
+      result=stale
+    ENDIF
+  ENDIF
+  PAUSE
+END CHILD
+"""
+        for replace_file, mutation in (
+                (True, "OPEN FILE f('WB','maybe.bin') WRITE f(77) CLOSE FILE f"),
+                (False, "DELETE_FILE('maybe.bin',FALSE,s)")):
+            mutator = f'PROGRAM MUTATOR VAR f:FILE s:INTEGER BEGIN {mutation} PAUSE END MUTATOR'
+            for choose in (True, False):
+                with self.subTest(replace_file=replace_file, choose=choose):
+                    variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                                 dict(program='CHILD', path='FRESH', type='INTEGER', value=29)]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', child), ('MUTATOR', mutator)],
+                                                  files={}, variables=variables)
+                    if replace_file:
+                        self.assert_inputs(report, [('variable', 'CHILD', 'CHOOSE', 'conditional'),
+                                                    ('variable', 'CHILD', 'FRESH', 'conditional')])
+                        self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-scheduling',
+                                                      'task-wait', 'task-continuation', 'task-wait'])
+                        self.assertEqual(result['status'], 'paused', result['error'])
+                        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 29 if choose else 17)
+                    else:
+                        self.assertTrue(any(item['code'] == 'file-state' for item in report['unresolved']),
+                                        report['unresolved'])
+                        self.assertEqual(result['status'], 'failed' if choose else 'paused', result['error'])
+                        self.assertEqual(result['context']['files'], {})
+
+    def test_file_list_paused_outputs_are_unresolved_after_cross_program_write(self):
+        main="""PROGRAM MAIN
+VAR s,entry_id,clear_count:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  clear_count=0
+  SET_VAR(entry_id,'CHILD','count',clear_count,s)
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR seed:FILE choose:BOOLEAN names:ARRAY[1] OF STRING[16] count,s,result:INTEGER
+BEGIN
+  IF choose THEN
+    OPEN FILE seed('WB','maybe.bin')
+    CLOSE FILE seed
+  ENDIF
+  FILE_LIST('*.bin',0,0,names,count,s)
+  PAUSE
+  IF count=0 THEN result=17 ELSE result=41 ENDIF
+END CHILD
+"""
+        report, result = self.prepare([('MAIN', main), ('CHILD', child)], files={}, variables=[
+            dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=True),
+        ])
+        self.assertIn('file-state', {item['code'] for item in report['unresolved']})
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['S'], 0)
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 17)
+
     def test_file_list_bad_page_keeps_count_and_names_then_accepts_empty_page(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

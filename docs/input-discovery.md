@@ -1195,7 +1195,14 @@ loops. A loop can use the count as its bound and open each listed file. A
 branch can also use a name proved absent if no retained handle may be open
 on that name. Writes and file changes take effect in source order within
 each case. The cases normally merge before another listing, a user routine
-call, a scheduler operation, or the end of the block.
+call, an unsupported operation, or the end of the block.
+A synchronized child can retain these alternatives at a direct `PAUSE`
+reached at the end of a checked sequence. On continuation, each page still
+has its matching rows, count, status, and child-local values. Per-case file
+state carries over when the shared view is unchanged and no other checked
+task slice ran. After an intervening slice, resumed file operations use the
+current shared view. A cross-program write to the paused child's variables
+leaves discovery partial. Scheduler admission remains unresolved in the report.
 Wildcard management and `MOVE_FILE` still require the same plan across their
 possible namespaces. A read-only open of a name that may be missing at the
 point of use stays partial.

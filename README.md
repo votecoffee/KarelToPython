@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.223034**.
+offline inspection and execution. The current build is **26.1204.224043**.
 
 ## Table of Contents
 
@@ -160,7 +160,9 @@ closed states for declared FILE cells and bounded FILE array selections.
 Conditional file creation and deletion preserve discovery for other files.
 Memory `FILE_LIST` tracks bounded variations in pages and metadata. Checked
 statements and loops can use the corresponding count, rows, and file
-presence. Mutating batch operations require a consistent plan.
+presence. A synchronized child can keep those page results through explicit
+pauses and use the live shared files when it resumes.
+Mutating batch operations require a consistent plan.
 Bounded selectors can pass PATH and queue storage by reference and retain
 possible results from `PATH_LEN` and queue `UNINIT`.
 Private collection arguments and detached returns can join when PATH layouts

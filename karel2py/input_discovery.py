@@ -448,6 +448,8 @@ class _Suspension:
                   _TaskPathRead | _TaskPathCopy |
                   _TaskUsing, ...]
     flow: '_Flow'
+    listing_outcomes: tuple['_Flow', ...] = ()
+    listing_handoff_generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -772,6 +774,7 @@ class _Analyzer(TeachDiscovery):
         self.checked_entry_segment = False
         self.task_blocks = ()
         self.task_branch_depth = 0
+        self.task_handoff_generation = 0
         self.entry_initial_queues = {}
         self.capture_values = {}
         self.track_handlers = track_handlers
@@ -1719,6 +1722,10 @@ class _Analyzer(TeachDiscovery):
         if loc is None:
             flow.path_shape_unknown = True
             self.unresolved_at('write-target','Writable target is not statically resolved',node);return
+        if loc.kind in ('variable', 'created-variable') and flow.paused_tasks:
+            paused = flow.paused_tasks.get(loc.owner)
+            if paused is not None and paused.listing_outcomes:
+                self.lose_task_order(flow)
         if self.lost_path_reference(loc, flow):
             self.unresolved_at('path-topology', 'Captured PATH write has an unresolved origin: '+loc.path, node)
             self.opaque(flow)
@@ -5225,7 +5232,9 @@ class _Analyzer(TeachDiscovery):
         rules = None
         nested = suspension is not None and len(suspension.blocks) > 1
         if segment and handoff is not None:
-            target = self.synchronized_task_segment(plan, suspension, handoff, flow)
+            target = None
+            if suspension is None or not suspension.listing_outcomes:
+                target = self.synchronized_task_segment(plan, suspension, handoff, flow)
             synchronized = target is not None and self.bounded_task_segment(plan, target) is not None
             if not synchronized and (handoff.waiter is not None
                                      or suspension is not None and self.terminal_task_handoff(flow)):
@@ -5240,6 +5249,7 @@ class _Analyzer(TeachDiscovery):
                 if (child.opaque or child.task_order_unknown
                         or rules is not None and (cursor is not None) != expected_pause):
                     raise _TaskOrderUnknown()
+                self.task_handoff_generation += 1
                 flow.teach = child.teach
                 flow.program_attributes = child.program_attributes
                 flow.task_file_outputs = child.task_file_outputs
@@ -5249,6 +5259,8 @@ class _Analyzer(TeachDiscovery):
                     flow.stopped = child.stopped
                 else:
                     handoff.reached = True
+                    if cursor.listing_outcomes:
+                        cursor = replace(cursor, listing_handoff_generation=self.task_handoff_generation)
             if cursor is not None:
                 flow.paused_tasks[name] = cursor
             return True
@@ -5275,20 +5287,28 @@ class _Analyzer(TeachDiscovery):
                 return None, None
             child = suspension.flow.copy() if suspension is not None else _Flow()
             if shared is not None:
-                child.teach = shared.teach.copy()
-                child.program_attributes = shared.program_attributes.copy()
-                child.requested_tasks = shared.requested_tasks.copy()
-                child.task_file_outputs = shared.task_file_outputs
+                self.refresh_task_shared(child, shared)
             blocks = list(suspension.blocks) if suspension is not None else [(plan['body'], 0)]
             self.task_blocks = blocks
             self.frames = [block.frame for block in blocks if isinstance(block, _TaskRoutine)]
             self.plan = self.task_frame_plan()
+            if suspension is not None and suspension.listing_outcomes and shared is not None:
+                cursor = self.resume_task_file_listing(blocks, child, rules, suspension, shared)
+                if cursor is not None:
+                    return cursor, child
             cursor = self.scheduled_segment(blocks, child, rules)
             return cursor, child
         finally:
             self.plan, self.task_roots, self.suspended_depth = caller_plan, caller_roots, caller_depth
             self.frames, self.exits, self.capture_values = caller_frames, caller_exits, caller_values
             self.checked_child_segment, self.task_blocks = caller_checked_segment, caller_blocks
+
+    @staticmethod
+    def refresh_task_shared(child, shared):
+        child.teach = shared.teach.copy()
+        child.program_attributes = shared.program_attributes.copy()
+        child.requested_tasks = shared.requested_tasks.copy()
+        child.task_file_outputs = shared.task_file_outputs
 
     def discover_staged_entry(self, flow, rules):
         """Attempt a synchronous entry with checked collection operations."""
@@ -5334,7 +5354,9 @@ class _Analyzer(TeachDiscovery):
                 self.next_task_file(blocks, child, scope, frame)
                 continue
             if isinstance(frame, _TaskNamedFile):
-                self.next_task_named_file(blocks, child, scope, frame)
+                result = self.next_task_named_file(blocks, child, scope, frame)
+                if result is not None:
+                    return result
                 continue
             if isinstance(frame, _TaskCollectionWrite):
                 self.next_task_collection_write(blocks, child, scope, frame)
@@ -5384,15 +5406,15 @@ class _Analyzer(TeachDiscovery):
             if explicit_pause(node):
                 self.tick()
                 return _Suspension(tuple(blocks), child.copy())
-            if self.checked_entry_segment and len(self.task_roots) == 1 and scope is not None:
-                if node['kind'] == 'if':
-                    guard = self.task_guard(node['args'][0], scope)
-                    if guard is not None:
-                        self.run_task_guard(blocks, child, rules, node, guard)
-                        continue
-                elif node['kind'] == 'select':
-                    self.start_task_statement(blocks, child, scope, node)
+            checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
+            if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'if':
+                guard = self.task_guard(node['args'][0], scope)
+                if guard is not None:
+                    self.run_task_guard(blocks, child, rules, node, guard)
                     continue
+            if checked_entry and scope is not None and node['kind'] == 'select':
+                self.start_task_statement(blocks, child, scope, node)
+                continue
             if scope is None or scope.statement(node):
                 self.statement(node, child, not self.checked_entry_segment)
                 continue
@@ -5604,7 +5626,7 @@ class _Analyzer(TeachDiscovery):
             self.require_task_branch_inputs(required)
             flow.take(branch)
             blocks.extend(frames)
-            return
+            return (branch,)
         if not arms or self.task_branch_depth >= MAX_CALL_DEPTH:
             raise _TaskOrderUnknown()
 
@@ -5642,6 +5664,7 @@ class _Analyzer(TeachDiscovery):
             joined.task_file_outputs = outputs
         self.require_task_branch_inputs(set.intersection(*required))
         flow.take(joined)
+        return tuple(outcomes)
 
     def merge_task_branch_queues(self, outcomes, joined):
         queues = [flow.task_queues for flow in outcomes]
@@ -5946,8 +5969,7 @@ class _Analyzer(TeachDiscovery):
                 backend = getattr(self.saved_bindings, 'memory_files', None)
                 if node['value'] == 'FILE_LIST':
                     blocks.pop()
-                    self.apply_task_file_list(blocks, scope, node, operands, status, flow, backend, outputs)
-                    return
+                    return self.apply_task_file_list(blocks, scope, node, operands, status, flow, backend, outputs)
                 elif node['value'] == 'COMPARE_FILE':
                     code = self.apply_task_file_comparison(node, operands, status, flow, backend, outputs)
                 else:
@@ -6000,29 +6022,60 @@ class _Analyzer(TeachDiscovery):
 
         if len(pages) == 1:
             publish(next(iter(pages)), flow)
-        elif not self.run_task_file_list_continuation(blocks, flow, scope, pages, publish):
+            return None
+        window = self.task_file_list_window(blocks)
+        if window is None:
             self.apply_service_cases(flow, pages, publish)
+            return None
 
-    def run_task_file_list_continuation(self, blocks, flow, scope, pages, publish):
-        if (not self.checked_entry_segment or len(self.task_roots) != 1 or not blocks
-                or not isinstance(blocks[-1], tuple)):
-            return False
-        body, index = blocks[-1]
-        end = file_list_continuation_end(self.plan, body, index, tick=self.tick)
-        if end == index:
-            return False
-        continuation = body[index:end]
-        blocks[-1] = (body, end)
-
-        def arms():
+        def cases():
             for page, presence in pages.items():
                 branch = flow.copy()
-                branch.task_file_outputs = flow.task_file_outputs.refine_list_presence(presence, tick=self.tick)
+                branch.task_file_outputs = outputs.refine_list_presence(presence, tick=self.tick)
                 publish(page, branch)
-                yield ((continuation, 0),), branch, set()
+                yield branch
 
-        self.run_task_branches(blocks, flow, scope, arms())
-        return True
+        return self.run_task_file_list_continuation(blocks, flow, scope, window, cases())
+
+    def task_file_list_window(self, blocks):
+        checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
+        if not (checked_entry or self.checked_child_segment) or not blocks or not isinstance(blocks[-1], tuple):
+            return None
+        body, index = blocks[-1]
+        end = file_list_continuation_end(self.plan, body, index, tick=self.tick)
+        pause = self.checked_child_segment and end < len(body) and explicit_pause(body[end])
+        return (end, pause) if end != index or pause else None
+
+    def run_task_file_list_continuation(self, blocks, flow, rules, window, cases):
+        body, index = blocks[-1]
+        end, pause = window
+        frames = ((body[index:end], 0),)
+        blocks[-1] = (body, end + 1 if pause else end)
+        outcomes = self.run_task_branches(blocks, flow, rules, ((frames, branch, set()) for branch in cases))
+        if pause:
+            self.tick()
+            return _Suspension(tuple(blocks), flow.copy(), outcomes)
+        return None
+
+    def resume_task_file_listing(self, blocks, flow, rules, suspension, shared):
+        window = self.task_file_list_window(blocks)
+        if window is None:
+            return None
+        # A different slice can change the real files even when the resulting
+        # abstract images compare equal to the earlier shared state.
+        unchanged = (suspension.listing_handoff_generation == self.task_handoff_generation
+                     and shared.task_file_outputs is not None
+                     and shared.task_file_outputs is suspension.flow.task_file_outputs)
+
+        def cases():
+            for outcome in suspension.listing_outcomes:
+                branch = outcome.copy()
+                self.refresh_task_shared(branch, shared)
+                if unchanged:
+                    branch.task_file_outputs = outcome.task_file_outputs
+                yield branch
+
+        return self.run_task_file_list_continuation(blocks, flow, rules, window, cases())
 
     def apply_task_file_comparison(self, node, operands, status, flow, backend, outputs):
         left, right, handle, ascii_flag, count = operands

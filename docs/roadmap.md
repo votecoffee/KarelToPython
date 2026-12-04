@@ -211,8 +211,10 @@ document and reports changed, omitted and unresolved inputs.
    for declared descriptors and bounded array selections. Conditional file
    existence preserves unrelated transfers. Bounded `FILE_LIST` pages retain
    their status, count, and file presence across a short checked sequence
-   with branches and loops. Extend these relationships past that sequence
-   and across task pauses. Extend coverage for indirect descriptor tests,
+   with branches and loops. Synchronized child tasks retain the page cases
+   at direct pauses and check resumed file operations against the shared
+   view. Extend that tracking across computed or diverging pause points and
+   longer sequences. Extend coverage for indirect descriptor tests,
    differing mutating file plans, and file images with different saved origins.
    Retain more collection states after topology changes.
    Model shared storage in called library
