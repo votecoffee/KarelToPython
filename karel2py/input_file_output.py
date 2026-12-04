@@ -17,6 +17,7 @@ from .serial_io import serial_address
 FileKey = str | tuple
 _MAX_IMAGE_BYTES = 64 * 1024
 _MAX_IMAGE_SPANS = 256
+_MAX_IMAGE_ALTERNATIVES = 8
 _FILE_ATTRIBUTES = ('eol', 'xml', 'field', 'passall', 'noecho', 'interactive',
                     'pipe_wait', 'pipe_overflow', 'read_timeout_ms')
 _FULL_BINARY_WIDTH = {'BYTE': 1, 'SHORT': 2, 'BOOLEAN': 1, 'INTEGER': 4, 'REAL': 8}
@@ -157,13 +158,41 @@ class _MemoryImage:
     spans: tuple[_ByteSpan, ...] = ()
     saved_available: bool = True
     uncertain_extent: tuple[int, int] = (0, 0)
+    alternatives: tuple['_MemoryImage', ...] = ()
+
+    def variants(self):
+        return self.alternatives or (self,)
 
     def extent(self, size):
         return self.uncertain_extent if size is UNKNOWN else (size, size)
 
     @property
     def retained_bytes(self):
-        return sum(len(span.data) for span in self.spans if span.data is not None)
+        return sum(len(span.data) for image in self.variants() for span in image.spans if span.data is not None)
+
+    @property
+    def retained_spans(self):
+        return sum(len(image.spans) for image in self.variants())
+
+    def forget_bytes(self):
+        return replace(self, spans=(), alternatives=(), saved_available=False)
+
+    def keep_variants(self, variants, byte_budget, span_budget, *, tick):
+        variants = tuple(variants)
+        tick(sum(1 + image.retained_spans + (image.retained_bytes + 255) // 256 for image in variants))
+        unique = tuple(dict.fromkeys(variants))
+        if (len(unique) > _MAX_IMAGE_ALTERNATIVES
+                or sum(image.retained_bytes for image in unique) > byte_budget
+                or sum(image.retained_spans for image in unique) > span_budget):
+            return self.forget_bytes()
+        if len(unique) == 1:
+            return replace(unique[0], uncertain_extent=self.uncertain_extent)
+        return replace(self, spans=(), alternatives=unique, saved_available=False)
+
+    def edit_variants(self, edit, byte_budget, span_budget, *, tick):
+        width = len(self.alternatives)
+        edited = (edit(image, byte_budget // width, span_budget // width) for image in self.alternatives)
+        return self.keep_variants(edited, byte_budget, span_budget, tick=tick)
 
     def _outside(self, start, end, *, tick):
         before, after = [], []
@@ -188,6 +217,13 @@ class _MemoryImage:
         return replace(self, spans=tuple(spans))
 
     def overwrite(self, start, end, payloads, handle, byte_budget, span_budget, *, tick):
+        if self.alternatives:
+            return self.edit_variants(
+                lambda image, byte_cap, span_cap: image.overwrite(
+                    start, end, payloads, handle, byte_cap, span_cap, tick=tick,
+                ),
+                byte_budget, span_budget, tick=tick,
+            )
         before, after = self._outside(start, end, tick=tick)
         retained = sum(len(span.data) for span in (*before, *after) if span.data is not None)
         changes = []
@@ -210,6 +246,13 @@ class _MemoryImage:
         return self._replace_spans(before, changes, after, span_budget, tick=tick)
 
     def overwrite_comparison(self, start, prefix, end, byte_budget, span_budget, *, tick):
+        if self.alternatives:
+            return self.edit_variants(
+                lambda image, byte_cap, span_cap: image.overwrite_comparison(
+                    start, prefix, end, byte_cap, span_cap, tick=tick,
+                ),
+                byte_budget, span_budget, tick=tick,
+            )
         before, after = self._outside(start, end, tick=tick)
         retained = sum(len(span.data) for span in (*before, *after) if span.data is not None)
         if retained + len(prefix) <= byte_budget and span_budget:
@@ -228,6 +271,12 @@ class _MemoryImage:
     def read_range(self, saved, start, end, *, tick):
         if start == end:
             return b""
+        if self.alternatives:
+            first, *others = self.alternatives
+            data = first.read_range(saved, start, end, tick=tick)
+            if data is None or any(image.read_range(saved, start, end, tick=tick) != data for image in others):
+                return None
+            return data
         length = end - start
         if not self.saved_available or saved is None or len(saved) != self.saved_size:
             saved = None
@@ -279,6 +328,19 @@ class _MemoryImage:
         return values
 
 
+def join_read_values(first, second):
+    joined = []
+    for old, new in zip(first, second):
+        same = type(old) is type(new) and (old.hex() == new.hex() if type(old) is float else old == new)
+        if same:
+            joined.append(old)
+        elif old is rt.UNINITIALIZED or new is rt.UNINITIALIZED:
+            return None
+        else:
+            joined.append(UNKNOWN)
+    return tuple(joined)
+
+
 @dataclass(frozen=True)
 class MemoryOutputs:
     """Keep descriptor lifetimes and bounded file images across synchronized slices."""
@@ -289,6 +351,51 @@ class MemoryOutputs:
     # Unchanged offsets can use the saved bytes. An explicit span with no
     # payload shadows those bytes when a write exceeds the retention budget.
     images: dict[str, _MemoryImage] = field(default_factory=dict)
+
+    def join(self, other, backend, *, tick):
+        """Join file images when both branches still describe the same named files."""
+        if self == other:
+            return self
+        if type(backend) is not MemoryFiles or self.handles.keys() != other.handles.keys():
+            return None
+        handles = {}
+        for key, first in self.handles.items():
+            tick()
+            second = other.handles[key]
+            if first == second:
+                handles[key] = first
+            elif replace(first, position=second.position) == second:
+                handles[key] = replace(first, position=UNKNOWN)
+            else:
+                return None
+
+        sizes, images = {}, {}
+        byte_budget, span_budget = _MAX_IMAGE_BYTES, _MAX_IMAGE_SPANS
+        for name in sorted(self.sizes.keys() | other.sizes.keys()):
+            tick()
+            first_size, second_size = self.size_of(backend, name), other.size_of(backend, name)
+            if first_size is None or second_size is None:
+                if first_size is not second_size:
+                    return None
+                sizes[name] = None
+                continue
+            first = self.images.get(name, _MemoryImage(saved_name=name, saved_size=first_size))
+            second = other.images.get(name, _MemoryImage(saved_name=name, saved_size=second_size))
+            if (first.saved_name, first.saved_size) != (second.saved_name, second.saved_size):
+                return None
+            lo, hi = first.extent(first_size)
+            other_lo, other_hi = second.extent(second_size)
+            extent = min(lo, other_lo), max(hi, other_hi)
+            size = extent[0] if extent[0] == extent[1] else UNKNOWN
+            image = replace(first, uncertain_extent=extent)
+            if first != second:
+                image = image.keep_variants((*first.variants(), *second.variants()), byte_budget, span_budget, tick=tick)
+            elif image.retained_bytes > byte_budget or image.retained_spans > span_budget:
+                image = image.forget_bytes()
+            byte_budget -= image.retained_bytes
+            span_budget -= image.retained_spans
+            sizes[name], images[name] = size, image
+        return MemoryOutputs(handles, sizes, images)
 
     def capture(self, alias, backend, binding, line):
         if alias in self.handles:
@@ -332,7 +439,7 @@ class MemoryOutputs:
 
     def image_budget(self, name, *, tick):
         others = [image for path, image in self.images.items() if path != name]
-        used_spans = sum(len(image.spans) for image in others)
+        used_spans = sum(image.retained_spans for image in others)
         tick(used_spans)
         used_bytes = sum(image.retained_bytes for image in others)
         return _MAX_IMAGE_BYTES - used_bytes, _MAX_IMAGE_SPANS - used_spans
@@ -439,11 +546,13 @@ class MemoryOutputs:
             return self, code, ()
         if size is UNKNOWN:
             return None
-        data = image.read_range(backend.files.get(image.saved_name), 0, size, tick=tick)
-        if data is None or not data.isascii():
-            return None
-        # Discovery validates the text without making any console or FILE writes.
-        tick((len(data) + 253) // 254)
+        saved = backend.files.get(image.saved_name)
+        for variant in image.variants():
+            data = variant.read_range(saved, 0, size, tick=tick)
+            if data is None or not data.isascii():
+                return None
+            # Discovery validates the text without making any console or FILE writes.
+            tick((len(data) + 253) // 254)
         dependencies = (image.saved_name,) if image.saved_name is not None else ()
         return self, 0, dependencies
 
@@ -492,7 +601,7 @@ class MemoryOutputs:
             extent = max(min_extent, start + min_size), max(max_extent, end)
             size = extent[0] if extent[0] == extent[1] else UNKNOWN
             byte_budget, span_budget = self.image_budget(output.name, tick=tick)
-            tick(len(image.spans))
+            tick(image.retained_spans)
             image = image.overwrite_comparison(start, prefix, end, byte_budget, span_budget, tick=tick)
             image = replace(image, uncertain_extent=extent)
             handle = replace(output, position=UNKNOWN, append_ready=output.mode == 'AP' or output.append_ready)
@@ -532,13 +641,13 @@ class MemoryOutputs:
                     if previous is not None:
                         byte_budget += previous.retained_bytes
                         span_budget += len(previous.spans)
-                    tick(len(image.spans))
+                    tick(image.retained_spans)
                     retained_bytes = image.retained_bytes
-                    if retained_bytes <= byte_budget and len(image.spans) <= span_budget:
+                    if retained_bytes <= byte_budget and image.retained_spans <= span_budget:
                         byte_budget -= retained_bytes
-                        span_budget -= len(image.spans)
+                        span_budget -= image.retained_spans
                     else:
-                        image = replace(image, spans=(), saved_available=False)
+                        image = image.forget_bytes()
                 images[target] = image
                 sizes[target] = source_size
             if not copying:
@@ -576,14 +685,14 @@ class MemoryOutputs:
         images = self.images
         if width:
             byte_budget, span_budget = self.image_budget(name, tick=tick)
-            tick(len(image.spans))
+            tick(image.retained_spans)
             modified = image.overwrite(start, end, payloads, output.format_handle(), byte_budget, span_budget, tick=tick)
             images = images | {name: replace(modified, uncertain_extent=extent)}
         handle = replace(output, position=end, append_ready=output.append_ready or (output.mode == 'AP' and width > 0))
         return MemoryOutputs(self.handles | {key: handle}, self.sizes | {name: size}, images)
 
     def read(self, key, backend, targets, formats, breaks, line, *, tick):
-        """Validate a batch and retain its values, provenance, and cursor."""
+        """Validate the whole READ for every retained image before publishing facts."""
         output = self.descriptor(key)
         if (type(backend) is not MemoryFiles or output.closed or output.mode in ('W', 'A')
                 or output.mode == 'AP' and not output.append_ready or dict(output.attributes).get('xml')):
@@ -595,40 +704,63 @@ class MemoryOutputs:
         start = output.position
         if start is UNKNOWN:
             return None
+        fields = None
         if output.binary:
             if breaks:
                 return None
             fields = binary_read_fields(targets, formats, line)
-            end = start + sum(width for width, _ in fields)
-            if end > image.extent(size)[0]:
-                return None
-            values = image.read_binary(saved, start, end, targets, fields, output.reverse, tick=tick)
-            if values is None:
+            limit = start + sum(width for width, _ in fields)
+            if limit > image.extent(size)[0]:
                 return None
         else:
             if size is UNKNOWN:
                 return None
-            data = image.read_range(saved, start, size, tick=tick)
-            if data is None:
-                return None
-            attributes = dict(output.attributes)
-            reader = rt.TextInput(data.decode('ascii'), terminator=attributes.get('eol'),
-                                  field_mode=attributes.get('field', False))
-            fields = [dict(type=target.spec[0], type_spec=target.spec, format_specifiers=controls)
-                      for target, controls in zip(targets, formats)]
-            values = reader(dict(targets=fields, line_breaks=breaks))
-            end = start + reader.offset
-        for target, value in zip(targets, values):
-            if value is UNKNOWN:
-                rt._validate_read_target(target, line)
+            limit = size
+
+        def decode(variant):
+            end = limit
+            if fields is not None:
+                values = variant.read_binary(saved, start, end, targets, fields, output.reverse, tick=tick)
+                if values is None:
+                    return None
             else:
-                rt._validate_read_value(target, value, line)
-        values = rt._prepare_read_values(targets, values, line)
-        checked = tuple(UNKNOWN if value is UNKNOWN else rt.checked(target.spec, value, line)
-                        for target, value in zip(targets, values))
+                data = variant.read_range(saved, start, limit, tick=tick)
+                if data is None:
+                    return None
+                attributes = dict(output.attributes)
+                reader = rt.TextInput(data.decode('ascii'), terminator=attributes.get('eol'),
+                                      field_mode=attributes.get('field', False))
+                target_specs = [dict(type=target.spec[0], type_spec=target.spec, format_specifiers=controls)
+                                for target, controls in zip(targets, formats)]
+                values = reader(dict(targets=target_specs, line_breaks=breaks))
+                end = start + reader.offset
+            for target, value in zip(targets, values):
+                if value is UNKNOWN:
+                    rt._validate_read_target(target, line)
+                else:
+                    rt._validate_read_value(target, value, line)
+            values = rt._prepare_read_values(targets, values, line)
+            checked = tuple(UNKNOWN if value is UNKNOWN else rt.checked(target.spec, value, line)
+                            for target, value in zip(targets, values))
+            return checked, end
+
+        end = None
+        checked = None
+        for variant in image.variants():
+            batch = decode(variant)
+            if batch is None:
+                return None
+            values, stop = batch
+            if end is None:
+                checked, end = values, stop
+            elif end != stop:
+                return None
+            else:
+                checked = join_read_values(checked, values)
+                if checked is None:
+                    return None
         updated = replace(self, handles=self.handles | {key: replace(output, position=end)})
-        # A saved file can also determine where an append or an end-relative
-        # seek lands. Keep values from those seeded files editable.
+        # Keep values from seeded files editable even after an overwrite.
         return updated, checked, image.saved_name
 
     def set_attribute(self, key, attribute, value, line):

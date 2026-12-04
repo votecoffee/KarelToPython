@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.165749**.
+offline inspection and execution. The current build is **26.1204.170704**.
 
 ## Table of Contents
 
@@ -129,6 +129,8 @@ The analyzer also preserves captured records and entries while format
 routines run.
 Linked discovery follows text and binary `READ` and `WRITE` on memory files
 in checked entry programs, their linked routines, and child task segments.
+After a checked branch joins, compatible memory files retain possible contents
+for later reads, copies, and updates.
 It tracks predefined routes, including default input and output, and
 source-declared FILE cells through attributes, open, seek, availability
 queries, idle cancellation, close, and reopen. Direct FILE arguments retain

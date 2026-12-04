@@ -5534,6 +5534,15 @@ class _Analyzer(TeachDiscovery):
 
         joined = _merge(outcomes)
         self.merge_task_branch_queues(outcomes, joined)
+        if joined.task_file_outputs is None:
+            backend = getattr(self.saved_bindings, 'memory_files', None)
+            outputs = outcomes[0].task_file_outputs
+            for outcome in outcomes[1:]:
+                if outputs is None or outcome.task_file_outputs is None:
+                    outputs = None
+                    break
+                outputs = outputs.join(outcome.task_file_outputs, backend, tick=self.tick)
+            joined.task_file_outputs = outputs
         self.require_task_branch_inputs(set.intersection(*required))
         flow.take(joined)
 

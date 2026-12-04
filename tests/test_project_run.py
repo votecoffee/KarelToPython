@@ -352,6 +352,102 @@ class SavedProjectTests(unittest.TestCase):
                          (77, 41, 9, 12, 42))
         self.assertEqual(results['context']['files'], {'out': {'hex': '4d0000000900000029000000'}})
 
+    def test_linked_branch_file_join_keeps_binary_neighbors_and_accepts_overwrite(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('RWB','out') SELECT choose OF "
+                    'CASE(TRUE): WRITE stream(77,supplied,41) CASE(FALSE): WRITE stream(77,29,41) ENDSELECT '
+                    "end_pos=GET_FILE_POS(stream) CLOSE FILE stream COPY_FILE('out','mirror',FALSE,FALSE,status) "
+                    "OPEN FILE mirror('RB','mirror') READ mirror(first,middle,last) CLOSE FILE mirror "
+                    "OPEN FILE stream('UDB','out') "
+                    'SET_FILE_POS(stream,4,status) WRITE stream(9) SET_FILE_POS(stream,4,status) READ stream(repaired) '
+                    'CLOSE FILE stream '
+                    'IF (first=77) AND (last=41) AND (end_pos=12) AND (repaired=9) AND (NOT UNINIT(middle)) THEN '
+                    'result=middle+bias ELSE result=unused ENDIF',
+            'VAR stream,mirror:FILE choose:BOOLEAN supplied,first,middle,last,end_pos,repaired,status,result,bias,unused:INTEGER',
+        )
+        for choose, expected in ((True, 18), (False, 30)):
+            with self.subTest(choose=choose):
+                raw_inputs = [('CHOOSE', 'BOOLEAN', choose), ('SUPPLIED', 'INTEGER', 17), ('BIAS', 'INTEGER', 1)]
+                context = dict(files={}, variables=[dict(program='MAIN', path=path, type=kind, value=value)
+                                                    for path, kind, value in raw_inputs])
+                doc = self.folder / (str(choose)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'required'), ('CHOOSE', 'required'), ('SUPPLIED', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+                mirror = '4d0000001100000029000000' if choose else '4d0000001d00000029000000'
+                self.assertEqual(results['context']['files'],
+                                 {'out': {'hex': '4d0000000900000029000000'}, 'mirror': {'hex': mirror}})
+
+    def test_linked_branch_file_join_checks_text_versions_and_common_cursor(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WO','out') IF choose THEN WRITE stream('14 7',CR) "
+                    "ELSE WRITE stream('29 7',CR) ENDIF CLOSE FILE stream PRINT_FILE('out',FALSE,status) OPEN FILE stream('RO','out') "
+                    'READ stream(first,last,CR) pos=GET_FILE_POS(stream) CLOSE FILE stream '
+                    'IF (last=7) AND (pos=5) AND (NOT UNINIT(first)) THEN result=first+bias ELSE result=unused ENDIF',
+            'VAR stream:FILE choose:BOOLEAN first,last,pos,status,result,bias,unused:INTEGER',
+        )
+        for choose, expected in ((True, 15), (False, 30)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+                ])
+                doc = self.folder / (str(choose)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'required'), ('CHOOSE', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['RESULT'], values['LAST'], values['POS'], values['STATUS']),
+                                 (expected, 7, 5, 0))
+
+    def test_linked_branch_file_join_preserves_prefix_when_sizes_differ(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','out') IF choose THEN WRITE stream(77,41) ELSE WRITE stream(77) "
+                    "ENDIF CLOSE FILE stream OPEN FILE stream('RB','out') READ stream(first) "
+                    'pos=GET_FILE_POS(stream) CLOSE FILE stream '
+                    'IF (first=77) AND (pos=4) THEN result=first+bias ELSE result=unused ENDIF',
+            'VAR stream:FILE choose:BOOLEAN first,pos,result,bias,unused:INTEGER',
+        )
+        for choose, data in ((True, '4d00000029000000'), (False, '4d000000')):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='BIAS', type='INTEGER', value=1),
+                ])
+                doc = self.folder / (str(choose)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'required'), ('CHOOSE', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 78)
+                self.assertEqual(results['context']['files'], {'out': {'hex': data}})
+
+    def test_linked_branch_file_join_does_not_hide_maybe_uninitialized_short(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','out') IF choose THEN WRITE stream(7::2) "
+                    "ELSE WRITE stream(32767::2) ENDIF CLOSE FILE stream "
+                    "OPEN FILE stream('RB','out') READ stream(value) CLOSE FILE stream",
+            'VAR stream:FILE choose:BOOLEAN value:SHORT',
+        )
+        context = dict(files={}, variables=[dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False)])
+        prepared = self.create(main, discover=True, context=context)
+        self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'completed', results['error'])
+        self.assertEqual(results['programs']['MAIN']['values']['VALUE'], MISSING)
+
     def test_linked_binary_write_shadows_saved_bytes_when_value_is_editable(self):
         main = self.module(
             'MAIN', "OPEN FILE stream('UDB','out') SET_FILE_POS(stream,4,s) WRITE stream(editable) "

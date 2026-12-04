@@ -1068,6 +1068,15 @@ without `ELSE`, a label whose possibilities cannot be narrowed, or too many
 feasible paths can leave a partial report. Discovery considers the options for each
 computed label independently when their values are correlated.
 
+When synchronous `IF` or `SELECT` arms rejoin, discovery can keep bounded
+alternative contents for memory files with compatible descriptors, names,
+and saved-file origins. Later binary and text reads validate each retained
+version. Common values stay known, and differing initialized values stay
+editable when every version reaches the same cursor. A binary read can
+use a common prefix even when file lengths differ. Checked seeks, named
+copies, and overwrites can use these images. A read that could yield an
+uninitialized value or run past the end stays partial.
+
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named
 ARRAY components passed by reference keep their caller's cells. Grouped
