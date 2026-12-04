@@ -46,6 +46,7 @@ from .queue_operations import (
     QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
 )
 from .input_robot_tables import RobotTableFacts
+from .input_select_cases import select_paths
 from .input_robot_transfers import inspect_robot_variable, transfer_robot_variable
 from .input_robot_values import (
     CONFIG_TEXT_CONVERSIONS, GEOMETRY_FUNCTIONS, POSE_CONSTRUCTORS, ROBOT_CONVERSIONS, ROBOT_RANGE_QUERIES,
@@ -214,6 +215,13 @@ class _TaskSelect:
     labels: tuple[tuple[int, dict], ...]
     index: int = 0
     match: int | None = None
+
+
+@dataclass(frozen=True)
+class _TaskFixedSelect:
+    node: dict
+    scope: object
+    labels: tuple[tuple[int, dict, object], ...]
 
 
 @dataclass(frozen=True)
@@ -405,7 +413,7 @@ class _TaskCollectionWrite:
     snapshot: _Value | _TaskQueueValue | None = None
 
 
-_TaskValueConsumer = (dict | _TaskSelect | _TaskForHeader | _TaskLoop | _TaskExpression |
+_TaskValueConsumer = (dict | _TaskSelect | _TaskFixedSelect | _TaskForHeader | _TaskLoop | _TaskExpression |
                       _TaskArguments | _TaskAssignment | _TaskSelection | _TaskResultSelection |
                       _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | _TaskQueueCall | _TaskCollectionWrite |
                       _TaskFile | _TaskNamedFile | _TaskRead | _TaskPathRead | _TaskPathCopy |
@@ -753,7 +761,7 @@ class _Analyzer(TeachDiscovery):
         self.checked_child_segment = False
         self.checked_entry_segment = False
         self.task_blocks = ()
-        self.guard_branch_depth = 0
+        self.task_branch_depth = 0
         self.entry_initial_queues = {}
         self.capture_values = {}
         self.track_handlers = track_handlers
@@ -5380,9 +5388,11 @@ class _Analyzer(TeachDiscovery):
             return PREDEFINED_CONSTANTS.get(value, UNKNOWN)
         if kind == 'name' and value not in scope.types:
             return self.constant(value)
+        if kind == 'real_literal':
+            return float(value)
         if kind == 'unary' and value in ('+', '-'):
             number = self.task_guard_literal(node['args'][0], scope)
-            if type(number) is int:
+            if type(number) in (int, float):
                 return number if value == '+' else -number
         return UNKNOWN
 
@@ -5440,7 +5450,7 @@ class _Analyzer(TeachDiscovery):
                 if type(selected) is not bool:
                     raise _TaskOrderUnknown()
                 branch = flow.copy()
-                self.refine_task_guard(branch, loc, (selected,))
+                self.refine_task_branch_value(branch, loc, (selected,))
                 yield selected, branch, observed
             return
         bounds = integer_value_bounds(fact)
@@ -5452,10 +5462,10 @@ class _Analyzer(TeachDiscovery):
             if known and not choices:
                 continue
             branch = flow.copy()
-            self.refine_task_guard(branch, loc, choices, interval)
+            self.refine_task_branch_value(branch, loc, choices, interval)
             yield selected, branch, observed
 
-    def refine_task_guard(self, flow, location, choices, interval=None):
+    def refine_task_branch_value(self, flow, location, choices, interval=None):
         key = location.key
         flow.defined.add(key)
         flow.uninitialized.discard(key)
@@ -5471,7 +5481,7 @@ class _Analyzer(TeachDiscovery):
         else:
             flow.integer_bounds[key] = interval
 
-    def require_task_guard_inputs(self, required):
+    def require_task_branch_inputs(self, required):
         observer = self.required_input_observer
         if observer is None:
             for key in required:
@@ -5480,25 +5490,30 @@ class _Analyzer(TeachDiscovery):
             observer.update(required)
 
     def run_task_guard(self, blocks, flow, rules, node, guard):
+        paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
+        arms = ((node['body'] if selected else node['alternate'], branch, required)
+                for selected, branch, required in paths)
+        self.run_task_branches(blocks, flow, rules, arms)
+
+    def run_task_branches(self, blocks, flow, rules, candidates):
         arms = []
-        for selected, branch, required in guard_paths(guard, flow, set(), self.task_guard_read, self.tick):
-            body = node['body'] if selected else node['alternate']
-            arms.append((body, branch, required))
+        for candidate in candidates:
+            arms.append(candidate)
             if len(arms) > MAX_SERVICE_CASES:
                 raise _TaskOrderUnknown()
         if len(arms) == 1:
             body, branch, required = arms[0]
-            self.require_task_guard_inputs(required)
+            self.require_task_branch_inputs(required)
             flow.take(branch)
             blocks.append((body, 0))
             return
-        if not arms or self.guard_branch_depth >= MAX_CALL_DEPTH:
+        if not arms or self.task_branch_depth >= MAX_CALL_DEPTH:
             raise _TaskOrderUnknown()
 
         caller_plan, caller_frames, caller_blocks = self.plan, self.frames, self.task_blocks
         caller_observer = self.required_input_observer
         outcomes, required = [], []
-        self.guard_branch_depth += 1
+        self.task_branch_depth += 1
         try:
             for body, branch, inputs in arms:
                 fork = [*blocks, (body, 0)]
@@ -5512,28 +5527,28 @@ class _Analyzer(TeachDiscovery):
                 outcomes.append(branch)
                 required.append(self.required_input_observer)
         finally:
-            self.guard_branch_depth -= 1
+            self.task_branch_depth -= 1
             self.plan, self.frames, self.task_blocks = caller_plan, caller_frames, caller_blocks
             self.required_input_observer = caller_observer
 
         joined = _merge(outcomes)
-        self.merge_task_guard_queues(outcomes, joined)
-        self.require_task_guard_inputs(set.intersection(*required))
+        self.merge_task_branch_queues(outcomes, joined)
+        self.require_task_branch_inputs(set.intersection(*required))
         flow.take(joined)
 
-    def merge_task_guard_queues(self, outcomes, joined):
+    def merge_task_branch_queues(self, outcomes, joined):
         queues = [flow.task_queues for flow in outcomes]
         for key in set().union(*queues) - joined.task_queues.keys():
             initial = self.entry_initial_queues.get(key, UNKNOWN)
             current = queues[0].get(key, initial)
             for facts in queues[1:]:
-                current = self.join_task_guard_queue(current, facts.get(key, initial))
+                current = self.join_task_branch_queue(current, facts.get(key, initial))
                 if current is UNKNOWN:
                     break
             # An uncertain state cannot be reloaded from the saved context.
             joined.task_queues[key] = current
 
-    def join_task_guard_queue(self, first, last):
+    def join_task_branch_queue(self, first, last):
         if first == last:
             return first
         if not isinstance(first, _TaskQueue) or not isinstance(last, _TaskQueue):
@@ -5627,6 +5642,10 @@ class _Analyzer(TeachDiscovery):
             operand = args[1]
         elif kind in ('if', 'select'):
             operand = args[0]
+            if kind == 'select' and self.checked_entry_segment and len(self.task_roots) == 1:
+                fixed = self.task_fixed_select(node, scope)
+                if fixed is not None:
+                    consumer = fixed
         elif kind == 'return' and self.frames:
             operand = args[0]
             if operand is None:
@@ -6812,6 +6831,82 @@ class _Analyzer(TeachDiscovery):
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
 
+    def task_fixed_select_label(self, node, scope):
+        self.tick()
+        while node['kind'] == 'group':
+            node = node['args'][0]
+        literal = self.task_guard_literal(node, scope)
+        if literal is not UNKNOWN or node['kind'] not in ('unary', 'binary'):
+            return literal
+        values = [self.task_fixed_select_label(item, scope) for item in node['args']]
+        if any(value is UNKNOWN for value in values):
+            return UNKNOWN
+        operation = rt.unary if node['kind'] == 'unary' else rt.binary
+        try:
+            with rt._numeric_scope('pythonic'):
+                return operation(node['value'], *values, node.get('line'))
+        except rt.KarelRuntimeError:
+            return UNKNOWN
+
+    def task_fixed_select(self, node, scope):
+        labels = []
+        for arm, source in select_case_labels(node):
+            value = self.task_fixed_select_label(source, scope)
+            if type(value) not in (bool, int, float, str):
+                return None
+            labels.append((arm, source, value))
+        return _TaskFixedSelect(node, scope, tuple(labels))
+
+    def task_fixed_select_paths(self, selection, value):
+        if not value.complete or value.uninitialized:
+            raise _TaskOrderUnknown()
+        known = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
+        kind = {bool: 'BOOLEAN', int: 'INTEGER', float: 'REAL', str: 'STRING'}.get(type(value.constant))
+        if kind is None:
+            kind = value.spec[0] if value.spec else None
+        if kind not in ('BOOLEAN', 'STRING', 'REAL', 'NUMERIC', *INTEGRAL_TYPES):
+            raise _TaskOrderUnknown()
+        category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
+        labels = [(arm, self.checked_select_value(label, category, source)) for arm, source, label in selection.labels]
+        if known:
+            choices = tuple(self.checked_select_value(item, category, selection.node) for item in known)
+            return select_paths(labels, choices=choices)
+        if kind == 'BOOLEAN':
+            return select_paths(labels, choices=(False, True))
+        if kind == 'STRING':
+            capacity = value.spec[1] if len(value.spec) > 1 else None
+            return select_paths(labels, string_capacity=capacity)
+        if kind in INTEGRAL_TYPES:
+            bounds = integer_value_bounds(value)
+            if bounds is None:
+                raise _TaskOrderUnknown()
+            return select_paths(labels, bounds=bounds)
+        return select_paths(labels)
+
+    def run_task_fixed_select(self, blocks, flow, selection, value):
+        node = selection.node
+        source, cases = node['args']
+        while source['kind'] == 'group':
+            source = source['args'][0]
+        location = self.slot(source['value'], source, flow) if source['kind'] == 'name' else None
+        if (location is not None and (location.kind not in ('local', 'variable')
+                                     or location.path_slot is not None or location.retains_path_record)):
+            location = None
+
+        def arms():
+            for path in self.task_fixed_select_paths(selection, value):
+                if path.arm is None and not node['has_else']:
+                    raise _TaskOrderUnknown()
+                branch = flow.copy()
+                if (location is not None and location.spec[0] != 'NUMERIC'
+                        and (path.choices or path.interval is not None)):
+                    choices = tuple(float(item) for item in path.choices) if location.spec == ['REAL'] else path.choices
+                    self.refine_task_branch_value(branch, location, choices, path.interval)
+                body = node['alternate'] if path.arm is None else cases[path.arm][2]
+                yield body, branch, set()
+
+        self.run_task_branches(blocks, flow, selection.scope, arms())
+
     def start_task_branch(self, blocks, flow, node, value):
         selected = value.constant
         if flow.stopped or flow.opaque or selected is UNKNOWN:
@@ -7573,6 +7668,8 @@ class _Analyzer(TeachDiscovery):
             self.capture_task_argument(blocks, consumer, value)
         elif isinstance(consumer, _TaskExpression):
             self.capture_task_expression_value(blocks, consumer, value)
+        elif isinstance(consumer, _TaskFixedSelect):
+            self.run_task_fixed_select(blocks, flow, consumer, value)
         elif isinstance(consumer, _TaskSelect):
             self.capture_task_case(blocks, flow, consumer, value)
         elif isinstance(consumer, _TaskForHeader):

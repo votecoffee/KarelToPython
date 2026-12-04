@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1204.163222**.
+offline inspection and execution. The current build is **26.1204.164250**.
 
 ## Table of Contents
 
@@ -116,7 +116,8 @@ while discovery tracks entry IDs, ordering, and status. It also follows
 editable selectors for queue modifications and copies, including BYTE
 controls and signed values proven nonnegative by expressions or short-circuit
 `IF` guards. For large copies, it tracks which destination cells every possible
-copy writes. PATH and queue arguments
+copy writes. Linked discovery also follows queue and memory FILE operations
+in bounded `SELECT` cases with fixed labels. PATH and queue arguments
 keep their borrowed cells or private values across pauses in pinned routines.
 Whole PATH record parameters retain their slots, and field parameters keep
 their selected records through known edits. PATH assignment and same-schema

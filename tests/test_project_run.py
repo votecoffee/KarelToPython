@@ -1090,6 +1090,116 @@ class SavedProjectTests(unittest.TestCase):
                 else:
                     self.assertIn('original backing ARRAY', results['error']['message'])
 
+    def test_linked_fixed_select_refines_copy_ids_and_preserves_first_match(self):
+        main = self.module(
+            'MAIN', 'SELECT selector OF '
+                    'CASE(0,2.0): COPY_QUEUE(queue,backing,selector,0,copied,count,status) result=copied[1]+bias '
+                    'CASE(1+1): result=shadowed CASE(1.5): result=fractional ELSE: result=fallback ENDSELECT '
+                    'COPY_QUEUE(queue,backing,0,0,head,n,status)',
+            'VAR queue:QUEUE_TYPE backing,copied:ARRAY[2] OF INTEGER head:ARRAY[1] OF INTEGER '
+            'selector,count,status,n,result,bias,shadowed,fractional,fallback:INTEGER',
+        )
+        queue = dict(initialized=True, sequence=2, entries=[[1, 7], [2, 11]])
+        for selector, expected in ((0, 10), (2, 14), (-1, 90), (3, 90)):
+            with self.subTest(selector=selector):
+                context = dict(variables=[dict(program='MAIN', path=path, type=kind, value=value)
+                                          for path, kind, value in [('QUEUE', 'QUEUE_TYPE', queue),
+                                                                      ('SELECTOR', 'INTEGER', selector),
+                                                                      ('BIAS', 'INTEGER', 3),
+                                                                      ('FALLBACK', 'INTEGER', 90)]])
+                doc = self.folder / (str(selector)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'conditional'), ('FALLBACK', 'conditional'), ('SELECTOR', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['RESULT'], values['HEAD'], values['STATUS']), (expected, [7], 0))
+
+    def test_linked_fixed_select_exhaustive_boolean_result_writes_file(self):
+        main = self.module(
+            'MAIN', "visits=0 OPEN FILE stream('WB','out') SELECT choose() OF "
+                    'CASE(TRUE): WRITE stream(high) CASE(FALSE): WRITE stream(low) ENDSELECT CLOSE FILE stream',
+            'VAR stream:FILE low,high,visits:INTEGER ready:BOOLEAN',
+            'ROUTINE choose:BOOLEAN BEGIN visits=visits+1 RETURN ready END choose',
+        )
+        for ready, expected in ((True, '1d000000'), (False, '07000000')):
+            with self.subTest(ready=ready):
+                context = dict(files={}, variables=[dict(program='MAIN', path=path, type=kind, value=value)
+                                                    for path, kind, value in [('READY', 'BOOLEAN', ready),
+                                                                                ('HIGH', 'INTEGER', 29),
+                                                                                ('LOW', 'INTEGER', 7)]])
+                doc = self.folder / (str(ready)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('HIGH', 'conditional'), ('LOW', 'conditional'), ('READY', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['context']['files'], {'out': {'hex': expected}})
+                self.assertEqual(results['programs']['MAIN']['values']['VISITS'], 1)
+
+    def test_linked_fixed_select_filters_string_labels_by_capacity(self):
+        main = self.module(
+            'MAIN', "INIT_QUEUE(queue) APPEND_QUEUE(7,queue,backing,entry,status) SELECT choice OF "
+                    "CASE('GO'): COPY_QUEUE(queue,backing,0,0,copied,count,status) result=copied[1]+bias "
+                    "CASE('GONE'): result=impossible ELSE: result=fallback ENDSELECT",
+            'VAR queue:QUEUE_TYPE backing,copied:ARRAY[1] OF INTEGER choice:STRING[2] '
+            'entry,status,count,result,bias,impossible,fallback:INTEGER',
+        )
+        for choice, result in (('GO', 17), ('go', 90)):
+            with self.subTest(choice=choice):
+                context = dict(variables=[dict(program='MAIN', path=path, type=kind, value=value)
+                                          for path, kind, value in [('CHOICE', ['STRING', 2], choice),
+                                                                      ('BIAS', 'INTEGER', 10), ('FALLBACK', 'INTEGER', 90)]])
+                doc = self.folder / ('choice-'+str(result)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BIAS', 'conditional'), ('CHOICE', 'required'), ('FALLBACK', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], result)
+
+    def test_linked_fixed_select_accepts_finite_real_labels_and_keeps_real_storage(self):
+        main = self.module(
+            'MAIN', "OPEN FILE stream('WB','out') SELECT measurement OF "
+                    "CASE(2,3.5): WRITE stream(measurement) CLOSE FILE stream "
+                    "ELSE: WRITE stream(-1.0) CLOSE FILE stream ENDSELECT",
+            'VAR stream:FILE measurement:REAL',
+        )
+        for measurement, expected in ((2.0, '00000040'), (3.5, '00006040'), (7.0, '000080bf')):
+            with self.subTest(measurement=measurement):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='MEASUREMENT', type='REAL', value=measurement),
+                ])
+                doc = self.folder / (str(measurement)+'.run.json')
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('MEASUREMENT', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['context']['files'], {'out': {'hex': expected}})
+
+    def test_linked_fixed_select_without_else_keeps_unmatched_selector_open(self):
+        main = self.module(
+            'MAIN', 'INIT_QUEUE(queue) SELECT selector OF '
+                    'CASE(0): COPY_QUEUE(queue,backing,0,0,copied,count,status) ENDSELECT',
+            'VAR queue:QUEUE_TYPE backing,copied:ARRAY[1] OF INTEGER selector,count,status:INTEGER',
+        )
+        context = dict(variables=[dict(program='MAIN', path='SELECTOR', type='INTEGER', value=1)])
+        prepared = self.create(main, discover=True, context=context)
+        self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+        results = runner.run_document(self.document)['results']
+        self.assertEqual(results['status'], 'failed')
+        self.assertIn('No match in CASE', results['error']['message'])
+
     def test_linked_queue_copy_requires_nonnegative_controls(self):
         for control in ('selector', 'skip'):
             with self.subTest(control=control):

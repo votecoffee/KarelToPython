@@ -97,6 +97,8 @@ possible from known choices, editable BYTE controls, or signed values with
 nonnegative ranges proved by expressions or checked `IF` guards. The synchronous
 entry model follows short-circuit Boolean guards, including equality tests,
 into pinned routines and retains compatible queue state across the join.
+Fixed-label `SELECT` follows checked queue and memory FILE cases with editable
+selectors while preserving first-match order and conditional inputs.
 Predefined memory FILE aliases and declared FILE cells support text and binary
 output in checked child slices. Declaration-based OPEN captures the receiver
 before its mode and name. Attribute, seek, and availability calls retain

@@ -1054,6 +1054,15 @@ cell keeps a known value if its possible sources span a run of that value.
 Copy controls that could be negative, differing queue IDs or order after an
 edit, and unproven storage or capacity still yield partial reports.
 
+Synchronous linked discovery also follows queue and memory FILE statements
+in `SELECT` cases with fixed labels. It evaluates the selector once and
+uses the first matching case when labels overlap. An integer case narrows a
+named selector to its exact case value, and `ELSE` follows the remaining integer
+ranges. A shorter STRING selector excludes labels beyond its capacity.
+Exhaustive Boolean cases can omit `ELSE`. A possible unmatched selector
+without `ELSE`, an unknown selector with dynamic labels, or too many
+feasible paths can leave a partial report.
+
 Checked routine calls preserve queue argument passing across pauses and
 forwarding to pinned modules. Bare queues, whole banks, and separately named
 ARRAY components passed by reference keep their caller's cells. Grouped
