@@ -3532,6 +3532,43 @@ class SavedProjectTests(unittest.TestCase):
                 values = results['programs']['MAIN']['values']
                 self.assertEqual((values['FLAGS'][1], values['READY'], values['RESULT']), (choose, choose, expected))
 
+    def test_linked_file_flag_splits_independent_boolean_array_destinations(self):
+        main = self.module(
+            'MAIN', "IF open_it THEN OPEN FILE stream('RB','payload') ENDIF "
+                    'IF left_cell THEN slot=0 ELSE slot=1 ENDIF '
+                    'flags[slot+1,2-slot]=(NOT UNINIT(stream)) AND enabled '
+                    'IF flags[slot+1,2-slot] THEN READ stream(result) CLOSE FILE stream ELSE result=fallback ENDIF',
+            'VAR stream:FILE flags:ARRAY[2,2] OF BOOLEAN open_it,left_cell,enabled:BOOLEAN '
+            'slot,result,fallback:INTEGER',
+        )
+        for open_it, enabled in ((True, True), (True, False), (False, None)):
+            for left_cell in (True, False):
+                with self.subTest(open_it=open_it, enabled=enabled, left_cell=left_cell):
+                    variables = [
+                        dict(program='MAIN', path='OPEN_IT', type='BOOLEAN', value=open_it),
+                        dict(program='MAIN', path='LEFT_CELL', type='BOOLEAN', value=left_cell),
+                        dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                    ]
+                    if enabled is not None:
+                        variables.append(dict(program='MAIN', path='ENABLED', type='BOOLEAN', value=enabled))
+                    doc = self.folder / f'dynamic-file-flag-{open_it}-{enabled}-{left_cell}.run.json'
+                    prepared = create_project_document(
+                        [main], doc, entry='MAIN', context=dict(files={'payload': {'hex': '29000000'}},
+                                                               variables=variables), discover=True,
+                    )
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('ENABLED', 'conditional'), ('FALLBACK', 'conditional'),
+                                      ('LEFT_CELL', 'required'), ('OPEN_IT', 'required')])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    values = results['programs']['MAIN']['values']
+                    row, column = (0, 1) if left_cell else (1, 0)
+                    self.assertEqual(values['FLAGS'][row][column], bool(enabled))
+                    self.assertEqual(values['FLAGS'][1-row][1-column], MISSING)
+                    self.assertEqual(values['RESULT'], 41 if enabled else 17)
+
     def test_linked_saved_file_flag_does_not_reopen_a_closed_descriptor(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF ready=NOT UNINIT(stream) "

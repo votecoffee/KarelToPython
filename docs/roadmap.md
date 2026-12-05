@@ -219,12 +219,12 @@ document and reports changed, omitted and unresolved inputs.
    different saved sources. Named file plans also follow bounded lock
    alternatives across competing endpoints with exclusive ownership.
    Saved Boolean `UNINIT` results retain their descriptor cases through
-   bounded sequences and synchronized pauses, including fixed array and
-   structure destinations. Direct guards and saved results can resolve
-   bounded FILE subscripts with simple integer offsets. Extend tracking
-   through other computed descriptors, dynamic flag destinations, longer
-   sequences, relationships among handles beyond exclusive ownership, and
-   reads beyond byte retention limits.
+   bounded sequences and synchronized pauses, including array and structure
+   destinations selected by bounded subscripts. Direct guards and saved
+   results can resolve bounded FILE subscripts with simple integer offsets.
+   Extend tracking through other computed descriptors and destinations,
+   longer sequences, relationships among handles beyond exclusive ownership,
+   and reads beyond byte retention limits.
    Retain more collection states after topology changes.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model

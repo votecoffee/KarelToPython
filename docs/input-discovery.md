@@ -1190,14 +1190,18 @@ every path and can report either success or missing-file status. An eligible
 exact-name `PRINT_FILE` also retains both statuses. An overwriting copy from a
 known source can establish a definite destination.
 
-Assigning a checked FILE `UNINIT` test to a Boolean variable, fixed array
-cell, or structure field can keep the result with the corresponding
-descriptor state through the next bounded sequence. Target subscripts
-must be constant expressions. The test can use negation, comparisons with
-Boolean literals, and short-circuit evaluation. A later branch can use
-the stored result or a copy after a direct synchronized child pause.
-Changes to the descriptor take effect in source order while the Boolean
-keeps its captured value.
+Assigning a checked FILE `UNINIT` test to a Boolean variable, array cell,
+or structure field can keep the result with the corresponding descriptor
+state through the next bounded sequence. Destination subscripts can be
+constant expressions, bounded variables, or simple offsets such as
+`slot + 1`. Discovery evaluates the test before selecting the destination.
+Each path updates the selected cell and keeps the other cells' values.
+Any possible out-of-bounds destination leaves discovery partial.
+
+The test can use negation, comparisons with Boolean literals, and
+short-circuit evaluation. A later branch can use the stored result or a
+copy after a direct synchronized child pause. Changes to the descriptor
+take effect in source order while the Boolean keeps its captured value.
 
 `FILE_LIST` tracks bounded choices for the pattern, skip, and format. For
 each set of arguments, discovery checks up to eight combinations of matching

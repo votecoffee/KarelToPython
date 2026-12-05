@@ -6896,6 +6896,51 @@ END CHILD
                 values = result['programs']['CHILD']['values']
                 self.assertEqual((values['FLAGS'][1]['READY'], values['RESULT']), (choose, expected))
 
+    def test_file_flag_in_dynamic_structure_cell_retains_selected_storage_across_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+TYPE flag_t=STRUCTURE ready:ARRAY[2] OF BOOLEAN ENDSTRUCTURE
+VAR bank:ARRAY[2] OF FILE flags:ARRAY[2] OF flag_t choose:BOOLEAN slot,result,fallback,other,unexpected:INTEGER
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  flags[1].ready[2]=FALSE
+  flags[2].ready[1]=FALSE
+  IF choose THEN slot=0 ELSE slot=1 ENDIF
+  flags[slot+1].ready[2-slot]=NOT UNINIT(bank[slot+1])
+  PAUSE
+  IF flags[slot+1].ready[2-slot] THEN
+    READ bank[slot+1](result)
+  ELSE
+    result=fallback
+  ENDIF
+  slot=1-slot
+  IF flags[slot+1].ready[2-slot] THEN other=unexpected ELSE other=23 ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                            for name in ('CHOOSE', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                row, column = (0, 1) if choose else (1, 0)
+                self.assertEqual(values['FLAGS'][row]['READY'][column], choose)
+                self.assertEqual(values['FLAGS'][1-row]['READY'][1-column], False)
+                self.assertEqual((values['RESULT'], values['OTHER']), (expected, 23))
+
     def test_wildcard_delete_keeps_selected_lock_and_cursor_across_synchronized_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

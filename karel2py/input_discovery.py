@@ -5415,8 +5415,9 @@ class _Analyzer(TeachDiscovery):
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'assign':
                 continuation = self.task_file_flag_assignment(blocks, scope, node)
                 if continuation is not None:
-                    guard, window = continuation
-                    suspension = self.run_task_file_flag_assignment(blocks, child, rules, node, guard, window)
+                    guard, selection, window = continuation
+                    suspension = self.run_task_file_flag_assignment(
+                        blocks, child, rules, node, guard, selection, window)
                     if suspension is not None:
                         return suspension
                     continue
@@ -5539,37 +5540,47 @@ class _Analyzer(TeachDiscovery):
             loc = self.task_select_location(operand, flow)
             if loc is None or loc.spec != ['FILE']:
                 raise _TaskOrderUnknown()
-            locations = ((loc, flow),)
+            locations = ((loc, flow, required),)
         else:
-            base, *indices = operand['args']
+            base = operand['args'][0]
             while base['kind'] == 'group':
                 base = base['args'][0]
             root = self.slot(base['value'], base, flow)
-            shape = self.array_selection_shape(root, len(indices), allow_aggregate=True)
-            if shape is None:
-                raise _TaskOrderUnknown()
-            required = required.copy()
-            prior = self.required_input_observer
-            self.required_input_observer = required
-            try:
-                values = [self.expr(index, flow, False) for index in indices]
-            finally:
-                self.required_input_observer = prior
-            cells = self.array_choice_cells(root, shape, values, operand)
-            if cells is None:
-                raise _TaskOrderUnknown()
-            locations = self.task_file_guard_selections(cells, indices, flow)
-        for loc, candidate in locations:
+            locations = self.task_guard_array_paths(root, operand, flow, required)
+        for loc, candidate, observed in locations:
             for closed in scalar_options(outputs.uninit(loc.key)):
                 branch = candidate.copy()
                 branch.task_file_outputs = outputs.refine_uninit(loc.key, closed)
-                yield closed, branch, required
+                yield closed, branch, observed
 
-    def task_file_guard_selections(self, cells, indices, flow):
+    def task_guard_array_paths(self, root, node, flow, required):
+        indices = node['args'][1:]
+        shape = self.array_selection_shape(root, len(indices), allow_aggregate=True)
+        if shape is None:
+            raise _TaskOrderUnknown()
+        observed = required.copy()
+        prior = self.required_input_observer
+        self.required_input_observer = observed
+        try:
+            values = [self.expr(index, flow, False) for index in indices]
+        finally:
+            self.required_input_observer = prior
+        cells = self.array_choice_cells(root, shape, values, node)
+        if cells is None:
+            raise _TaskOrderUnknown()
+        for cell, branch in self.task_guard_index_paths(cells, indices, flow):
+            yield cell, branch, observed
+
+    def task_guard_index_paths(self, cells, indices, flow):
         # Repeated subscripts that read the same variable must agree on its value.
         selectors = []
         for index in indices:
-            source, scale, offset = self.task_file_guard_index(index)
+            selector = self.task_file_guard_index(index)
+            if selector is None:
+                # A checked constant expression has no variable to refine.
+                selectors.append((None, 1, 0))
+                continue
+            source, scale, offset = selector
             location = self.task_select_location(source, flow)
             if location is not None and location.spec[0] not in INTEGRAL_TYPES:
                 raise _TaskOrderUnknown()
@@ -5632,43 +5643,77 @@ class _Analyzer(TeachDiscovery):
 
     def task_file_flag_target(self, target, scope):
         if scope.reference_schema(target, staged=True) != ['BOOLEAN']:
-            return False
+            return None
+        selectors = []
+        dynamic = False
         while target['kind'] in ('group', 'field', 'index'):
             parent, *indices = target['args']
             kind = target['kind']
             if kind != 'group':
                 parent_spec = scope.reference_schema(parent, staged=True)
                 if not parent_spec or parent_spec[0] != ('STRUCTURE' if kind == 'field' else 'ARRAY'):
-                    return False
-                if any(type(self.task_fixed_select_label(index, scope)) is not int for index in indices):
-                    return False
+                    return None
+                for index in indices:
+                    if type(self.task_fixed_select_label(index, scope)) is int:
+                        continue
+                    if self.task_file_guard_index(index) is None:
+                        return None
+                    dynamic = True
+                selectors.append(target)
             target = parent
-        return target['kind'] == 'name' and target['value'] in scope.types
+        if target['kind'] != 'name' or target['value'] not in scope.types:
+            return None
+        # Use ordinary location lookup when every index is constant.
+        return (target, tuple(reversed(selectors))) if dynamic else ()
 
     def task_file_flag_assignment(self, blocks, scope, node):
         target, source = node['args']
-        if not self.task_file_flag_target(target, scope):
+        selection = self.task_file_flag_target(target, scope)
+        if selection is None:
             return None
         guard = self.task_guard(source, scope)
         if not guard_reads_call(guard, 'UNINIT'):
             return None
         window = self.task_file_outcome_window(blocks)
-        return (guard, window) if window is not None else None
+        return (guard, selection, window) if window is not None else None
 
-    def run_task_file_flag_assignment(self, blocks, flow, rules, node, guard, window):
+    def task_file_flag_locations(self, target, selection, flow, required):
+        if not selection:
+            return ((self.locate(target, flow, False), flow, required),)
+        root, selectors = selection
+        location = self.task_select_location(root, flow)
+        if location is None or location.named_data:
+            raise _TaskOrderUnknown()
+        paths = [(location, flow, required)]
+        for selector in selectors:
+            next_paths = []
+            for parent, candidate, observed in paths:
+                self.tick()
+                if selector['kind'] == 'field':
+                    member = self.field_child(parent, selector['value'], selector, candidate)
+                    if member is None:
+                        raise _TaskOrderUnknown()
+                    next_paths.append((member, candidate, observed))
+                else:
+                    next_paths.extend(self.task_guard_array_paths(parent, selector, candidate, observed))
+                if len(next_paths) > MAX_SERVICE_CASES:
+                    raise _TaskOrderUnknown()
+            paths = next_paths
+        return paths
+
+    def run_task_file_flag_assignment(self, blocks, flow, rules, node, guard, selection, window):
         cases = []
         target = node['args'][0]
         for selected, branch, required in guard_paths(guard, flow, set(), self.task_guard_read, self.tick):
-            # A constant guard path can return the original flow.
-            branch = branch.copy()
-            location = self.locate(target, branch, False)
-            if (location is None or location.spec != ['BOOLEAN'] or location.kind not in ('local', 'variable')
-                    or location.path_slot is not None or location.retains_path_record):
-                raise _TaskOrderUnknown()
-            self.write(location, _Value(selected, spec=['BOOLEAN']), branch, node)
-            cases.append((branch, required))
-            if len(cases) > MAX_SERVICE_CASES:
-                raise _TaskOrderUnknown()
+            # The value is evaluated before resolving its destination.
+            for location, candidate, observed in self.task_file_flag_locations(target, selection, branch.copy(), required):
+                if (location is None or location.spec != ['BOOLEAN'] or location.kind not in ('local', 'variable')
+                        or location.path_slot is not None or location.retains_path_record):
+                    raise _TaskOrderUnknown()
+                self.write(location, _Value(selected, spec=['BOOLEAN']), candidate, node)
+                cases.append((candidate, observed))
+                if len(cases) > MAX_SERVICE_CASES:
+                    raise _TaskOrderUnknown()
         return self.run_task_file_outcomes(blocks, flow, rules, window, cases)
 
     def refine_task_branch_value(self, flow, location, choices, interval=None):
