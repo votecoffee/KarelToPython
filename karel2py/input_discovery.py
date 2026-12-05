@@ -5471,11 +5471,12 @@ class _Analyzer(TeachDiscovery):
     def task_guard_indices(self, indices):
         calls = {}
 
-        def check_routine(call):
-            if self.suspended_depth + len(self.frames) >= MAX_CALL_DEPTH:
+        def check_routine(call, plan, active):
+            if self.suspended_depth + len(self.frames) + len(active) >= MAX_CALL_DEPTH:
                 return False
             checked = guard_index_routine(
-                call, self.plan, self.linked_plans, SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH)
+                call, plan, self.linked_plans, SCALAR_PURE, active, check_routine,
+                tick=self.tick, max_depth=MAX_CALL_DEPTH)
             if checked is None:
                 return False
             calls[id(call)] = checked
@@ -5483,7 +5484,7 @@ class _Analyzer(TeachDiscovery):
 
         names = guard_index_names(
             indices, self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH,
-            checked_routine=check_routine)
+            checked_routine=lambda call: check_routine(call, self.plan, ()))
         return (names, calls) if names is not None else None
 
     def task_file_guard_operand(self, predicate, scope):
@@ -5647,9 +5648,8 @@ class _Analyzer(TeachDiscovery):
         return _Value(PREDEFINED_CONSTANTS.get(value, UNKNOWN) if kind == 'predefined' else value)
 
     def task_guard_index_call(self, node, names, calls, routine):
-        parameters, result, returned, constants = routine
-        bindings = {name: _Value(value) for name, value in constants.items()}
-        for (formal, spec), mode, actual in zip(parameters.items(), node['passing'], node['args'], strict=True):
+        bindings = {name: _Value(value) for name, value in routine.constants.items()}
+        for (formal, spec), mode, actual in zip(routine.parameters.items(), node['passing'], node['args'], strict=True):
             value = self.task_guard_index_value(actual, names, calls)
             if mode == 'reference':
                 if not value.spec or not rt.parameter_accepts(tuple_spec(spec), tuple_spec(value.spec)):
@@ -5657,8 +5657,11 @@ class _Analyzer(TeachDiscovery):
             else:
                 value = self.checked_task_scalar_argument(spec, value, actual)
             bindings[formal] = value
-        value = self.task_guard_index_value(returned['args'][0], bindings, {})
-        return self.checked_task_scalar(result, value, returned, result=True)
+        for local, spec, assignment in routine.assignments:
+            value = self.task_guard_index_value(assignment['args'][1], bindings, calls)
+            bindings[local] = self.checked_task_scalar(spec, value, assignment)
+        value = self.task_guard_index_value(routine.returned['args'][0], bindings, calls)
+        return self.checked_task_scalar(routine.result, value, routine.returned, result=True)
 
     def task_guard_read(self, test, flow, required):
         # Resolve storage only for operands that short-circuit evaluation reaches.

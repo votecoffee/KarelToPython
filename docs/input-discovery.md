@@ -1172,14 +1172,16 @@ supply operands for these expressions. Calls use the same checks as
 Pythonic execution, including rounding and numeric domain checks.
 
 An index can also call a local routine or a routine in a pinned linked
-module with a matching interface. The routine must have no local variable
-declarations and a single scalar `RETURN` that depends only on its
-parameters, constants, and supported scalar operations. It can call
-checked built-ins. A reference argument must be a simple scalar variable
-that the return expression reads without changing. A value argument is
-evaluated even when the return expression does not use the parameter.
-Discovery checks the routine's argument and result types using the same
-scalar conversions as execution.
+module with a matching interface. Discovery checks straight-line
+assignments to scalar local variables followed by a scalar `RETURN`.
+Expressions can read parameters, constants, and previously assigned
+locals. They can call checked built-ins or other routines that meet the
+same rules, including helpers in pinned modules. Recursive calls and
+writes through parameters or to shared variables require further analysis.
+A reference argument must be a simple scalar variable that the routine
+reads. Value arguments are evaluated even when the routine does not use
+them. Discovery uses the same scalar conversions as execution for
+arguments, local assignments, and results.
 
 Discovery checks up to 24 combinations of input values across all
 subscripts. Repeated reads of a variable share one value in each

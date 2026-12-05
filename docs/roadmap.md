@@ -222,8 +222,9 @@ document and reports changed, omitted and unresolved inputs.
    bounded sequences and synchronized pauses, including array and structure
    destinations selected by bounded subscripts. Direct guards and saved
    results evaluate bounded subscript expressions together, including
-   checked scalar built-ins and pure single-return routines with scalar
-   arguments. Each case uses one value per variable.
+   checked scalar built-ins and straight-line routines with scalar
+   temporaries and checked helper calls. Each case uses one value per
+   variable.
    Checked FILE `IF` and constant-label `SELECT` arms retain their file
    and variable state through
    bounded continuations and synchronized child pauses. Each feasible arm
