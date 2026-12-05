@@ -1178,6 +1178,15 @@ when its possible closed states agree on the retained format settings.
 A descriptor that is open on every path can close and reopen when all
 paths agree on the settings retained by CLOSE. Named operations leave discovery
 partial if a possibly open handle could change their status or output.
+
+When a checked FILE guard selects an `IF` arm or a `SELECT` arm with constant
+labels, discovery can carry each arm's file and variable state through up to
+eight following statements in the same block and a common synchronized
+child `PAUSE`. The selector can compare `UNINIT` with a Boolean or combine it
+with other checked tests using short-circuit evaluation. This lets assignments
+inside the arms guide later file transfers after resume. Branches that pause at
+different statements still require separate scheduling evidence.
+
 When a descriptor is open on every path, discovery can retain up to eight
 endpoint states with their file images, format settings, and cursors within
 the memory-file analysis budget. `READ`, `WRITE`, seeks, and cursor queries

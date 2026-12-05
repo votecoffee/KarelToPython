@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 import hashlib
-from itertools import groupby, product
+from itertools import groupby, islice, product
 import math
 from pathlib import Path
 import re
@@ -5412,7 +5412,9 @@ class _Analyzer(TeachDiscovery):
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'if':
                 guard = self.task_guard(node['args'][0], scope)
                 if guard is not None:
-                    self.run_task_guard(blocks, child, rules, node, guard)
+                    suspension = self.run_task_guard(blocks, child, rules, node, guard)
+                    if suspension is not None:
+                        return suspension
                     continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'assign':
                 continuation = self.task_file_flag_assignment(blocks, scope, node)
@@ -5423,9 +5425,18 @@ class _Analyzer(TeachDiscovery):
                     if suspension is not None:
                         return suspension
                     continue
-            if checked_entry and scope is not None and node['kind'] == 'select':
-                self.start_task_statement(blocks, child, scope, node)
-                continue
+            if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'select':
+                guard = self.task_guard(node['args'][0], scope)
+                if guard_reads_call(guard, 'UNINIT'):
+                    fixed = self.task_fixed_select(node, scope)
+                    if fixed is not None:
+                        suspension = self.run_task_file_guard_select(blocks, child, rules, fixed, guard)
+                        if suspension is not None:
+                            return suspension
+                        continue
+                if checked_entry:
+                    self.start_task_statement(blocks, child, scope, node)
+                    continue
             if scope is None or scope.statement(node):
                 self.statement(node, child, not self.checked_entry_segment)
                 continue
@@ -5709,7 +5720,7 @@ class _Analyzer(TeachDiscovery):
                         or location.path_slot is not None or location.retains_path_record):
                     raise _TaskOrderUnknown()
                 self.write(location, _Value(selected, spec=['BOOLEAN']), candidate, node)
-                cases.append((candidate, observed))
+                cases.append(((), candidate, observed))
                 if len(cases) > MAX_SERVICE_CASES:
                     raise _TaskOrderUnknown()
         return self.run_task_file_outcomes(blocks, flow, rules, window, cases)
@@ -5746,7 +5757,11 @@ class _Analyzer(TeachDiscovery):
                 body = node['body'] if selected else node['alternate']
                 yield ((body, 0),), branch, required
 
+        if guard_reads_call(guard, 'UNINIT'):
+            window = self.task_file_outcome_window(blocks)
+            return self.run_task_file_outcomes(blocks, flow, rules, window, arms())
         self.run_task_branches(blocks, flow, rules, arms())
+        return None
 
     def run_task_branches(self, blocks, flow, rules, candidates):
         arms = []
@@ -5908,9 +5923,6 @@ class _Analyzer(TeachDiscovery):
             if kind == 'select' and self.checked_entry_segment and len(self.task_roots) == 1:
                 fixed = self.task_fixed_select(node, scope)
                 if fixed is not None:
-                    if self.task_file_guard_operand(operand, scope) is not None:
-                        self.run_task_fixed_select(blocks, flow, fixed, _Value(spec=['BOOLEAN']))
-                        return
                     consumer = fixed
         elif kind == 'return' and self.frames:
             operand = args[0]
@@ -6155,12 +6167,9 @@ class _Analyzer(TeachDiscovery):
             for outcome in outcomes:
                 branch = flow.copy()
                 publish(outcome, branch)
-                yield branch, set()
+                yield (), branch, set()
 
         window = self.task_file_outcome_window(blocks)
-        if window is None:
-            self.run_task_branches(blocks, flow, scope, (((), branch, inputs) for branch, inputs in cases()))
-            return None
         return self.run_task_file_outcomes(blocks, flow, scope, window, cases())
 
     def apply_task_file_list(self, blocks, scope, node, operands, status, flow, backend, outputs):
@@ -6200,7 +6209,7 @@ class _Analyzer(TeachDiscovery):
                 branch = flow.copy()
                 branch.task_file_outputs = outputs.refine_namespace_presence(presence, tick=self.tick)
                 publish(page, branch)
-                yield branch, set()
+                yield (), branch, set()
 
         return self.run_task_file_outcomes(blocks, flow, scope, window, cases())
 
@@ -6214,17 +6223,25 @@ class _Analyzer(TeachDiscovery):
         return (end, pause) if end != index or pause else None
 
     def run_task_file_outcomes(self, blocks, flow, rules, window, cases):
-        cases = tuple(cases)
+        if window is None:
+            self.run_task_branches(blocks, flow, rules, cases)
+            return None
+        cases = tuple(islice(cases, MAX_SERVICE_CASES + 1))
+        if not cases or len(cases) > MAX_SERVICE_CASES:
+            raise _TaskOrderUnknown()
         if len(cases) == 1:
-            branch, required = cases[0]
+            frames, branch, required = cases[0]
             self.require_task_branch_inputs(required)
             flow.take(branch)
+            blocks.extend(frames)
             return None
         body, index = blocks[-1]
         end, pause = window
-        frames = ((body[index:end], 0),)
+        # The arm runs on top of the stack before the common continuation.
+        continuation = ((body[index:end], 0),)
         blocks[-1] = (body, end + 1 if pause else end)
-        outcomes = self.run_task_branches(blocks, flow, rules, ((frames, branch, required) for branch, required in cases))
+        outcomes = self.run_task_branches(
+            blocks, flow, rules, ((continuation + frames, branch, required) for frames, branch, required in cases))
         if pause:
             self.tick()
             return _Suspension(tuple(blocks), flow.copy(), outcomes)
@@ -6246,7 +6263,7 @@ class _Analyzer(TeachDiscovery):
                 self.refresh_task_shared(branch, shared)
                 if unchanged:
                     branch.task_file_outputs = outcome.task_file_outputs
-                yield branch, set()
+                yield (), branch, set()
 
         return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
 
@@ -7350,6 +7367,15 @@ class _Analyzer(TeachDiscovery):
             return select_paths(labels, bounds=bounds, tick=self.tick)
         return select_paths(labels)
 
+    def run_task_file_guard_select(self, blocks, flow, rules, selection, guard):
+        labels = [(arm, (self.checked_select_value(label, 'BOOLEAN', source),))
+                  for arm, source, label in selection.labels]
+        paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
+        states = ((_Value(selected, spec=['BOOLEAN']), branch, required) for selected, branch, required in paths)
+        arms = self.task_select_arms(selection.node, labels, states)
+        window = self.task_file_outcome_window(blocks)
+        return self.run_task_file_outcomes(blocks, flow, rules, window, arms)
+
     def run_task_fixed_select(self, blocks, flow, selection, value):
         kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
@@ -7386,7 +7412,7 @@ class _Analyzer(TeachDiscovery):
             self.refine_task_branch_value(flow, loc, tuple(map(int, path.choices)))
 
     def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine):
-        source, cases = node['args']
+        source = node['args'][0]
         location = self.task_select_location(source, flow) if refine else None
         operand = self.task_file_guard_operand(source, scope) if refine else None
         states = ((value, flow, set()),)
@@ -7395,22 +7421,24 @@ class _Analyzer(TeachDiscovery):
             states = ((_Value(closed, spec=['BOOLEAN']), branch, required)
                       for closed, branch, required in self.task_file_guard_paths(operand, flow, set()))
 
-        def arms():
-            for selected, candidate, required in states:
-                for path in self.task_select_paths(node, selected, labels):
-                    if path.arm is None and not node['has_else']:
-                        raise _TaskOrderUnknown()
-                    branch = candidate.copy()
-                    self.refine_task_select_value(branch, location, path)
-                    if path.arm is None:
-                        body = node['alternate']
-                    else:
-                        _, selected_labels, body = cases[path.arm]
-                        if refine:
-                            self.refine_task_matching_label(branch, selected_labels, path)
-                    yield ((body, 0),), branch, required
+        arms = self.task_select_arms(node, labels, states, location=location, refine=refine)
+        self.run_task_branches(blocks, flow, scope, arms)
 
-        self.run_task_branches(blocks, flow, scope, arms())
+    def task_select_arms(self, node, labels, states, *, location=None, refine=False):
+        cases = node['args'][1]
+        for selected, candidate, required in states:
+            for path in self.task_select_paths(node, selected, labels):
+                if path.arm is None and not node['has_else']:
+                    raise _TaskOrderUnknown()
+                branch = candidate.copy()
+                self.refine_task_select_value(branch, location, path)
+                if path.arm is None:
+                    body = node['alternate']
+                else:
+                    _, selected_labels, body = cases[path.arm]
+                    if refine:
+                        self.refine_task_matching_label(branch, selected_labels, path)
+                yield ((body, 0),), branch, required
 
     def start_task_branch(self, blocks, flow, node, value):
         if flow.stopped or flow.opaque:

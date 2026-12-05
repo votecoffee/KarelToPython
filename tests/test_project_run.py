@@ -3938,6 +3938,32 @@ class SavedProjectTests(unittest.TestCase):
                         self.assertEqual(results['status'], 'failed')
                         self.assertIn('Division by zero', results['error']['message'])
 
+    def test_linked_file_guard_select_keeps_short_circuit_and_later_file_read(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF "
+                    'SELECT (UNINIT(stream)=FALSE) AND enabled OF '
+                    'CASE(TRUE): ready=TRUE ELSE: ready=FALSE ENDSELECT '
+                    'IF ready THEN READ stream(result) CLOSE FILE stream ELSE result=fallback ENDIF',
+            'VAR stream:FILE choose,enabled,ready:BOOLEAN result,fallback:INTEGER',
+        )
+        for choose, enabled, expected in ((True, True, 41), (True, False, 17), (False, None, 17)):
+            with self.subTest(choose=choose, enabled=enabled):
+                variables = [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                if enabled is not None:
+                    variables.append(dict(program='MAIN', path='ENABLED', type='BOOLEAN', value=enabled))
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=variables)
+                doc = self.folder / f'file-select-continuation-{choose}-{enabled}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('ENABLED', 'conditional'), ('FALLBACK', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['READY'], values['RESULT']), (bool(enabled), expected))
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",
