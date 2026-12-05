@@ -1170,6 +1170,17 @@ operators, and checked scalar built-ins such as `ABS`, `ROUND`, `TRUNC`,
 `SQRT`, and `STR_LEN`. Known REAL values and bounded STRING choices can
 supply operands for these expressions. Calls use the same checks as
 Pythonic execution, including rounding and numeric domain checks.
+
+An index can also call a local routine or a routine in a pinned linked
+module with a matching interface. The routine must have no local variable
+declarations and a single scalar `RETURN` that depends only on its
+parameters, constants, and supported scalar operations. It can call
+checked built-ins. A reference argument must be a simple scalar variable
+that the return expression reads without changing. A value argument is
+evaluated even when the return expression does not use the parameter.
+Discovery checks the routine's argument and result types using the same
+scalar conversions as execution.
+
 Discovery checks up to 24 combinations of input values across all
 subscripts. Repeated reads of a variable share one value in each
 combination, so

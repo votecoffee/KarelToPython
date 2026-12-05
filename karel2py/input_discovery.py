@@ -22,7 +22,8 @@ from .fileops import check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_guards import (
-    GuardLogic, GuardRead, REVERSED_COMPARISONS, comparison_paths, guard_index_names, guard_paths, guard_reads_call,
+    GuardLogic, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS, comparison_paths, guard_index_names,
+    guard_index_routine, guard_paths, guard_reads_call,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
@@ -5467,6 +5468,24 @@ class _Analyzer(TeachDiscovery):
                 return number if value == '+' else -number
         return UNKNOWN
 
+    def task_guard_indices(self, indices):
+        calls = {}
+
+        def check_routine(call):
+            if self.suspended_depth + len(self.frames) >= MAX_CALL_DEPTH:
+                return False
+            checked = guard_index_routine(
+                call, self.plan, self.linked_plans, SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH)
+            if checked is None:
+                return False
+            calls[id(call)] = checked
+            return True
+
+        names = guard_index_names(
+            indices, self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH,
+            checked_routine=check_routine)
+        return (names, calls) if names is not None else None
+
     def task_file_guard_operand(self, predicate, scope):
         while predicate['kind'] == 'group':
             predicate = predicate['args'][0]
@@ -5487,9 +5506,7 @@ class _Analyzer(TeachDiscovery):
             base = base['args'][0]
         if base['kind'] != 'name':
             return None
-        names = guard_index_names(
-            operand['args'][1:], self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH)
-        return operand if names is not None else None
+        return operand if self.task_guard_indices(operand['args'][1:]) is not None else None
 
     def task_guard(self, predicate, scope, depth=0):
         if depth >= MAX_CALL_DEPTH:
@@ -5555,10 +5572,10 @@ class _Analyzer(TeachDiscovery):
     def task_guard_array_paths(self, root, node, flow, required):
         indices = node['args'][1:]
         shape = self.array_selection_shape(root, len(indices), allow_aggregate=True)
-        names = guard_index_names(
-            indices, self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH)
-        if shape is None or names is None:
+        checked = self.task_guard_indices(indices)
+        if shape is None or checked is None:
             raise _TaskOrderUnknown()
+        names, calls = checked
         observed = required.copy()
         prior = self.required_input_observer
         self.required_input_observer = observed
@@ -5572,7 +5589,7 @@ class _Analyzer(TeachDiscovery):
                         raise _TaskOrderUnknown()
                     constants[name] = _Value(constant)
                     continue
-                if location.spec[0] not in (*INTEGRAL_TYPES, 'REAL', 'STRING'):
+                if location.spec[0] not in INDEX_SCALAR_TYPES:
                     raise _TaskOrderUnknown()
                 locations[name] = location
                 if location not in facts:
@@ -5596,10 +5613,10 @@ class _Analyzer(TeachDiscovery):
             candidate = flow.copy()
             for location, value in bindings.items():
                 self.refine_task_branch_value(candidate, location, (value,))
-            assigned = {name: _Value(bindings[location]) for name, location in locations.items()}
+            assigned = {name: _Value(bindings[location], spec=location.spec) for name, location in locations.items()}
             assigned.update(constants)
             try:
-                indices_at_case = [self.task_guard_index_value(index, assigned) for index in indices]
+                indices_at_case = [self.task_guard_index_value(index, assigned, calls) for index in indices]
             except _TaskOrderUnknown:
                 self.unresolved_at('dynamic-address', f'Computed index for {root.path} may fail', node)
                 raise
@@ -5608,7 +5625,7 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             yield cells[0], candidate, observed
 
-    def task_guard_index_value(self, node, names):
+    def task_guard_index_value(self, node, names, calls):
         self.tick()
         while node['kind'] == 'group':
             node = node['args'][0]
@@ -5616,15 +5633,32 @@ class _Analyzer(TeachDiscovery):
         if kind == 'name':
             return names[value]
         if kind in ('unary', 'binary'):
-            args = [self.task_guard_index_value(arg, names) for arg in node['args']]
+            args = [self.task_guard_index_value(arg, names, calls) for arg in node['args']]
             return self.checked_task_operator(node, args)
         if kind == 'call':
-            args = [self.checked_task_builtin_argument(node, index, self.task_guard_index_value(arg, names))
+            routine = calls.get(id(node))
+            if routine is not None:
+                return self.task_guard_index_call(node, names, calls, routine)
+            args = [self.checked_task_builtin_argument(node, index, self.task_guard_index_value(arg, names, calls))
                     for index, arg in enumerate(node['args'])]
             return self.checked_task_builtin(node, args)
         if kind == 'real_literal':
             return _Value(float(value))
         return _Value(PREDEFINED_CONSTANTS.get(value, UNKNOWN) if kind == 'predefined' else value)
+
+    def task_guard_index_call(self, node, names, calls, routine):
+        parameters, result, returned, constants = routine
+        bindings = {name: _Value(value) for name, value in constants.items()}
+        for (formal, spec), mode, actual in zip(parameters.items(), node['passing'], node['args'], strict=True):
+            value = self.task_guard_index_value(actual, names, calls)
+            if mode == 'reference':
+                if not value.spec or not rt.parameter_accepts(tuple_spec(spec), tuple_spec(value.spec)):
+                    raise _TaskOrderUnknown()
+            else:
+                value = self.checked_task_scalar_argument(spec, value, actual)
+            bindings[formal] = value
+        value = self.task_guard_index_value(returned['args'][0], bindings, {})
+        return self.checked_task_scalar(result, value, returned, result=True)
 
     def task_guard_read(self, test, flow, required):
         # Resolve storage only for operands that short-circuit evaluation reaches.
@@ -5682,9 +5716,7 @@ class _Analyzer(TeachDiscovery):
                 for index in indices:
                     if type(self.task_fixed_select_label(index, scope)) is int:
                         continue
-                    names = guard_index_names(
-                        (index,), self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH)
-                    if names is None:
+                    if self.task_guard_indices((index,)) is None:
                         return None
                     dynamic = True
                 selectors.append(target)
@@ -8373,13 +8405,16 @@ class _Analyzer(TeachDiscovery):
                 value = self.convert_task_data(conversion[0], spec, value, call['args'][index], conversion[1])
             checked = self.checked_task_data_value(spec, value)
         else:
-            if spec[0] == 'STRING':
-                if type(value.constant) is str and len(value.constant) > 254:
-                    raise _TaskOrderUnknown()
-                if spec[1] is None:
-                    spec = ['STRING', 254]
-            checked = self.checked_task_scalar(spec, value, call['args'][index])
+            checked = self.checked_task_scalar_argument(spec, value, call['args'][index])
         blocks[-1] = replace(arguments, actuals=(*arguments.actuals, checked))
+
+    def checked_task_scalar_argument(self, spec, value, node):
+        if spec[0] == 'STRING':
+            if type(value.constant) is str and len(value.constant) > 254:
+                raise _TaskOrderUnknown()
+            if spec[1] is None:
+                spec = ['STRING', 254]
+        return self.checked_task_scalar(spec, value, node)
 
     def return_from_task_routine(self, blocks, flow, node, value):
         spec = self.frames[-1]['result']

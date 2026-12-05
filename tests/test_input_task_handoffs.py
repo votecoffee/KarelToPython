@@ -7026,6 +7026,61 @@ END CHILD
                     self.assertEqual(values['FLAGS'][0 if short_tag else 1], choose)
                     self.assertEqual(values['RESULT'], 41 if choose else 17)
 
+    def test_file_flag_tracks_pinned_routine_subscripts_through_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+CONST offset=99
+VAR bank:ARRAY[2] OF FILE flags:ARRAY[2] OF BOOLEAN choose:BOOLEAN slot,result,fallback:INTEGER
+ROUTINE file_cell(v:INTEGER):INTEGER FROM LIB
+ROUTINE flag_cell(v:INTEGER):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF choose THEN slot=0 ELSE slot=1 ENDIF
+  flags[flag_cell(slot+0)]=NOT UNINIT(bank[file_cell(slot)])
+  PAUSE
+  IF flags[flag_cell(slot)] THEN
+    READ bank[file_cell(slot+0)](result)
+  ELSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        library="""PROGRAM LIB
+CONST offset=1
+ROUTINE file_cell(v:INTEGER):INTEGER
+BEGIN
+  RETURN v+offset
+END file_cell
+ROUTINE flag_cell(v:INTEGER):INTEGER
+CONST reverse_index=2
+BEGIN
+  RETURN reverse_index-v
+END flag_cell
+BEGIN
+END LIB
+"""
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child), ('LIB', library)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                            for name in ('CHOOSE', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual(values['FLAGS'][1 if choose else 0], choose)
+                self.assertEqual(values['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
