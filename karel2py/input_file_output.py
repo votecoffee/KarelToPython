@@ -24,6 +24,7 @@ _MAX_IMAGE_SPANS = 256
 _MAX_IMAGE_ALTERNATIVES = 8
 _MAX_NAMESPACE_CASES = 8
 _MAX_DESCRIPTOR_LOCK_CASES = 8
+_MAX_DESCRIPTOR_LOCK_SEARCH = _MAX_DESCRIPTOR_LOCK_CASES * MAX_SERVICE_CASES
 _MAX_CURSOR_READ_STARTS = 32
 # A cursor at EOF follows its file image's length, even when that length is unknown.
 _EOF = None
@@ -526,6 +527,12 @@ class _DescriptorChoices:
     # Common settings among the candidates that are already closed.
     closed_handle: _MemoryOutput | None = None
 
+    @property
+    def definite_name(self):
+        if not self.may_be_closed and len(self.open_names) == 1:
+            return next(iter(self.open_names))
+        return None
+
 
 @dataclass(frozen=True)
 class _NamespacePresence:
@@ -703,13 +710,23 @@ class MemoryOutputs:
             return None
         return size, self.images.get(name, _MemoryImage(saved_name=name, saved_size=size))
 
-    def busy(self, name):
+    def busy(self, name, *, excluding=None):
         """Return None when the retained descriptor states disagree about a lock."""
-        if any(output.name == name and not output.closed for output in self.handles.values()):
+        if any(key != excluding and output.name == name and not output.closed
+               for key, output in self.handles.items()):
             return True
-        if any(name in choices.open_names for choices in self.descriptor_choices.values()):
-            return None
-        return False
+        possible = False
+        for key, choices in self.descriptor_choices.items():
+            if key != excluding and name in choices.open_names:
+                if choices.definite_name == name:
+                    return True
+                possible = True
+        return None if possible else False
+
+    def definite_open_names(self):
+        names = {output.name for output in self.handles.values() if not output.closed}
+        names.update(name for choices in self.descriptor_choices.values() if (name := choices.definite_name) is not None)
+        return names
 
     def possible_open_names(self):
         return {name for choices in self.descriptor_choices.values() for name in choices.open_names}
@@ -738,44 +755,80 @@ class MemoryOutputs:
         return tuple(outcomes) or None
 
     def management_lock_states(self, operation, operands, *, tick):
-        """Resolve retained locks without replacing another descriptor's file image."""
+        """Resolve retained locks by discarding assignments with duplicate owners."""
         names = operands[:1] if operation in ('DELETE_FILE', 'MOVE_FILE', 'PRINT_FILE') else operands[:2]
         if any(type(name) is not str for name in names):
             return ()
         batch = (operation == 'MOVE_FILE' or operation != 'PRINT_FILE'
                  and any('*' in name or '?' in name for name in names))
-        keys = []
-        seen, shared = set(), set()
-        combinations = 1
-        for key, choices in self.descriptor_choices.items():
-            tick(1 + len(choices.open_names))
-            shared.update(seen.intersection(choices.open_names))
-            seen.update(choices.open_names)
-            if choices.open_names and (batch or choices.open_names.intersection(names)):
-                if not choices.opened:
-                    return ()
-                combinations *= len(choices.opened) + int(choices.may_be_closed)
-                if combinations > _MAX_DESCRIPTOR_LOCK_CASES:
-                    return ()
-                keys.append(key)
-        # The retained cases do not describe how different descriptors'
-        # lifetimes correlate when they can address the same exact file.
-        if not keys or any(shared.intersection(self.descriptor_choices[key].open_names) for key in keys):
+        groups = self.management_lock_groups(None if batch else names, tick=tick)
+        if not groups or any(not choices.opened for _, choices in groups):
             return ()
 
-        states = [self]
-        for key in keys:
-            following = []
-            for state in states:
-                choices = state.descriptor_choices[key]
-                opened = state.refine_uninit(key, False).open_descriptor_states(key, tick=tick)
-                if not opened:
+        assignments = self.management_lock_assignments(groups, tick=tick)
+        if not assignments:
+            return ()
+        states = []
+        for assignment in assignments:
+            state = self
+            for key, endpoint in assignment:
+                state = (state.refine_uninit(key, True) if endpoint is None
+                         else state.restore_open_descriptor(key, endpoint, tick=tick))
+                if state is None:
                     return ()
-                following.extend(opened)
-                if choices.may_be_closed:
-                    following.append(state.refine_uninit(key, True))
+            states.append(state)
+        return tuple(states)
+
+    def management_lock_groups(self, names, *, tick):
+        choices_by_key = {}
+        keys_by_name = {}
+        for key, choices in self.descriptor_choices.items():
+            tick(1 + len(choices.open_names))
+            if choices.open_names and choices.definite_name is None:
+                choices_by_key[key] = choices
+                for name in choices.open_names:
+                    keys_by_name.setdefault(name, []).append(key)
+        if names is None:
+            return tuple(choices_by_key.items())
+
+        # An exact-name operation also depends on descriptors competing for
+        # any endpoint of a selected descriptor, even outside its operands.
+        selected, visited = set(), set()
+        pending = list(names)
+        while pending:
+            name = pending.pop()
+            if name in visited:
+                continue
+            visited.add(name)
+            for key in keys_by_name.get(name, ()):
+                tick()
+                if key not in selected:
+                    selected.add(key)
+                    pending.extend(choices_by_key[key].open_names)
+        return tuple((key, choices) for key, choices in choices_by_key.items() if key in selected)
+
+    def management_lock_assignments(self, groups, *, tick):
+        # Ownership is exclusive for exact memory names. Case folding for
+        # wildcard and move operations belongs to their respective planners.
+        states = [((), frozenset(self.definite_open_names()))]
+        examined = 0
+        for key, choices in groups:
+            following = []
+            endpoints = (*choices.opened, None) if choices.may_be_closed else choices.opened
+            for assignment, reserved in states:
+                for endpoint in endpoints:
+                    examined += 1
+                    tick()
+                    if examined > _MAX_DESCRIPTOR_LOCK_SEARCH:
+                        return ()
+                    if endpoint is None:
+                        following.append(((*assignment, (key, None)), reserved))
+                    elif endpoint.handle.name not in reserved:
+                        following.append(((*assignment, (key, endpoint)), reserved | {endpoint.handle.name}))
+            if not following:
+                return ()
             states = following
-        return states
+        return tuple(assignment for assignment, _ in states) if len(states) <= _MAX_DESCRIPTOR_LOCK_CASES else ()
 
     def manage_known_locks(self, backend, operation, operands, *, tick):
         if operation == 'MOVE_FILE':
@@ -908,7 +961,7 @@ class MemoryOutputs:
     def manage_wildcard_cases(self, backend, operation, operands, *, tick):
         tick(len(self.handles) + len(self.descriptor_choices))
         namespace = self.namespace(backend, tick=tick)
-        busy = {handle.name.casefold() for handle in self.handles.values() if not handle.closed}
+        busy = {name.casefold() for name in self.definite_open_names()}
         # The wildcard copy byte cap needs an upper bound even for unknown sizes.
         bounded_sizes = {name: backend.limit if size is UNKNOWN else size for name, size in namespace.items()}
         # Extra locks can block the plan but never change its successful destinations.
@@ -926,9 +979,9 @@ class MemoryOutputs:
         if type(specification) is not str:
             return None
         namespace = self.namespace(backend, tick=tick)
-        open_names = [handle.name for handle in self.handles.values() if not handle.closed]
+        open_names = self.definite_open_names()
         tick(len(self.handles) + len(self.descriptor_choices))
-        additional = self.possible_open_names() - set(open_names)
+        additional = self.possible_open_names() - open_names
 
         def evaluate(names):
             plan = memory_move_plan(specification, names, open_names, check=tick)
@@ -1127,19 +1180,25 @@ class MemoryOutputs:
         choices = self.descriptor_choices[key]
         if choices.may_be_closed or not choices.opened:
             return ()
-        remaining = self.descriptor_choices.copy()
-        del remaining[key]
         states = []
         for case in choices.opened:
-            name = case.handle.name
-            byte_budget, span_budget = self.image_budget(name, tick=tick)
-            if (self.busy(name) is True or case.image.retained_bytes > byte_budget
-                    or case.image.retained_spans > span_budget):
+            state = self.restore_open_descriptor(key, case, tick=tick)
+            if state is None:
                 return ()
-            states.append(replace(self, handles=self.handles | {key: case.handle},
-                                  sizes=self.sizes | {name: case.size}, images=self.images | {name: case.image},
-                                  descriptor_choices=remaining, maybe_missing=self.maybe_missing - {name}))
+            states.append(state)
         return tuple(states)
+
+    def restore_open_descriptor(self, key, case, *, tick):
+        name = case.handle.name
+        byte_budget, span_budget = self.image_budget(name, tick=tick)
+        if (self.busy(name, excluding=key) is True or case.image.retained_bytes > byte_budget
+                or case.image.retained_spans > span_budget):
+            return None
+        remaining = self.descriptor_choices.copy()
+        del remaining[key]
+        return replace(self, handles=self.handles | {key: case.handle},
+                       sizes=self.sizes | {name: case.size}, images=self.images | {name: case.image},
+                       descriptor_choices=remaining, maybe_missing=self.maybe_missing - {name})
 
     def uninit(self, key):
         choices = self.descriptor_choices.get(key)

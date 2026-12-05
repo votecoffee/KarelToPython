@@ -6830,12 +6830,14 @@ BEGIN
 END MAIN
 """
         child="""PROGRAM CHILD
-VAR stream:FILE choose:BOOLEAN status,first,tail,pos,result,held,freed:INTEGER
+VAR stream,other:FILE choose:BOOLEAN status,first,tail,pos,result,held,freed:INTEGER
 BEGIN
   IF choose THEN
     OPEN FILE stream('RB','left')
+    OPEN FILE other('RB','right')
   ELSE
     OPEN FILE stream('RB','right')
+    OPEN FILE other('RB','idle')
   ENDIF
   READ stream(first)
   DELETE_FILE('le*',FALSE,status)
@@ -6843,13 +6845,14 @@ BEGIN
   READ stream(tail)
   pos=GET_FILE_POS(stream)
   CLOSE FILE stream
+  CLOSE FILE other
   SELECT status OF
     CASE(0): result=tail+freed
     CASE(3): result=tail+held
   ENDSELECT
 END CHILD
 """
-        files = {'left': {'hex': '0100000011000000'}, 'right': {'hex': '0200000029000000'}}
+        files = {'left': {'hex': '0100000011000000'}, 'right': {'hex': '0200000029000000'}, 'idle': ''}
         for choose, expected in ((True, 18), (False, 43)):
             with self.subTest(choose=choose):
                 variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),

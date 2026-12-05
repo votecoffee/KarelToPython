@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1205.142933**.
+offline inspection and execution. The current build is **26.1205.143919**.
 
 ## Table of Contents
 
@@ -165,8 +165,9 @@ plans and their status codes. A synchronized child can retain these file
 outcomes through explicit pauses and use the live shared files on resume.
 When paths bring different source files to the same name, discovery can
 keep their separate contents, sizes, and cursors.
-Named file operations can also follow bounded alternatives for open handles,
-including a busy batch that leaves every file unchanged.
+Named file operations can follow bounded alternatives for open handles,
+including overlapping choices with distinct owners in each feasible case.
+A busy batch leaves every file unchanged.
 Bounded selectors can pass PATH and queue storage by reference and retain
 possible results from `PATH_LEN` and queue `UNINIT`.
 Private collection arguments and detached returns can join when PATH layouts

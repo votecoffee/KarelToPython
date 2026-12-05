@@ -1209,11 +1209,15 @@ check up to eight possible namespaces per set of operands. A failed plan
 preserves the files in that case. A successful plan carries its changed
 files with the matching status through the same checked sequence or direct
 synchronized pause. Named file operations can check up to eight
-combinations of retained open and closed descriptor states when the open
-handles affect the outcome. Each case keeps its handle, cursor, and file
-image. Discovery remains partial when choices for different descriptors
-share a possible file, when the needed endpoints exceed the retention
-budget, or when a read-only open may target a missing name.
+feasible combinations of retained open and closed descriptor states when
+the open handles affect the outcome. Only one open handle can own an exact
+memory filename in each case. Discovery follows competing descriptor
+choices through overlapping filenames and excludes combinations with
+duplicate owners. Each case keeps its handles, cursors, and file images.
+A descriptor that always owns one name keeps its lock fact even if its
+cursor or byte alternatives exceed the retention budget. Discovery remains
+partial when the needed endpoint or search budget is exceeded, or when a
+read-only open may target a missing name.
 
 Copies, renames, moves, and replacements can bring different images to
 the same name. Discovery retains each image's saved source, bytes, length,

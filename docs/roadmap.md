@@ -217,9 +217,10 @@ document and reports changed, omitted and unresolved inputs.
    longer sequences. Memory-file mutations now follow bounded alternative
    plans. Joined paths keep bounded byte and cursor alternatives from
    different saved sources. Named file plans also follow bounded lock
-   alternatives with disjoint endpoints. Extend coverage for indirect
-   descriptor tests, overlapping handle choices, and byte reads beyond
-   retention limits.
+   alternatives across competing endpoints with exclusive ownership.
+   Extend coverage for indirect descriptor tests, relationships among
+   handles beyond exclusive ownership, and reads beyond byte retention
+   limits.
    Retain more collection states after topology changes.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model
