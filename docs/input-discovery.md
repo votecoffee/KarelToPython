@@ -1172,16 +1172,17 @@ supply operands for these expressions. Calls use the same checks as
 Pythonic execution, including rounding and numeric domain checks.
 
 An index can also call a local routine or a routine in a pinned linked
-module with a matching interface. Discovery checks straight-line
-assignments to scalar local variables followed by a scalar `RETURN`.
-Expressions can read parameters, constants, and previously assigned
-locals. They can call checked built-ins or other routines that meet the
-same rules, including helpers in pinned modules. Recursive calls and
-writes through parameters or to shared variables require further analysis.
-A reference argument must be a simple scalar variable that the routine
-reads. Value arguments are evaluated even when the routine does not use
-them. Discovery uses the same scalar conversions as execution for
-arguments, local assignments, and results.
+module with a matching interface. Discovery checks assignments to scalar
+locals, `IF` branches, and early returns. Every checked path must return
+a scalar, and a local must be assigned before its value is read. Helpers
+can use Boolean parameters and locals, comparisons, and short-circuit
+conditions. Expressions can call checked built-ins and other routines
+that meet the same rules. Recursive calls and writes through parameters or
+to shared variables require further analysis. A reference argument must be
+a simple scalar variable that every return path reads. A value argument is
+evaluated at the call even when the routine does not use it. Discovery
+uses the same scalar conversions as execution for arguments, local
+assignments, and results.
 
 Discovery checks up to 24 combinations of input values across all
 subscripts. Repeated reads of a variable share one value in each

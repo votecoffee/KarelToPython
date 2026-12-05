@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1205.163712**.
+offline inspection and execution. The current build is **26.1205.164426**.
 
 ## Table of Contents
 
@@ -157,11 +157,11 @@ When a descriptor is open on every path, discovery can follow reads, writes,
 and seeks through its retained endpoints with their own bytes and cursors.
 Direct `UNINIT` tests in `IF` and read-only `SELECT` cases distinguish open and
 closed states for declared FILE cells and bounded FILE array selections,
-including scalar built-ins and checked straight-line routines when the
-inputs are bounded. A routine can use scalar temporaries and call other
-checked helpers. Saving the test in a Boolean variable, array cell, or
-structure field keeps the corresponding file state through the next
-bounded sequence and synchronized child pause.
+including scalar built-ins and checked routines when the inputs are
+bounded. A routine can use scalar temporaries, call other checked
+helpers, and use `IF` branches with scalar results. Saving the test in a
+Boolean variable, array cell, or structure field keeps the corresponding
+file state through the next bounded sequence and synchronized child pause.
 Discovery can follow a destination chosen by the same kinds of subscripts.
 It also retains separate `IF` or constant-label `SELECT` branches through
 a bounded sequence and a synchronized child pause. Each branch can pause

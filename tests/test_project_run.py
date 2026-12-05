@@ -4125,6 +4125,54 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed' if choose else 'failed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['SLOT'], 1 if choose else 3)
 
+    def test_linked_file_guard_tracks_short_circuit_and_early_return_in_selector(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') IF choose THEN slot=2 ELSE slot=0 ENDIF "
+                    'SELECT UNINIT(bank[cell_for(slot)]) OF CASE(FALSE): READ bank[cell_for(slot)](result) '
+                    'ELSE: result=fallback ENDSELECT CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[2] OF FILE choose:BOOLEAN slot,result,fallback:INTEGER',
+            'ROUTINE cell_for(arg:INTEGER):INTEGER VAR eligible:BOOLEAN '
+            'BEGIN eligible=(arg<>0) AND ((4 DIV arg)>1) '
+            'IF eligible THEN RETURN 1 ENDIF RETURN 2 END cell_for',
+        )
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'conditional-file-selector-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_keeps_conditionally_read_reference_optional(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF NOT UNINIT(bank[cell_for(skip,optional_value)]) THEN READ bank[1](result) '
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[2] OF FILE skip:BOOLEAN optional_value,result,fallback:INTEGER',
+            'ROUTINE cell_for(omit:BOOLEAN; candidate:INTEGER):INTEGER '
+            'BEGIN IF omit OR (candidate>5) THEN RETURN 1 ENDIF RETURN 2 END cell_for',
+        )
+        context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+            dict(program='MAIN', path='SKIP', type='BOOLEAN', value=True),
+            dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+        ])
+        doc = self.folder / 'conditionally-read-file-selector-reference.run.json'
+        report = create_project_document([main], doc, entry='MAIN', context=context,
+                                         discover=True)['inputs']['template']['discovery']
+        levels = {row['path']: row['certainty'] for row in report['inputs']}
+        self.assertEqual(levels['OPTIONAL_VALUE'], 'conditional', levels)
+        result = runner.run_document(doc)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

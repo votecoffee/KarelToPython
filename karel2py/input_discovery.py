@@ -2006,7 +2006,7 @@ class _Analyzer(TeachDiscovery):
                         elif value=='>=':result=a>=b
                         elif value=='AND':result=(a and b) if type(a) is bool and type(b) is bool else a & b
                         elif value=='OR':result=(a or b) if type(a) is bool and type(b) is bool else a | b
-                        elif value=='MOD':
+                        elif value in ('DIV', 'MOD'):
                             with rt._numeric_scope('pythonic'):
                                 result=rt.binary(value,a,b,node.get('line'))
                         else:return _Value()
@@ -5586,7 +5586,7 @@ class _Analyzer(TeachDiscovery):
                 location = self.task_select_location(source, flow)
                 if location is None:
                     constant = self.constant(name)
-                    if type(constant) not in (int, float, str):
+                    if type(constant) not in (int, float, str, bool):
                         raise _TaskOrderUnknown()
                     constants[name] = _Value(constant)
                     continue
@@ -5598,6 +5598,9 @@ class _Analyzer(TeachDiscovery):
                     if type(fact.constant) is float and math.isfinite(fact.constant):
                         # A known REAL contributes a single value, without inferring a REAL range.
                         fact = replace(fact, scalar_choices=(fact.constant,))
+                    elif (location.spec == ['BOOLEAN'] and fact.constant is UNKNOWN and fact.complete
+                          and not fact.uninitialized and not fact.scalar_choices):
+                        fact = replace(fact, scalar_choices=(False, True))
                     facts[location] = fact
         finally:
             self.required_input_observer = prior
@@ -5633,6 +5636,17 @@ class _Analyzer(TeachDiscovery):
         kind, value = node['kind'], node['value']
         if kind == 'name':
             return names[value]
+        if kind == 'binary' and node.get('evaluation') == 'short-circuit':
+            left, right = node['args']
+            first = self.task_guard_index_value(left, names, calls)
+            if type(first.constant) is not bool:
+                raise _TaskOrderUnknown()
+            if first.constant == (value == 'OR'):
+                return first
+            second = self.task_guard_index_value(right, names, calls)
+            if type(second.constant) is not bool:
+                raise _TaskOrderUnknown()
+            return second
         if kind in ('unary', 'binary'):
             args = [self.task_guard_index_value(arg, names, calls) for arg in node['args']]
             return self.checked_task_operator(node, args)
@@ -5657,11 +5671,29 @@ class _Analyzer(TeachDiscovery):
             else:
                 value = self.checked_task_scalar_argument(spec, value, actual)
             bindings[formal] = value
-        for local, spec, assignment in routine.assignments:
-            value = self.task_guard_index_value(assignment['args'][1], bindings, calls)
-            bindings[local] = self.checked_task_scalar(spec, value, assignment)
-        value = self.task_guard_index_value(routine.returned['args'][0], bindings, calls)
-        return self.checked_task_scalar(routine.result, value, routine.returned, result=True)
+        value = self.task_guard_routine_body(routine.body, routine, bindings, calls)
+        if value is None:
+            raise _TaskOrderUnknown()
+        return value
+
+    def task_guard_routine_body(self, body, routine, bindings, calls):
+        for statement in body:
+            self.tick()
+            kind, args = statement['kind'], statement['args']
+            value = self.task_guard_index_value(args[-1], bindings, calls)
+            if kind == 'return':
+                return self.checked_task_scalar(routine.result, value, statement, result=True)
+            if kind == 'assign':
+                local = args[0]['value']
+                bindings[local] = self.checked_task_scalar(routine.local_types[local], value, statement)
+                continue
+            if type(value.constant) is not bool:
+                raise _TaskOrderUnknown()
+            branch = statement['body'] if value.constant else statement['alternate']
+            result = self.task_guard_routine_body(branch, routine, bindings, calls)
+            if result is not None:
+                return result
+        return None
 
     def task_guard_read(self, test, flow, required):
         # Resolve storage only for operands that short-circuit evaluation reaches.
