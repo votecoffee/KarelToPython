@@ -3422,25 +3422,131 @@ class SavedProjectTests(unittest.TestCase):
                     values = results['programs']['MAIN']['values']
                     self.assertEqual((values['MISSING'], values['N'], values['RESULT']), (True, 41, 42))
 
-    def test_linked_possible_open_name_keeps_deletion_status_partial(self):
+    def test_linked_file_delete_follows_the_selected_open_endpoint(self):
         for name in ('left', 'le*'):
             main = self.module(
                 'MAIN', "IF choose THEN OPEN FILE stream('RB','left') ELSE OPEN FILE stream('RB','right') ENDIF "
-                        f"DELETE_FILE('{name}',FALSE,status) CLOSE FILE stream",
-                'VAR stream:FILE choose:BOOLEAN status:INTEGER',
+                        f"DELETE_FILE('{name}',FALSE,status) READ stream(n) pos=GET_FILE_POS(stream) CLOSE FILE stream "
+                        'SELECT status OF CASE(3): result=n+held CASE(0): result=n+freed ENDSELECT',
+                'VAR stream:FILE choose:BOOLEAN status,n,pos,result,held,freed:INTEGER',
             )
             for choose, expected in ((True, 3), (False, 0)):
                 with self.subTest(name=name, choose=choose):
-                    context = dict(files={'left': 'a', 'right': 'b'}, variables=[
+                    context = dict(files={'left': {'hex': '0b000000'}, 'right': {'hex': '15000000'}}, variables=[
                         dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                        dict(program='MAIN', path='HELD', type='INTEGER', value=1),
+                        dict(program='MAIN', path='FREED', type='INTEGER', value=2),
                     ])
                     doc = self.folder / f'possible-file-lock-{name == "left"}-{choose}.run.json'
                     prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
-                    self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('CHOOSE', 'required'), ('FREED', 'conditional'), ('HELD', 'conditional')])
                     results = runner.run_document(doc)['results']
                     self.assertEqual(results['status'], 'completed', results['error'])
-                    self.assertEqual(results['programs']['MAIN']['values']['STATUS'], expected)
+                    values = results['programs']['MAIN']['values']
+                    self.assertEqual((values['STATUS'], values['POS'], values['RESULT']),
+                                     (expected, 4, 12 if choose else 23))
                     self.assertEqual('left' in results['context']['files'], choose)
+
+    def test_linked_wildcard_copy_checks_disjoint_source_and_destination_locks(self):
+        main = self.module(
+            'MAIN', "IF lock_source THEN OPEN FILE a('RO','src/a.dat') ELSE OPEN FILE a('RO','idle/a') ENDIF "
+                    "IF lock_target THEN OPEN FILE b('RO','out/b.dat') ELSE OPEN FILE b('RO','idle/b') ENDIF "
+                    "COPY_FILE('src/*.dat','out/*.dat',TRUE,FALSE,status) CLOSE FILE a CLOSE FILE b "
+                    "IF status=0 THEN OPEN FILE f('RO','out/a.dat') READ f(result) CLOSE FILE f "
+                    'ELSE IF status=3 THEN result=blocked ELSE result=unexpected ENDIF ENDIF',
+            'VAR a,b,f:FILE lock_source,lock_target:BOOLEAN status,result,blocked,unexpected:INTEGER',
+        )
+        for lock_source, lock_target in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(lock_source=lock_source, lock_target=lock_target):
+                busy = lock_source or lock_target
+                context = dict(files={'src/a.dat': '11', 'src/b.dat': '21', 'out/b.dat': '19',
+                                      'idle/a': '1', 'idle/b': '2'}, variables=[
+                    dict(program='MAIN', path='LOCK_SOURCE', type='BOOLEAN', value=lock_source),
+                    dict(program='MAIN', path='LOCK_TARGET', type='BOOLEAN', value=lock_target),
+                    dict(program='MAIN', path='BLOCKED', type='INTEGER', value=77),
+                ])
+                doc = self.folder / f'disjoint-file-locks-{lock_source}-{lock_target}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('BLOCKED', 'conditional'), ('LOCK_SOURCE', 'required'), ('LOCK_TARGET', 'required')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['STATUS'], values['RESULT']), (3, 77) if busy else (0, 11))
+                files = results['context']['files']
+                self.assertEqual('out/a.dat' in files, not busy)
+                self.assertEqual(files['out/b.dat']['hex'], ('19' if busy else '21').encode('ascii').hex())
+
+    def test_linked_move_file_uses_the_selected_lock_on_a_logical_name(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE f('RO','rd:jobs/a.KL') ELSE OPEN FILE f('RO','idle') ENDIF "
+                    "MOVE_FILE('RD:jobs/*.kl',status) CLOSE FILE f "
+                    "SELECT status OF CASE(0): PRINT_FILE('FR:jobs/a.KL',FALSE,printed) "
+                    "CASE(3): PRINT_FILE('rd:jobs/a.KL',FALSE,printed) ENDSELECT",
+            'VAR f:FILE choose:BOOLEAN status,printed:INTEGER',
+        )
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                context = dict(files={'rd:jobs/a.KL': '41', 'idle': '0'}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                ])
+                doc = self.folder / f'move-file-lock-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['STATUS'], values['PRINTED']), (3 if choose else 0, 0))
+                self.assertEqual(results['text_output'], '41')
+                self.assertEqual('FR:jobs/a.KL' in results['context']['files'], not choose)
+
+    def test_linked_print_file_checks_open_and_closed_descriptor_choices(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE f('RO','view') ENDIF PRINT_FILE('view',FALSE,status) "
+                    'SELECT status OF CASE(0): result=visible CASE(3): CLOSE FILE f result=held ENDSELECT',
+            'VAR f:FILE choose:BOOLEAN status,result,visible,held:INTEGER',
+        )
+        for choose, expected in ((True, 17), (False, 41)):
+            with self.subTest(choose=choose):
+                context = dict(files={'view': '41'}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='VISIBLE', type='INTEGER', value=41),
+                    dict(program='MAIN', path='HELD', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'print-file-lock-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['STATUS'], values['RESULT']), (3 if choose else 0, expected))
+                self.assertEqual(results['text_output'], '' if choose else '41')
+
+    def test_linked_file_locks_stay_partial_for_overlapping_descriptor_choices(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE a('RO','left') OPEN FILE b('RO','right') "
+                    "ELSE OPEN FILE a('RO','right') OPEN FILE b('RO','left') ENDIF "
+                    "DELETE_FILE('left',FALSE,status) CLOSE FILE a CLOSE FILE b",
+            'VAR a,b:FILE choose:BOOLEAN status:INTEGER',
+        )
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                context = dict(files={'left': '11', 'right': '21'}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                ])
+                doc = self.folder / f'overlapping-file-locks-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['STATUS'], 3)
 
     def test_linked_alternative_endpoints_keep_written_bytes_and_cursors_together(self):
         main = self.module(

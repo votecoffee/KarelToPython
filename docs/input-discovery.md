@@ -1208,9 +1208,12 @@ bounded choices for operands and file presence. Wildcard and move plans
 check up to eight possible namespaces per set of operands. A failed plan
 preserves the files in that case. A successful plan carries its changed
 files with the matching status through the same checked sequence or direct
-synchronized pause. A possible open handle that changes a plan leaves
-discovery partial, as does a read-only open of a name that may be missing
-at the point of use.
+synchronized pause. Named file operations can check up to eight
+combinations of retained open and closed descriptor states when the open
+handles affect the outcome. Each case keeps its handle, cursor, and file
+image. Discovery remains partial when choices for different descriptors
+share a possible file, when the needed endpoints exceed the retention
+budget, or when a read-only open may target a missing name.
 
 Copies, renames, moves, and replacements can bring different images to
 the same name. Discovery retains each image's saved source, bytes, length,

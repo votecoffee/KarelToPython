@@ -13,7 +13,7 @@ from .fileops import (
 )
 from .input_file_patterns import memory_wildcard_plan
 from .input_value_conversions import (
-    INTEGER_DOMAINS, UNKNOWN, Value, integer_value_bounds, merge_scalar_choices, scalar_options,
+    INTEGER_DOMAINS, MAX_SERVICE_CASES, UNKNOWN, Value, integer_value_bounds, merge_scalar_choices, scalar_options,
 )
 from .serial_io import serial_address
 
@@ -23,6 +23,7 @@ _MAX_IMAGE_BYTES = 64 * 1024
 _MAX_IMAGE_SPANS = 256
 _MAX_IMAGE_ALTERNATIVES = 8
 _MAX_NAMESPACE_CASES = 8
+_MAX_DESCRIPTOR_LOCK_CASES = 8
 _MAX_CURSOR_READ_STARTS = 32
 # A cursor at EOF follows its file image's length, even when that length is unknown.
 _EOF = None
@@ -723,6 +724,60 @@ class MemoryOutputs:
     def manage_cases(self, backend, operation, operands, *, tick):
         if type(backend) is not MemoryFiles:
             return None
+        direct = self.manage_known_locks(backend, operation, operands, tick=tick)
+        if direct is not None or not self.descriptor_choices:
+            return direct
+
+        outcomes = []
+        states = self.management_lock_states(operation, operands, tick=tick)
+        for state in states:
+            results = state.manage_known_locks(backend, operation, operands, tick=tick)
+            if results is None or len(outcomes) + len(results) > MAX_SERVICE_CASES:
+                return None
+            outcomes.extend(results)
+        return tuple(outcomes) or None
+
+    def management_lock_states(self, operation, operands, *, tick):
+        """Resolve retained locks without replacing another descriptor's file image."""
+        names = operands[:1] if operation in ('DELETE_FILE', 'MOVE_FILE', 'PRINT_FILE') else operands[:2]
+        if any(type(name) is not str for name in names):
+            return ()
+        batch = (operation == 'MOVE_FILE' or operation != 'PRINT_FILE'
+                 and any('*' in name or '?' in name for name in names))
+        keys = []
+        seen, shared = set(), set()
+        combinations = 1
+        for key, choices in self.descriptor_choices.items():
+            tick(1 + len(choices.open_names))
+            shared.update(seen.intersection(choices.open_names))
+            seen.update(choices.open_names)
+            if choices.open_names and (batch or choices.open_names.intersection(names)):
+                if not choices.opened:
+                    return ()
+                combinations *= len(choices.opened) + int(choices.may_be_closed)
+                if combinations > _MAX_DESCRIPTOR_LOCK_CASES:
+                    return ()
+                keys.append(key)
+        # The retained cases do not describe how different descriptors'
+        # lifetimes correlate when they can address the same exact file.
+        if not keys or any(shared.intersection(self.descriptor_choices[key].open_names) for key in keys):
+            return ()
+
+        states = [self]
+        for key in keys:
+            following = []
+            for state in states:
+                choices = state.descriptor_choices[key]
+                opened = state.refine_uninit(key, False).open_descriptor_states(key, tick=tick)
+                if not opened:
+                    return ()
+                following.extend(opened)
+                if choices.may_be_closed:
+                    following.append(state.refine_uninit(key, True))
+            states = following
+        return states
+
+    def manage_known_locks(self, backend, operation, operands, *, tick):
         if operation == 'MOVE_FILE':
             return self.move_cases(backend, operands[0], tick=tick)
         if operation == 'PRINT_FILE':

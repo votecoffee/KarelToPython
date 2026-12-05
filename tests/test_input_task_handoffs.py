@@ -6820,6 +6820,51 @@ END CHILD
                 expected_files = {'a.bin': {'hex': '29000000'}, 'a.out': {'hex': '29000000'}} if choose else {}
                 self.assertEqual(result['context']['files'], expected_files)
 
+    def test_wildcard_delete_keeps_selected_lock_and_cursor_across_synchronized_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR stream:FILE choose:BOOLEAN status,first,tail,pos,result,held,freed:INTEGER
+BEGIN
+  IF choose THEN
+    OPEN FILE stream('RB','left')
+  ELSE
+    OPEN FILE stream('RB','right')
+  ENDIF
+  READ stream(first)
+  DELETE_FILE('le*',FALSE,status)
+  PAUSE
+  READ stream(tail)
+  pos=GET_FILE_POS(stream)
+  CLOSE FILE stream
+  SELECT status OF
+    CASE(0): result=tail+freed
+    CASE(3): result=tail+held
+  ENDSELECT
+END CHILD
+"""
+        files = {'left': {'hex': '0100000011000000'}, 'right': {'hex': '0200000029000000'}}
+        for choose, expected in ((True, 18), (False, 43)):
+            with self.subTest(choose=choose):
+                variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='HELD', type='INTEGER', value=1),
+                             dict(program='CHILD', path='FREED', type='INTEGER', value=2)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], files=files, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                            for name in ('CHOOSE', 'HELD', 'FREED')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['STATUS'], values['POS'], values['RESULT']),
+                                 (3 if choose else 0, 8, expected))
+                self.assertEqual('left' in result['context']['files'], choose)
+
     def test_wildcard_directory_captures_copy_rename_and_delete_live_namespace(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
