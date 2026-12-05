@@ -27,8 +27,8 @@ def guard_reads_call(guard, name):
         guard_reads_call(guard.left, name) or guard_reads_call(guard.right, name))
 
 
-def guard_index_names(indices, routines, *, tick, max_depth):
-    """Identify name reads in a bounded, side-effect-free integer expression."""
+def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth):
+    """Identify name reads in a side-effect-free array subscript."""
     names = {}
     pending = [(index, 0) for index in reversed(indices)]
     while pending:
@@ -39,11 +39,12 @@ def guard_index_names(indices, routines, *, tick, max_depth):
         kind, value = node['kind'], node['value']
         if kind == 'name' and value not in routines:
             names.setdefault(value, node)
-        elif kind == 'predefined' or kind == 'literal' and type(value) is int:
+        elif kind in ('predefined', 'real_literal') or kind == 'literal' and type(value) in (int, str):
             continue
         elif (kind == 'group' or kind == 'unary' and value in ('+', '-', 'NOT')
-              or kind == 'binary' and value in ('+', '-', '*', 'DIV', 'MOD', 'AND', 'OR')
-              and node.get('evaluation') != 'short-circuit'):
+              or kind == 'binary' and value in ('+', '-', '*', '/', 'DIV', 'MOD', 'AND', 'OR')
+              and node.get('evaluation') != 'short-circuit'
+              or kind == 'call' and value not in routines and pure_builtins.get(value) == len(node['args'])):
             pending.extend((child, depth + 1) for child in reversed(node['args']))
         else:
             return None

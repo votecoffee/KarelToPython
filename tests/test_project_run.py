@@ -3964,6 +3964,59 @@ class SavedProjectTests(unittest.TestCase):
                 values = results['programs']['MAIN']['values']
                 self.assertEqual((values['READY'], values['RESULT']), (bool(enabled), expected))
 
+    def test_linked_file_guard_uses_pure_builtin_indexes_with_pythonic_rounding(self):
+        cell = 'bank[ABS(slot),ROUND((2*slot+7)/2.0)]'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1,2]('RB','payload') OPEN FILE bank[1,3]('RB','unused') "
+                    'IF choose THEN slot=-1 ELSE slot=1 ENDIF '
+                    f'SELECT UNINIT({cell}) OF CASE(FALSE): '
+                    f'IF slot=-1 THEN READ {cell}(result) ELSE result=unexpected ENDIF '
+                    'ELSE: result=fallback ENDSELECT CLOSE FILE bank[1,2] CLOSE FILE bank[1,3]',
+            'VAR bank:ARRAY[1,4] OF FILE choose:BOOLEAN slot,result,fallback,unexpected:INTEGER',
+        )
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}, 'unused': {'hex': '63000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'builtin-file-select-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_keeps_reachable_builtin_domain_error_partial(self):
+        for guarded in (False, True):
+            guard = 'NOT UNINIT(bank[TRUNC(SQRT(argument))])'
+            if guarded:
+                guard = '(argument>=0) AND ' + guard
+            main = self.module(
+                'MAIN', "OPEN FILE bank[1]('RB','payload') IF choose THEN argument=1 ELSE argument=-1 ENDIF "
+                        f'IF {guard} THEN READ bank[1](result) ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+                'VAR bank:ARRAY[1] OF FILE choose:BOOLEAN argument,result,fallback:INTEGER',
+            )
+            context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False),
+                dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+            ])
+            doc = self.folder / f'builtin-file-domain-{guarded}.run.json'
+            prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+            report = prepared['inputs']['template']['discovery']
+            self.assertEqual(report['complete'], guarded, report['unresolved'])
+            results = runner.run_document(doc)['results']
+            if guarded:
+                self.assertEqual(results['status'], 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 17)
+            else:
+                self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+                self.assertEqual(results['status'], 'failed')
+                self.assertIn('SQRT argument must not be negative', results['error']['message'])
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

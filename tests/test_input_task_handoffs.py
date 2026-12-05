@@ -6983,6 +6983,49 @@ END CHILD
                 self.assertEqual(values['FLAGS'][(2*lane+side) % 3], ready)
                 self.assertEqual(values['RESULT'], 41 if ready else 17)
 
+    def test_file_flag_tracks_scalar_builtin_source_and_destination_across_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR bank:ARRAY[2] OF FILE flags:ARRAY[2] OF BOOLEAN choose,short_tag:BOOLEAN tag:STRING[2]
+    extent,result,fallback:INTEGER bias:REAL
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF choose THEN extent=0 ELSE extent=1 ENDIF
+  IF short_tag THEN tag='a' ELSE tag='bb' ENDIF
+  bias=0.5
+  flags[STR_LEN(tag)]=NOT UNINIT(bank[1+TRUNC(SQRT(extent)+bias)])
+  PAUSE
+  IF flags[STR_LEN(tag)] THEN
+    READ bank[1+TRUNC(SQRT(extent)+bias)](result)
+  ELSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        for choose in (True, False):
+            for short_tag in (True, False):
+                with self.subTest(choose=choose, short_tag=short_tag):
+                    variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                                 dict(program='CHILD', path='SHORT_TAG', type='BOOLEAN', value=short_tag),
+                                 dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                                  files={'payload': {'hex': '29000000'}}, variables=variables)
+                    self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                                for name in ('CHOOSE', 'FALLBACK', 'SHORT_TAG')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual(values['FLAGS'][0 if short_tag else 1], choose)
+                    self.assertEqual(values['RESULT'], 41 if choose else 17)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

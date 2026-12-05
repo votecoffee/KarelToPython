@@ -221,13 +221,14 @@ document and reports changed, omitted and unresolved inputs.
    Saved Boolean `UNINIT` results retain their descriptor cases through
    bounded sequences and synchronized pauses, including array and structure
    destinations selected by bounded subscripts. Direct guards and saved
-   results evaluate bounded integer expressions across subscripts together,
-   with one value per variable in each case. Checked FILE `IF` and
-   constant-label `SELECT` arms retain their file and variable state through
+   results evaluate bounded subscript expressions together, including
+   checked pure scalar built-ins. Each case uses one value per variable.
+   Checked FILE `IF` and constant-label `SELECT` arms retain their file
+   and variable state through
    bounded continuations and synchronized child pauses. Each feasible arm
    can resume from its own direct `PAUSE` and retain its local state through
    checked branch work. Extend tracking when one arm pauses before rejoining
-   and another pauses after the join, for selectors that call routines or
+   and another pauses after the join, for selectors that call user routines or
    depend on wider input domains, and for longer sequences, relationships
    among handles beyond exclusive ownership, and reads beyond byte
    retention limits.

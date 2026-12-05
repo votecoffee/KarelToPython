@@ -1164,11 +1164,15 @@ when discovery cannot prove its descriptor state on every path.
 Different descriptor lifecycles can retain unrelated handles and file images.
 Direct `UNINIT` tests in checked `IF` guards and `SELECT` with read-only labels
 refine the descriptor for each branch. The operand can be a declared FILE cell
-or a fixed FILE array cell selected by bounded subscripts. Index expressions
-can use integer literals or variables, unary `+`, `-`, and `NOT`, and integer
-`+`, `-`, `*`, `DIV`, `MOD`, `AND`, and `OR`. Discovery checks up to 24
-combinations of input values across all subscripts. Repeated reads of a
-variable share one value in each combination, so
+or a fixed FILE array cell selected by bounded subscripts. Each subscript
+must evaluate to an integer. Discovery supports arithmetic, integer bitwise
+operators, and checked scalar built-ins such as `ABS`, `ROUND`, `TRUNC`,
+`SQRT`, and `STR_LEN`. Known REAL values and bounded STRING choices can
+supply operands for these expressions. Calls use the same checks as
+Pythonic execution, including rounding and numeric domain checks.
+Discovery checks up to 24 combinations of input values across all
+subscripts. Repeated reads of a variable share one value in each
+combination, so
 `bank[slot + 1, 2 * (slot + 1)]` follows only compatible index pairs. Each
 branch retains the values for its selected cell. Discovery stays partial
 when a reachable calculation can fail, an index can be out of bounds,

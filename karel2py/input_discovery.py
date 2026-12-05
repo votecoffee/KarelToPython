@@ -5487,7 +5487,8 @@ class _Analyzer(TeachDiscovery):
             base = base['args'][0]
         if base['kind'] != 'name':
             return None
-        names = guard_index_names(operand['args'][1:], self.plan['routines'], tick=self.tick, max_depth=MAX_CALL_DEPTH)
+        names = guard_index_names(
+            operand['args'][1:], self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH)
         return operand if names is not None else None
 
     def task_guard(self, predicate, scope, depth=0):
@@ -5554,7 +5555,8 @@ class _Analyzer(TeachDiscovery):
     def task_guard_array_paths(self, root, node, flow, required):
         indices = node['args'][1:]
         shape = self.array_selection_shape(root, len(indices), allow_aggregate=True)
-        names = guard_index_names(indices, self.plan['routines'], tick=self.tick, max_depth=MAX_CALL_DEPTH)
+        names = guard_index_names(
+            indices, self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH)
         if shape is None or names is None:
             raise _TaskOrderUnknown()
         observed = required.copy()
@@ -5566,15 +5568,19 @@ class _Analyzer(TeachDiscovery):
                 location = self.task_select_location(source, flow)
                 if location is None:
                     constant = self.constant(name)
-                    if type(constant) is not int:
+                    if type(constant) not in (int, float, str):
                         raise _TaskOrderUnknown()
                     constants[name] = _Value(constant)
                     continue
-                if location.spec[0] not in INTEGRAL_TYPES:
+                if location.spec[0] not in (*INTEGRAL_TYPES, 'REAL', 'STRING'):
                     raise _TaskOrderUnknown()
                 locations[name] = location
                 if location not in facts:
-                    facts[location] = self.read(location, source, flow, False)
+                    fact = self.read(location, source, flow, False)
+                    if type(fact.constant) is float and math.isfinite(fact.constant):
+                        # A known REAL contributes a single value, without inferring a REAL range.
+                        fact = replace(fact, scalar_choices=(fact.constant,))
+                    facts[location] = fact
         finally:
             self.required_input_observer = prior
 
@@ -5612,6 +5618,12 @@ class _Analyzer(TeachDiscovery):
         if kind in ('unary', 'binary'):
             args = [self.task_guard_index_value(arg, names) for arg in node['args']]
             return self.checked_task_operator(node, args)
+        if kind == 'call':
+            args = [self.checked_task_builtin_argument(node, index, self.task_guard_index_value(arg, names))
+                    for index, arg in enumerate(node['args'])]
+            return self.checked_task_builtin(node, args)
+        if kind == 'real_literal':
+            return _Value(float(value))
         return _Value(PREDEFINED_CONSTANTS.get(value, UNKNOWN) if kind == 'predefined' else value)
 
     def task_guard_read(self, test, flow, required):
@@ -5670,7 +5682,8 @@ class _Analyzer(TeachDiscovery):
                 for index in indices:
                     if type(self.task_fixed_select_label(index, scope)) is int:
                         continue
-                    names = guard_index_names((index,), self.plan['routines'], tick=self.tick, max_depth=MAX_CALL_DEPTH)
+                    names = guard_index_names(
+                        (index,), self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH)
                     if names is None:
                         return None
                     dynamic = True
@@ -8160,29 +8173,36 @@ class _Analyzer(TeachDiscovery):
                 self.consume_task_value(blocks, flow, expression, value)
             return
         if kind == 'call':
-            value = self.scalar_builtin_result(node, values)
-            if not value.complete or value.constant is UNKNOWN and all(slot.constant is not UNKNOWN for slot in values):
-                raise _TaskOrderUnknown()
+            value = self.checked_task_builtin(node, values)
         else:
             value = values[0] if kind == 'group' else self.checked_task_operator(node, values)
         blocks.pop()
         self.consume_task_value(blocks, flow, expression.consumer, value)
 
+    def checked_task_builtin(self, node, values):
+        result = self.scalar_builtin_result(node, values)
+        if not result.complete or result.constant is UNKNOWN and all(value.constant is not UNKNOWN for value in values):
+            raise _TaskOrderUnknown()
+        return result
+
+    def checked_task_builtin_argument(self, node, index, value):
+        if not value.complete or value.uninitialized or value.spec and value.spec[0] not in SCALARS:
+            raise _TaskOrderUnknown()
+        expected = BUILTIN_SIGNATURES[node['value']][0][index]
+        # The compiler widens INTEGER operands to REAL before evaluating the next argument.
+        if expected == 'REAL' and type(value.constant) is int:
+            try:
+                with rt._numeric_scope('pythonic'):
+                    widened = rt.real(value.constant, node['args'][index].get('line'))
+            except rt.KarelRuntimeError:
+                raise _TaskOrderUnknown() from None
+            return _Value(widened, spec=['REAL'])
+        return value
+
     def capture_task_expression_value(self, blocks, expression, value):
         node = expression.node
         if node['kind'] == 'call':
-            if not value.complete or value.uninitialized or value.spec and value.spec[0] not in SCALARS:
-                raise _TaskOrderUnknown()
-            index = len(expression.values)
-            expected = BUILTIN_SIGNATURES[node['value']][0][index]
-            # The compiler widens INTEGER operands to REAL before evaluating the next argument.
-            if expected == 'REAL' and type(value.constant) is int:
-                try:
-                    with rt._numeric_scope('pythonic'):
-                        widened = rt.real(value.constant, node['args'][index].get('line'))
-                except rt.KarelRuntimeError:
-                    raise _TaskOrderUnknown() from None
-                value = _Value(widened, spec=['REAL'])
+            value = self.checked_task_builtin_argument(node, len(expression.values), value)
         blocks[-1] = replace(expression, values=(*expression.values, value))
 
     def checked_task_operator(self, node, values):
