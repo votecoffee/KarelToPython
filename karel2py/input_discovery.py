@@ -29,7 +29,7 @@ from .input_position_values import (
 )
 from .input_task_segments import (
     FILE_TASK_QUERIES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, bind_repeat_samples, bounded_child,
-    explicit_pause, file_list_continuation_end, file_task_procedure, named_file_task_procedure,
+    explicit_pause, file_task_procedure, named_file_continuation_end, named_file_task_procedure,
     path_copy_task_call, path_task_storage,
     queue_task_call, queue_task_storage, staged_entry_rules,
     repeat_capture_parts, resolve_routine,
@@ -448,8 +448,8 @@ class _Suspension:
                   _TaskPathRead | _TaskPathCopy |
                   _TaskUsing, ...]
     flow: '_Flow'
-    listing_outcomes: tuple['_Flow', ...] = ()
-    listing_handoff_generation: int | None = None
+    file_outcomes: tuple['_Flow', ...] = ()
+    file_handoff_generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1724,7 +1724,7 @@ class _Analyzer(TeachDiscovery):
             self.unresolved_at('write-target','Writable target is not statically resolved',node);return
         if loc.kind in ('variable', 'created-variable') and flow.paused_tasks:
             paused = flow.paused_tasks.get(loc.owner)
-            if paused is not None and paused.listing_outcomes:
+            if paused is not None and paused.file_outcomes:
                 self.lose_task_order(flow)
         if self.lost_path_reference(loc, flow):
             self.unresolved_at('path-topology', 'Captured PATH write has an unresolved origin: '+loc.path, node)
@@ -5233,7 +5233,7 @@ class _Analyzer(TeachDiscovery):
         nested = suspension is not None and len(suspension.blocks) > 1
         if segment and handoff is not None:
             target = None
-            if suspension is None or not suspension.listing_outcomes:
+            if suspension is None or not suspension.file_outcomes:
                 target = self.synchronized_task_segment(plan, suspension, handoff, flow)
             synchronized = target is not None and self.bounded_task_segment(plan, target) is not None
             if not synchronized and (handoff.waiter is not None
@@ -5259,8 +5259,8 @@ class _Analyzer(TeachDiscovery):
                     flow.stopped = child.stopped
                 else:
                     handoff.reached = True
-                    if cursor.listing_outcomes:
-                        cursor = replace(cursor, listing_handoff_generation=self.task_handoff_generation)
+                    if cursor.file_outcomes:
+                        cursor = replace(cursor, file_handoff_generation=self.task_handoff_generation)
             if cursor is not None:
                 flow.paused_tasks[name] = cursor
             return True
@@ -5292,8 +5292,8 @@ class _Analyzer(TeachDiscovery):
             self.task_blocks = blocks
             self.frames = [block.frame for block in blocks if isinstance(block, _TaskRoutine)]
             self.plan = self.task_frame_plan()
-            if suspension is not None and suspension.listing_outcomes and shared is not None:
-                cursor = self.resume_task_file_listing(blocks, child, rules, suspension, shared)
+            if suspension is not None and suspension.file_outcomes and shared is not None:
+                cursor = self.resume_task_file_outcomes(blocks, child, rules, suspension, shared)
                 if cursor is not None:
                     return cursor, child
             cursor = self.scheduled_segment(blocks, child, rules)
@@ -5973,23 +5973,14 @@ class _Analyzer(TeachDiscovery):
                 elif node['value'] == 'COMPARE_FILE':
                     code = self.apply_task_file_comparison(node, operands, status, flow, backend, outputs)
                 else:
-                    self.tick(len(outputs.handles) + len(outputs.sizes))
-                    result = outputs.manage(backend, node['value'], operands, tick=self.tick)
-                    if result is None:
-                        raise _TaskOrderUnknown()
-                    flow.task_file_outputs, code, dependencies = result
-                    for address in dependencies:
-                        self.context('files', address)
+                    blocks.pop()
+                    return self.apply_task_file_management(blocks, scope, node, operands, status, flow, backend, outputs)
         except (rt.KarelRuntimeError, ValueError):
             raise _TaskOrderUnknown() from None
         self.write(status, code if isinstance(code, _Value) else _Value(code, spec=['INTEGER']), flow, node)
         blocks.pop()
 
-    def apply_task_file_list(self, blocks, scope, node, operands, status, flow, backend, outputs):
-        *controls, names, count = operands
-        if count.key == status.key:
-            raise _TaskOrderUnknown()
-        capacity, width = self.catalog_buffer(names)
+    def task_file_control_cases(self, controls):
         alternatives, combinations = [], 1
         for value in controls:
             choices = scalar_options(value)
@@ -6001,8 +5992,48 @@ class _Analyzer(TeachDiscovery):
             if not choices or combinations > MAX_SERVICE_CASES:
                 raise _TaskOrderUnknown()
             alternatives.append(choices)
+        return product(*alternatives)
+
+    def apply_task_file_management(self, blocks, scope, node, operands, status, flow, backend, outputs):
+        outcomes = []
+        for operands_case in self.task_file_control_cases(operands):
+            self.tick(len(outputs.handles) + len(outputs.sizes))
+            planned = outputs.manage_cases(backend, node['value'], operands_case, tick=self.tick)
+            if planned is None or len(outcomes) + len(planned) > MAX_SERVICE_CASES:
+                raise _TaskOrderUnknown()
+            outcomes.extend(planned)
+
+        for _, _, dependencies in outcomes:
+            for address in dependencies:
+                self.context('files', address)
+
+        def publish(case, branch):
+            branch.task_file_outputs, code, _ = case
+            self.write(status, code if isinstance(code, _Value) else _Value(code, spec=['INTEGER']), branch, node)
+
+        if len(outcomes) == 1:
+            publish(outcomes[0], flow)
+            return None
+
+        def cases():
+            for outcome in outcomes:
+                branch = flow.copy()
+                publish(outcome, branch)
+                yield branch
+
+        window = self.task_file_outcome_window(blocks)
+        if window is None:
+            self.run_task_branches(blocks, flow, scope, (((), branch, set()) for branch in cases()))
+            return None
+        return self.run_task_file_outcomes(blocks, flow, scope, window, cases())
+
+    def apply_task_file_list(self, blocks, scope, node, operands, status, flow, backend, outputs):
+        *controls, names, count = operands
+        if count.key == status.key:
+            raise _TaskOrderUnknown()
+        capacity, width = self.catalog_buffer(names)
         pages = {}
-        for pattern, skip, form in product(*alternatives):
+        for pattern, skip, form in self.task_file_control_cases(controls):
             result = outputs.list_pages(backend, pattern, skip, form, capacity, ('STRING', width),
                                         tick=self.tick, line=node.get('line'))
             if result is None:
@@ -6023,7 +6054,7 @@ class _Analyzer(TeachDiscovery):
         if len(pages) == 1:
             publish(next(iter(pages)), flow)
             return None
-        window = self.task_file_list_window(blocks)
+        window = self.task_file_outcome_window(blocks)
         if window is None:
             self.apply_service_cases(flow, pages, publish)
             return None
@@ -6031,22 +6062,22 @@ class _Analyzer(TeachDiscovery):
         def cases():
             for page, presence in pages.items():
                 branch = flow.copy()
-                branch.task_file_outputs = outputs.refine_list_presence(presence, tick=self.tick)
+                branch.task_file_outputs = outputs.refine_namespace_presence(presence, tick=self.tick)
                 publish(page, branch)
                 yield branch
 
-        return self.run_task_file_list_continuation(blocks, flow, scope, window, cases())
+        return self.run_task_file_outcomes(blocks, flow, scope, window, cases())
 
-    def task_file_list_window(self, blocks):
+    def task_file_outcome_window(self, blocks):
         checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
         if not (checked_entry or self.checked_child_segment) or not blocks or not isinstance(blocks[-1], tuple):
             return None
         body, index = blocks[-1]
-        end = file_list_continuation_end(self.plan, body, index, tick=self.tick)
+        end = named_file_continuation_end(self.plan, body, index, tick=self.tick)
         pause = self.checked_child_segment and end < len(body) and explicit_pause(body[end])
         return (end, pause) if end != index or pause else None
 
-    def run_task_file_list_continuation(self, blocks, flow, rules, window, cases):
+    def run_task_file_outcomes(self, blocks, flow, rules, window, cases):
         body, index = blocks[-1]
         end, pause = window
         frames = ((body[index:end], 0),)
@@ -6057,25 +6088,25 @@ class _Analyzer(TeachDiscovery):
             return _Suspension(tuple(blocks), flow.copy(), outcomes)
         return None
 
-    def resume_task_file_listing(self, blocks, flow, rules, suspension, shared):
-        window = self.task_file_list_window(blocks)
+    def resume_task_file_outcomes(self, blocks, flow, rules, suspension, shared):
+        window = self.task_file_outcome_window(blocks)
         if window is None:
             return None
         # A different slice can change the real files even when the resulting
         # abstract images compare equal to the earlier shared state.
-        unchanged = (suspension.listing_handoff_generation == self.task_handoff_generation
+        unchanged = (suspension.file_handoff_generation == self.task_handoff_generation
                      and shared.task_file_outputs is not None
                      and shared.task_file_outputs is suspension.flow.task_file_outputs)
 
         def cases():
-            for outcome in suspension.listing_outcomes:
+            for outcome in suspension.file_outcomes:
                 branch = outcome.copy()
                 self.refresh_task_shared(branch, shared)
                 if unchanged:
                     branch.task_file_outputs = outcome.task_file_outputs
                 yield branch
 
-        return self.run_task_file_list_continuation(blocks, flow, rules, window, cases())
+        return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
 
     def apply_task_file_comparison(self, node, operands, status, flow, backend, outputs):
         left, right, handle, ascii_flag, count = operands
@@ -8237,7 +8268,7 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             key = value.root if value.kind == 'predefined-file' else value.key
             blocks[-1] = replace(consumer, key=key)
-        elif isinstance(consumer, _TaskNamedFile) and consumer.node['value'] == 'FILE_LIST':
+        elif isinstance(consumer, _TaskNamedFile) and consumer.node['value'] not in ('CHECK_NAME', 'COMPARE_FILE'):
             blocks[-1] = replace(consumer, values=(*consumer.values, value))
         elif isinstance(consumer, (_TaskPathRead, _TaskFile, _TaskNamedFile)):
             blocks[-1] = replace(consumer, values=(*consumer.values, value.constant))

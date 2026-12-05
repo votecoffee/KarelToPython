@@ -3588,6 +3588,96 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual((values['HEAD'], values['POS'], values['RESULT']), (head, pos, expected))
                 self.assertEqual(results['context']['files']['maybe']['hex'], '07000000')
 
+    def test_linked_optional_file_copy_rename_and_move_preserve_each_effect(self):
+        operations = (
+            ("COPY_FILE('*.bin','*.out',FALSE,FALSE,s)", 'a.bin', 'a.out', True),
+            ("RENAME_FILE('*.bin','*.out',FALSE,s)", 'a.bin', 'a.out', False),
+            ("MOVE_FILE('RD:jobs/*.bin',s)", 'RD:jobs/a.bin', 'FR:jobs/a.bin', False),
+            ("COPY_FILE('a.bin','a.out',FALSE,FALSE,s)", 'a.bin', 'a.out', True),
+            ("RENAME_FILE('a.bin','a.out',FALSE,s)", 'a.bin', 'a.out', False),
+        )
+        for index, (operation, source, target, keeps_source) in enumerate(operations):
+            main = self.module(
+                'MAIN', f"IF choose THEN OPEN FILE seed('WB','{source}') WRITE seed(41) CLOSE FILE seed ENDIF "
+                        f"{operation} IF s=0 THEN OPEN FILE f('RB','{target}') READ f(result) CLOSE FILE f "
+                        'ELSE IF s=1 THEN result=missing ELSE result=unexpected ENDIF ENDIF',
+                'VAR seed,f:FILE choose:BOOLEAN result,s,missing,unexpected:INTEGER',
+            )
+            for choose in (True, False):
+                with self.subTest(operation=operation, choose=choose):
+                    context = dict(files={}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                        dict(program='MAIN', path='MISSING', type='INTEGER', value=17),
+                    ])
+                    doc = self.folder / f'optional-file-operation-{index}-{choose}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('CHOOSE', 'required'), ('MISSING', 'conditional')])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    values = results['programs']['MAIN']['values']
+                    self.assertEqual((values['S'], values['RESULT']), (0, 41) if choose else (1, 17))
+                    names = set(results['context']['files'])
+                    self.assertEqual(names, ({source, target} if keeps_source else {target}) if choose else set())
+
+    def test_linked_optional_wildcard_collision_keeps_the_batch_atomic(self):
+        main = self.module(
+            'MAIN', "OPEN FILE seed('WB','src/a.bin') WRITE seed(11) CLOSE FILE seed "
+                    "OPEN FILE seed('WB','src/b.bin') WRITE seed(22) CLOSE FILE seed "
+                    "IF conflict THEN OPEN FILE seed('WB','out/b.bin') WRITE seed(77) CLOSE FILE seed ENDIF "
+                    "COPY_FILE('src/*.bin','out/*.bin',FALSE,FALSE,s) SELECT s OF "
+                    "CASE(0): OPEN FILE f('RB','out/a.bin') READ f(result) CLOSE FILE f "
+                    "CASE(2): OPEN FILE f('RB','out/b.bin') READ f(result) CLOSE FILE f ENDSELECT",
+            'VAR seed,f:FILE conflict:BOOLEAN s,result:INTEGER',
+        )
+        for conflict, code, expected in ((True, 2, 77), (False, 0, 11)):
+            with self.subTest(conflict=conflict):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CONFLICT', type='BOOLEAN', value=conflict),
+                ])
+                doc = self.folder / f'optional-file-collision-{conflict}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['S'], values['RESULT']), (code, expected))
+                files = results['context']['files']
+                self.assertEqual(set(files), {'src/a.bin', 'src/b.bin', 'out/b.bin'} |
+                                 (set() if conflict else {'out/a.bin'}))
+                self.assertEqual(files['out/b.bin']['hex'], '4d000000' if conflict else '16000000')
+
+    def test_linked_wildcard_delete_follows_bounded_patterns_and_rejoins_before_listing(self):
+        main = self.module(
+            'MAIN', "OPEN FILE f('WB','a.tmp') CLOSE FILE f "
+                    "IF choose THEN mask='*.tmp' ELSE mask='none*' ENDIF DELETE_FILE(mask,FALSE,s) "
+                    "FILE_LIST('*.tmp',0,0,names,count,list_status) "
+                    'SELECT count OF CASE(0): result=gone CASE(1): result=kept ENDSELECT',
+            'VAR f:FILE choose:BOOLEAN mask:STRING[8] names:ARRAY[2] OF STRING[16] '
+            'count,s,list_status,result,gone,kept:INTEGER',
+        )
+        for choose, expected in ((True, 17), (False, 41)):
+            with self.subTest(choose=choose):
+                context = dict(files={}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='GONE', type='INTEGER', value=17),
+                    dict(program='MAIN', path='KEPT', type='INTEGER', value=41),
+                ])
+                doc = self.folder / f'named-file-delete-choices-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [item['code'] for item in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('GONE', 'conditional'), ('KEPT', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['S'], values['COUNT'], values['RESULT']),
+                                 (0, 0, expected) if choose else (1, 1, expected))
+
     def test_linked_optional_file_read_open_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE f('WB','maybe.bin') WRITE f(19) CLOSE FILE f ENDIF "

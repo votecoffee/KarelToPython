@@ -1203,9 +1203,14 @@ state carries over when the shared view is unchanged and no other checked
 task slice ran. After an intervening slice, resumed file operations use the
 current shared view. A cross-program write to the paused child's variables
 leaves discovery partial. Scheduler admission remains unresolved in the report.
-Wildcard management and `MOVE_FILE` still require the same plan across their
-possible namespaces. A read-only open of a name that may be missing at the
-point of use stays partial.
+Checked `COPY_FILE`, `RENAME_FILE`, `DELETE_FILE`, and `MOVE_FILE` can follow
+bounded choices for operands and file presence. Wildcard and move plans
+check up to eight possible namespaces per set of operands. A failed plan
+preserves the files in that case. A successful plan carries its changed
+files with the matching status through the same checked sequence or direct
+synchronized pause. A possible open handle that changes a plan leaves
+discovery partial, as does a read-only open of a name that may be missing
+at the point of use.
 
 Checked routines can also borrow PATH or queue cells and supported bank
 components selected by a bounded index. The reference stays bound while

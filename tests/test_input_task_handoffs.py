@@ -6738,6 +6738,47 @@ END CHILD
         self.assertEqual(result['programs']['CHILD']['values']['VALUE'],17)
         self.assertEqual(result['context']['files'],{'one.kl':{'hex':'3137'},'one.saved':{'hex':'3137'}})
 
+    def test_wildcard_copy_keeps_status_and_destination_across_synchronized_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR seed,f:FILE choose:BOOLEAN status,result,fallback,unexpected:INTEGER
+BEGIN
+  IF choose THEN
+    OPEN FILE seed('WB','a.bin')
+    WRITE seed(41)
+    CLOSE FILE seed
+  ENDIF
+  COPY_FILE('*.bin','*.out',FALSE,FALSE,status)
+  PAUSE
+  IF status=0 THEN
+    OPEN FILE f('RB','a.out')
+    READ f(result)
+    CLOSE FILE f
+  ELSE
+    IF status=1 THEN result=fallback ELSE result=unexpected ENDIF
+  ENDIF
+END CHILD
+"""
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], files={}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', 'CHOOSE', 'conditional'),
+                                            ('variable', 'CHILD', 'FALLBACK', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+                expected_files = {'a.bin': {'hex': '29000000'}, 'a.out': {'hex': '29000000'}} if choose else {}
+                self.assertEqual(result['context']['files'], expected_files)
+
     def test_wildcard_directory_captures_copy_rename_and_delete_live_namespace(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

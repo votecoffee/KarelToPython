@@ -517,12 +517,12 @@ class _DescriptorChoices:
 
 
 @dataclass(frozen=True)
-class _ListingPresence:
+class _NamespacePresence:
     present: frozenset[str] = frozenset()
     absent: frozenset[str] = frozenset()
 
     def intersect(self, other):
-        return _ListingPresence(self.present & other.present, self.absent & other.absent)
+        return _NamespacePresence(self.present & other.present, self.absent & other.absent)
 
 
 @dataclass(frozen=True)
@@ -715,13 +715,14 @@ class MemoryOutputs:
         used_bytes = sum(image.retained_bytes for image in others)
         return _MAX_IMAGE_BYTES - used_bytes, _MAX_IMAGE_SPANS - used_spans
 
-    def manage(self, backend, operation, operands, *, tick):
+    def manage_cases(self, backend, operation, operands, *, tick):
         if type(backend) is not MemoryFiles:
             return None
         if operation == 'MOVE_FILE':
-            return self.move(backend, operands[0], tick=tick)
+            return self.move_cases(backend, operands[0], tick=tick)
         if operation == 'PRINT_FILE':
-            return self.print_file(backend, *operands, tick=tick)
+            result = self.print_file(backend, *operands, tick=tick)
+            return (result,) if result is not None else None
         deleting = operation == 'DELETE_FILE'
         copying = operation == 'COPY_FILE'
         names = operands[:1] if deleting else operands[:2]
@@ -729,7 +730,7 @@ class MemoryOutputs:
         if any(not _memory_name(name) for name in names) or any(type(flag) is not bool for flag in flags):
             return None
         if any('*' in name or '?' in name for name in names):
-            return self.manage_wildcard(backend, operation, operands, tick=tick)
+            return self.manage_wildcard_cases(backend, operation, operands, tick=tick)
         source = names[0]
         if not deleting:
             target = names[1]
@@ -738,27 +739,33 @@ class MemoryOutputs:
             backend._check(target, b'')
         busy = [self.busy(name) for name in names]
         if any(state is True for state in busy):
-            return self, 3, ()
+            return ((self, 3, ()),)
         if any(state is None for state in busy):
             return None
-        source_size = self.size_of(backend, source)
-        if source_size is None:
-            return self, 1, ()
 
+        overwrite = copying and flags[0]
+        optional = self.maybe_missing.intersection(names)
+        if overwrite and source != target:
+            optional -= {target}
+        namespace = {name: self.size_of(backend, name) for name in optional}
+        outcomes = []
+        for visible in self.namespace_cases(namespace, tick=tick):
+            present = optional.intersection(visible)
+            state = self.refine_namespace_presence(_NamespacePresence(present, optional - present), tick=tick)
+            outcomes.append(state.manage_exact(backend, names, copying=copying, overwrite=overwrite, tick=tick))
+        return tuple(outcomes) or None
+
+    def manage_exact(self, backend, names, *, copying, overwrite, tick):
+        source = names[0]
+        if self.size_of(backend, source) is None:
+            return self, 1, ()
         dependencies = self.saved_dependencies(backend, names)
-        status = 0
-        if source in self.maybe_missing:
-            if not deleting:
-                return None
-            status = Value(spec=['INTEGER'], scalar_choices=(0, 1))
-        if not deleting and not (copying and flags[0]):
-            if target in self.maybe_missing:
-                return None
-            if self.size_of(backend, target) is not None:
-                return self, 2, dependencies
-        changes = ((source, None if deleting else target),)
+        target = names[1] if len(names) == 2 else None
+        if target is not None and not overwrite and self.size_of(backend, target) is not None:
+            return self, 2, dependencies
+        changes = ((source, target),)
         updated = self.apply_file_changes(backend, changes, copying=copying, tick=tick)
-        return updated, status, dependencies
+        return updated, 0, dependencies
 
     def namespace(self, backend, *, tick):
         tick(len(backend.files) + len(self.sizes))
@@ -778,21 +785,11 @@ class MemoryOutputs:
                 tick(len(namespace))
                 yield {name: size for name, size in namespace.items() if name not in missing}
 
-    def stable_namespace_result(self, namespace, evaluate, *, tick):
-        """Use a mutating plan only if every bounded presence combination agrees."""
-        result = None
-        for case in self.namespace_cases(namespace, tick=tick):
-            candidate = evaluate(case)
-            if candidate is None or result is not None and result != candidate:
-                return None
-            result = candidate
-        return result
-
     def list_pages(self, backend, pattern, skip, form, capacity, member, *, tick, line):
         if type(backend) is not MemoryFiles or not _memory_name(pattern) or type(skip) is not int or type(form) is not int:
             return None
         if skip < 0 or form not in (0, 1, 2, 3, 4):
-            return {(2, ()): _ListingPresence()}
+            return {(2, ()): _NamespacePresence()}
         namespace = self.namespace(backend, tick=tick)
         matches = memory_file_list_matches(namespace, pattern, check=tick)
         matched = {name: namespace[name] for name in matches}
@@ -802,7 +799,7 @@ class MemoryOutputs:
         for visible in self.namespace_cases(matched, tick=tick):
             page_names = tuple(visible)[skip:skip + capacity]
             present = possible.intersection(visible)
-            presence = _ListingPresence(present, possible - present)
+            presence = _NamespacePresence(present, possible - present)
             options = self.listing_size_choices(visible, page_names, tick=tick) if form == 4 else ()
             if options is None:
                 return None
@@ -815,7 +812,7 @@ class MemoryOutputs:
                 pages[page] = pages.get(page, presence).intersect(presence)
         return pages or None
 
-    def refine_list_presence(self, presence, *, tick):
+    def refine_namespace_presence(self, presence, *, tick):
         tick(len(presence.absent) * (len(self.handles) + len(self.descriptor_choices)))
         # Keep names with possible open handles until those handles can be refined together.
         absent = {name for name in presence.absent if self.busy(name) is False}
@@ -848,7 +845,7 @@ class MemoryOutputs:
             choices.append(tuple(sorted(lengths)))
         return choices
 
-    def manage_wildcard(self, backend, operation, operands, *, tick):
+    def manage_wildcard_cases(self, backend, operation, operands, *, tick):
         tick(len(self.handles) + len(self.descriptor_choices))
         namespace = self.namespace(backend, tick=tick)
         busy = {handle.name.casefold() for handle in self.handles.values() if not handle.closed}
@@ -863,19 +860,9 @@ class MemoryOutputs:
                 return None
             return plan
 
-        plan = self.stable_namespace_result(bounded_sizes, evaluate, tick=tick)
-        if plan is None:
-            return None
-        status, changes = plan
-        # A wildcard status depends on the entire namespace, even with no matches.
-        if status:
-            return self, status, (None,)
-        names = (name for change in changes for name in change if name is not None)
-        dependencies = (None, *self.saved_dependencies(backend, names))
-        updated = self.apply_file_changes(backend, changes, copying=operation == 'COPY_FILE', tick=tick)
-        return updated, 0, dependencies
+        return self.file_batch_cases(backend, bounded_sizes, evaluate, copying=operation == 'COPY_FILE', tick=tick)
 
-    def move(self, backend, specification, *, tick):
+    def move_cases(self, backend, specification, *, tick):
         if type(specification) is not str:
             return None
         namespace = self.namespace(backend, tick=tick)
@@ -889,17 +876,34 @@ class MemoryOutputs:
                 return None
             return plan
 
-        plan = self.stable_namespace_result(namespace, evaluate, tick=tick)
-        if plan is None:
-            return None
-        code, changes = plan
-        if code:
-            return self, code, (None,)
-        for source, target in changes:
-            backend._check(source, b'')
-            backend._check(target, b'')
-        dependencies = (None, *self.saved_dependencies(backend, (source for source, _ in changes)))
-        return self.apply_file_changes(backend, changes, copying=False, tick=tick), 0, dependencies
+        return self.file_batch_cases(backend, namespace, evaluate, copying=False, tick=tick)
+
+    def file_batch_cases(self, backend, namespace, evaluate, *, copying, tick):
+        """Validate every candidate before applying the corresponding atomic batch."""
+        optional = self.maybe_missing.intersection(namespace)
+        plans = {}
+        for visible in self.namespace_cases(namespace, tick=tick):
+            result = evaluate(visible)
+            if result is None:
+                return None
+            code, changes = result
+            plan = code, tuple(changes)
+            present = optional.intersection(visible)
+            presence = _NamespacePresence(present, optional - present)
+            plans[plan] = plans.get(plan, presence).intersect(presence)
+
+        outcomes = []
+        for (code, changes), presence in plans.items():
+            state = self.refine_namespace_presence(presence, tick=tick) if len(plans) > 1 else self
+            names = tuple(name for pair in changes for name in pair if name is not None)
+            for name in names:
+                backend._check(name, b'')
+            # Each batch status depends on the whole namespace, even with no matches.
+            dependencies = (None, *state.saved_dependencies(backend, names))
+            if code == 0:
+                state = state.apply_file_changes(backend, changes, copying=copying, tick=tick)
+            outcomes.append((state, code, dependencies))
+        return tuple(outcomes) or None
 
     def named_snapshot(self, backend, name, *, allow_missing=False):
         if not _memory_name(name):

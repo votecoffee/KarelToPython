@@ -214,8 +214,9 @@ document and reports changed, omitted and unresolved inputs.
    with branches and loops. Synchronized child tasks retain the page cases
    at direct pauses and check resumed file operations against the shared
    view. Extend that tracking across computed or diverging pause points and
-   longer sequences. Extend coverage for indirect descriptor tests,
-   differing mutating file plans, and file images with different saved origins.
+   longer sequences. Memory-file mutations now follow bounded alternative
+   plans. Extend coverage for indirect descriptor tests, plan-dependent
+   open handles, and file images with different saved origins.
    Retain more collection states after topology changes.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model
