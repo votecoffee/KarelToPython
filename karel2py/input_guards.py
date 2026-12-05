@@ -20,6 +20,13 @@ class GuardLogic:
     right: object = None
 
 
+def guard_reads_call(guard, name):
+    if isinstance(guard, GuardRead):
+        return guard.source['kind'] == 'call' and guard.source['value'] == name
+    return isinstance(guard, GuardLogic) and (
+        guard_reads_call(guard.left, name) or guard_reads_call(guard.right, name))
+
+
 def comparison_paths(bounds, operator, limit):
     """Yield feasible truth values and corresponding inclusive integer intervals."""
     lower, upper = bounds

@@ -218,9 +218,10 @@ document and reports changed, omitted and unresolved inputs.
    plans. Joined paths keep bounded byte and cursor alternatives from
    different saved sources. Named file plans also follow bounded lock
    alternatives across competing endpoints with exclusive ownership.
-   Extend coverage for indirect descriptor tests, relationships among
-   handles beyond exclusive ownership, and reads beyond byte retention
-   limits.
+   Saved Boolean `UNINIT` results retain their descriptor cases through
+   bounded sequences and synchronized pauses. Extend tracking through
+   computed descriptors, longer sequences, relationships among handles
+   beyond exclusive ownership, and reads beyond byte retention limits.
    Retain more collection states after topology changes.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model

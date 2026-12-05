@@ -21,7 +21,7 @@ from .file_io import MAX_PATH_IO_FIELDS, path_io_field_count, path_io_indexes
 from .fileops import check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
-from .input_guards import GuardLogic, GuardRead, REVERSED_COMPARISONS, comparison_paths, guard_paths
+from .input_guards import GuardLogic, GuardRead, REVERSED_COMPARISONS, comparison_paths, guard_paths, guard_reads_call
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
     POSITION_CLEARED, POSITION_GETTERS, POSITION_MODIFIED, POSITION_SERVICES, POSITION_SETTERS,
@@ -5412,6 +5412,14 @@ class _Analyzer(TeachDiscovery):
                 if guard is not None:
                     self.run_task_guard(blocks, child, rules, node, guard)
                     continue
+            if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'assign':
+                continuation = self.task_file_flag_assignment(blocks, scope, node)
+                if continuation is not None:
+                    guard, window = continuation
+                    suspension = self.run_task_file_flag_assignment(blocks, child, rules, node, guard, window)
+                    if suspension is not None:
+                        return suspension
+                    continue
             if checked_entry and scope is not None and node['kind'] == 'select':
                 self.start_task_statement(blocks, child, scope, node)
                 continue
@@ -5580,6 +5588,31 @@ class _Analyzer(TeachDiscovery):
             branch = flow.copy()
             self.refine_task_branch_value(branch, loc, choices, interval)
             yield selected, branch, observed
+
+    def task_file_flag_assignment(self, blocks, scope, node):
+        target, source = node['args']
+        if target['kind'] != 'name' or scope.types.get(target['value']) != ['BOOLEAN']:
+            return None
+        guard = self.task_guard(source, scope)
+        if not guard_reads_call(guard, 'UNINIT'):
+            return None
+        window = self.task_file_outcome_window(blocks)
+        return (guard, window) if window is not None else None
+
+    def run_task_file_flag_assignment(self, blocks, flow, rules, node, guard, window):
+        cases = []
+        target = node['args'][0]
+        for selected, branch, required in guard_paths(guard, flow, set(), self.task_guard_read, self.tick):
+            # A constant guard path can return the original flow.
+            branch = branch.copy()
+            location = self.task_select_location(target, branch)
+            if location is None or location.spec != ['BOOLEAN']:
+                raise _TaskOrderUnknown()
+            self.write(location, _Value(selected, spec=['BOOLEAN']), branch, node)
+            cases.append((branch, required))
+            if len(cases) > MAX_SERVICE_CASES:
+                raise _TaskOrderUnknown()
+        return self.run_task_file_outcomes(blocks, flow, rules, window, cases)
 
     def refine_task_branch_value(self, flow, location, choices, interval=None):
         key = location.key
@@ -6019,11 +6052,11 @@ class _Analyzer(TeachDiscovery):
             for outcome in outcomes:
                 branch = flow.copy()
                 publish(outcome, branch)
-                yield branch
+                yield branch, set()
 
         window = self.task_file_outcome_window(blocks)
         if window is None:
-            self.run_task_branches(blocks, flow, scope, (((), branch, set()) for branch in cases()))
+            self.run_task_branches(blocks, flow, scope, (((), branch, inputs) for branch, inputs in cases()))
             return None
         return self.run_task_file_outcomes(blocks, flow, scope, window, cases())
 
@@ -6064,7 +6097,7 @@ class _Analyzer(TeachDiscovery):
                 branch = flow.copy()
                 branch.task_file_outputs = outputs.refine_namespace_presence(presence, tick=self.tick)
                 publish(page, branch)
-                yield branch
+                yield branch, set()
 
         return self.run_task_file_outcomes(blocks, flow, scope, window, cases())
 
@@ -6078,11 +6111,17 @@ class _Analyzer(TeachDiscovery):
         return (end, pause) if end != index or pause else None
 
     def run_task_file_outcomes(self, blocks, flow, rules, window, cases):
+        cases = tuple(cases)
+        if len(cases) == 1:
+            branch, required = cases[0]
+            self.require_task_branch_inputs(required)
+            flow.take(branch)
+            return None
         body, index = blocks[-1]
         end, pause = window
         frames = ((body[index:end], 0),)
         blocks[-1] = (body, end + 1 if pause else end)
-        outcomes = self.run_task_branches(blocks, flow, rules, ((frames, branch, set()) for branch in cases))
+        outcomes = self.run_task_branches(blocks, flow, rules, ((frames, branch, required) for branch, required in cases))
         if pause:
             self.tick()
             return _Suspension(tuple(blocks), flow.copy(), outcomes)
@@ -6104,7 +6143,7 @@ class _Analyzer(TeachDiscovery):
                 self.refresh_task_shared(branch, shared)
                 if unchanged:
                     branch.task_file_outputs = outcome.task_file_outputs
-                yield branch
+                yield branch, set()
 
         return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
 

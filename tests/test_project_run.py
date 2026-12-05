@@ -3482,6 +3482,50 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual('out/a.dat' in files, not busy)
                 self.assertEqual(files['out/b.dat']['hex'], ('19' if busy else '21').encode('ascii').hex())
 
+    def test_linked_file_flag_assignment_preserves_short_circuit_and_copied_value(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF "
+                    'ready=(UNINIT(stream)=FALSE) AND enabled saved=ready '
+                    'SELECT saved OF CASE(TRUE): READ stream(result) CLOSE FILE stream '
+                    'CASE(FALSE): result=fallback ENDSELECT',
+            'VAR stream:FILE choose,enabled,ready,saved:BOOLEAN result,fallback:INTEGER',
+        )
+        for choose, enabled, expected in ((True, True, 41), (True, False, 17), (False, None, 17)):
+            with self.subTest(choose=choose, enabled=enabled):
+                variables = [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                if enabled is not None:
+                    variables.append(dict(program='MAIN', path='ENABLED', type='BOOLEAN', value=enabled))
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=variables)
+                doc = self.folder / f'file-flag-{choose}-{enabled}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('ENABLED', 'conditional'), ('FALLBACK', 'conditional')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['SAVED'], values['RESULT']), (bool(enabled), expected))
+
+    def test_linked_saved_file_flag_does_not_reopen_a_closed_descriptor(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF ready=NOT UNINIT(stream) "
+                    'result=17 IF ready THEN CLOSE FILE stream ENDIF IF ready THEN READ stream(result) ENDIF',
+            'VAR stream:FILE choose,ready:BOOLEAN result:INTEGER',
+        )
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                ])
+                doc = self.folder / f'stale-file-flag-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'failed' if choose else 'completed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 17)
+
     def test_linked_move_file_uses_the_selected_lock_on_a_logical_name(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE f('RO','rd:jobs/a.KL') ELSE OPEN FILE f('RO','idle') ENDIF "

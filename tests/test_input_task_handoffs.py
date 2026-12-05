@@ -6820,6 +6820,44 @@ END CHILD
                 expected_files = {'a.bin': {'hex': '29000000'}, 'a.out': {'hex': '29000000'}} if choose else {}
                 self.assertEqual(result['context']['files'], expected_files)
 
+    def test_file_flag_assignment_retains_matching_descriptor_across_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR stream,unused_file:FILE choose,ready,saved,unused_closed:BOOLEAN result,fallback,unexpected:INTEGER
+BEGIN
+  IF choose THEN OPEN FILE stream('RB','payload') ENDIF
+  unused_closed=UNINIT(unused_file)
+  ready=NOT UNINIT(stream)
+  saved=ready
+  PAUSE
+  IF unused_closed THEN
+    IF saved THEN READ stream(result) CLOSE FILE stream ELSE result=fallback ENDIF
+  ELSE
+    result=unexpected
+  ENDIF
+END CHILD
+"""
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                            for name in ('CHOOSE', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['SAVED'], values['UNUSED_CLOSED'], values['RESULT']),
+                                 (choose, True, expected))
+
     def test_wildcard_delete_keeps_selected_lock_and_cursor_across_synchronized_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

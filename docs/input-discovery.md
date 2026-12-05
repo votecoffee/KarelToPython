@@ -1184,6 +1184,14 @@ file cases. An unlocked exact-name `DELETE_FILE` makes the target absent on
 every path and can report either success or missing-file status. An eligible
 exact-name `PRINT_FILE` also retains both statuses. An overwriting copy from a
 known source can establish a definite destination.
+
+Assigning a checked FILE `UNINIT` test to a Boolean variable can keep the
+result with the corresponding descriptor state through the next bounded
+sequence. This includes negation, comparisons with Boolean literals, and
+short-circuit guards. A later branch can use the stored result or a copy,
+including after a direct synchronized child pause. Changes to the descriptor
+take effect in source order while the Boolean keeps its captured value.
+
 `FILE_LIST` tracks bounded choices for the pattern, skip, and format. For
 each set of arguments, discovery checks up to eight combinations of matching
 file presence and relevant metadata sizes. Each successful page updates its
