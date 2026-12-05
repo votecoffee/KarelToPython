@@ -5447,6 +5447,28 @@ class _Analyzer(TeachDiscovery):
                 return number if value == '+' else -number
         return UNKNOWN
 
+    def task_file_guard_index(self, index):
+        while index['kind'] == 'group':
+            index = index['args'][0]
+        kind, operator = index['kind'], index['value']
+        if kind in ('literal', 'predefined') or (kind == 'name' and operator not in self.plan['routines']):
+            return index, 1, 0
+        if kind != 'binary' or operator not in ('+', '-'):
+            return None
+        left, right = index['args']
+        while left['kind'] == 'group':
+            left = left['args'][0]
+        while right['kind'] == 'group':
+            right = right['args'][0]
+        sign = 1 if operator == '+' else -1
+        if left['kind'] == 'name' and left['value'] not in self.plan['routines'] and right['kind'] == 'literal':
+            if type(right['value']) is int:
+                return left, 1, sign * right['value']
+        if right['kind'] == 'name' and right['value'] not in self.plan['routines'] and left['kind'] == 'literal':
+            if type(left['value']) is int:
+                return right, sign, left['value']
+        return None
+
     def task_file_guard_operand(self, predicate, scope):
         while predicate['kind'] == 'group':
             predicate = predicate['args'][0]
@@ -5467,12 +5489,7 @@ class _Analyzer(TeachDiscovery):
             base = base['args'][0]
         if base['kind'] != 'name':
             return None
-        for index in operand['args'][1:]:
-            while index['kind'] == 'group':
-                index = index['args'][0]
-            if index['kind'] not in ('name', 'literal', 'predefined'):
-                return None
-        return operand
+        return operand if all(self.task_file_guard_index(index) is not None for index in operand['args'][1:]) else None
 
     def task_guard(self, predicate, scope, depth=0):
         if depth >= MAX_CALL_DEPTH:
@@ -5541,12 +5558,36 @@ class _Analyzer(TeachDiscovery):
             cells = self.array_choice_cells(root, shape, values, operand)
             if cells is None:
                 raise _TaskOrderUnknown()
-            locations = self.task_index_choice_flows(cells, indices, flow)
+            locations = self.task_file_guard_selections(cells, indices, flow)
         for loc, candidate in locations:
             for closed in scalar_options(outputs.uninit(loc.key)):
                 branch = candidate.copy()
                 branch.task_file_outputs = outputs.refine_uninit(loc.key, closed)
                 yield closed, branch, required
+
+    def task_file_guard_selections(self, cells, indices, flow):
+        # Repeated subscripts that read the same variable must agree on its value.
+        selectors = []
+        for index in indices:
+            source, scale, offset = self.task_file_guard_index(index)
+            location = self.task_select_location(source, flow)
+            if location is not None and location.spec[0] not in INTEGRAL_TYPES:
+                raise _TaskOrderUnknown()
+            selectors.append((location, scale, offset))
+        for cell in cells:
+            bindings = {}
+            for (location, scale, offset), (_, selected) in zip(selectors, cell.parts[-len(selectors):]):
+                if location is None:
+                    continue
+                value = scale * (selected - offset)
+                if location in bindings and bindings[location] != value:
+                    break
+                bindings[location] = value
+            else:
+                branch = flow.copy()
+                for location, value in bindings.items():
+                    self.refine_task_branch_value(branch, location, (value,))
+                yield cell, branch
 
     def task_guard_read(self, test, flow, required):
         # Resolve storage only for operands that short-circuit evaluation reaches.
@@ -5589,9 +5630,24 @@ class _Analyzer(TeachDiscovery):
             self.refine_task_branch_value(branch, loc, choices, interval)
             yield selected, branch, observed
 
+    def task_file_flag_target(self, target, scope):
+        if scope.reference_schema(target, staged=True) != ['BOOLEAN']:
+            return False
+        while target['kind'] in ('group', 'field', 'index'):
+            parent, *indices = target['args']
+            kind = target['kind']
+            if kind != 'group':
+                parent_spec = scope.reference_schema(parent, staged=True)
+                if not parent_spec or parent_spec[0] != ('STRUCTURE' if kind == 'field' else 'ARRAY'):
+                    return False
+                if any(type(self.task_fixed_select_label(index, scope)) is not int for index in indices):
+                    return False
+            target = parent
+        return target['kind'] == 'name' and target['value'] in scope.types
+
     def task_file_flag_assignment(self, blocks, scope, node):
         target, source = node['args']
-        if target['kind'] != 'name' or scope.types.get(target['value']) != ['BOOLEAN']:
+        if not self.task_file_flag_target(target, scope):
             return None
         guard = self.task_guard(source, scope)
         if not guard_reads_call(guard, 'UNINIT'):
@@ -5605,8 +5661,9 @@ class _Analyzer(TeachDiscovery):
         for selected, branch, required in guard_paths(guard, flow, set(), self.task_guard_read, self.tick):
             # A constant guard path can return the original flow.
             branch = branch.copy()
-            location = self.task_select_location(target, branch)
-            if location is None or location.spec != ['BOOLEAN']:
+            location = self.locate(target, branch, False)
+            if (location is None or location.spec != ['BOOLEAN'] or location.kind not in ('local', 'variable')
+                    or location.path_slot is not None or location.retains_path_record):
                 raise _TaskOrderUnknown()
             self.write(location, _Value(selected, spec=['BOOLEAN']), branch, node)
             cases.append((branch, required))

@@ -6858,6 +6858,44 @@ END CHILD
                 self.assertEqual((values['SAVED'], values['UNUSED_CLOSED'], values['RESULT']),
                                  (choose, True, expected))
 
+    def test_saved_file_flag_in_structure_retains_computed_selector_across_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+TYPE flag_t=STRUCTURE ready:BOOLEAN ENDSTRUCTURE
+VAR bank:ARRAY[3] OF FILE flags:ARRAY[2] OF flag_t choose:BOOLEAN slot,result,fallback:INTEGER
+BEGIN
+  OPEN FILE bank[2]('RB','payload')
+  IF choose THEN slot=1 ELSE slot=2 ENDIF
+  flags[2].ready=NOT UNINIT(bank[slot+1])
+  PAUSE
+  IF flags[2].ready THEN
+    READ bank[slot+1](result)
+  ELSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[2]
+END CHILD
+"""
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                            for name in ('CHOOSE', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['FLAGS'][1]['READY'], values['RESULT']), (choose, expected))
+
     def test_wildcard_delete_keeps_selected_lock_and_cursor_across_synchronized_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1205.145110**.
+offline inspection and execution. The current build is **26.1205.154711**.
 
 ## Table of Contents
 
@@ -156,9 +156,10 @@ unrelated descriptors and recover common settings after a close.
 When a descriptor is open on every path, discovery can follow reads, writes,
 and seeks through its retained endpoints with their own bytes and cursors.
 Direct `UNINIT` tests in `IF` and read-only `SELECT` cases distinguish open and
-closed states for declared FILE cells and bounded FILE array selections.
-Saving that test in a Boolean variable keeps the corresponding file state
-through the next bounded sequence, including a synchronized child pause.
+closed states for declared FILE cells and bounded FILE array selections,
+including simple offsets such as `slot + 1`. Saving that test in a Boolean
+variable, fixed array cell, or structure field keeps the corresponding
+file state through the next bounded sequence and synchronized child pause.
 Conditional file creation and deletion preserve discovery for other files.
 Memory `FILE_LIST` tracks bounded variations in pages and metadata. Checked
 statements and loops can use the corresponding count, rows, and file

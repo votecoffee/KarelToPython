@@ -1164,10 +1164,15 @@ when discovery cannot prove its descriptor state on every path.
 Different descriptor lifecycles can retain unrelated handles and file images.
 Direct `UNINIT` tests in checked `IF` guards and `SELECT` with read-only labels
 refine the descriptor for each branch. The operand can be a declared FILE cell
-or a fixed FILE array cell selected by bounded, simple subscripts. An open
-branch keeps the possible endpoints and their cursors. A closed branch can
-reopen the cell when its possible closed states agree on the retained format
-settings. A descriptor that is open on every path can close and reopen when all
+or a fixed FILE array cell selected by bounded subscripts. Subscripts may
+use a variable plus or minus an integer literal, or an integer literal
+minus a variable. Each branch retains the variable values for its selected
+cell. Repeated uses of a variable in the same selector must agree, so
+`bank[slot, slot + 1]` follows only compatible index pairs. Discovery stays
+partial if a possible index is outside the array. An open branch keeps the
+possible endpoints and their cursors. A closed branch can reopen the cell
+when its possible closed states agree on the retained format settings.
+A descriptor that is open on every path can close and reopen when all
 paths agree on the settings retained by CLOSE. Named operations leave discovery
 partial if a possibly open handle could change their status or output.
 When a descriptor is open on every path, discovery can retain up to eight
@@ -1185,12 +1190,14 @@ every path and can report either success or missing-file status. An eligible
 exact-name `PRINT_FILE` also retains both statuses. An overwriting copy from a
 known source can establish a definite destination.
 
-Assigning a checked FILE `UNINIT` test to a Boolean variable can keep the
-result with the corresponding descriptor state through the next bounded
-sequence. This includes negation, comparisons with Boolean literals, and
-short-circuit guards. A later branch can use the stored result or a copy,
-including after a direct synchronized child pause. Changes to the descriptor
-take effect in source order while the Boolean keeps its captured value.
+Assigning a checked FILE `UNINIT` test to a Boolean variable, fixed array
+cell, or structure field can keep the result with the corresponding
+descriptor state through the next bounded sequence. Target subscripts
+must be constant expressions. The test can use negation, comparisons with
+Boolean literals, and short-circuit evaluation. A later branch can use
+the stored result or a copy after a direct synchronized child pause.
+Changes to the descriptor take effect in source order while the Boolean
+keeps its captured value.
 
 `FILE_LIST` tracks bounded choices for the pattern, skip, and format. For
 each set of arguments, discovery checks up to eight combinations of matching
