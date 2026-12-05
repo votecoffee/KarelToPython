@@ -27,6 +27,29 @@ def guard_reads_call(guard, name):
         guard_reads_call(guard.left, name) or guard_reads_call(guard.right, name))
 
 
+def guard_index_names(indices, routines, *, tick, max_depth):
+    """Identify name reads in a bounded, side-effect-free integer expression."""
+    names = {}
+    pending = [(index, 0) for index in reversed(indices)]
+    while pending:
+        node, depth = pending.pop()
+        tick()
+        if depth >= max_depth:
+            return None
+        kind, value = node['kind'], node['value']
+        if kind == 'name' and value not in routines:
+            names.setdefault(value, node)
+        elif kind == 'predefined' or kind == 'literal' and type(value) is int:
+            continue
+        elif (kind == 'group' or kind == 'unary' and value in ('+', '-', 'NOT')
+              or kind == 'binary' and value in ('+', '-', '*', 'DIV', 'MOD', 'AND', 'OR')
+              and node.get('evaluation') != 'short-circuit'):
+            pending.extend((child, depth + 1) for child in reversed(node['args']))
+        else:
+            return None
+    return names
+
+
 def comparison_paths(bounds, operator, limit):
     """Yield feasible truth values and corresponding inclusive integer intervals."""
     lower, upper = bounds

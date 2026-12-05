@@ -6941,6 +6941,48 @@ END CHILD
                 self.assertEqual(values['FLAGS'][1-row]['READY'][1-column], False)
                 self.assertEqual((values['RESULT'], values['OTHER']), (expected, 23))
 
+    def test_file_flag_retains_two_index_inputs_for_computed_cells_across_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR bank:ARRAY[4] OF FILE flags:ARRAY[3] OF BOOLEAN choose_lane,choose_side:BOOLEAN
+    lane,side,result,fallback:INTEGER
+BEGIN
+  OPEN FILE bank[3]('RB','payload')
+  IF choose_lane THEN lane=1 ELSE lane=0 ENDIF
+  IF choose_side THEN side=1 ELSE side=0 ENDIF
+  flags[(2*lane+side) MOD 3+1]=NOT UNINIT(bank[2*lane+side+1])
+  PAUSE
+  IF flags[(2*lane+side) MOD 3+1] THEN
+    READ bank[2*lane+side+1](result)
+  ELSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[3]
+END CHILD
+"""
+        for lane, side in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(lane=lane, side=side):
+                variables = [dict(program='CHILD', path='CHOOSE_LANE', type='BOOLEAN', value=lane),
+                             dict(program='CHILD', path='CHOOSE_SIDE', type='BOOLEAN', value=side),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                            for name in ('CHOOSE_LANE', 'CHOOSE_SIDE', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                ready = lane and not side
+                self.assertEqual(values['FLAGS'][(2*lane+side) % 3], ready)
+                self.assertEqual(values['RESULT'], 41 if ready else 17)
+
     def test_wildcard_delete_keeps_selected_lock_and_cursor_across_synchronized_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

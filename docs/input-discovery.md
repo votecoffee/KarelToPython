@@ -1164,12 +1164,15 @@ when discovery cannot prove its descriptor state on every path.
 Different descriptor lifecycles can retain unrelated handles and file images.
 Direct `UNINIT` tests in checked `IF` guards and `SELECT` with read-only labels
 refine the descriptor for each branch. The operand can be a declared FILE cell
-or a fixed FILE array cell selected by bounded subscripts. Subscripts may
-use a variable plus or minus an integer literal, or an integer literal
-minus a variable. Each branch retains the variable values for its selected
-cell. Repeated uses of a variable in the same selector must agree, so
-`bank[slot, slot + 1]` follows only compatible index pairs. Discovery stays
-partial if a possible index is outside the array. An open branch keeps the
+or a fixed FILE array cell selected by bounded subscripts. Index expressions
+can use integer literals or variables, unary `+`, `-`, and `NOT`, and integer
+`+`, `-`, `*`, `DIV`, `MOD`, `AND`, and `OR`. Discovery checks up to 24
+combinations of input values across all subscripts. Repeated reads of a
+variable share one value in each combination, so
+`bank[slot + 1, 2 * (slot + 1)]` follows only compatible index pairs. Each
+branch retains the values for its selected cell. Discovery stays partial
+when a reachable calculation can fail, an index can be out of bounds,
+or the input choices exceed the analysis limit. An open branch keeps the
 possible endpoints and their cursors. A closed branch can reopen the cell
 when its possible closed states agree on the retained format settings.
 A descriptor that is open on every path can close and reopen when all
@@ -1193,8 +1196,8 @@ known source can establish a definite destination.
 Assigning a checked FILE `UNINIT` test to a Boolean variable, array cell,
 or structure field can keep the result with the corresponding descriptor
 state through the next bounded sequence. Destination subscripts can be
-constant expressions, bounded variables, or simple offsets such as
-`slot + 1`. Discovery evaluates the test before selecting the destination.
+constant expressions or use the bounded integer calculations above.
+Discovery evaluates the test before selecting the destination.
 Each path updates the selected cell and keeps the other cells' values.
 Any possible out-of-bounds destination leaves discovery partial.
 

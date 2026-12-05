@@ -3881,6 +3881,63 @@ class SavedProjectTests(unittest.TestCase):
                         self.assertEqual(results['status'], 'completed', results['error'])
                         self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_file_guard_checks_computed_indices_jointly_in_if_and_select(self):
+        cell = 'bank[slot+1,2*(slot+1)]'
+        read = f'IF slot<>0 THEN result=unexpected ELSE READ {cell}(result) ENDIF'
+        for guard in (f'IF NOT UNINIT({cell}) THEN {read} ELSE result=fallback ENDIF',
+                      f'SELECT UNINIT({cell}) OF CASE(FALSE): {read} CASE(TRUE): result=fallback ENDSELECT'):
+            main = self.module(
+                'MAIN', "OPEN FILE bank[1,2]('RB','payload') OPEN FILE bank[1,4]('RB','unused') "
+                        'slot=pick MOD 6 ' + guard + ' CLOSE FILE bank[1,2] CLOSE FILE bank[1,4]',
+                'VAR bank:ARRAY[6,12] OF FILE pick,slot,result,fallback,unexpected:INTEGER',
+            )
+            for pick, expected in ((6, 41), (3, 17), (-6, 41), (-2, 17)):
+                with self.subTest(branch=guard.split()[0], pick=pick):
+                    context = dict(files={'payload': {'hex': '29000000'}, 'unused': {'hex': '63000000'}},
+                                   variables=[
+                                       dict(program='MAIN', path='PICK', type='INTEGER', value=pick),
+                                       dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                                   ])
+                    doc = self.folder / f'computed-file-{guard.split()[0]}-{pick}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('FALLBACK', 'conditional'), ('PICK', 'required')])
+                    results = runner.run_document(doc)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    self.assertEqual(results['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_computed_file_guard_leaves_reachable_invalid_integer_operation_partial(self):
+        for protected in (False, True):
+            guard = 'NOT UNINIT(bank[1 DIV divisor])'
+            if protected:
+                guard = '(divisor<>0) AND ' + guard
+            main = self.module(
+                'MAIN', "OPEN FILE bank[1]('RB','payload') IF choose THEN divisor=1 ELSE divisor=0 ENDIF "
+                        f'IF {guard} THEN READ bank[1](result) ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+                'VAR bank:ARRAY[1] OF FILE choose:BOOLEAN divisor,result,fallback:INTEGER',
+            )
+            for choose in (True, False):
+                with self.subTest(protected=protected, choose=choose):
+                    context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                        dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                        dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                    ])
+                    doc = self.folder / f'computed-file-divide-{protected}-{choose}.run.json'
+                    prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                    report = prepared['inputs']['template']['discovery']
+                    self.assertEqual(report['complete'], protected, report['unresolved'])
+                    if not protected:
+                        self.assertIn('dynamic-address', {entry['code'] for entry in report['unresolved']})
+                    results = runner.run_document(doc)['results']
+                    if protected or choose:
+                        self.assertEqual(results['status'], 'completed', results['error'])
+                        self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 41 if choose else 17)
+                    else:
+                        self.assertEqual(results['status'], 'failed')
+                        self.assertIn('Division by zero', results['error']['message'])
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

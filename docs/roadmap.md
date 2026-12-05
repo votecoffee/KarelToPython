@@ -221,8 +221,9 @@ document and reports changed, omitted and unresolved inputs.
    Saved Boolean `UNINIT` results retain their descriptor cases through
    bounded sequences and synchronized pauses, including array and structure
    destinations selected by bounded subscripts. Direct guards and saved
-   results can resolve bounded FILE subscripts with simple integer offsets.
-   Extend tracking through other computed descriptors and destinations,
+   results evaluate bounded integer expressions across subscripts together,
+   with one value per variable in each case. Extend tracking through
+   selectors that call routines or depend on wider input domains,
    longer sequences, relationships among handles beyond exclusive ownership,
    and reads beyond byte retention limits.
    Retain more collection states after topology changes.
