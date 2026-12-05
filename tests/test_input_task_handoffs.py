@@ -7075,6 +7075,135 @@ END CHILD
                     values = result['programs']['CHILD']['values']
                     self.assertEqual((values['FIRST'], values['RESULT']), expected)
 
+    def test_file_guard_arms_resume_their_own_file_operations_after_two_pauses(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR bank:ARRAY[3] OF FILE choose,ready:BOOLEAN slot,first,second,result,fallback:INTEGER
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF choose THEN slot=0 ELSE slot=1 ENDIF
+  {branch}
+  {shared_pause}
+  IF ready THEN READ bank[2*slot+1](result) ELSE result=second+1 ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        for separate_second_pause in (False, True):
+            where = 'PAUSE' if separate_second_pause else ''
+            opened = f'READ bank[1](first) PAUSE READ bank[2*slot+1](second) {where} ready=TRUE'
+            closed = f'first=0 PAUSE second=fallback {where} ready=FALSE'
+            direct_select = f'SELECT UNINIT(bank[2*slot+1]) OF CASE(FALSE): {opened} ELSE: {closed} ENDSELECT'
+            branch = (f'IF TRUE THEN {direct_select} ENDIF' if separate_second_pause else
+                      f'IF NOT UNINIT(bank[2*slot+1]) THEN {opened} ELSE {closed} ENDIF')
+            child_source = child.format(branch=branch, shared_pause='' if separate_second_pause else 'PAUSE')
+            for choose, expected in ((True, (19, 41, 73)), (False, (0, 17, 18))):
+                with self.subTest(separate_second_pause=separate_second_pause, choose=choose):
+                    variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                                 dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', child_source)],
+                                                  files={'payload': {'hex': '130000002900000049000000'}},
+                                                  variables=variables)
+                    self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                                for name in ('CHOOSE', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation',
+                                                  'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((values['FIRST'], values['SECOND'], values['RESULT']), expected)
+
+    def test_file_guard_arm_resume_reads_file_replaced_by_another_task(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  RUN_TASK('MUTATOR',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[3]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR gate,f:FILE choose:BOOLEAN n,result,fallback,fresh,stale:INTEGER
+BEGIN
+  IF choose THEN OPEN FILE gate('RO','gate') ENDIF
+  SELECT UNINIT(gate) OF
+    CASE(FALSE):
+      CLOSE FILE gate
+      PAUSE
+      OPEN FILE f('RB','payload')
+      READ f(n)
+      CLOSE FILE f
+      IF n=77 THEN result=fresh ELSE result=stale ENDIF
+    ELSE:
+      PAUSE
+      result=fallback
+  ENDSELECT
+  PAUSE
+END CHILD
+"""
+        mutator="""PROGRAM MUTATOR
+VAR f:FILE
+BEGIN
+  OPEN FILE f('WB','payload')
+  WRITE f(77)
+  CLOSE FILE f
+  PAUSE
+END MUTATOR
+"""
+        for choose, expected in ((True, 29), (False, 17)):
+            with self.subTest(choose=choose):
+                variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='FRESH', type='INTEGER', value=29),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child), ('MUTATOR', mutator)],
+                                              files={'gate': '1', 'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                            for name in ('CHOOSE', 'FALLBACK', 'FRESH')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-scheduling', 'task-wait',
+                                              'task-continuation', 'task-wait'])
+                self.assertEqual(result['status'], 'paused', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+    def test_file_guard_resumed_arm_can_miss_a_later_requested_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR stream:FILE choose:BOOLEAN n:INTEGER
+BEGIN
+  IF choose THEN OPEN FILE stream('RB','payload') ENDIF
+  IF NOT UNINIT(stream) THEN
+    PAUSE
+    READ stream(n)
+    PAUSE
+  ELSE
+    PAUSE
+    n=17
+  ENDIF
+END CHILD
+"""
+        report, result = self.prepare([('MAIN', main), ('CHILD', child)], files={'payload': {'hex': '29000000'}},
+                                      variables=[dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=False)])
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('Scheduler cycle budget exceeded', result['error']['message'])
+
     def test_file_guard_arm_without_tail_pause_keeps_parent_wait_unresolved(self):
         main="""PROGRAM MAIN
 VAR s,n:INTEGER

@@ -1186,13 +1186,16 @@ child `PAUSE`. The selector can compare `UNINIT` with a Boolean or combine it
 with other checked tests using short-circuit evaluation. This lets assignments
 inside the arms guide later file transfers after resume.
 
-A synchronized child can also pause at the end of each feasible `IF` or
-constant-label `SELECT` arm. Discovery checks that each arm reaches its
-final `PAUSE` without an earlier suspension or failure. It retains each
-arm's descriptor, cursor, and variable state for the shared continuation
-after the branch. This includes a later shared pause. If an arm skips the
-pause or has work after its own pause, discovery leaves the handoff
-unresolved unless that path can be selected independently.
+A synchronized child can also pause at separate statements inside feasible
+`IF` or constant-label `SELECT` arms. Discovery checks that each arm
+reaches its direct `PAUSE` without an earlier suspension or failure. It
+retains each arm's descriptor, cursor, variables, and next statement.
+On resume the arm continues from its own statement. File operations use
+the current shared file state if another task changed it while the child
+was paused. A later handoff can reach a shared `PAUSE` or another direct
+`PAUSE` in every feasible arm. If a feasible arm skips the requested pause
+or the pauses cannot be matched to the same handoff, discovery leaves the
+wait unresolved.
 
 When a descriptor is open on every path, discovery can retain up to eight
 endpoint states with their file images, format settings, and cursors within

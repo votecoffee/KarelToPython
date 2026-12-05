@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1205.161107**.
+offline inspection and execution. The current build is **26.1205.161623**.
 
 ## Table of Contents
 
@@ -162,8 +162,8 @@ a Boolean variable, array cell, or structure field keeps the corresponding
 file state through the next bounded sequence and synchronized child pause.
 Discovery can follow a destination chosen by the same kinds of subscripts.
 It also retains separate `IF` or constant-label `SELECT` branches through
-a bounded sequence and a shared synchronized child pause. Each branch can
-end at its own `PAUSE` when the child resumes at the same continuation.
+a bounded sequence and a synchronized child pause. Each branch can pause
+and resume at its own statement before rejoining the shared code.
 Conditional file creation and deletion preserve discovery for other files.
 Memory `FILE_LIST` tracks bounded variations in pages and metadata. Checked
 statements and loops can use the corresponding count, rows, and file

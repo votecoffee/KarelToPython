@@ -442,6 +442,12 @@ class _TaskRoutine:
     result: _Value | _TaskQueueValue | None = None
 
 
+@dataclass(frozen=True)
+class _PausedFileOutcome:
+    flow: '_Flow'
+    continuation: tuple[list, int] | None = None
+
+
 @dataclass(eq=False, frozen=True)
 class _Suspension:
     blocks: tuple[tuple[list, int] | _TaskLoop | _TaskRoutine | _TaskSelect |
@@ -450,7 +456,7 @@ class _Suspension:
                   _TaskPathRead | _TaskPathCopy |
                   _TaskUsing, ...]
     flow: '_Flow'
-    file_outcomes: tuple['_Flow', ...] = ()
+    file_outcomes: tuple[_PausedFileOutcome, ...] = ()
     file_handoff_generation: int | None = None
 
 
@@ -6222,16 +6228,21 @@ class _Analyzer(TeachDiscovery):
         pause = self.checked_child_segment and end < len(body) and explicit_pause(body[end])
         return (end, pause) if end != index or pause else None
 
-    def file_branch_pause_prefixes(self, cases):
-        prefixes = []
+    def file_branch_pauses(self, cases):
+        pauses = []
         for frames, branch, required in cases:
             if len(frames) != 1:
                 return None
             (body, index), = frames
-            if index >= len(body) or not explicit_pause(body[-1]):
+            for pause in range(index, len(body)):
+                self.tick()
+                if explicit_pause(body[pause]):
+                    break
+            else:
                 return None
-            prefixes.append((((body[:-1], index),), branch, required))
-        return prefixes
+            continuation = (body, pause + 1) if pause + 1 < len(body) else None
+            pauses.append((((body[:pause], index),), branch, required, continuation))
+        return pauses
 
     def run_task_file_outcomes(self, blocks, flow, rules, window, cases):
         cases = tuple(islice(cases, MAX_SERVICE_CASES + 1))
@@ -6244,11 +6255,13 @@ class _Analyzer(TeachDiscovery):
             blocks.extend(frames)
             return None
         if self.checked_child_segment:
-            prefixes = self.file_branch_pause_prefixes(cases)
-            if prefixes is not None:
-                # Each prefix must reach its tail without suspending. On resume all
-                # arms have finished, leaving the same enclosing continuation.
-                outcomes = self.run_task_branches(blocks, flow, rules, prefixes)
+            pauses = self.file_branch_pauses(cases)
+            if pauses is not None:
+                # Each prefix must reach its selected PAUSE without suspending sooner.
+                prefixes = ((frames, branch, required) for frames, branch, required, _ in pauses)
+                flows = self.run_task_branches(blocks, flow, rules, prefixes)
+                outcomes = tuple(_PausedFileOutcome(branch, continuation)
+                                 for branch, (_, _, _, continuation) in zip(flows, pauses, strict=True))
                 remaining = list(blocks)
                 while remaining and isinstance(remaining[-1], tuple):
                     body, index = remaining[-1]
@@ -6270,12 +6283,12 @@ class _Analyzer(TeachDiscovery):
             blocks, flow, rules, ((continuation + frames, branch, required) for frames, branch, required in cases))
         if pause:
             self.tick()
-            return _Suspension(tuple(blocks), flow.copy(), outcomes)
+            return _Suspension(tuple(blocks), flow.copy(), tuple(_PausedFileOutcome(branch) for branch in outcomes))
         return None
 
     def resume_task_file_outcomes(self, blocks, flow, rules, suspension, shared):
         window = self.task_file_outcome_window(blocks)
-        if window is None:
+        if window is None and all(outcome.continuation is None for outcome in suspension.file_outcomes):
             return None
         # A different slice can change the real files even when the resulting
         # abstract images compare equal to the earlier shared state.
@@ -6285,11 +6298,12 @@ class _Analyzer(TeachDiscovery):
 
         def cases():
             for outcome in suspension.file_outcomes:
-                branch = outcome.copy()
+                branch = outcome.flow.copy()
                 self.refresh_task_shared(branch, shared)
                 if unchanged:
-                    branch.task_file_outputs = outcome.task_file_outputs
-                yield (), branch, set()
+                    branch.task_file_outputs = outcome.flow.task_file_outputs
+                frames = (outcome.continuation,) if outcome.continuation is not None else ()
+                yield frames, branch, set()
 
         return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
 
