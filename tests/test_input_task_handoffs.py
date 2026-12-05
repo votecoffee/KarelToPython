@@ -7028,6 +7028,78 @@ END CHILD
                     self.assertEqual((values['SAVED'], values['SLOT'], values['RESULT']),
                                      (choose, 0 if choose else 1, expected))
 
+    def test_file_guard_arm_tail_pauses_keep_cursor_through_next_common_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR bank:ARRAY[3] OF FILE choose,ready,copied:BOOLEAN slot,first,result,fallback:INTEGER
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF choose THEN slot=0 ELSE slot=1 ENDIF
+  {branch}
+  copied=ready
+  PAUSE
+  IF copied THEN
+    READ bank[2*slot+1](result)
+  ELSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        opened = 'READ bank[1](first) ready=TRUE PAUSE'
+        closed = 'first=0 ready=FALSE PAUSE'
+        direct_if = f'IF NOT UNINIT(bank[2*slot+1]) THEN {opened} ELSE {closed} ENDIF'
+        direct_select = f'SELECT UNINIT(bank[2*slot+1]) OF CASE(FALSE): {opened} ELSE: {closed} ENDSELECT'
+        branches = (direct_if, direct_select, f'IF TRUE THEN {direct_select} ENDIF')
+        for branch in branches:
+            for choose, expected in ((True, (19, 41)), (False, (0, 17))):
+                with self.subTest(branch=branch, choose=choose):
+                    variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                                 dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', child.format(branch=branch))],
+                                                  files={'payload': {'hex': '1300000029000000'}}, variables=variables)
+                    self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                                for name in ('CHOOSE', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation',
+                                                  'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((values['FIRST'], values['RESULT']), expected)
+
+    def test_file_guard_arm_without_tail_pause_keeps_parent_wait_unresolved(self):
+        main="""PROGRAM MAIN
+VAR s,n:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  n=1
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR stream:FILE choose:BOOLEAN result:INTEGER
+BEGIN
+  IF choose THEN OPEN FILE stream('RB','payload') ENDIF
+  SELECT UNINIT(stream) OF
+    CASE(FALSE): READ stream(result) PAUSE
+    ELSE: result=17
+  ENDSELECT
+END CHILD
+"""
+        report, result = self.prepare([('MAIN', main), ('CHILD', child)], files={'payload': {'hex': '29000000'}},
+                                      variables=[dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=False)])
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('Scheduler cycle budget exceeded', result['error']['message'])
+
     def test_wildcard_delete_keeps_selected_lock_and_cursor_across_synchronized_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

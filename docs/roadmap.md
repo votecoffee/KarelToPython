@@ -224,8 +224,11 @@ document and reports changed, omitted and unresolved inputs.
    results evaluate bounded integer expressions across subscripts together,
    with one value per variable in each case. Checked FILE `IF` and
    constant-label `SELECT` arms retain their file and variable state through
-   bounded continuations and a common synchronized child pause. Extend
-   tracking through selectors that call routines or depend on wider input domains,
+   bounded continuations and a common synchronized child pause. A final
+   `PAUSE` in each feasible arm can also preserve the separate states when
+   every arm resumes at the same enclosing continuation. Extend tracking
+   through pauses with different work after resume, selectors that call
+   routines or depend on wider input domains,
    longer sequences, relationships among handles beyond exclusive ownership,
    and reads beyond byte retention limits.
    Retain more collection states after topology changes.

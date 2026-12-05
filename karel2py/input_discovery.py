@@ -6222,10 +6222,18 @@ class _Analyzer(TeachDiscovery):
         pause = self.checked_child_segment and end < len(body) and explicit_pause(body[end])
         return (end, pause) if end != index or pause else None
 
+    def file_branch_pause_prefixes(self, cases):
+        prefixes = []
+        for frames, branch, required in cases:
+            if len(frames) != 1:
+                return None
+            (body, index), = frames
+            if index >= len(body) or not explicit_pause(body[-1]):
+                return None
+            prefixes.append((((body[:-1], index),), branch, required))
+        return prefixes
+
     def run_task_file_outcomes(self, blocks, flow, rules, window, cases):
-        if window is None:
-            self.run_task_branches(blocks, flow, rules, cases)
-            return None
         cases = tuple(islice(cases, MAX_SERVICE_CASES + 1))
         if not cases or len(cases) > MAX_SERVICE_CASES:
             raise _TaskOrderUnknown()
@@ -6234,6 +6242,24 @@ class _Analyzer(TeachDiscovery):
             self.require_task_branch_inputs(required)
             flow.take(branch)
             blocks.extend(frames)
+            return None
+        if self.checked_child_segment:
+            prefixes = self.file_branch_pause_prefixes(cases)
+            if prefixes is not None:
+                # Each prefix must reach its tail without suspending. On resume all
+                # arms have finished, leaving the same enclosing continuation.
+                outcomes = self.run_task_branches(blocks, flow, rules, prefixes)
+                remaining = list(blocks)
+                while remaining and isinstance(remaining[-1], tuple):
+                    body, index = remaining[-1]
+                    if index < len(body):
+                        break
+                    self.tick()
+                    remaining.pop()
+                self.tick()
+                return _Suspension(tuple(remaining), flow.copy(), outcomes)
+        if window is None:
+            self.run_task_branches(blocks, flow, rules, cases)
             return None
         body, index = blocks[-1]
         end, pause = window

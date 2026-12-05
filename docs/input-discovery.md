@@ -1184,8 +1184,15 @@ labels, discovery can carry each arm's file and variable state through up to
 eight following statements in the same block and a common synchronized
 child `PAUSE`. The selector can compare `UNINIT` with a Boolean or combine it
 with other checked tests using short-circuit evaluation. This lets assignments
-inside the arms guide later file transfers after resume. Branches that pause at
-different statements still require separate scheduling evidence.
+inside the arms guide later file transfers after resume.
+
+A synchronized child can also pause at the end of each feasible `IF` or
+constant-label `SELECT` arm. Discovery checks that each arm reaches its
+final `PAUSE` without an earlier suspension or failure. It retains each
+arm's descriptor, cursor, and variable state for the shared continuation
+after the branch. This includes a later shared pause. If an arm skips the
+pause or has work after its own pause, discovery leaves the handoff
+unresolved unless that path can be selected independently.
 
 When a descriptor is open on every path, discovery can retain up to eight
 endpoint states with their file images, format settings, and cursors within
