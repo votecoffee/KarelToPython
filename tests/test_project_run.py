@@ -1143,6 +1143,93 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(results['programs']['MAIN']['values']['RESULT'], 78)
                 self.assertEqual(results['context']['files'], {'out': {'hex': data}})
 
+    def test_linked_file_join_follows_two_saved_origins_through_rename_print_and_read(self):
+        main = self.module(
+            'MAIN', "IF choose THEN COPY_FILE('left','stage',FALSE,FALSE,s) "
+                    "ELSE RENAME_FILE('right','stage',FALSE,s) ENDIF "
+                    "RENAME_FILE('stage','view',FALSE,s) PRINT_FILE('view',FALSE,printed) "
+                    "OPEN FILE log_file('W','report') COMPARE_FILE('view','view',log_file,FALSE,same,s) CLOSE FILE log_file "
+                    "OPEN FILE stream('RO','view') READ stream(n,CR) pos=GET_FILE_POS(stream) CLOSE FILE stream "
+                    'IF (s=0) AND (same=0) AND (printed=0) THEN '
+                    'SELECT pos OF CASE(3): result=n+low CASE(4): result=n+high ENDSELECT '
+                    'ELSE result=unexpected ENDIF',
+            'VAR stream,log_file:FILE choose:BOOLEAN s,printed,same,n,pos,result,low,high,unexpected:INTEGER',
+        )
+        for choose, text, position, expected in ((True, '17\n', 3, 18), (False, '290\n', 4, 292)):
+            with self.subTest(choose=choose):
+                context = dict(files={'left': '17\n', 'right': '290\n'}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=1),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=2),
+                ])
+                doc = self.folder / f'merged-file-origins-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'), ('LOW', 'conditional')])
+                self.assertCountEqual(report['context_requirements'],
+                                      [{'service': 'files', 'address': name} for name in ('left', 'right')])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['RESULT'], values['POS'], values['SAME']), (expected, position, 0))
+                self.assertEqual(results['text_output'], text)
+                files = results['context']['files']
+                self.assertEqual(files['view']['hex'], text.encode('ascii').hex())
+                self.assertNotIn('stage', files)
+                self.assertEqual('right' in files, choose)
+
+    def test_linked_file_join_appends_to_saved_and_replaced_images_at_their_ends(self):
+        main = self.module(
+            'MAIN', "IF choose THEN OPEN FILE builder('WB','payload') WRITE builder(41,29) CLOSE FILE builder ENDIF "
+                    "OPEN FILE stream('APB','payload') WRITE stream(7) end_pos=GET_FILE_POS(stream) "
+                    'SET_FILE_POS(stream,0,s) READ stream(n) CLOSE FILE stream '
+                    'IF n<0 THEN result=negative ELSE '
+                    'SELECT end_pos OF CASE(8): result=n+low CASE(12): result=n+high ENDSELECT ENDIF',
+            'VAR builder,stream:FILE choose:BOOLEAN end_pos,s,n,result,low,high,negative:INTEGER',
+        )
+        for choose, position, expected, contents in (
+                (True, 12, 43, '290000001d00000007000000'), (False, 8, 20, '1300000007000000')):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '13000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='LOW', type='INTEGER', value=1),
+                    dict(program='MAIN', path='HIGH', type='INTEGER', value=2),
+                ])
+                doc = self.folder / f'merged-file-append-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                report = prepared['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('HIGH', 'conditional'),
+                                  ('LOW', 'conditional'), ('NEGATIVE', 'conditional')])
+                self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'payload'}])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['MAIN']['values']
+                self.assertEqual((values['RESULT'], values['END_POS']), (expected, position))
+                self.assertEqual(results['context']['files'], {'payload': {'hex': contents}})
+
+    def test_linked_file_join_validates_each_same_size_saved_origin_separately(self):
+        main = self.module(
+            'MAIN', "IF choose THEN COPY_FILE('left','view',FALSE,FALSE,s) "
+                    "ELSE COPY_FILE('right','view',FALSE,FALSE,s) ENDIF "
+                    "n=77 OPEN FILE stream('RO','view') READ stream(n,CR) CLOSE FILE stream",
+            'VAR stream:FILE choose:BOOLEAN s,n:INTEGER',
+        )
+        for choose, expected in ((True, 17), (False, 77)):
+            with self.subTest(choose=choose):
+                context = dict(files={'left': '17\n', 'right': 'xx\n'}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                ])
+                doc = self.folder / f'malformed-file-origin-{choose}.run.json'
+                prepared = create_project_document([main], doc, entry='MAIN', context=context, discover=True)
+                self.assertFalse(prepared['inputs']['template']['discovery']['complete'])
+                results = runner.run_document(doc)['results']
+                self.assertEqual(results['status'], 'completed' if choose else 'failed', results['error'])
+                self.assertEqual(results['programs']['MAIN']['values']['N'], expected)
+
     def test_linked_text_reads_follow_each_image_and_cursor_to_eof(self):
         for left, right, guard in (('7  41', '12 41', 'pos=6'), ('7 41', '123 41', 'ahead=4')):
             main = self.module(

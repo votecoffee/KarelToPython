@@ -1212,6 +1212,15 @@ synchronized pause. A possible open handle that changes a plan leaves
 discovery partial, as does a read-only open of a name that may be missing
 at the point of use.
 
+Copies, renames, moves, and replacements can bring different images to
+the same name. Discovery retains each image's saved source, bytes, length,
+and cursor within the memory-file budgets. Reads and appends use the
+corresponding image. A checked `PRINT_FILE` accepts different known
+lengths if every possible image is ASCII. Each saved source stays in the
+context requirements, and values read from it stay editable. If the byte
+budget is exceeded, discovery can keep sizes and source dependencies while
+leaving reads that need discarded bytes partial.
+
 Checked routines can also borrow PATH or queue cells and supported bank
 components selected by a bounded index. The reference stays bound while
 later arguments run. Direct `PATH_LEN` and queue `UNINIT` keep the results

@@ -215,8 +215,9 @@ document and reports changed, omitted and unresolved inputs.
    at direct pauses and check resumed file operations against the shared
    view. Extend that tracking across computed or diverging pause points and
    longer sequences. Memory-file mutations now follow bounded alternative
-   plans. Extend coverage for indirect descriptor tests, plan-dependent
-   open handles, and file images with different saved origins.
+   plans. Joined paths keep bounded byte and cursor alternatives from
+   different saved sources. Extend coverage for indirect descriptor tests,
+   plan-dependent open handles, and byte reads beyond retention limits.
    Retain more collection states after topology changes.
    Model shared storage in called library
    modules, track retained `USING` aliases in deferred callbacks, and model

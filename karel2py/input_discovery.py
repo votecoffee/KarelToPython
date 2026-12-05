@@ -6406,10 +6406,10 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown() from None
         if prepared is None:
             raise _TaskOrderUnknown()
-        flow.task_file_outputs, values, saved_name = prepared
-        depends_on_saved = saved_name is not None
-        if depends_on_saved:
-            self.context('files', saved_name)
+        flow.task_file_outputs, values, saved_origins = prepared
+        depends_on_saved = bool(saved_origins)
+        for name in saved_origins:
+            self.context('files', name)
         for key, (snapshot, offset) in queue_groups.items():
             entries = tuple(
                 (entry_id, UNKNOWN if depends_on_saved else values[offset + index].constant)

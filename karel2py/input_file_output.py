@@ -243,6 +243,12 @@ class _MemoryImage:
     # Text READ decodes the entire remainder. Losing byte values must not
     # also lose the distinction between ASCII and potentially binary bytes.
     ascii_only: bool = False
+    # Composite images retain the dependencies even after dropping their byte variants.
+    saved_origins: frozenset[str] = frozenset()
+
+    @property
+    def origins(self):
+        return self.saved_origins | {self.saved_name} if self.saved_name is not None else self.saved_origins
 
     def variants(self):
         return self.alternatives or (self,)
@@ -280,23 +286,25 @@ class _MemoryImage:
 
     def keep_variants(self, variants, byte_budget, span_budget, *, tick):
         variants = tuple(variants)
-        tick(sum(1 + image.retained_spans + (image.retained_bytes + 255) // 256 for image in variants))
+        tick(sum(1 + len(image.origins) + image.retained_spans + (image.retained_bytes + 255) // 256
+                 for image in variants))
         unique = tuple(dict.fromkeys(variants))
-        ascii_only = all(image.ascii_only for image in unique)
-        if (len(unique) > _MAX_IMAGE_ALTERNATIVES
-                or sum(image.retained_bytes for image in unique) > byte_budget
-                or sum(image.retained_spans for image in unique) > span_budget):
-            return replace(self.forget_bytes(), ascii_only=ascii_only)
-        if len(unique) == 1:
+        fits = (len(unique) <= _MAX_IMAGE_ALTERNATIVES
+                and sum(image.retained_bytes for image in unique) <= byte_budget
+                and sum(image.retained_spans for image in unique) <= span_budget)
+        if fits and len(unique) == 1:
             return replace(unique[0], uncertain_extent=self.uncertain_extent)
-        return replace(self, spans=(), alternatives=unique, saved_available=False, ascii_only=ascii_only)
+        origins = frozenset().union(*(image.origins for image in unique))
+        return _MemoryImage(saved_available=False, uncertain_extent=self.uncertain_extent,
+                            alternatives=unique if fits else (), ascii_only=all(image.ascii_only for image in unique),
+                            saved_origins=origins)
 
     def with_write_extent(self, min_end, max_end):
         minimum, maximum = self.uncertain_extent
         return replace(self, uncertain_extent=(max(minimum, min_end), max(maximum, max_end)))
 
     def ascii_after_write(self, last_start, min_end):
-        return self.ascii_only or (self.saved_name is None and last_start == 0
+        return self.ascii_only or (not self.origins and last_start == 0
                                    and min_end >= self.uncertain_extent[1])
 
     def _outside(self, start, end, *, tick):
@@ -365,14 +373,14 @@ class _MemoryImage:
         changed = self._replace_spans(before, (_ByteSpan(start, max_end, None),), after, span_budget, tick=tick)
         return changed.with_write_extent(min_end, max_end)
 
-    def cursor_after_write(self, saved, start, min_end, max_end, *, tick):
+    def cursor_after_write(self, saved_files, start, min_end, max_end, *, tick):
         if start is _EOF or min_end >= self.uncertain_extent[1]:
             return _EOF
         if min_end == max_end:
             return min_end
         unwritten = b''
         if max_end <= self.uncertain_extent[0] and max_end - min_end < _MAX_CURSOR_READ_STARTS:
-            unwritten = self.read_from_cursor(saved, start, min_end, max_end, tick=tick) or b''
+            unwritten = self.read_from_cursor(saved_files, start, min_end, max_end, tick=tick) or b''
         return _CursorRange(min_end, max_end, unwritten)
 
     def spans_in_range(self, start, end):
@@ -380,16 +388,17 @@ class _MemoryImage:
         right = bisect_left(self.spans, end, key=lambda span: span.start)
         return self.spans[left:right]
 
-    def read_range(self, saved, start, end, *, tick):
+    def read_range(self, saved_files, start, end, *, tick):
         if start == end:
             return b""
         if self.alternatives:
             first, *others = self.alternatives
-            data = first.read_range(saved, start, end, tick=tick)
-            if data is None or any(image.read_range(saved, start, end, tick=tick) != data for image in others):
+            data = first.read_range(saved_files, start, end, tick=tick)
+            if data is None or any(image.read_range(saved_files, start, end, tick=tick) != data for image in others):
                 return None
             return data
         length = end - start
+        saved = saved_files.get(self.saved_name)
         if not self.saved_available or saved is None or len(saved) != self.saved_size:
             saved = None
         spans = self.spans_in_range(start, end)
@@ -413,19 +422,20 @@ class _MemoryImage:
         tick(length)
         return b"".join(chunks)
 
-    def read_from_cursor(self, saved, cursor, start, end, *, tick):
+    def read_from_cursor(self, saved_files, cursor, start, end, *, tick):
         if type(cursor) is _CursorRange and cursor.unwritten:
             first = start - cursor.minimum
             prefix = cursor.unwritten[first:end - cursor.minimum]
             if first >= 0 and prefix:
                 tick(len(prefix))
-                rest = self.read_range(saved, start + len(prefix), end, tick=tick)
+                rest = self.read_range(saved_files, start + len(prefix), end, tick=tick)
                 return None if rest is None else prefix + rest
-        return self.read_range(saved, start, end, tick=tick)
+        return self.read_range(saved_files, start, end, tick=tick)
 
-    def known_text_end(self, saved, cursor, start, end, *, tick):
+    def known_text_end(self, saved_files, cursor, start, end, *, tick):
         if type(cursor) is _CursorRange and cursor.minimum <= start:
             start = max(start, min(end, cursor.minimum + len(cursor.unwritten)))
+        saved = saved_files.get(self.saved_name)
         saved_end = self.saved_size if self.saved_available and saved is not None and len(saved) == self.saved_size else 0
         spans = self.spans_in_range(start, end)
         tick(1 + len(spans))
@@ -437,22 +447,22 @@ class _MemoryImage:
             start = min(end, span.end)
         return max(start, min(end, saved_end))
 
-    def read_text(self, saved, cursor, start, *, tick):
+    def read_text(self, saved_files, cursor, start, *, tick):
         minimum, maximum = self.uncertain_extent
         if start > minimum:
             return None
         if minimum == maximum:
-            data = self.read_from_cursor(saved, cursor, start, minimum, tick=tick)
+            data = self.read_from_cursor(saved_files, cursor, start, minimum, tick=tick)
             if data is not None:
                 return data.decode('ascii'), True
         if not self.ascii_only:
             return None
-        end = self.known_text_end(saved, cursor, start, minimum, tick=tick)
-        data = self.read_from_cursor(saved, cursor, start, end, tick=tick)
+        end = self.known_text_end(saved_files, cursor, start, minimum, tick=tick)
+        data = self.read_from_cursor(saved_files, cursor, start, end, tick=tick)
         return (data.decode('ascii'), False) if data else None
 
-    def read_binary(self, saved, cursor, start, end, targets, fields, reverse, *, tick):
-        data = self.read_from_cursor(saved, cursor, start, end, tick=tick)
+    def read_binary(self, saved_files, cursor, start, end, targets, fields, reverse, *, tick):
+        data = self.read_from_cursor(saved_files, cursor, start, end, tick=tick)
         editable = {}
         if data is None:
             spans = self.spans_in_range(start, end)
@@ -471,7 +481,7 @@ class _MemoryImage:
                 values.append(field)
             else:
                 raw = (data[position - start:stop - start] if data is not None
-                       else self.read_from_cursor(saved, cursor, position, stop, tick=tick))
+                       else self.read_from_cursor(saved_files, cursor, position, stop, tick=tick))
                 if raw is None:
                     return None
                 values.append(raw.decode('ascii') if code is None else struct.unpack(code, raw)[0])
@@ -584,10 +594,7 @@ class MemoryOutputs:
                                               left.may_be_closed or right.may_be_closed, after_close,
                                               opened, closed_handle)
 
-        namespace = self.join_namespace(other, backend, tick=tick)
-        if namespace is None:
-            return None
-        sizes, images, maybe_missing = namespace
+        sizes, images, maybe_missing = self.join_namespace(other, backend, tick=tick)
         handles = {}
         for key, (first, second) in compatible.items():
             if first.position is not UNKNOWN and first.position == second.position:
@@ -612,8 +619,6 @@ class MemoryOutputs:
                 maybe_missing.add(name)
             first_size, first = left or right
             second_size, second = right or left
-            if (first.saved_name, first.saved_size) != (second.saved_name, second.saved_size):
-                return None
             lo, hi = first.extent(first_size)
             other_lo, other_hi = second.extent(second_size)
             extent = min(lo, other_lo), max(hi, other_hi)
@@ -931,16 +936,16 @@ class MemoryOutputs:
         code, size, image = snapshot
         if code:
             return self, code, ()
-        if size is UNKNOWN:
-            return None
-        saved = backend.files.get(image.saved_name)
-        for variant in image.variants():
-            data = variant.read_range(saved, 0, size, tick=tick)
+        for variant in image.sized_variants(size):
+            minimum, maximum = variant.uncertain_extent
+            if minimum != maximum:
+                return None
+            data = variant.read_range(backend.files, 0, minimum, tick=tick)
             if data is None or not data.isascii():
                 return None
             # Discovery validates the text without making any console or FILE writes.
             tick((len(data) + 253) // 254)
-        dependencies = (image.saved_name,) if image.saved_name is not None else ()
+        dependencies = tuple(sorted(image.origins))
         code = Value(spec=['INTEGER'], scalar_choices=(0, 1)) if name in self.maybe_missing else 0
         return self, code, dependencies
 
@@ -959,7 +964,7 @@ class MemoryOutputs:
             if code:
                 return self, code, None, ()
             sources.append((size, image))
-        dependencies = tuple(sorted({image.saved_name for _, image in sources if image.saved_name is not None}))
+        dependencies = tuple(sorted(frozenset().union(*(image.origins for _, image in sources))))
         sites = self.write_sites(output)
         if sites is None:
             return None
@@ -972,15 +977,15 @@ class MemoryOutputs:
             # A closed file compared with itself is equal for any input bytes.
             data = (b'', b'')
         else:
-            data = tuple(image.read_range(None, 0, length, tick=tick)
-                         if length is not UNKNOWN and image.saved_name is None else None
+            data = tuple(image.read_range(backend.files, 0, length, tick=tick)
+                         if length is not UNKNOWN and not image.origins else None
                          for length, image in sources)
         if None in data:
             # Editable data can invalidate ASCII decoding or the start/capacity
             # derived from a seeded destination's cursor and length.
-            if ascii_flag or self.images[output.name].saved_name is not None:
+            if ascii_flag or self.images[output.name].origins:
                 return None
-            max_offset = max(backend.limit if source.saved_name is not None else source.extent(length)[1]
+            max_offset = max(backend.limit if source.origins else source.extent(length)[1]
                              for length, source in sources)
             prefix, min_size, max_size = binary_comparison_bounds(left, right, max_offset, eol)
             if max_size > capacity:
@@ -995,7 +1000,7 @@ class MemoryOutputs:
                 else:
                     changed = variant.overwrite_at_range(first, min_end, max_end, site_budget[1], tick=tick)
                 changed = replace(changed, ascii_only=variant.ascii_after_write(last, min_end))
-                position = variant.cursor_after_write(None, start, min_end, max_end, tick=tick)
+                position = variant.cursor_after_write(backend.files, start, min_end, max_end, tick=tick)
                 changes.append((changed, position))
             updated = self.publish_write(file_key, output, changes, bool(min_size), *budget, tick=tick)
             return updated, 0, UNKNOWN, dependencies
@@ -1009,11 +1014,9 @@ class MemoryOutputs:
         for name in names:
             image = self.images.get(name)
             if image is not None:
-                origin = image.saved_name
-            else:
-                origin = name if name not in self.sizes and name in backend.files else None
-            if origin is not None:
-                dependencies.add(origin)
+                dependencies.update(image.origins)
+            elif name not in self.sizes and name in backend.files:
+                dependencies.add(name)
         return tuple(sorted(dependencies))
 
     def apply_file_changes(self, backend, changes, *, copying, tick):
@@ -1174,7 +1177,6 @@ class MemoryOutputs:
         budget = self.image_budget(output.name, tick=tick)
         site_budget = tuple(limit // len(sites) for limit in budget)
         handle = output.format_handle()
-        saved = backend.files.get(self.images[output.name].saved_name)
         ascii_payload = all(_ascii_payload(payload) for payload in payloads)
         changes = []
         for variant, start, first, last in sites:
@@ -1187,7 +1189,7 @@ class MemoryOutputs:
                 changed = variant.overwrite_at_range(first, min_end, max_end, site_budget[1], tick=tick)
             if width:
                 changed = replace(changed, ascii_only=ascii_payload and variant.ascii_after_write(last, min_end))
-            position = variant.cursor_after_write(saved, start, min_end, max_end, tick=tick)
+            position = variant.cursor_after_write(backend.files, start, min_end, max_end, tick=tick)
             changes.append((changed, position))
         return self.publish_write(key, output, changes, bool(width), *budget, tick=tick)
 
@@ -1198,7 +1200,6 @@ class MemoryOutputs:
                 or output.mode == 'AP' and not output.append_ready or dict(output.attributes).get('xml')):
             return None
         image = self.images[output.name]
-        saved = backend.files.get(image.saved_name)
         rt._read_line_breaks(len(targets), breaks, line)
         variants = image.sized_variants(self.sizes[output.name])
         positions = output.position_choices(len(variants))
@@ -1224,11 +1225,12 @@ class MemoryOutputs:
                 end = start + width
                 if end > minimum:
                     return None
-                values = variant.read_binary(saved, cursor, start, end, targets, fields, output.reverse, tick=tick)
+                values = variant.read_binary(backend.files, cursor, start, end, targets, fields, output.reverse,
+                                             tick=tick)
                 if values is None:
                     return None
             else:
-                capture = variant.read_text(saved, cursor, start, tick=tick)
+                capture = variant.read_text(backend.files, cursor, start, tick=tick)
                 if capture is None:
                     return None
                 text, final = capture
@@ -1295,7 +1297,7 @@ class MemoryOutputs:
         handle = output.at_positions(ends)
         updated = replace(self, handles=self.handles | {key: handle})
         # Keep values from seeded files editable even after an overwrite.
-        return updated, checked, image.saved_name
+        return updated, checked, tuple(sorted(image.origins))
 
     def set_attribute(self, key, attribute, value, line):
         output = self.descriptor(key)

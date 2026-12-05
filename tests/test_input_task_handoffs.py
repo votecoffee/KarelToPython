@@ -6738,6 +6738,47 @@ END CHILD
         self.assertEqual(result['programs']['CHILD']['values']['VALUE'],17)
         self.assertEqual(result['context']['files'],{'one.kl':{'hex':'3137'},'one.saved':{'hex':'3137'}})
 
+    def test_copied_file_origins_and_text_cursors_survive_synchronized_pause(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR stream:FILE choose:BOOLEAN s,first,tail,remaining,result,bias,unused:INTEGER
+BEGIN
+  IF choose THEN
+    COPY_FILE('left','view',FALSE,FALSE,s)
+  ELSE
+    COPY_FILE('right','view',FALSE,FALSE,s)
+  ENDIF
+  OPEN FILE stream('RO','view')
+  READ stream(first)
+  PAUSE
+  READ stream(tail,CR)
+  remaining=BYTES_LEFT(stream)
+  CLOSE FILE stream
+  IF remaining=0 THEN result=tail+bias ELSE result=unused ENDIF
+END CHILD
+"""
+        for choose, first, expected in ((True, 1, 42), (False, 12, 20)):
+            with self.subTest(choose=choose):
+                variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='BIAS', type='INTEGER', value=1)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'left': '1 41\n', 'right': '12 19\n'}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', 'CHOOSE', 'conditional'),
+                                            ('variable', 'CHILD', 'BIAS', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertCountEqual(report['context_requirements'],
+                                      [{'service': 'files', 'address': name} for name in ('left', 'right')])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['FIRST'], values['RESULT'], values['REMAINING']), (first, expected, 0))
+
     def test_wildcard_copy_keeps_status_and_destination_across_synchronized_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
