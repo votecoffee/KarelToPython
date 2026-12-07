@@ -1197,15 +1197,18 @@ to shared variables require further analysis. A reference argument can be
 a scalar variable, structure field, or array cell that every return path
 reads. A field or array cell used as an operand or argument must come from
 ordinary declared storage. Its array indexes can use literals, visible
-declared constants, and checked scalar operators or built-ins. Discovery
-evaluates those indexes only when the guard reaches the operand. A value
-argument is evaluated at the call even when the routine does not use it.
+declared constants, bounded variable values, and checked scalar operators,
+built-ins, or helpers. Discovery evaluates those indexes only when the
+guard reaches the operand. Nested lookups resolve the index before reading
+the selected cell. When different cases select different input cells,
+discovery can report those cells as conditional inputs. A value argument
+is evaluated at the call even when the routine does not use it.
 Discovery uses the same scalar conversions as execution for arguments,
 local assignments, and results.
 
 Discovery checks up to 24 combinations of input values across all
-subscripts. Repeated reads of the same cell share one value in each
-combination. For example, `bank[slot + 1, 2 * (slot + 1)]` follows only
+subscripts, including dependent lookups. Repeated reads of the same cell
+share one value in each combination. For example, `bank[slot + 1, 2 * (slot + 1)]` follows only
 compatible index pairs. Each branch retains the values for its selected cell.
 Discovery stays partial when a reachable calculation can fail, an index can be out of bounds,
 or the input choices exceed the analysis limit. An open branch keeps the

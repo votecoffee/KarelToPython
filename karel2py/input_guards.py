@@ -40,7 +40,7 @@ def guard_reads_call(guard, name):
         guard_reads_call(guard.left, name) or guard_reads_call(guard.right, name))
 
 
-def fixed_storage_projection(node, tick, max_depth, bind_subscript):
+def storage_projection(node, tick, max_depth, subscript_reads):
     # Keep the subscript expressions so their checks run only on reached paths.
     selectors = []
     while max_depth > 0:
@@ -53,10 +53,10 @@ def fixed_storage_projection(node, tick, max_depth, bind_subscript):
             selectors.append(('field', node['value']))
         elif kind == 'index':
             for index in reversed(node['args'][1:]):
-                bindings = bind_subscript(index, max_depth)
-                if bindings is None:
+                reads = subscript_reads(index, max_depth)
+                if reads is None:
                     return None
-                selectors.append(('index', (index, bindings)))
+                selectors.append(('index', (index, reads)))
         elif kind != 'group':
             return None
         node = node['args'][0]
@@ -82,6 +82,8 @@ def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, chec
             if checked_projection is None or not checked_projection(node, max_depth - depth):
                 return None
             names[id(node)] = node
+            if always and required is not None:
+                required.add(id(node))
         elif kind in ('predefined', 'real_literal') or kind == 'literal' and type(value) in (int, str, bool):
             continue
         elif kind == 'call':

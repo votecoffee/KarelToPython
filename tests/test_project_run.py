@@ -4489,6 +4489,87 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertEqual(result['status'], 'failed')
                     self.assertIn('Division by zero', result['error']['message'])
 
+    def test_linked_file_guard_correlates_bounded_nested_operand_cells(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1,1]('RB','payload') "
+                    'mapping[1]=2 mapping[2]=1 routes[1].cell=2 routes[2].cell=1 '
+                    'IF choose THEN row_id=1 ELSE row_id=2 ENDIF '
+                    'IF NOT UNINIT(bank[2*row_id-row_id, '
+                    '2*routes[mapping[row_id]].cell-cell_for(routes[mapping[cell_for(row_id+0)]].cell)]) '
+                    'THEN READ bank[1,1](result) ELSE result=fallback ENDIF CLOSE FILE bank[1,1]',
+            'TYPE route_t=STRUCTURE cell:INTEGER spare:INTEGER ENDSTRUCTURE '
+            'VAR routes:ARRAY[2] OF route_t mapping:ARRAY[2] OF INTEGER bank:ARRAY[2,2] OF FILE '
+            'choose:BOOLEAN row_id,result,fallback:INTEGER',
+            'ROUTINE cell_for(n:INTEGER):INTEGER BEGIN RETURN n END cell_for',
+        )
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'nested-operand-selection-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_keeps_out_of_range_operand_choices_partial(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') routes[1].cell=1 "
+                    'IF choose THEN row_id=1 ELSE row_id=3 ENDIF '
+                    'IF NOT UNINIT(bank[cell_for(routes[row_id].cell)]) THEN READ bank[1](result) ENDIF '
+                    'CLOSE FILE bank[1]',
+            'TYPE route_t=STRUCTURE cell:INTEGER ENDSTRUCTURE '
+            'VAR routes:ARRAY[2] OF route_t bank:ARRAY[1] OF FILE choose:BOOLEAN row_id,result:INTEGER',
+            'ROUTINE cell_for(n:INTEGER):INTEGER BEGIN RETURN n END cell_for',
+        )
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                ])
+                doc = self.folder / f'operand-choice-invalid-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                result = runner.run_document(doc)['results']
+                if choose:
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('Array index 3 outside 1..2', result['error']['message'])
+
+    def test_linked_file_guard_bounds_nested_operand_branches_across_dimensions(self):
+        for width, height, complete in ((4, 6, True), (5, 5, False)):
+            with self.subTest(width=width):
+                main = self.module(
+                    'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                            f'FOR i=1 TO {width} DO FOR j=1 TO {height} DO routes[i,j]=1 ENDFOR ENDFOR '
+                            f'row_id=(row_input MOD {width})+1 col_id=(col_input MOD {height})+1 '
+                            'IF NOT UNINIT(bank[cell_for(routes[row_id,col_id])]) '
+                            'THEN READ bank[1](result) ENDIF CLOSE FILE bank[1]',
+                    f'VAR routes:ARRAY[{width},{height}] OF INTEGER bank:ARRAY[1] OF FILE '
+                    'i,j,row_id,col_id,row_input,col_input,result:INTEGER',
+                    'ROUTINE cell_for(n:INTEGER):INTEGER BEGIN RETURN n END cell_for',
+                )
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='ROW_INPUT', type='INTEGER', value=0),
+                    dict(program='MAIN', path='COL_INPUT', type='INTEGER', value=0),
+                ])
+                doc = self.folder / f'operand-choice-limit-{width}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertEqual(report['complete'], complete, report['unresolved'])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

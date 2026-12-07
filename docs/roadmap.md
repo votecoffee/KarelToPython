@@ -226,8 +226,8 @@ document and reports changed, omitted and unresolved inputs.
    `SELECT` branches, bounded `FOR`, `WHILE`, and `REPEAT` loops, early returns,
    and checked helper calls. Checked `REPEAT` helpers also retain scalar `EVAL`
    captures across iterations. Subscripts and checked calls retain scalar
-   fields and array cells reached by constant expressions, with one value per
-   storage cell. Extend this to operand cells with bounded variable indexes.
+   fields and array cells reached through nested lookups with bounded variable
+   indexes. Each case keeps one value per storage cell.
    Checked FILE `IF` and constant-label `SELECT` arms retain their file
    and variable state through
    bounded continuations and synchronized child pauses. Each feasible arm

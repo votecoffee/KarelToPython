@@ -23,8 +23,8 @@ from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_guards import (
     GuardLogic, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS, comparison_paths,
-    fixed_storage_projection, guard_index_names, guard_index_routine, guard_paths, guard_reads_call,
-    guard_repeat_captures,
+    guard_index_names, guard_index_routine, guard_paths, guard_reads_call, guard_repeat_captures,
+    storage_projection,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
@@ -5469,27 +5469,11 @@ class _Analyzer(TeachDiscovery):
                 return number if value == '+' else -number
         return UNKNOWN
 
-    def task_guard_subscript_constants(self, node, max_depth):
-        reads = guard_index_names(
-            (node,), self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=max_depth, required=set())
-        if reads is None:
-            return None
-        bindings = {}
-        local_slots = self.frames[-1]['slots'] if self.frames else {}
-        for name in reads:
-            if name in local_slots or name in self.plan['types']:
-                return None
-            constant = self.constant(name)
-            if type(constant) not in (int, float, str, bool):
-                return None
-            bindings[name] = _Value(constant)
-        return bindings
-
     def task_guard_indices(self, indices):
         calls, projections = {}, {}
 
         def check_projection(node, max_depth):
-            projection = fixed_storage_projection(node, self.tick, max_depth, self.task_guard_subscript_constants)
+            projection = storage_projection(node, self.tick, max_depth, subscript_reads)
             if projection is None:
                 return False
             projections[id(node)] = projection
@@ -5506,10 +5490,26 @@ class _Analyzer(TeachDiscovery):
             calls[id(call)] = checked
             return True
 
-        names = guard_index_names(
-            indices, self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH,
-            checked_routine=lambda call: check_routine(call, self.plan, ()), checked_projection=check_projection)
-        return (names, calls, projections) if names is not None else None
+        def reads_for(expressions, max_depth, *, short_circuit_reads=None):
+            return guard_index_names(
+                expressions, self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=max_depth,
+                checked_routine=lambda call: check_routine(call, self.plan, ()),
+                checked_projection=check_projection, required=short_circuit_reads)
+
+        def subscript_reads(node, max_depth):
+            # Constant short-circuit expressions were already supported. A live
+            # storage read under a short-circuit operand still needs staged evaluation.
+            required = set()
+            reads = reads_for((node,), max_depth, short_circuit_reads=required)
+            if reads is None:
+                return None
+            for key in reads.keys() - required:
+                if type(key) is not str or self.task_guard_named_constant(key) is None:
+                    return None
+            return reads
+
+        reads = reads_for(indices, MAX_CALL_DEPTH)
+        return (reads, calls, projections) if reads is not None else None
 
     def task_file_guard_operand(self, predicate, scope):
         while predicate['kind'] == 'group':
@@ -5594,25 +5594,94 @@ class _Analyzer(TeachDiscovery):
                 branch.task_file_outputs = outputs.refine_uninit(loc.key, closed)
                 yield closed, branch, observed
 
-    def task_guard_projected_location(self, projection, source, flow):
+    def task_guard_named_constant(self, name):
+        local_slots = self.frames[-1]['slots'] if self.frames else {}
+        if name in local_slots or name in self.plan['types']:
+            return None
+        constant = self.constant(name)
+        return _Value(constant) if type(constant) in (int, float, str, bool) else None
+
+    def task_guard_scalar_paths(self, location, source, flow, required):
+        if location is None or location.spec[0] not in INDEX_SCALAR_TYPES:
+            raise _TaskOrderUnknown()
+        observed = required.copy()
+        prior = self.required_input_observer
+        self.required_input_observer = observed
+        try:
+            fact = self.read(location, source, flow, False)
+        finally:
+            self.required_input_observer = prior
+        if type(fact.constant) is float and math.isfinite(fact.constant):
+            fact = replace(fact, scalar_choices=(fact.constant,))
+        elif (location.spec == ['BOOLEAN'] and fact.constant is UNKNOWN and fact.complete
+              and not fact.uninitialized and not fact.scalar_choices):
+            fact = replace(fact, scalar_choices=(False, True))
+        for value, in self.bounded_task_operand_cases((fact,)):
+            branch = flow
+            if fact.constant is UNKNOWN:
+                branch = flow.copy()
+                # Later operands can reach this cell through the same address or an alias.
+                self.refine_task_branch_value(branch, location, (value,))
+            yield _Value(value, spec=location.spec), branch, observed
+
+    def task_guard_projected_paths(self, projection, source, calls, projections, flow, required):
         root, selectors = projection
         location = self.task_select_location(root, flow)
         if location is None or location.named_data:
-            return None
-        for kind, value in selectors:
-            self.tick()
-            expected = 'STRUCTURE' if kind == 'field' else 'ARRAY'
-            if location.spec[0] != expected:
-                return None
-            if kind == 'index':
-                subscript, bindings = value
-                value = self.task_guard_index_value(subscript, bindings, {}).constant
-                if type(value) is not int:
-                    return None
-            location = self.child(location, kind, value, source)
+            raise _TaskOrderUnknown()
+        paths = [(location, flow, required)]
+        for kind, operand in selectors:
+            expanded = []
+            for parent, branch, observed in paths:
+                self.tick()
+                if kind == 'field' and parent.spec[0] == 'STRUCTURE':
+                    cell = self.child(parent, kind, operand, source)
+                    expanded.append((cell, branch, observed))
+                elif kind == 'index' and parent.spec[0] == 'ARRAY':
+                    index, reads = operand
+                    for bindings, candidate, inputs in self.task_guard_binding_paths(
+                            reads, calls, projections, branch, observed):
+                        value = self.task_guard_index_value(index, bindings, calls).constant
+                        if type(value) is not int:
+                            raise _TaskOrderUnknown()
+                        cell = self.child(parent, kind, value, source)
+                        expanded.append((cell, candidate, inputs))
+                        if len(expanded) > MAX_SERVICE_CASES:
+                            raise _TaskOrderUnknown()
+                else:
+                    raise _TaskOrderUnknown()
+            if any(cell is None for cell, _, _ in expanded):
+                raise _TaskOrderUnknown()
+            paths = expanded
+        return paths
+
+    def task_guard_read_paths(self, key, source, calls, projections, flow, required):
+        if key in projections:
+            paths = self.task_guard_projected_paths(projections[key], source, calls, projections, flow, required)
+        else:
+            location = self.task_select_location(source, flow)
             if location is None:
-                return None
-        return location
+                constant = self.task_guard_named_constant(key)
+                if constant is None:
+                    raise _TaskOrderUnknown()
+                yield constant, flow, required
+                return
+            paths = ((location, flow, required),)
+        for location, branch, observed in paths:
+            yield from self.task_guard_scalar_paths(location, source, branch, observed)
+
+    def task_guard_binding_paths(self, reads, calls, projections, flow, required):
+        paths = [({}, flow, required)]
+        for key, source in reads.items():
+            expanded = []
+            for bindings, branch, observed in paths:
+                for value, candidate, inputs in self.task_guard_read_paths(
+                        key, source, calls, projections, branch, observed):
+                    expanded.append((bindings | {key: value}, candidate, inputs))
+                    if len(expanded) > MAX_SERVICE_CASES:
+                        raise _TaskOrderUnknown()
+            paths = expanded
+        return paths
 
     def task_guard_array_paths(self, root, node, flow, required):
         indices = node['args'][1:]
@@ -5621,60 +5690,17 @@ class _Analyzer(TeachDiscovery):
         if shape is None or checked is None:
             raise _TaskOrderUnknown()
         reads, calls, projections = checked
-        observed = required.copy()
-        prior = self.required_input_observer
-        self.required_input_observer = observed
-        locations, facts, constants = {}, {}, {}
         try:
-            for key, source in reads.items():
-                if key in projections:
-                    location = self.task_guard_projected_location(projections[key], source, flow)
-                else:
-                    location = self.task_select_location(source, flow)
-                    if location is None:
-                        constant = self.constant(key)
-                        if type(constant) not in (int, float, str, bool):
-                            raise _TaskOrderUnknown()
-                        constants[key] = _Value(constant)
-                        continue
-                if location is None or location.spec[0] not in INDEX_SCALAR_TYPES:
+            paths = self.task_guard_binding_paths(reads, calls, projections, flow.copy(), required)
+            for bindings, candidate, observed in paths:
+                indices_at_case = [self.task_guard_index_value(index, bindings, calls) for index in indices]
+                cells = self.array_choice_cells(root, shape, indices_at_case, node)
+                if cells is None or len(cells) != 1:
                     raise _TaskOrderUnknown()
-                locations[key] = location
-                if location not in facts:
-                    fact = self.read(location, source, flow, False)
-                    if type(fact.constant) is float and math.isfinite(fact.constant):
-                        # A known REAL contributes a single value, without inferring a REAL range.
-                        fact = replace(fact, scalar_choices=(fact.constant,))
-                    elif (location.spec == ['BOOLEAN'] and fact.constant is UNKNOWN and fact.complete
-                          and not fact.uninitialized and not fact.scalar_choices):
-                        fact = replace(fact, scalar_choices=(False, True))
-                    facts[location] = fact
-        finally:
-            self.required_input_observer = prior
-
-        try:
-            assignments = self.bounded_task_operand_cases(facts.values())
+                yield cells[0], candidate, observed
         except _TaskOrderUnknown:
-            self.unresolved_at('dynamic-address', f'Possible index inputs for {root.path} exceed the analysis bounds', node)
+            self.unresolved_at('dynamic-address', f'Computed index for {root.path} may fail or exceed analysis bounds', node)
             raise
-        # Repeated reads or aliases of one cell use the same value in every subscript.
-        for values in assignments:
-            self.tick()
-            bindings = dict(zip(facts, values))
-            candidate = flow.copy()
-            for location, value in bindings.items():
-                self.refine_task_branch_value(candidate, location, (value,))
-            assigned = {key: _Value(bindings[location], spec=location.spec) for key, location in locations.items()}
-            assigned.update(constants)
-            try:
-                indices_at_case = [self.task_guard_index_value(index, assigned, calls) for index in indices]
-            except _TaskOrderUnknown:
-                self.unresolved_at('dynamic-address', f'Computed index for {root.path} may fail', node)
-                raise
-            cells = self.array_choice_cells(root, shape, indices_at_case, node)
-            if cells is None or len(cells) != 1:
-                raise _TaskOrderUnknown()
-            yield cells[0], candidate, observed
 
     def task_guard_index_value(self, node, names, calls, samples=None):
         self.tick()
