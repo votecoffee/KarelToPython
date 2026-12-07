@@ -1211,8 +1211,12 @@ other operand's endpoints. Disjoint ranges can settle the comparison,
 and a strict outcome establishes inequality for later `CASE` dispatch.
 Later guards can reuse the proven order, including reversed comparisons
 and comparisons across a chain of cells. A bound learned later can narrow
-another cell through the retained order. These bounds can rule out `CASE`
-labels or give a singleton STRING value for a FILE subscript. Opposite
+another cell through the retained order. Each strict comparison advances
+to the next representable value in its direction, using the capacity of
+the cell it narrows. For example, between `'B'` and `'C'` a
+`STRING[2]` cell can take `'BA'`, while a `STRING[1]` cell has
+no intermediate value. These bounds can rule out `CASE` labels or give
+a singleton STRING value for a FILE subscript. Opposite
 inclusive comparisons establish equality. A branch join retains the order
 proved on every path and uses the inclusive bound if any path permits
 equality. The order is available after a synchronized pause. A write to

@@ -37,19 +37,49 @@ def _reachable_string_orders(edges, source):
     return known
 
 
-def related_string_orders(key, orders, relations):
-    """Return cells proved before and after key, with strictness for each path."""
-    edges = _string_order_edges(orders, relations)
+def _reverse_string_order_edges(edges):
     reverse = {}
     for lower, successors in edges.items():
         for upper, strict in successors.items():
             reverse.setdefault(upper, {})[lower] = strict
+    return reverse
 
-    def related(graph):
-        return {peer: strict or compare_string_groups(key, peer, relations) is False
-                for peer, strict in _reachable_string_orders(graph, key).items() if peer != key}
 
-    return related(reverse), related(edges)
+def _related_string_orders(key, edges, relations):
+    return {peer: strict or compare_string_groups(key, peer, relations) is False
+            for peer, strict in _reachable_string_orders(edges, key).items() if peer != key}
+
+
+def related_string_orders(key, orders, relations):
+    """Return cells proved before and after key, with strictness for each path."""
+    edges = _string_order_edges(orders, relations)
+    return (_related_string_orders(key, _reverse_string_order_edges(edges), relations),
+            _related_string_orders(key, edges, relations))
+
+
+def string_order_component(key, orders, relations):
+    """Return the directed edges in key's connected component."""
+    edges = _string_order_edges(orders, relations)
+    reverse = _reverse_string_order_edges(edges)
+    component = {}
+    pending = [key]
+    while pending:
+        peer = pending.pop()
+        if peer in component:
+            continue
+        successors = edges.get(peer, {})
+        component[peer] = successors.copy()
+        pending.extend(successors)
+        pending.extend(reverse.get(peer, {}))
+
+    # A separate inequality can make a chain of inclusive comparisons strict.
+    for peer, strict in _related_string_orders(key, edges, relations).items():
+        if strict:
+            component[key][peer] = True
+    for peer, strict in _related_string_orders(key, reverse, relations).items():
+        if strict:
+            component[peer][key] = True
+    return component
 
 
 def _string_order_proof(orders, relations):

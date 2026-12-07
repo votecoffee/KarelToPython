@@ -96,15 +96,12 @@ def string_range_choices(bounds, capacity, excluded, limit):
 
 def project_lesser_string_ranges(left, right, *, strict):
     """Project a less-than comparison onto both nonempty operand domains."""
-    left_min, left_max = left.bounds
-    right_min, right_max = right.bounds
-    upper = previous_ascii_string(right_max, left.capacity) if strict else right_max
-    lower = next_ascii_string(left_min, right.capacity) if strict else left_min
-    if upper is None or lower is None:
+    left_part = apply_string_order_bounds(left.bounds, left.capacity, (), ((right.bounds[1], strict),))
+    right_part = apply_string_order_bounds(right.bounds, right.capacity, ((left.bounds[0], strict),), ())
+    if left_part is None or right_part is None:
         return None, None
-    left_part = restrict_string_range((left_min, min(left_max, upper)), left.capacity, left.excluded)
-    right_part = restrict_string_range((max(right_min, lower), right_max), right.capacity, right.excluded)
-    return left_part, right_part
+    return (restrict_string_range(left_part, left.capacity, left.excluded),
+            restrict_string_range(right_part, right.capacity, right.excluded))
 
 
 def apply_string_order_bounds(bounds, capacity, lower_limits, upper_limits):
@@ -121,3 +118,36 @@ def apply_string_order_bounds(bounds, capacity, lower_limits, upper_limits):
             return None
         upper = min(upper, limit)
     return lower, upper
+
+
+def propagate_string_ranges(domains, edges):
+    """Narrow each operand domain along the directed STRING order edges."""
+    current = {key: domain.bounds for key, domain in domains.items()}
+    if any(bounds is None for bounds in current.values()):
+        return None
+
+    def choice_bounds(domain, bounds):
+        if bounds is None or domain.choices is None:
+            return bounds
+        lower, upper = bounds
+        values = [value for value in domain.choices if lower <= value <= upper]
+        return (values[0], values[-1]) if values else None
+
+    # A pass per cell covers simple paths and caps work on contradictory cycles.
+    for _ in domains:
+        changed = False
+        for lower, successors in edges.items():
+            for upper, strict in successors.items():
+                left = domains[lower]._replace(bounds=current[lower])
+                right = domains[upper]._replace(bounds=current[upper])
+                left_part, right_part = project_lesser_string_ranges(left, right, strict=strict)
+                left_part = choice_bounds(left, left_part)
+                right_part = choice_bounds(right, right_part)
+                if left_part is None or right_part is None:
+                    return None
+                if left_part != current[lower] or right_part != current[upper]:
+                    current[lower], current[upper] = left_part, right_part
+                    changed = True
+        if not changed:
+            break
+    return current

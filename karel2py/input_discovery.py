@@ -68,11 +68,11 @@ from .inspection import (
     program_list_page, variable_list_page,
 )
 from .input_string_order import (
-    STRING_ORDER_SIGNS, merge_string_orders, possible_string_orders, related_string_orders,
+    STRING_ORDER_SIGNS, merge_string_orders, possible_string_orders, string_order_component,
 )
 from .input_string_ranges import (
-    OPPOSITE_STRING_ORDER, StringDomain, apply_string_order_bounds, intersect_string_ranges, project_lesser_string_ranges,
-    restrict_string_range, split_string_range, string_range_choices,
+    OPPOSITE_STRING_ORDER, StringDomain, intersect_string_ranges, project_lesser_string_ranges,
+    propagate_string_ranges, restrict_string_range, split_string_range, string_range_choices,
 )
 from .input_string_relations import (
     StringRelation, compare_string_groups, equal_string_group, merge_string_relations, unequal_string_neighbors,
@@ -560,6 +560,7 @@ class _Flow:
     string_ranges: dict = field(default_factory=dict)
     # Directed keys record <=, strengthened to < when the value is True.
     string_orders: dict = field(default_factory=dict)
+    string_order_widths: dict = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -573,7 +574,7 @@ class _Flow:
                      self.position_cells.copy(),self.position_order_unknown,self.robot_tables.copy(),
                      self.teach.copy(), self.scalar_choices.copy(), self.task_queues.copy(), self.task_file_outputs,
                      self.integer_bounds.copy(), self.string_exclusions.copy(), self.string_relations.copy(),
-                     self.string_ranges.copy(), self.string_orders.copy())
+                     self.string_ranges.copy(), self.string_orders.copy(), self.string_order_widths.copy())
 
     def take(self, other):
         self.handlers = other.handlers
@@ -605,6 +606,7 @@ class _Flow:
         self.string_relations = other.string_relations
         self.string_ranges = other.string_ranges
         self.string_orders = other.string_orders
+        self.string_order_widths = other.string_order_widths
 
 
 def _merge_string_exclusions(flows, constants, choices):
@@ -751,6 +753,10 @@ def _merge(flows):
     orders = merge_string_orders(
         ((flow.string_orders, flow.string_relations, flow.constants, flow.defined) for flow in live), MAX_SERVICE_CASES,
     )
+    # A checked cell's declared capacity is independent of which path observed it.
+    widths = {key: max((flow.string_order_widths[key] for flow in live if key in flow.string_order_widths),
+                       default=254)
+              for key in set().union(*orders)}
     return _Flow(set.intersection(*(flow.defined for flow in live)),
                  set.intersection(*(flow.assigned for flow in live)),
                  set.union(*(flow.maybe for flow in live)),constants,False,any(flow.opaque for flow in live),
@@ -765,7 +771,7 @@ def _merge(flows):
                  RobotTableFacts.merge([flow.robot_tables for flow in live]),
                  TeachFacts.merge([flow.teach for flow in live], _merged_value), choices, queues, files, bounds,
                  _merge_string_exclusions(live, constants, choices), relations,
-                 _merge_string_ranges(live, constants, choices), orders)
+                 _merge_string_ranges(live, constants, choices), orders, widths)
 
 
 def _path_record_identity(part):
@@ -903,6 +909,7 @@ class _Analyzer(TeachDiscovery):
         flow.task_file_outputs = None
         flow.string_relations.clear()
         flow.string_orders.clear()
+        flow.string_order_widths.clear()
 
     def opaque(self, flow, *, activation=True, task_order=True):
         if activation:
@@ -915,6 +922,7 @@ class _Analyzer(TeachDiscovery):
         flow.string_exclusions.clear()
         flow.string_relations.clear()
         flow.string_orders.clear()
+        flow.string_order_widths.clear()
         flow.string_ranges.clear()
         flow.task_queues.clear()
         flow.task_file_outputs = None
@@ -1868,6 +1876,7 @@ class _Analyzer(TeachDiscovery):
                                      if pair.isdisjoint(written)}
             flow.string_orders = {pair: strict for pair, strict in flow.string_orders.items()
                                   if all(key not in written for key in pair)}
+            self.prune_string_order_widths(flow)
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
@@ -6150,29 +6159,29 @@ class _Analyzer(TeachDiscovery):
                 if possible is not None and len(possible) == 1:
                     excluded.add(possible[0])
         if key in flow.defined and any(lower in peers or upper in peers for lower, upper in flow.string_orders):
-            bounds = self.task_ordered_string_bounds(key, capacity, bounds, flow)
+            bounds = self.task_ordered_string_bounds(key, StringDomain(values, excluded, capacity, bounds), flow)
             if bounds is None:
                 return StringDomain((), excluded, capacity, None)
         values, bounds = self.restrict_string_facts(values, excluded, bounds, capacity)
         return StringDomain(values, excluded, capacity, bounds)
 
-    def task_ordered_string_bounds(self, key, capacity, bounds, flow):
-        predecessors, successors = related_string_orders(key, flow.string_orders, flow.string_relations)
+    def task_ordered_string_bounds(self, key, current, flow):
+        edges = string_order_component(key, flow.string_orders, flow.string_relations)
         domains = {}
+        for peer in edges:
+            if peer == key:
+                values, excluded, capacity, bounds = current
+            else:
+                group, limit = equal_string_group(peer, flow.string_relations)
+                capacity = min(limit, flow.string_order_widths.get(peer, 254))
+                values, excluded, bounds = self.string_group_values(group, flow)
+            values, bounds = self.restrict_string_facts(values, excluded, bounds, capacity)
+            if values is not None:
+                bounds = (values[0], values[-1]) if values else None
+            domains[peer] = StringDomain(values, excluded, capacity, bounds)
 
-        def limits(proofs, endpoint):
-            for peer, strict in proofs.items():
-                if peer not in domains:
-                    group, limit = equal_string_group(peer, flow.string_relations)
-                    values, excluded, previous = self.string_group_values(group, flow)
-                    values, previous = self.restrict_string_facts(values, excluded, previous, limit)
-                    if values is not None:
-                        previous = (values[0], values[-1]) if values else None
-                    domains.update(dict.fromkeys(group, previous))
-                if domains[peer] is not None:
-                    yield domains[peer][endpoint], strict
-
-        return apply_string_order_bounds(bounds, capacity, limits(predecessors, 0), limits(successors, 1))
+        propagated = propagate_string_ranges(domains, edges)
+        return propagated[key] if propagated is not None else None
 
     @staticmethod
     def restrict_string_facts(values, excluded, bounds, capacity):
@@ -6364,8 +6373,17 @@ class _Analyzer(TeachDiscovery):
         flow.uninitialized.difference_update(pair)
         if pair in flow.string_orders or len(flow.string_orders) < MAX_SERVICE_CASES:
             flow.string_orders[pair] = strict or flow.string_orders.get(pair, False)
+            for location in (left, right):
+                width = self.task_guard_string_capacity(_Value(spec=location.spec))
+                key = location.key
+                flow.string_order_widths[key] = max(width, flow.string_order_widths.get(key, 0))
         if strict:
             self.refine_task_string_relation(flow, frozenset(pair), StringRelation(False, capacity))
+
+    @staticmethod
+    def prune_string_order_widths(flow):
+        keys = set().union(*flow.string_orders)
+        flow.string_order_widths = {key: width for key, width in flow.string_order_widths.items() if key in keys}
 
     def task_guard_string_pair_paths(self, operator, left, left_fact, right, right_fact, flow, required):
         if self.leaf_uninitialized(left, flow) or self.leaf_uninitialized(right, flow):
@@ -9885,6 +9903,7 @@ class _Analyzer(TeachDiscovery):
                                  if all(key[1] != owner for key in pair)}
         flow.string_orders = {pair: strict for pair, strict in flow.string_orders.items()
                               if all(key[1] != owner for key in pair)}
+        self.prune_string_order_widths(flow)
         flow.path_orders = {key: order for key, order in flow.path_orders.items() if key is None or key[1] != owner}
         flow.retired_paths = {key: order for key, order in flow.retired_paths.items() if key[0][1] != owner}
         flow.record_storage = {key: stored for key, stored in flow.record_storage.items() if key[1] != owner}
