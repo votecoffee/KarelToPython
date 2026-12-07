@@ -240,6 +240,7 @@ class _TaskSelect:
     index: int = 0
     match: int | None = None
     captured_labels: tuple[tuple[int, tuple | range], ...] | None = None
+    source_capture: object | None = None
 
 
 @dataclass(frozen=True)
@@ -585,6 +586,8 @@ class _Flow:
     # Directed keys record <=, strengthened to < when the value is True.
     string_orders: dict = field(default_factory=dict)
     string_order_widths: dict = field(default_factory=dict)
+    # A capture remains live until label evaluation writes to its source cell.
+    select_sources: dict[object, _Location] = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -598,7 +601,8 @@ class _Flow:
                      self.position_cells.copy(),self.position_order_unknown,self.robot_tables.copy(),
                      self.teach.copy(), self.scalar_choices.copy(), self.task_queues.copy(), self.task_file_outputs,
                      self.integer_bounds.copy(), self.string_exclusions.copy(), self.string_relations.copy(),
-                     self.string_ranges.copy(), self.string_orders.copy(), self.string_order_widths.copy())
+                     self.string_ranges.copy(), self.string_orders.copy(), self.string_order_widths.copy(),
+                     self.select_sources.copy())
 
     def take(self, other):
         self.handlers = other.handlers
@@ -631,6 +635,7 @@ class _Flow:
         self.string_ranges = other.string_ranges
         self.string_orders = other.string_orders
         self.string_order_widths = other.string_order_widths
+        self.select_sources = other.select_sources
 
 
 def _merge_string_exclusions(flows, constants, choices):
@@ -795,7 +800,9 @@ def _merge(flows):
                  RobotTableFacts.merge([flow.robot_tables for flow in live]),
                  TeachFacts.merge([flow.teach for flow in live], _merged_value), choices, queues, files, bounds,
                  _merge_string_exclusions(live, constants, choices), relations,
-                 _merge_string_ranges(live, constants, choices), orders, widths)
+                 _merge_string_ranges(live, constants, choices), orders, widths,
+                 {capture: location for capture, location in first.select_sources.items()
+                  if all(capture in flow.select_sources for flow in live[1:])})
 
 
 def _path_record_identity(part):
@@ -934,6 +941,7 @@ class _Analyzer(TeachDiscovery):
         flow.string_relations.clear()
         flow.string_orders.clear()
         flow.string_order_widths.clear()
+        flow.select_sources.clear()
 
     def opaque(self, flow, *, activation=True, task_order=True):
         if activation:
@@ -1859,6 +1867,7 @@ class _Analyzer(TeachDiscovery):
 
     def write(self, loc, value, flow, node, *, definite=True, track_path_storage=True, shaped_record=False):
         if loc is None:
+            flow.select_sources.clear()
             flow.path_shape_unknown = True
             self.unresolved_at('write-target','Writable target is not statically resolved',node);return
         if loc.kind in ('variable', 'created-variable') and flow.paused_tasks:
@@ -1894,8 +1903,12 @@ class _Analyzer(TeachDiscovery):
                 if len(flow.changed_path_aggregates) > MAX_FACTS:
                     raise _Limit('Analysis storage limit reached')
         stored=self.stored(loc,value,leaves,node)
-        if flow.string_relations or flow.string_orders:
-            self.detach_string_facts(flow, {leaf.key for leaf in leaves})
+        if flow.string_relations or flow.string_orders or flow.select_sources:
+            written = {leaf.key for leaf in leaves}
+            if flow.string_relations or flow.string_orders:
+                self.detach_string_facts(flow, written)
+            flow.select_sources = {capture: source for capture, source in flow.select_sources.items()
+                                   if source.key not in written}
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
@@ -8623,9 +8636,9 @@ class _Analyzer(TeachDiscovery):
             elif path.choices and all(type(item) in (int, float) and int(item) == item for item in path.choices):
                 self.refine_task_branch_value(flow, loc, tuple(map(int, path.choices)))
 
-    def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine, rules=None):
+    def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine, rules=None, retained_source=None):
         source = node['args'][0]
-        location = self.task_select_location(source, flow) if refine else None
+        location = self.task_select_location(source, flow) if refine else retained_source
         operand = self.task_file_guard_operand(source, scope) if refine else None
         states = ((value, flow, set()),)
         if operand is not None:
@@ -8682,8 +8695,18 @@ class _Analyzer(TeachDiscovery):
         known = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
         for item in known:
             self.checked_select_value(item, category, node)
-        blocks.append(_TaskSelect(node, value, category, tuple(select_case_labels(node)),
-                                  captured_labels=() if checked_select else None))
+        labels = tuple(select_case_labels(node))
+        capture = None
+        if checked_select and value.constant is UNKNOWN:
+            location = self.task_select_location(node['args'][0], flow)
+            # Only track labels whose reachable routines use checked scalar
+            # writes. Other expressions can change storage through services.
+            if location is not None and all(checked_file_index_expression(self.plan, self.linked_plans, label, self.tick)
+                                            for _, label in labels):
+                capture = object()
+                flow.select_sources[capture] = location
+        blocks.append(_TaskSelect(node, value, category, labels, captured_labels=() if checked_select else None,
+                                  source_capture=capture))
 
     def task_select_labels_are_read_only(self, labels, scope):
         pending = [source for _, source in labels]
@@ -8707,8 +8730,10 @@ class _Analyzer(TeachDiscovery):
             blocks.pop()
             if selection.captured_labels is not None:
                 refine = self.task_select_labels_are_read_only(selection.labels, scope)
+                retained = flow.select_sources.pop(selection.source_capture, None)
                 return self.run_task_select_paths(blocks, flow, scope, node, selection.selected,
-                                                  selection.captured_labels, refine=refine, rules=rules)
+                                                  selection.captured_labels, refine=refine, rules=rules,
+                                                  retained_source=retained)
             elif selection.match is not None:
                 blocks.append((node['args'][1][selection.match][2], 0))
             elif node['has_else']:
@@ -10211,6 +10236,8 @@ class _Analyzer(TeachDiscovery):
         flow.record_storage = {key: stored for key, stored in flow.record_storage.items() if key[1] != owner}
         flow.changed_path_aggregates = {key for key in flow.changed_path_aggregates if key[1] != owner}
         flow.task_queues = {key: queue for key, queue in flow.task_queues.items() if key[1] != owner}
+        flow.select_sources = {capture: source for capture, source in flow.select_sources.items()
+                               if source.owner != owner}
 
     def routine(self, name, args, node, flow, conditional, *, statement_call=False, argument_path_edits=False):
         external = bool(self.plan['routines'][name]['external'])

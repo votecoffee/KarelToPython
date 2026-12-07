@@ -6091,6 +6091,9 @@ class SavedProjectTests(unittest.TestCase):
             ('select', signature + " VAR first:STRING[4] selected:INTEGER BEGIN count=count+1 first='A' "
              "SELECT value OF CASE(first): selected=1 CASE('A','B'): selected=2 ELSE: selected=2 ENDSELECT "
              "RETURN selected END slot_for"),
+            ('select_call', "ROUTINE mark(count:INTEGER):STRING[4] BEGIN count=count+1 RETURN 'A' END mark "
+             + signature + " BEGIN SELECT value OF CASE(mark(count)): RETURN 1 CASE('A','B'): RETURN 2 "
+             "ELSE: RETURN 2 ENDSELECT END slot_for"),
             ('for', signature + ' VAR remaining,selected,i:INTEGER BEGIN count=count+1 selected=0 '
              + choose_limit + ' FOR i=1 TO remaining DO selected=selected+1 ENDFOR RETURN selected END slot_for'),
             ('while', signature + ' VAR remaining,selected:INTEGER BEGIN count=count+1 selected=0 '
@@ -6123,6 +6126,61 @@ class SavedProjectTests(unittest.TestCase):
                     values = result['programs']['MAIN']['values']
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_keeps_case_label_writes_to_disjoint_array_cells(self):
+        signature = 'ROUTINE slot_for(value, scratch:STRING[4]):INTEGER'
+        receiver = 'bank[slot_for(labels[1],labels[2])]'
+        main = self.module(
+            'MAIN', f"labels[2]='INIT' OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                    f'READ {receiver}(result) CLOSE FILE {receiver}',
+            'VAR labels:ARRAY[2] OF STRING[4] bank:ARRAY[2] OF FILE status,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines="ROUTINE mark(dst:STRING[4]):STRING[4] BEGIN dst='MARK' RETURN 'A' END mark "
+            + signature + ' BEGIN SELECT value OF CASE(mark(scratch)): RETURN 1 ELSE: RETURN 2 ENDSELECT END slot_for',
+        )
+        for tag in ('A', 'Z'):
+            with self.subTest(tag=tag):
+                doc = self.folder / f'case-label-disjoint-{tag}.run.json'
+                variables = [dict(program='MAIN', path='LABELS', type=['ARRAY', 2, ['STRING', 4]], value=[tag, 'OLD'])]
+                report = create_project_document(
+                    [main, library], doc, entry='MAIN', discover=True,
+                    context=dict(variables=variables, files={'payload': {'hex': '2900000049000000'}}),
+                )['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual({row['path'] for row in report['inputs']}, {'LABELS[1]'})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['LABELS'], values['STATUS'], values['RESULT']), ([tag, 'MARK'], 0, 73))
+
+    def test_linked_dynamic_select_discards_source_capture_after_possible_aliased_write(self):
+        main = self.module(
+            'MAIN', "OPEN FILE input_file('RB','payload') SELECT tag OF "
+                    "CASE('A'): IF tag='Z' THEN READ input_file(result) result=result+bias ELSE result=fallback ENDIF "
+                    'CASE(rewrite(tag,change)): result=17 ELSE: result=29 ENDSELECT CLOSE FILE input_file',
+            'VAR input_file:FILE tag:STRING[4] change:BOOLEAN result,bias,fallback:INTEGER',
+            "ROUTINE rewrite(dst:STRING[4]; change:BOOLEAN):STRING[4] "
+            "BEGIN IF change THEN dst='Z' ENDIF RETURN 'B' END rewrite",
+        )
+        for change, expected in ((False, 19), (True, 42)):
+            with self.subTest(change=change):
+                variables = [dict(program='MAIN', path=path, type=spec, value=value) for path, spec, value in (
+                    ('TAG', ['STRING', 4], 'A'), ('CHANGE', 'BOOLEAN', change),
+                    ('BIAS', 'INTEGER', 1), ('FALLBACK', 'INTEGER', 19),
+                )]
+                doc = self.folder / f'case-label-alias-{change}.run.json'
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True,
+                    context=dict(variables=variables, files={'payload': {'hex': '29000000'}}),
+                )['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual({row['path'] for row in report['inputs']}, {'TAG', 'CHANGE', 'BIAS', 'FALLBACK'})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['TAG'], values['RESULT']), ('Z' if change else 'A', expected))
 
     def test_linked_file_index_rejects_suspension_inside_structured_selector(self):
         from karel2py.input_contract import extract
