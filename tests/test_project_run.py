@@ -4390,6 +4390,52 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertEqual(result['status'], 'failed')
                     self.assertIn('Division by zero', result['error']['message'])
 
+    def test_linked_file_guard_correlates_fixed_array_and_field_operands(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1,1]('RB','payload') "
+                    'IF choose THEN route_data[1].slots[1,2]=1 ELSE route_data[1].slots[1,2]=2 ENDIF '
+                    'IF NOT UNINIT(bank[2*route_data[1].slots[1,(2)]-route_data[1].slots[1,2],'
+                    'cell_for(route_data[1].slots[1,2])]) THEN READ bank[1,1](result) '
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1,1]',
+            'TYPE route_t=STRUCTURE slots:ARRAY[2,2] OF INTEGER spare:INTEGER ENDSTRUCTURE '
+            'VAR route_data:ARRAY[2] OF route_t bank:ARRAY[2,2] OF FILE choose:BOOLEAN result,fallback:INTEGER',
+            'ROUTINE cell_for(n:INTEGER):INTEGER BEGIN RETURN n END cell_for',
+        )
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'fixed-leaf-selection-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_keeps_invalid_fixed_leaf_partial(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF NOT UNINIT(bank[slot_for(routes[3].cell)]) THEN READ bank[1](result) ENDIF '
+                    'CLOSE FILE bank[1]',
+            'TYPE route_t=STRUCTURE cell:INTEGER ENDSTRUCTURE '
+            'VAR routes:ARRAY[2] OF route_t bank:ARRAY[1] OF FILE result:INTEGER',
+            'ROUTINE slot_for(cell:INTEGER):INTEGER BEGIN RETURN cell END slot_for',
+        )
+        context = dict(files={'payload': {'hex': '29000000'}})
+        doc = self.folder / 'fixed-leaf-invalid.run.json'
+        report = create_project_document([main], doc, entry='MAIN', context=context,
+                                         discover=True)['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertIn('selection', [row['code'] for row in report['unresolved']])
+        result = runner.run_document(doc)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('Array index 3 outside 1..2', result['error']['message'])
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

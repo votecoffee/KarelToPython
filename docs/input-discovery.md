@@ -1193,18 +1193,19 @@ first and every label in source order before taking the first matching
 case. A reachable label error or unmatched selector without `ELSE` leaves
 discovery partial. Expressions can call checked built-ins and other routines
 that meet the same rules. Recursive calls and writes through parameters or
-to shared variables require further analysis. A reference argument must be
-a simple scalar variable that every return path reads. A value argument is
+to shared variables require further analysis. A reference argument can be
+a scalar variable, structure field, or array cell that every return path
+reads. A field or array cell used as an operand or argument must come from
+ordinary declared storage with literal array indexes. A value argument is
 evaluated at the call even when the routine does not use it. Discovery
 uses the same scalar conversions as execution for arguments, local
 assignments, and results.
 
 Discovery checks up to 24 combinations of input values across all
-subscripts. Repeated reads of a variable share one value in each
-combination, so
-`bank[slot + 1, 2 * (slot + 1)]` follows only compatible index pairs. Each
-branch retains the values for its selected cell. Discovery stays partial
-when a reachable calculation can fail, an index can be out of bounds,
+subscripts. Repeated reads of the same cell share one value in each
+combination. For example, `bank[slot + 1, 2 * (slot + 1)]` follows only
+compatible index pairs. Each branch retains the values for its selected cell.
+Discovery stays partial when a reachable calculation can fail, an index can be out of bounds,
 or the input choices exceed the analysis limit. An open branch keeps the
 possible endpoints and their cursors. A closed branch can reopen the cell
 when its possible closed states agree on the retained format settings.

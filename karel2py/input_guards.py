@@ -40,8 +40,36 @@ def guard_reads_call(guard, name):
         guard_reads_call(guard.left, name) or guard_reads_call(guard.right, name))
 
 
+def _fixed_projection(node, tick, max_depth):
+    # Cells reached here have only literal subscripts and cannot edit storage.
+    selectors = []
+    while max_depth > 0:
+        tick()
+        max_depth -= 1
+        kind = node['kind']
+        if kind == 'name':
+            return node, tuple(reversed(selectors))
+        if kind == 'field':
+            selectors.append(('field', node['value']))
+        elif kind == 'index':
+            for index in reversed(node['args'][1:]):
+                remaining = max_depth
+                while index['kind'] == 'group' and remaining > 0:
+                    tick()
+                    remaining -= 1
+                    index, = index['args']
+                tick()
+                if remaining == 0 or index['kind'] != 'literal' or type(index['value']) is not int:
+                    return None
+                selectors.append(('index', index['value']))
+        elif kind != 'group':
+            return None
+        node = node['args'][0]
+    return None
+
+
 def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, checked_routine=None,
-                      required=None, repeat_condition=False):
+                      projections=None, required=None, repeat_condition=False):
     """Identify possible name reads and, when requested, unconditional reads."""
     names = {}
     pending = [(index, 0, True) for index in reversed(indices)]
@@ -55,6 +83,12 @@ def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, chec
             names.setdefault(value, node)
             if always and required is not None:
                 required.add(value)
+        elif kind in ('field', 'index') and projections is not None:
+            projection = _fixed_projection(node, tick, max_depth - depth)
+            if projection is None:
+                return None
+            projections[id(node)] = projection
+            names[id(node)] = node
         elif kind in ('predefined', 'real_literal') or kind == 'literal' and type(value) in (int, str, bool):
             continue
         elif kind == 'call':
@@ -243,8 +277,8 @@ def guard_index_routine(call, plan, linked_plans, pure_builtins, active, check_r
         if mode == 'reference':
             while actual['kind'] == 'group':
                 actual = actual['args'][0]
-            # The body must read this cell, and resolving the cell must have no effects.
-            if actual['kind'] != 'name' or formal not in reads:
+            # Argument analysis checks that resolving the cell has no effects.
+            if actual['kind'] not in ('name', 'field', 'index') or formal not in reads:
                 return None
         elif mode != 'value':
             return None

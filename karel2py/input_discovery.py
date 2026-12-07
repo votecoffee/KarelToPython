@@ -5469,7 +5469,7 @@ class _Analyzer(TeachDiscovery):
         return UNKNOWN
 
     def task_guard_indices(self, indices):
-        calls = {}
+        calls, projections = {}, {}
 
         def check_routine(call, plan, active):
             if self.suspended_depth + len(self.frames) + len(active) >= MAX_CALL_DEPTH:
@@ -5484,8 +5484,8 @@ class _Analyzer(TeachDiscovery):
 
         names = guard_index_names(
             indices, self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH,
-            checked_routine=lambda call: check_routine(call, self.plan, ()))
-        return (names, calls) if names is not None else None
+            checked_routine=lambda call: check_routine(call, self.plan, ()), projections=projections)
+        return (names, calls, projections) if names is not None else None
 
     def task_file_guard_operand(self, predicate, scope):
         while predicate['kind'] == 'group':
@@ -5570,29 +5570,47 @@ class _Analyzer(TeachDiscovery):
                 branch.task_file_outputs = outputs.refine_uninit(loc.key, closed)
                 yield closed, branch, observed
 
+    def task_guard_projected_location(self, projection, source, flow):
+        root, selectors = projection
+        location = self.task_select_location(root, flow)
+        if location is None or location.named_data:
+            return None
+        for kind, value in selectors:
+            self.tick()
+            expected = 'STRUCTURE' if kind == 'field' else 'ARRAY'
+            if location.spec[0] != expected:
+                return None
+            location = self.child(location, kind, value, source)
+            if location is None:
+                return None
+        return location
+
     def task_guard_array_paths(self, root, node, flow, required):
         indices = node['args'][1:]
         shape = self.array_selection_shape(root, len(indices), allow_aggregate=True)
         checked = self.task_guard_indices(indices)
         if shape is None or checked is None:
             raise _TaskOrderUnknown()
-        names, calls = checked
+        reads, calls, projections = checked
         observed = required.copy()
         prior = self.required_input_observer
         self.required_input_observer = observed
         locations, facts, constants = {}, {}, {}
         try:
-            for name, source in names.items():
-                location = self.task_select_location(source, flow)
-                if location is None:
-                    constant = self.constant(name)
-                    if type(constant) not in (int, float, str, bool):
-                        raise _TaskOrderUnknown()
-                    constants[name] = _Value(constant)
-                    continue
-                if location.spec[0] not in INDEX_SCALAR_TYPES:
+            for key, source in reads.items():
+                if key in projections:
+                    location = self.task_guard_projected_location(projections[key], source, flow)
+                else:
+                    location = self.task_select_location(source, flow)
+                    if location is None:
+                        constant = self.constant(key)
+                        if type(constant) not in (int, float, str, bool):
+                            raise _TaskOrderUnknown()
+                        constants[key] = _Value(constant)
+                        continue
+                if location is None or location.spec[0] not in INDEX_SCALAR_TYPES:
                     raise _TaskOrderUnknown()
-                locations[name] = location
+                locations[key] = location
                 if location not in facts:
                     fact = self.read(location, source, flow, False)
                     if type(fact.constant) is float and math.isfinite(fact.constant):
@@ -5610,14 +5628,14 @@ class _Analyzer(TeachDiscovery):
         except _TaskOrderUnknown:
             self.unresolved_at('dynamic-address', f'Possible index inputs for {root.path} exceed the analysis bounds', node)
             raise
-        # Evaluate all subscripts under the same assignment, even when two names alias one cell.
+        # Repeated reads or aliases of one cell use the same value in every subscript.
         for values in assignments:
             self.tick()
             bindings = dict(zip(facts, values))
             candidate = flow.copy()
             for location, value in bindings.items():
                 self.refine_task_branch_value(candidate, location, (value,))
-            assigned = {name: _Value(bindings[location], spec=location.spec) for name, location in locations.items()}
+            assigned = {key: _Value(bindings[location], spec=location.spec) for key, location in locations.items()}
             assigned.update(constants)
             try:
                 indices_at_case = [self.task_guard_index_value(index, assigned, calls) for index in indices]
@@ -5634,8 +5652,8 @@ class _Analyzer(TeachDiscovery):
         while node['kind'] == 'group':
             node = node['args'][0]
         kind, value = node['kind'], node['value']
-        if kind == 'name':
-            binding = names.get(value)
+        if kind in ('name', 'field', 'index'):
+            binding = names.get(value if kind == 'name' else id(node))
             if binding is None:
                 raise _TaskOrderUnknown()
             return binding

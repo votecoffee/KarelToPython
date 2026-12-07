@@ -7442,6 +7442,60 @@ BEGIN END LIB
                 self.assertEqual(values['FLAGS'][0 if left_side else 1], choose)
                 self.assertEqual(values['RESULT'], 41 if choose else 17)
 
+    def test_file_flag_tracks_pinned_helpers_with_fixed_scalar_leaf_arguments(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+TYPE pref_t=STRUCTURE left_side:BOOLEAN unused:BOOLEAN ENDSTRUCTURE
+TYPE route_t=STRUCTURE cell:INTEGER ENDSTRUCTURE
+VAR bank:ARRAY[3] OF FILE flags:ARRAY[2] OF BOOLEAN
+    prefs:pref_t routes:ARRAY[2] OF route_t choose:BOOLEAN result,fallback:INTEGER
+ROUTINE file_cell(v:INTEGER):INTEGER FROM LIB
+ROUTINE flag_cell(left_side:BOOLEAN):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF choose THEN routes[1].cell=1 ELSE routes[1].cell=3 ENDIF
+  flags[flag_cell(prefs.left_side)]=NOT UNINIT(bank[file_cell(routes[1].cell)])
+  PAUSE
+  IF flags[flag_cell(prefs.left_side)] THEN
+    READ bank[file_cell(routes[1].cell)](result)
+  ELSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE file_cell(v:INTEGER):INTEGER BEGIN RETURN v END file_cell
+ROUTINE flag_cell(left_side:BOOLEAN):INTEGER
+BEGIN
+  IF left_side THEN RETURN 1 ELSE RETURN 2 ENDIF
+END flag_cell
+BEGIN END LIB
+"""
+        sources = [('MAIN', main), ('CHILD', child), ('LIB', library)]
+        for choose, left_side in ((True, True), (True, False), (False, True), (False, False)):
+            with self.subTest(choose=choose, left_side=left_side):
+                variables = [
+                    dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='CHILD', path='PREFS',
+                         type=['STRUCTURE', 'PREF_T', [['LEFT_SIDE', ['BOOLEAN']], ['UNUSED', ['BOOLEAN']]]],
+                         value={'LEFT_SIDE': left_side, 'UNUSED': {'uninitialized': True}}),
+                    dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17),
+                ]
+                report, result = self.prepare(sources, files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                           for name in ('CHOOSE', 'PREFS.LEFT_SIDE', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual(values['FLAGS'][0 if left_side else 1], choose)
+                self.assertEqual(values['RESULT'], 41 if choose else 17)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
