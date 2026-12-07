@@ -1070,9 +1070,11 @@ miss. Fixed labels allow the same analysis for checked record fields and
 array cells in linked child tasks, including through a synchronized pause.
 Discovery can compare checked STRING variables, fields, and array cells.
 When either operand has bounded values, it narrows both cells on a match
-and excludes incompatible values on a miss. With two editable cells,
-discovery keeps whether they match for later checks of the same pair.
-An operation requiring a concrete value can still leave discovery partial.
+and excludes incompatible values on a miss. Discovery retains equality
+between editable cells. Equal cells share bounded values, excluded strings,
+and the smallest declared capacity, including through a chain of equality
+comparisons. An operation requiring a concrete value can still leave
+discovery partial when no equal cell has a bounded value.
 A selector and label that address the same cell always match. A later
 label is still read after an earlier match, so an invalid late address can
 leave discovery partial. Linked child arms can retain the comparison facts
@@ -1184,9 +1186,11 @@ Boolean cells, bounded STRING choices, and known finite REAL values.
 STRING equality and inequality also work with editable operands. Discovery
 keeps the matched value or rules it out when an operand has bounded values.
 For two editable cells it can retain whether the pair is equal, including
-across a synchronized pause. The comparison survives a branch join when
-all continuing paths agree. A write to either cell discards the relation,
-including a write through a routine reference or enclosing aggregate.
+across a synchronized pause. A later guard can narrow one cell and another
+cell proved equal to it can supply that value to a FILE subscript or an
+aggregate read. The comparison survives a branch join when all continuing
+paths agree. A write to either cell discards the relation, including a write
+through a routine reference or enclosing aggregate.
 Discovery follows STRING ordering when the possible values are bounded or
 both operands refer to the same cell.
 Two integer cells can be compared when at least one has a bounded set of

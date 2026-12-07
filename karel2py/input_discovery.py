@@ -502,6 +502,12 @@ class _PathOrder:
         return self.nodes[slot.position - 1] if 1 <= slot.position <= len(self.nodes) else None
 
 
+@dataclass(frozen=True)
+class _StringRelation:
+    equal: bool
+    capacity: int
+
+
 @dataclass
 class _Flow:
     defined: set = field(default_factory=set)
@@ -545,8 +551,25 @@ class _Flow:
     task_file_outputs: MemoryOutputs | None = field(default_factory=MemoryOutputs)
     integer_bounds: dict = field(default_factory=dict)
     string_exclusions: dict = field(default_factory=dict)
-    # Each unordered pair records whether the two unchanged STRING cells are equal.
+    # Each pair records equality and the smaller capacity of its two STRING cells.
     string_relations: dict = field(default_factory=dict)
+
+    def string_equal_group(self, key):
+        peers = {key}
+        capacity = 254
+        pending = [(pair, relation.capacity) for pair, relation in self.string_relations.items() if relation.equal]
+        while pending:
+            disconnected = []
+            for pair, limit in pending:
+                if pair.isdisjoint(peers):
+                    disconnected.append((pair, limit))
+                else:
+                    peers.update(pair)
+                    capacity = min(capacity, limit)
+            if len(disconnected) == len(pending):
+                break
+            pending = disconnected
+        return peers, capacity
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -710,8 +733,8 @@ def _merge(flows):
     files = first.task_file_outputs
     if any(other.task_file_outputs != files for other in live[1:]):
         files = None
-    relations = {pair: equal for pair, equal in first.string_relations.items()
-                 if all(other.string_relations.get(pair) is equal for other in live[1:])}
+    relations = {pair: relation for pair, relation in first.string_relations.items()
+                 if all(other.string_relations.get(pair) == relation for other in live[1:])}
     return _Flow(set.intersection(*(flow.defined for flow in live)),
                  set.intersection(*(flow.assigned for flow in live)),
                  set.union(*(flow.maybe for flow in live)),constants,False,any(flow.opaque for flow in live),
@@ -1696,19 +1719,32 @@ class _Analyzer(TeachDiscovery):
         facts=None
         if loc.spec and loc.spec[0] not in SCALARS:
             facts = {
-                leaf.parts[len(loc.parts):]: _Value(
-                    flow.constants.get(leaf.key, UNKNOWN) if leaf.key in flow.defined else UNKNOWN,
-                    leaf.key in initialized, leaf.spec, uninitialized=self.leaf_uninitialized(leaf, flow),
-                    scalar_choices=flow.scalar_choices.get(leaf.key, ()) if leaf.key in flow.defined else (),
-                    integer_bounds=flow.integer_bounds.get(leaf.key) if leaf.key in flow.defined else None,
-                )
+                leaf.parts[len(loc.parts):]: self.storage_read_fact(
+                    leaf, flow, leaf.key in initialized, uninitialized=self.leaf_uninitialized(leaf, flow))
                 for leaf in leaves
             }
         uninitialized = bool(scalar and raw_scalar and self.leaf_uninitialized(loc, flow))
-        return _Value(flow.constants.get(loc.key, UNKNOWN) if loc.key in flow.defined else UNKNOWN,
-                      complete, loc.spec, facts, uninitialized=uninitialized,
-                      scalar_choices=flow.scalar_choices.get(loc.key, ()) if loc.key in flow.defined else (),
-                      integer_bounds=flow.integer_bounds.get(loc.key) if loc.key in flow.defined else None)
+        fact = self.storage_read_fact(loc, flow, complete, uninitialized=uninitialized)
+        fact.facts = facts
+        return fact
+
+    def storage_read_fact(self, loc, flow, complete, *, uninitialized=False):
+        key = loc.key
+        defined = key in flow.defined
+        fact = _Value(flow.constants.get(key, UNKNOWN) if defined else UNKNOWN,
+                      complete, loc.spec, uninitialized=uninitialized,
+                      scalar_choices=flow.scalar_choices.get(key, ()) if defined else (),
+                      integer_bounds=flow.integer_bounds.get(key) if defined else None)
+        if flow.string_relations and defined and complete and not uninitialized and loc.spec[0] == 'STRING':
+            values, _, _ = self.task_string_constraints(loc, fact, flow)
+            if values:
+                self.set_string_fact_values(fact, values)
+        return fact
+
+    @staticmethod
+    def set_string_fact_values(fact, values):
+        fact.constant = values[0] if len(values) == 1 else UNKNOWN
+        fact.scalar_choices = values if len(values) > 1 else ()
 
     def copy_requires_complete(self,target,source):
         self.tick()
@@ -1807,7 +1843,7 @@ class _Analyzer(TeachDiscovery):
         stored=self.stored(loc,value,leaves,node)
         if flow.string_relations:
             written = {leaf.key for leaf in leaves}
-            flow.string_relations = {pair: equal for pair, equal in flow.string_relations.items()
+            flow.string_relations = {pair: relation for pair, relation in flow.string_relations.items()
                                      if pair.isdisjoint(written)}
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
@@ -6070,17 +6106,36 @@ class _Analyzer(TeachDiscovery):
         capacity = fact.spec[1]
         return 254 if capacity is None else capacity
 
-    def task_guard_string_paths(self, location, fact, operator, limit, flow, required):
+    def task_string_constraints(self, location, fact, flow):
+        key = location.key
         capacity = self.task_guard_string_capacity(fact)
+        values = self.task_guard_finite_choices(fact) if scalar_options(fact) else None
+        excluded = flow.string_exclusions.get(key, frozenset())
+        if not flow.string_relations or key not in flow.defined:
+            return values, excluded, capacity
+        peers, group_capacity = flow.string_equal_group(key)
+        capacity = min(capacity, group_capacity)
+        for peer in peers - {key}:
+            if peer not in flow.defined:
+                continue
+            excluded = excluded.union(flow.string_exclusions.get(peer, ()))
+            constant = flow.constants.get(peer, UNKNOWN)
+            peer_values = (constant,) if type(constant) is str else flow.scalar_choices.get(peer, ())
+            if peer_values:
+                values = peer_values if values is None else tuple(value for value in values if value in peer_values)
+        if values is not None:
+            values = tuple(sorted(value for value in values if len(value) <= capacity and value not in excluded))
+        return values, excluded, capacity
+
+    def task_guard_string_paths(self, location, fact, operator, limit, flow, required):
+        choices, excluded, capacity = self.task_string_constraints(location, fact, flow)
         equal = operator == '='
-        choices = scalar_options(fact)
-        if choices:
-            for value in self.task_guard_finite_choices(fact):
+        if choices is not None:
+            for value in choices:
                 branch = flow.copy()
                 self.refine_task_branch_value(branch, location, (value,))
                 yield (value == limit) == equal, branch, required
             return
-        excluded = flow.string_exclusions.get(location.key, frozenset())
         if len(limit) > capacity or limit in excluded:
             yield not equal, flow.copy(), required
             return
@@ -6151,18 +6206,20 @@ class _Analyzer(TeachDiscovery):
         if self.leaf_uninitialized(left, flow) or self.leaf_uninitialized(right, flow):
             raise _TaskOrderUnknown()
         pair = frozenset((left.key, right.key))
-        known = flow.string_relations.get(pair)
+        relation = flow.string_relations.get(pair)
+        known = relation.equal if relation is not None else None
+        if known is None and flow.string_relations and right.key in flow.string_equal_group(left.key)[0]:
+            known = True
+        capacity = min(self.task_guard_string_capacity(left_fact), self.task_guard_string_capacity(right_fact))
         right_choices = scalar_options(right_fact)
         if not right_choices:
             left, right = right, left
             left_fact, right_fact = right_fact, left_fact
             right_choices = scalar_options(right_fact)
         if not right_choices:
-            self.task_guard_string_capacity(left_fact)
-            self.task_guard_string_capacity(right_fact)
             for equal in (True, False) if known is None else (known,):
                 branch = flow.copy()
-                self.refine_task_string_relation(branch, pair, equal)
+                self.refine_task_string_relation(branch, pair, _StringRelation(equal, capacity))
                 yield equal == (operator == '='), branch, required
             return
         for limit in self.task_guard_finite_choices(right_fact):
@@ -6172,15 +6229,15 @@ class _Analyzer(TeachDiscovery):
                     left, left_fact, operator, limit, branch, required):
                 equal = selected == (operator == '=')
                 if known is None or known == equal:
-                    self.refine_task_string_relation(candidate, pair, equal)
+                    self.refine_task_string_relation(candidate, pair, _StringRelation(equal, capacity))
                     yield selected, candidate, inputs
 
     @staticmethod
-    def refine_task_string_relation(flow, pair, equal):
+    def refine_task_string_relation(flow, pair, relation):
         flow.defined.update(pair)
         flow.uninitialized.difference_update(pair)
         if pair in flow.string_relations or len(flow.string_relations) < MAX_SERVICE_CASES:
-            flow.string_relations[pair] = equal
+            flow.string_relations[pair] = relation
 
     @staticmethod
     def task_guard_integer_choices(fact):
@@ -7958,7 +8015,7 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return kind
 
-    def task_select_paths(self, node, value, labels, *, excluded_strings):
+    def task_select_paths(self, node, value, labels, *, excluded_strings, string_capacity=None):
         kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
         known = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
@@ -7968,7 +8025,7 @@ class _Analyzer(TeachDiscovery):
         if kind == 'BOOLEAN':
             return select_paths(labels, choices=(False, True))
         if kind == 'STRING':
-            capacity = self.task_guard_string_capacity(value)
+            capacity = self.task_guard_string_capacity(value) if string_capacity is None else string_capacity
             if capacity == 0:
                 return select_paths(labels, choices=('',), excluded_strings=excluded_strings)
             return select_paths(labels, string_capacity=capacity, excluded_strings=excluded_strings)
@@ -8092,9 +8149,7 @@ class _Analyzer(TeachDiscovery):
             return self.task_guard_string_paths(label, fact, '=', selected, flow, required)
         if selected == label:
             return ((True, flow, required),)
-        key = selected.key
-        captured = _Value(flow.constants.get(key, UNKNOWN), spec=selected.spec,
-                          scalar_choices=flow.scalar_choices.get(key, ()))
+        captured = self.storage_read_fact(selected, flow, True)
         if label is None:
             return self.task_guard_string_paths(selected, captured, '=', fact.constant, flow, required)
         return self.task_guard_string_pair_paths('=', selected, captured, label, fact, flow, required)
@@ -8156,9 +8211,16 @@ class _Analyzer(TeachDiscovery):
     def task_select_arms(self, node, labels, states, *, location=None, refine=False):
         cases = node['args'][1]
         for selected, candidate, required in states:
-            excluded = (candidate.string_exclusions.get(location.key, frozenset())
-                        if location is not None and location.spec[0] == 'STRING' else frozenset())
-            for path in self.task_select_paths(node, selected, labels, excluded_strings=excluded):
+            excluded, capacity = frozenset(), None
+            if location is not None and location.spec[0] == 'STRING':
+                values, excluded, capacity = self.task_string_constraints(location, selected, candidate)
+                if values == ():
+                    continue
+                if values is not None:
+                    selected = replace(selected)
+                    self.set_string_fact_values(selected, values)
+            for path in self.task_select_paths(node, selected, labels, excluded_strings=excluded,
+                                               string_capacity=capacity):
                 if path.arm is None and not node['has_else']:
                     raise _TaskOrderUnknown()
                 branch = candidate.copy()
@@ -9648,7 +9710,7 @@ class _Analyzer(TeachDiscovery):
         flow.scalar_choices = {key: values for key, values in flow.scalar_choices.items() if key[1] != owner}
         flow.integer_bounds = {key: bounds for key, bounds in flow.integer_bounds.items() if key[1] != owner}
         flow.string_exclusions = {key: values for key, values in flow.string_exclusions.items() if key[1] != owner}
-        flow.string_relations = {pair: equal for pair, equal in flow.string_relations.items()
+        flow.string_relations = {pair: relation for pair, relation in flow.string_relations.items()
                                  if all(key[1] != owner for key in pair)}
         flow.path_orders = {key: order for key, order in flow.path_orders.items() if key is None or key[1] != owner}
         flow.retired_paths = {key: order for key, order in flow.retired_paths.items() if key[0][1] != owner}
