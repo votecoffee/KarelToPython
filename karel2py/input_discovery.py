@@ -6662,11 +6662,27 @@ class _Analyzer(TeachDiscovery):
             return None
         for depth in range(len(blocks) - 2, 0, -1):
             invocation = blocks[depth]
-            if isinstance(invocation, _TaskRoutine):
-                consumer = invocation.consumer
-                if isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)) or (
-                        isinstance(consumer, dict) and consumer['kind'] in ('if', 'select')):
-                    return depth, consumer
+            if not isinstance(invocation, _TaskRoutine):
+                continue
+            if invocation.frame['result'] != ['BOOLEAN']:
+                return None
+            consumer = invocation.consumer
+            if isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)) or (
+                    isinstance(consumer, dict) and consumer['kind'] in ('if', 'select')):
+                return depth, consumer
+            # Keep walking when the result is used by an enclosing RETURN.
+            # The expression frames still evaluate NOT and short-circuit logic
+            # separately on each path before that enclosing routine returns.
+            while isinstance(consumer, _TaskExpression):
+                node = consumer.node
+                kind, operator = node['kind'], node['value']
+                negate = kind == 'unary' and operator == 'NOT'
+                short_circuit = (kind == 'binary' and operator in ('AND', 'OR')
+                                 and node.get('evaluation') == 'short-circuit')
+                if kind != 'group' and not negate and not short_circuit:
+                    return None
+                consumer = consumer.consumer
+            if not isinstance(consumer, dict) or consumer['kind'] != 'return':
                 return None
         return None
 
@@ -6695,8 +6711,9 @@ class _Analyzer(TeachDiscovery):
         outcomes = self.run_task_branches(blocks, flow, rules, arms, stop_depth=depth, prefix=prefix)
         if len(outcomes) == 1:
             return None
+        finished = sum(isinstance(block, _TaskRoutine) for block in blocks[depth:])
         del blocks[depth:]
-        self.frames.pop()
+        del self.frames[-finished:]
         self.plan = self.task_frame_plan()
         if prefix is None:
             return None

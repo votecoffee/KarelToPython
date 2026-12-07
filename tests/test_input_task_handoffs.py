@@ -8563,13 +8563,24 @@ BEGIN
   result=result+1
 END CHILD
 """
-        for seed, left, right, expected in (('A', 'A', 'Z', 42), ('X', 'Z', 'A', 18), ('Z', 'A', 'Z', 18)):
-            with self.subTest(seed=seed, left=left, right=right):
+        wrapped = child.replace('END ordered\nBEGIN', """END ordered
+ROUTINE forward(seed:STRING[1]; left_tag,right_tag:STRING[4]):BOOLEAN
+BEGIN
+  RETURN ordered(seed,left_tag,right_tag)
+END forward
+ROUTINE relay(seed:STRING[1]; left_tag,right_tag:STRING[4]):BOOLEAN
+BEGIN
+  RETURN forward(seed,left_tag,right_tag)
+END relay
+BEGIN""").replace('IF ordered(', 'IF relay(')
+        cases = (('A', 'A', 'Z', 42), ('X', 'Z', 'A', 18), ('Z', 'A', 'Z', 18))
+        for source, (seed, left, right, expected) in product((child, wrapped), cases):
+            with self.subTest(wrapped=source is wrapped, seed=seed, left=left, right=right):
                 variables = [dict(program='CHILD', path='SEED', type=['STRING', 1], value=seed),
                              dict(program='CHILD', path='LEFT_TAG', type=['STRING', 4], value=left),
                              dict(program='CHILD', path='RIGHT_TAG', type=['STRING', 4], value=right),
                              dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
-                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                report, result = self.prepare([('MAIN', main), ('CHILD', source)],
                                               files={'payload': {'hex': '29000000'}}, variables=variables)
                 self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
                                            for name in ('FALLBACK', 'LEFT_TAG', 'RIGHT_TAG', 'SEED')])

@@ -5755,6 +5755,50 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertEqual(result['status'], 'completed', result['error'])
                     self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_string_routine_wrappers_preserve_short_circuit_returns(self):
+        declarations = ('VAR seed:STRING[1] left_tag,right_tag:STRING[4] switch:BOOLEAN accepted:BOOLEAN '
+                        'bank:ARRAY[1] OF FILE result,fallback,impossible,visits:INTEGER')
+        parameters = '(seed:STRING[1]; left_tag,right_tag:STRING[4]'
+        routines = (
+            'ROUTINE matches' + parameters + '):BOOLEAN VAR local_tag:STRING[1] BEGIN local_tag=seed '
+            "RETURN (left_tag=local_tag) AND (local_tag=right_tag) AND (local_tag<>'X') END matches "
+            'ROUTINE test_switch(setting:BOOLEAN; calls:INTEGER):BOOLEAN '
+            'BEGIN calls=calls+1 RETURN setting END test_switch '
+            'ROUTINE forward' + parameters + '):BOOLEAN BEGIN RETURN (matches(seed,left_tag,right_tag)) END forward '
+        )
+        for inverse in (False, True):
+            predicate = 'NOT forward(seed,left_tag,right_tag) OR' if inverse else 'forward(seed,left_tag,right_tag) AND'
+            wrappers = (routines + 'ROUTINE choose_payload' + parameters + '; setting:BOOLEAN; calls:INTEGER):BOOLEAN '
+                        'BEGIN RETURN ' + predicate + ' test_switch(setting,calls) END choose_payload')
+            test = 'NOT accepted' if inverse else 'accepted'
+            body = ("OPEN FILE bank[1]('RB','payload') visits=0 "
+                    'accepted=choose_payload(seed,left_tag,right_tag,switch,visits) IF ' + test + ' THEN '
+                    "SELECT right_tag OF CASE('X','AA'): result=impossible "
+                    "CASE('Z'): READ bank[STR_LEN(left_tag)](result) ELSE: result=fallback ENDSELECT "
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]')
+            main = self.module('MAIN', body, declarations, wrappers)
+            cases = (('Z', 'Z', 'Z', True), ('Z', 'Z', 'Z', False), ('X', 'X', 'X', True), ('A', 'A', 'AA', False))
+            for seed, left, right, setting in cases:
+                with self.subTest(inverse=inverse, seed=seed, left=left, right=right, setting=setting):
+                    variables = [dict(program='MAIN', path='SEED', type=['STRING', 1], value=seed),
+                                 dict(program='MAIN', path='LEFT_TAG', type=['STRING', 4], value=left),
+                                 dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                                 dict(program='MAIN', path='SWITCH', type='BOOLEAN', value=setting),
+                                 dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                    doc = self.folder / f'wrapped-{inverse}-{seed}-{left}-{right}-{setting}.run.json'
+                    report = create_project_document(
+                        [main], doc, entry='MAIN', discover=True,
+                        context=dict(files={'payload': {'hex': '29000000'}}, variables=variables),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']},
+                                     {'FALLBACK', 'LEFT_TAG', 'RIGHT_TAG', 'SEED', 'SWITCH'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual(values['VISITS'], int(seed == 'Z'))
+                    self.assertEqual(values['RESULT'], 41 if seed == 'Z' and setting != inverse else 17)
+
     def test_linked_string_order_discards_a_comparison_after_aliased_write(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') IF left_tag<right_tag THEN "

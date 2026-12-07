@@ -1229,8 +1229,10 @@ write. This includes comparisons proved through an intermediate cell
 that the write replaces. Those facts can also survive a routine returning
 and discarding its local STRING cells. Checked Boolean routines can return
 from an IF, fall through to a default return, or return a supported Boolean
-expression directly. Discovery keeps the outcome of each return associated
-with its facts and follows the caller's IF or SELECT before joining the paths.
+expression directly. A checked wrapper can forward a call's result in
+its return expression, including through NOT or a short-circuit AND or OR.
+Discovery keeps each return outcome associated with its facts and follows
+the caller's IF or SELECT before joining the paths.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a
