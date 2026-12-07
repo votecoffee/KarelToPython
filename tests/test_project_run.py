@@ -4879,6 +4879,75 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_fixed_select_combines_projected_string_guards_and_labels(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF choose THEN row_id=1 ELSE row_id=2 ENDIF '
+                    "IF (prefs[row_id].tag<>'RUN') AND NOT UNINIT(bank[1]) THEN "
+                    'SELECT prefs[row_id].tag OF '
+                    "CASE('RUN'): result=impossible "
+                    "CASE('STOP'): result=STR_LEN(prefs[row_id].tag) "
+                    "ELSE: IF prefs[row_id].tag='STOP' THEN result=impossible ELSE result=fallback ENDIF "
+                    'ENDSELECT '
+                    'ELSE READ bank[STR_LEN(prefs[row_id].tag)-2](result) ENDIF CLOSE FILE bank[1]',
+            'TYPE pref_t=STRUCTURE tag:STRING[4] ENDSTRUCTURE '
+            'VAR prefs:ARRAY[2] OF pref_t bank:ARRAY[1] OF FILE '
+            'choose:BOOLEAN row_id,result,fallback,impossible:INTEGER',
+        )
+        schema = ['ARRAY', 2, ['STRUCTURE', 'PREF_T', [['TAG', ['STRING', 4]]]]]
+        examples = ((True, 'RUN', 41), (False, 'STOP', 4), (True, 'X', 17))
+        for choose, tag, expected in examples:
+            with self.subTest(choose=choose, tag=tag):
+                active, unused = {'TAG': tag}, {'TAG': {'uninitialized': True}}
+                records = [active, unused] if choose else [unused, active]
+                variables = [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='PREFS', type=schema, value=records),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'projected-string-select-{choose}-{tag}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('CHOOSE', 'required'), ('FALLBACK', 'conditional'),
+                    ('PREFS[1].TAG', 'conditional'), ('PREFS[2].TAG', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_dynamic_select_narrows_string_label_and_preserves_possible_miss(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    "IF choose THEN tag_label='RUN' ELSE tag_label='STOP' ENDIF "
+                    'SELECT tag OF CASE(tag_label): '
+                    "IF (tag='RUN') AND NOT UNINIT(bank[STR_LEN(tag_label)-2]) "
+                    'THEN READ bank[STR_LEN(tag_label)-2](result) ELSE result=23 ENDIF '
+                    "ELSE: IF tag='RUN' THEN result=possible_miss ELSE result=fallback ENDIF "
+                    'ENDSELECT CLOSE FILE bank[1]',
+            'VAR tag,tag_label:STRING[4] bank:ARRAY[1] OF FILE choose:BOOLEAN '
+            'result,possible_miss,fallback:INTEGER',
+        )
+        examples = ((True, 'RUN', 41), (False, 'RUN', 73), (False, 'STOP', 23), (True, 'X', 17))
+        for choose, tag, expected in examples:
+            with self.subTest(choose=choose, tag=tag):
+                variables = [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag),
+                             dict(program='MAIN', path='POSSIBLE_MISS', type='INTEGER', value=73),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'computed-string-select-{choose}-{tag}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('CHOOSE', 'required'), ('FALLBACK', 'conditional'), ('POSSIBLE_MISS', 'conditional'),
+                    ('TAG', 'required'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_file_guard_forgets_string_exclusion_after_store(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') "

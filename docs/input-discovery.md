@@ -1062,8 +1062,14 @@ captures the selector once, then evaluates every label in source order before
 choosing the first match. A label routine can update the live selector while
 dispatch still uses the captured value. With read-only labels, a named
 integer selector and a case's single named integer label retain the bounds
-of a possible match. `ELSE` follows the remaining integer ranges. A shorter STRING selector excludes labels beyond its capacity.
-Exhaustive Boolean cases can omit `ELSE`. A possible unmatched selector
+of a possible match. A checked STRING selector uses earlier equality and
+inequality tests to rule out cases. A match supplies the exact value for the
+selected cell and, for a single named STRING label, that label. The `ELSE`
+arm excludes values guaranteed to match while allowing a computed label to
+miss. Fixed labels allow the same analysis for checked record fields and
+array cells in linked child tasks, including through a synchronized pause.
+STRING labels longer than the selector's capacity cannot match.
+`ELSE` follows the remaining integer ranges. Exhaustive Boolean cases can omit `ELSE`. A possible unmatched selector
 without `ELSE`, a label whose possibilities cannot be narrowed, or too many
 feasible paths can leave a partial report. Discovery considers the options for each
 computed label independently when their values are correlated.

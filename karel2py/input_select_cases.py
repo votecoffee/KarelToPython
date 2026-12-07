@@ -9,6 +9,7 @@ class SelectPath:
     arm: int | None
     choices: tuple = ()
     interval: tuple[int, int] | None = None
+    excluded_strings: tuple[str, ...] = ()
 
 
 def project_integer_labels(bounds, selectors):
@@ -93,7 +94,8 @@ def integer_range_paths(labels, bounds, tick):
         yield SelectPath(arm, interval=(first, upper))
 
 
-def select_paths(labels, *, choices=(), bounds=None, string_capacity=None, tick=None):
+def select_paths(labels, *, choices=(), bounds=None, string_capacity=None,
+                 excluded_strings=frozenset(), tick=None):
     """Partition the selector domain by possible first matches and ELSE ranges."""
     if bounds is not None and any(isinstance(values, range) for _, values in labels):
         yield from integer_range_paths(labels, bounds, tick)
@@ -101,8 +103,9 @@ def select_paths(labels, *, choices=(), bounds=None, string_capacity=None, tick=
     first_matches = first_match_arms(labels)
     if choices:
         for value in choices:
-            for arm in first_matches.get(value, (None,)):
-                yield SelectPath(arm, (value,))
+            if value not in excluded_strings:
+                for arm in first_matches.get(value, (None,)):
+                    yield SelectPath(arm, (value,))
     elif bounds is not None:
         lower, upper = bounds
         matches = sorted((int(label), arms) for label, arms in first_matches.items()
@@ -116,9 +119,14 @@ def select_paths(labels, *, choices=(), bounds=None, string_capacity=None, tick=
         if lower <= upper:
             yield SelectPath(None, interval=(lower, upper))
     else:
+        string_labels = []
         for label, arms in first_matches.items():
-            if string_capacity is None or len(label) <= string_capacity:
-                for arm in arms:
-                    yield SelectPath(arm, (label,))
-        # A finite label table generally leaves unmatched REAL or STRING values.
-        yield SelectPath(None)
+            if string_capacity is not None:
+                if len(label) > string_capacity or label in excluded_strings:
+                    continue
+                string_labels.append(label)
+            for arm in arms:
+                yield SelectPath(arm, (label,))
+        # A computed label may also miss a listed value. Those paths carry the
+        # exact value above, so this remaining path only covers unlisted values.
+        yield SelectPath(None, excluded_strings=tuple(string_labels))

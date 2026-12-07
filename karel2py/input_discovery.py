@@ -5476,6 +5476,14 @@ class _Analyzer(TeachDiscovery):
                         if suspension is not None:
                             return suspension
                         continue
+                selector = self.task_guard_scalar_reference(node['args'][0], scope, scalar_types=('STRING',))
+                if selector is not None:
+                    fixed = self.task_fixed_select(node, scope)
+                    if fixed is not None:
+                        suspension = self.run_task_string_select(blocks, child, rules, fixed, selector)
+                        if suspension is not None:
+                            return suspension
+                        continue
                 if checked_entry:
                     self.start_task_statement(blocks, child, scope, node)
                     continue
@@ -6063,10 +6071,7 @@ class _Analyzer(TeachDiscovery):
         yield equal, matched, required
         if capacity != 0:
             unmatched = flow.copy()
-            unmatched.defined.add(location.key)
-            unmatched.uninitialized.discard(location.key)
-            if len(excluded) < MAX_SERVICE_CASES:
-                unmatched.string_exclusions[location.key] = excluded | {limit}
+            self.refine_task_string_exclusions(unmatched, location, (limit,))
             yield not equal, unmatched, required
 
     def task_guard_integer_paths(self, loc, fact, operator, limit, flow, required):
@@ -6239,6 +6244,17 @@ class _Analyzer(TeachDiscovery):
                 if len(cases) > MAX_SERVICE_CASES:
                     raise _TaskOrderUnknown()
         return self.run_task_file_outcomes(blocks, flow, rules, window, cases)
+
+    @staticmethod
+    def refine_task_string_exclusions(flow, location, values):
+        key = location.key
+        flow.defined.add(key)
+        flow.uninitialized.discard(key)
+        excluded = flow.string_exclusions.get(key, frozenset())
+        available = MAX_SERVICE_CASES - len(excluded)
+        if available > 0:
+            additional = sorted(set(values) - excluded)[:available]
+            flow.string_exclusions[key] = excluded.union(additional)
 
     def refine_task_branch_value(self, flow, location, choices, interval=None):
         key = location.key
@@ -7898,18 +7914,20 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return kind
 
-    def task_select_paths(self, node, value, labels):
+    def task_select_paths(self, node, value, labels, *, excluded_strings):
         kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
         known = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
         if known:
             choices = tuple(self.checked_select_value(item, category, node) for item in known)
-            return select_paths(labels, choices=choices)
+            return select_paths(labels, choices=choices, excluded_strings=excluded_strings)
         if kind == 'BOOLEAN':
             return select_paths(labels, choices=(False, True))
         if kind == 'STRING':
-            capacity = value.spec[1] if len(value.spec) > 1 else None
-            return select_paths(labels, string_capacity=capacity)
+            capacity = self.task_guard_string_capacity(value)
+            if capacity == 0:
+                return select_paths(labels, choices=('',), excluded_strings=excluded_strings)
+            return select_paths(labels, string_capacity=capacity, excluded_strings=excluded_strings)
         if kind in INTEGRAL_TYPES:
             bounds = integer_value_bounds(value)
             if bounds is None:
@@ -7925,6 +7943,20 @@ class _Analyzer(TeachDiscovery):
         arms = self.task_select_arms(selection.node, labels, states)
         window = self.task_file_outcome_window(blocks)
         return self.run_task_file_outcomes(blocks, flow, rules, window, arms)
+
+    def run_task_string_select(self, blocks, flow, rules, selection, selector):
+        def arms():
+            labels = None
+            for location, value, branch, required in self.task_guard_reference_paths(selector, flow, set()):
+                if labels is None:
+                    self.task_select_kind(value)
+                    labels = [(arm, (self.checked_select_value(label, 'STRING', source),))
+                              for arm, source, label in selection.labels]
+                yield from self.task_select_arms(selection.node, labels, ((value, branch, required),),
+                                                 location=location, refine=True)
+
+        window = self.task_file_outcome_window(blocks)
+        return self.run_task_file_outcomes(blocks, flow, rules, window, arms())
 
     def run_task_fixed_select(self, blocks, flow, selection, value):
         kind = self.task_select_kind(value)
@@ -7945,21 +7977,27 @@ class _Analyzer(TeachDiscovery):
         return loc
 
     def refine_task_select_value(self, flow, location, path):
-        if (location is not None and location.spec[0] != 'NUMERIC'
-                and (path.choices or path.interval is not None)):
+        if location is None or location.spec[0] == 'NUMERIC':
+            return
+        if path.choices or path.interval is not None:
             choices = tuple(float(item) for item in path.choices) if location.spec == ['REAL'] else path.choices
             self.refine_task_branch_value(flow, location, choices, path.interval)
+        elif location.spec[0] == 'STRING' and path.excluded_strings:
+            self.refine_task_string_exclusions(flow, location, path.excluded_strings)
 
     def refine_task_matching_label(self, flow, labels, path):
         if len(labels) != 1:
             return
         loc = self.task_select_location(labels[0], flow)
-        if loc is None or loc.spec[0] not in INTEGRAL_TYPES:
+        if loc is None:
             return
-        if path.interval is not None:
-            self.refine_task_branch_value(flow, loc, (), path.interval)
-        elif path.choices and all(type(item) in (int, float) and int(item) == item for item in path.choices):
-            self.refine_task_branch_value(flow, loc, tuple(map(int, path.choices)))
+        if loc.spec[0] == 'STRING' and path.choices and all(type(item) is str for item in path.choices):
+            self.refine_task_branch_value(flow, loc, path.choices)
+        elif loc.spec[0] in INTEGRAL_TYPES:
+            if path.interval is not None:
+                self.refine_task_branch_value(flow, loc, (), path.interval)
+            elif path.choices and all(type(item) in (int, float) and int(item) == item for item in path.choices):
+                self.refine_task_branch_value(flow, loc, tuple(map(int, path.choices)))
 
     def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine):
         source = node['args'][0]
@@ -7977,7 +8015,9 @@ class _Analyzer(TeachDiscovery):
     def task_select_arms(self, node, labels, states, *, location=None, refine=False):
         cases = node['args'][1]
         for selected, candidate, required in states:
-            for path in self.task_select_paths(node, selected, labels):
+            excluded = (candidate.string_exclusions.get(location.key, frozenset())
+                        if location is not None and location.spec[0] == 'STRING' else frozenset())
+            for path in self.task_select_paths(node, selected, labels, excluded_strings=excluded):
                 if path.arm is None and not node['has_else']:
                     raise _TaskOrderUnknown()
                 branch = candidate.copy()
