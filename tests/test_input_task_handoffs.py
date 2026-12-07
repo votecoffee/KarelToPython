@@ -1,5 +1,6 @@
 """Regression coverage for linked pause handoffs and checked child segments."""
 
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 import unittest
@@ -8612,21 +8613,29 @@ BEGIN
   CLOSE FILE bank[1]
 END CHILD
 """
+        early_child = child.replace(
+            """  IF (left_tag<=local_tag) AND (local_tag<right_tag) THEN
+    RETURN TRUE
+  ELSE
+    RETURN FALSE
+  ENDIF""",
+            """  IF left_tag>local_tag THEN RETURN FALSE ENDIF
+  RETURN local_tag<right_tag""",
+        )
         cases = (
             (False, 'A', 'A', 'Z', 41), (False, 'X', 'Z', 'A', 17), (False, 'Z', 'A', 'Z', 17),
             (True, 'X', 'Z', 'A', 83),
         )
-        for overwrite, seed, left, right, expected in cases:
-            with self.subTest(overwrite=overwrite, seed=seed, left=left, right=right):
+        for base, (overwrite, seed, left, right, expected) in product((child, early_child), cases):
+            with self.subTest(early=base is early_child, overwrite=overwrite, seed=seed, left=left, right=right):
                 variables = [dict(program='CHILD', path='SEED', type=['STRING', 1], value=seed),
                              dict(program='CHILD', path='LEFT_TAG', type=['STRING', 4], value=left),
                              dict(program='CHILD', path='RIGHT_TAG', type=['STRING', 4], value=right),
                              dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
-                source = child
+                source = base
                 inputs = {'FALLBACK', 'LEFT_TAG', 'RIGHT_TAG', 'SEED'}
                 if overwrite:
-                    source = child.replace('  PAUSE',
-                                           '  PAUSE\n  accepted=TRUE')
+                    source = base.replace('  PAUSE', '  PAUSE\n  accepted=TRUE')
                     variables.append(dict(program='CHILD', path='EXTRA', type='INTEGER', value=83))
                     inputs = (inputs - {'FALLBACK'}) | {'EXTRA'}
                 report, result = self.prepare([('MAIN', main), ('CHILD', source)],

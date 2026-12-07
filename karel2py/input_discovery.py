@@ -453,12 +453,25 @@ _TaskValueConsumer = (dict | _TaskSelect | _TaskFixedSelect | _TaskForHeader | _
 
 
 @dataclass(frozen=True)
+class _TaskCheckedReturn:
+    node: dict
+    selected: bool
+
+
+@dataclass(frozen=True)
+class _TaskPredicateValue:
+    consumer: _TaskValueConsumer
+    value: _Value
+
+
+@dataclass(frozen=True)
 class _TaskRoutine:
     """Keep bindings alive until the invocation's blocks finish unwinding."""
 
     frame: dict
     consumer: _TaskValueConsumer | None = None
     result: _Value | _TaskQueueValue | None = None
+    return_cases: list | None = None
 
 
 @dataclass(frozen=True)
@@ -5483,8 +5496,8 @@ class _Analyzer(TeachDiscovery):
             self.task_blocks = ()
             self.checked_entry_segment = False
 
-    def task_frame_plan(self, *, skip=0):
-        owner = self.frames[-1 - skip]['key'][0] if len(self.frames) > skip else self.task_roots[-1]
+    def task_frame_plan(self):
+        owner = self.frames[-1]['key'][0] if self.frames else self.task_roots[-1]
         return self.linked_plans[owner]
 
     def scheduled_segment(self, blocks, child, rules, *, stop_depth=0):
@@ -5492,6 +5505,14 @@ class _Analyzer(TeachDiscovery):
             frame = blocks[-1]
             if isinstance(frame, _TaskRoutine):
                 self.finish_task_routine(blocks, child)
+                continue
+            if isinstance(frame, _TaskCheckedReturn):
+                blocks.pop()
+                self.return_from_task_routine(blocks, child, frame.node, _Value(frame.selected, spec=['BOOLEAN']))
+                continue
+            if isinstance(frame, _TaskPredicateValue):
+                blocks.pop()
+                self.consume_task_value(blocks, child, frame.consumer, frame.value)
                 continue
             scope = rules.routine_scope(self.plan, self.frames[-1]['name']) if rules and self.frames else rules
             if isinstance(frame, _TaskWrite):
@@ -5570,6 +5591,19 @@ class _Analyzer(TeachDiscovery):
                     if suspension is not None:
                         return suspension
                     continue
+            if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'return':
+                call = self.task_predicate_call(blocks)
+                operand = node['args'][0]
+                if call is not None and operand is not None and operand['kind'] != 'literal':
+                    guard = self.task_guard(operand, scope)
+                    if guard is not None:
+                        paths = guard_paths(guard, child, set(), self.task_guard_read, self.tick)
+                        arms = (((_TaskCheckedReturn(node, value),), branch, required)
+                                for value, branch, required in paths)
+                        suspension = self.run_task_predicate_returns(blocks, child, rules, arms, *call)
+                        if suspension is not None:
+                            return suspension
+                        continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'assign':
                 continuation = self.task_file_flag_assignment(blocks, scope, node)
                 if continuation is not None:
@@ -6614,45 +6648,60 @@ class _Analyzer(TeachDiscovery):
                 body = node['body'] if selected else node['alternate']
                 yield ((body, 0),), branch, required
 
-        invocation = blocks[-2] if len(blocks) >= 3 else None
-        if (isinstance(invocation, _TaskRoutine) and invocation.frame['result'] == ['BOOLEAN']
-                and blocks[-1][1] == len(blocks[-1][0])
-                and all(arm and arm[-1]['kind'] == 'return' for arm in (node['body'], node['alternate']))):
-            consumer = invocation.consumer
-            if isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)) or (
-                    isinstance(consumer, dict) and consumer['kind'] in ('if', 'select')):
-                return self.run_task_predicate_returns(blocks, flow, rules, arms(), consumer)
+        call = self.task_predicate_call(blocks)
+        if call is not None and self.task_if_has_return(node):
+            return self.run_task_predicate_returns(blocks, flow, rules, arms(), *call)
         if guard_reads_call(guard, 'UNINIT'):
             window = self.task_file_outcome_window(blocks)
             return self.run_task_file_outcomes(blocks, flow, rules, window, arms())
         self.run_task_branches(blocks, flow, rules, arms())
         return None
 
-    def run_task_predicate_returns(self, blocks, flow, rules, arms, consumer):
-        # Keep each return value and its facts together until the caller has
-        # handled that value. A stored Boolean can be read by later statements.
-        depth = len(blocks) - 2
-        prefix = blocks
-        pause = False
-        if isinstance(consumer, _TaskAssignment):
-            window = self.task_file_outcome_window(blocks[:depth], plan=self.task_frame_plan(skip=1))
-            if window is not None:
-                end, pause = window
-                body, start = blocks[depth - 1]
-                # Run this slice after assigning the return value, then rejoin
-                # at the first caller statement outside the slice.
-                prefix = [*blocks[:depth - 1], (body, end + int(pause)),
-                          (body[start:end], 0), *blocks[depth:]]
+    def task_predicate_call(self, blocks):
+        if not self.frames or self.frames[-1]['result'] != ['BOOLEAN']:
+            return None
+        for depth in range(len(blocks) - 2, 0, -1):
+            invocation = blocks[depth]
+            if isinstance(invocation, _TaskRoutine):
+                consumer = invocation.consumer
+                if isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)) or (
+                        isinstance(consumer, dict) and consumer['kind'] in ('if', 'select')):
+                    return depth, consumer
+                return None
+        return None
+
+    def task_if_has_return(self, node):
+        pending = [*node['body'], *node['alternate']]
+        while pending:
+            self.tick()
+            statement = pending.pop()
+            if statement['kind'] == 'return':
+                return True
+            if statement['kind'] == 'if':
+                pending.extend(statement['body'])
+                pending.extend(statement['alternate'])
+        return False
+
+    def run_task_predicate_returns(self, blocks, flow, rules, arms, depth, consumer):
+        # Gather the return paths before entering the caller. Nested guards
+        # contribute to the same set so their results stay distinct at a pause.
+        invocation = blocks[depth]
+        cases = invocation.return_cases
+        prefix = None
+        if cases is None:
+            cases = []
+            prefix = blocks.copy()
+            prefix[depth] = replace(invocation, return_cases=cases)
         outcomes = self.run_task_branches(blocks, flow, rules, arms, stop_depth=depth, prefix=prefix)
         if len(outcomes) == 1:
             return None
-        blocks[:] = prefix[:depth]
+        del blocks[depth:]
         self.frames.pop()
         self.plan = self.task_frame_plan()
-        if pause:
-            cases = tuple(_PausedFileOutcome(branch) for branch in outcomes)
-            return _Suspension(tuple(blocks), flow.copy(), cases)
-        return None
+        if prefix is None:
+            return None
+        window = self.task_file_outcome_window(blocks) if isinstance(consumer, _TaskAssignment) else None
+        return self.run_task_file_outcomes(blocks, flow, rules, window, cases)
 
     def run_task_branches(self, blocks, flow, rules, candidates, *, stop_depth=None, prefix=None):
         arms = []
@@ -7106,19 +7155,19 @@ class _Analyzer(TeachDiscovery):
 
         return self.run_task_file_outcomes(blocks, flow, scope, window, cases())
 
-    def task_file_outcome_window(self, blocks, *, plan=None):
+    def task_file_outcome_window(self, blocks):
         checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
         if not (checked_entry or self.checked_child_segment) or not blocks or not isinstance(blocks[-1], tuple):
             return None
         body, index = blocks[-1]
-        end = named_file_continuation_end(self.plan if plan is None else plan, body, index, tick=self.tick)
+        end = named_file_continuation_end(self.plan, body, index, tick=self.tick)
         pause = self.checked_child_segment and end < len(body) and explicit_pause(body[end])
         return (end, pause) if end != index or pause else None
 
     def file_branch_pauses(self, cases):
         pauses = []
         for frames, branch, required in cases:
-            if len(frames) != 1:
+            if len(frames) != 1 or not isinstance(frames[0], tuple):
                 return None
             (body, index), = frames
             for pause in range(index, len(body)):
@@ -9425,6 +9474,12 @@ class _Analyzer(TeachDiscovery):
         value = boundary.result
         if value is None:
             raise _TaskOrderUnknown()
+        if boundary.return_cases is not None:
+            if self.required_input_observer is None or len(boundary.return_cases) >= MAX_SERVICE_CASES:
+                raise _TaskOrderUnknown()
+            frames = (_TaskPredicateValue(consumer, value),)
+            boundary.return_cases.append((frames, flow.copy(), self.required_input_observer.copy()))
+            return
         self.consume_task_value(blocks, flow, consumer, value)
 
     def consume_task_value(self, blocks, flow, consumer, value):

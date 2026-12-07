@@ -1227,9 +1227,10 @@ the relation. Discovery preserves values, lexical bounds, exclusions, and
 comparisons already proved between unchanged cells before applying the
 write. This includes comparisons proved through an intermediate cell
 that the write replaces. Those facts can also survive a routine returning
-and discarding its local STRING cells. When a checked local or linked routine
-ends with an IF whose two arms return Boolean results, discovery can follow
-the corresponding arm of the caller's IF or SELECT before joining the paths.
+and discarding its local STRING cells. Checked Boolean routines can return
+from an IF, fall through to a default return, or return a supported Boolean
+expression directly. Discovery keeps the outcome of each return associated
+with its facts and follows the caller's IF or SELECT before joining the paths.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a
