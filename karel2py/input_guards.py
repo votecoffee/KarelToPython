@@ -102,6 +102,32 @@ def _guard_index_block(body, available, reads, locals_, expression_names, tick, 
     for statement in body:
         tick()
         kind, args = statement['kind'], statement['args']
+        if kind == 'for':
+            counter, initial, final, direction = args
+            if counter['kind'] != 'name' or direction not in ('TO', 'DOWNTO'):
+                return None
+            name = counter['value']
+            spec = locals_.get(name)
+            if not spec or spec[0] not in INTEGRAL_TYPES:
+                return None
+            reads = _guard_expression_reads((initial,), available, reads, expression_names)
+            if reads is None:
+                return None
+            # The final bound sees the initialized counter, even for an empty range.
+            available = available | {name}
+            reads = _guard_expression_reads((final,), available, reads, expression_names)
+            if reads is None:
+                return None
+            writable = {local: spec for local, spec in locals_.items() if local != name}
+            paths = _guard_index_block(statement['body'], available, reads, writable, expression_names,
+                                       tick, max_depth, depth + 1)
+            if paths is None:
+                return None
+            body_available, _, body_returns = paths
+            return_reads = _intersect_paths(return_reads, body_returns)
+            # The body can be skipped, and runtime clears the counter on exit.
+            available = _intersect_paths(available, body_available) - {name}
+            continue
         if kind == 'repeat':
             paths = _guard_index_block(statement['body'], available, reads, locals_, expression_names,
                                        tick, max_depth, depth + 1)

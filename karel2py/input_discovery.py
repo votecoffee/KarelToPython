@@ -5635,7 +5635,10 @@ class _Analyzer(TeachDiscovery):
             node = node['args'][0]
         kind, value = node['kind'], node['value']
         if kind == 'name':
-            return names[value]
+            binding = names.get(value)
+            if binding is None:
+                raise _TaskOrderUnknown()
+            return binding
         if kind == 'binary' and node.get('evaluation') == 'short-circuit':
             left, right = node['args']
             first = self.task_guard_index_value(left, names, calls)
@@ -5680,7 +5683,7 @@ class _Analyzer(TeachDiscovery):
         for statement in body:
             self.tick()
             kind, args = statement['kind'], statement['args']
-            if kind in ('while', 'repeat'):
+            if kind in STRUCTURED_LOOPS:
                 result = self.task_guard_routine_loop(statement, routine, bindings, calls)
                 if result is not None:
                     return result
@@ -5705,6 +5708,8 @@ class _Analyzer(TeachDiscovery):
         return None
 
     def task_guard_routine_loop(self, node, routine, bindings, calls):
+        if node['kind'] == 'for':
+            return self.task_guard_routine_for(node, routine, bindings, calls)
         repeat = node['kind'] == 'repeat'
         predicate, = node['args']
         # The last test can exit just after the final permitted iteration.
@@ -5721,6 +5726,30 @@ class _Analyzer(TeachDiscovery):
             result = self.task_guard_routine_body(node['body'], routine, bindings, calls)
             if result is not None:
                 return result
+
+    def task_guard_routine_for(self, node, routine, bindings, calls):
+        counter, initial, final, direction = node['args']
+        name = counter['value']
+        spec = routine.local_types[name]
+        try:
+            first = self.task_guard_index_value(initial, bindings, calls).constant
+            start = rt.for_bound(tuple(spec), first, initial.get('line'))
+            bindings[name] = _Value(start, spec=spec)
+            last = self.task_guard_index_value(final, bindings, calls).constant
+            stop = rt.for_bound(tuple(spec), last, final.get('line'))
+        except rt.KarelRuntimeError:
+            raise _TaskOrderUnknown() from None
+        step = 1 if direction == 'TO' else -1
+        for iterations, value in enumerate(range(start, stop + step, step)):
+            self.tick()
+            if iterations == MAX_LOOP_ITERATIONS:
+                raise _TaskOrderUnknown()
+            bindings[name] = _Value(value, spec=spec)
+            result = self.task_guard_routine_body(node['body'], routine, bindings, calls)
+            if result is not None:
+                return result
+        del bindings[name]
+        return None
 
     def task_guard_routine_select(self, node, value, bindings, calls):
         source, clauses = node['args']
