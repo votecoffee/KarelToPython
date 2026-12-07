@@ -4570,6 +4570,85 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
 
+    def test_linked_file_guard_discovers_only_reached_short_circuit_operands(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF NOT UNINIT(bank[cell_for(skip_extra OR checks[2])]) THEN READ bank[1](result) '
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[3] OF FILE checks:ARRAY[2] OF BOOLEAN skip_extra:BOOLEAN result,fallback:INTEGER',
+            'ROUTINE cell_for(ok:BOOLEAN):INTEGER BEGIN IF ok THEN RETURN 1 ELSE RETURN 3 ENDIF END cell_for',
+        )
+        for skip_extra, other, expected in ((True, False, 41), (False, False, 17), (False, True, 41)):
+            with self.subTest(skip_extra=skip_extra, other=other):
+                variables = [
+                    dict(program='MAIN', path='SKIP_EXTRA', type='BOOLEAN', value=skip_extra),
+                    dict(program='MAIN', path='CHECKS', type=['ARRAY', 2, ['BOOLEAN']],
+                         value=[{'uninitialized': True}, other]),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ]
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=variables)
+                doc = self.folder / f'file-selector-short-circuit-{skip_extra}-{other}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHECKS[2]', 'conditional'), ('FALLBACK', 'conditional'),
+                                  ('SKIP_EXTRA', 'required')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_skips_unreached_invalid_short_circuit_address(self):
+        for skip in (True, False):
+            with self.subTest(skip=skip):
+                main = self.module(
+                    'MAIN', "OPEN FILE bank[1]('RB','payload') routes[1].cell=1 bad_index=3 "
+                            f"skip_bad={'TRUE' if skip else 'FALSE'} "
+                            'IF NOT UNINIT(bank[routes[cell_for(skip_bad OR checks[bad_index])].cell]) '
+                            'THEN READ bank[1](result) ENDIF CLOSE FILE bank[1]',
+                    'TYPE route_t=STRUCTURE cell:INTEGER ENDSTRUCTURE '
+                    'VAR routes:ARRAY[2] OF route_t bank:ARRAY[1] OF FILE checks:ARRAY[2] OF BOOLEAN '
+                    'skip_bad:BOOLEAN bad_index,result:INTEGER',
+                    'ROUTINE cell_for(ok:BOOLEAN):INTEGER BEGIN IF ok THEN RETURN 1 ELSE RETURN 2 ENDIF END cell_for',
+                )
+                context = dict(files={'payload': {'hex': '29000000'}})
+                doc = self.folder / f'nested-short-circuit-address-{skip}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertEqual(report['complete'], skip, report['unresolved'])
+                result = runner.run_document(doc)['results']
+                if skip:
+                    self.assertEqual(report['inputs'], [])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('Array index 3 outside 1..2', result['error']['message'])
+
+    def test_linked_file_guard_counts_only_reached_short_circuit_cases(self):
+        for width, complete in ((23, True), (24, False)):
+            with self.subTest(width=width):
+                main = self.module(
+                    'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                            f'FOR i=1 TO {width} DO checks[i]=FALSE ENDFOR row_id=(row_input MOD {width})+1 '
+                            'IF NOT UNINIT(bank[cell_for(ready OR checks[row_id])]) THEN READ bank[1](result) '
+                            'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+                    f'VAR checks:ARRAY[{width}] OF BOOLEAN bank:ARRAY[3] OF FILE ready:BOOLEAN '
+                    'i,row_id,row_input,result,fallback:INTEGER',
+                    'ROUTINE cell_for(ok:BOOLEAN):INTEGER BEGIN IF ok THEN RETURN 1 ELSE RETURN 3 ENDIF END cell_for',
+                )
+                variables = [dict(program='MAIN', path='READY', type='BOOLEAN', value=False),
+                             dict(program='MAIN', path='ROW_INPUT', type='INTEGER', value=0),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=variables)
+                doc = self.folder / f'file-selector-short-circuit-budget-{width}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertEqual(report['complete'], complete, report['unresolved'])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 17)
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

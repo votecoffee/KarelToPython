@@ -64,7 +64,7 @@ def storage_projection(node, tick, max_depth, subscript_reads):
 
 
 def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, checked_routine=None,
-                      checked_projection=None, required=None, repeat_condition=False):
+                      checked_projection=None, required=None, repeat_condition=False, short_circuits=None):
     """Identify possible name reads and, when requested, unconditional reads."""
     names = {}
     pending = [(index, 0, True) for index in reversed(indices)]
@@ -100,8 +100,10 @@ def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, chec
             # Each capture runs before short-circuiting in the live test.
             pending.append((operand, depth + 1, True))
         elif kind == 'binary' and node.get('evaluation') == 'short-circuit':
-            if required is None or value not in ('AND', 'OR'):
+            if (required is None and short_circuits is None) or value not in ('AND', 'OR'):
                 return None
+            if short_circuits is not None:
+                short_circuits.add(id(node))
             left, right = node['args']
             pending.extend(((right, depth + 1, False), (left, depth + 1, always)))
         elif (kind == 'group' or kind == 'unary' and value in ('+', '-', 'NOT')

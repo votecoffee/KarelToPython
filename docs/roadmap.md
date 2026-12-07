@@ -227,7 +227,8 @@ document and reports changed, omitted and unresolved inputs.
    and checked helper calls. Checked `REPEAT` helpers also retain scalar `EVAL`
    captures across iterations. Subscripts and checked calls retain scalar
    fields and array cells reached through nested lookups with bounded variable
-   indexes. Each case keeps one value per storage cell.
+   indexes. Short-circuit Boolean expressions only read the operands used
+   by each case, which keeps one value per storage cell.
    Checked FILE `IF` and constant-label `SELECT` arms retain their file
    and variable state through
    bounded continuations and synchronized child pauses. Each feasible arm

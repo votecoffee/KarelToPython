@@ -1200,8 +1200,10 @@ ordinary declared storage. Its array indexes can use literals, visible
 declared constants, bounded variable values, and checked scalar operators,
 built-ins, or helpers. Discovery evaluates those indexes only when the
 guard reaches the operand. Nested lookups resolve the index before reading
-the selected cell. When different cases select different input cells,
-discovery can report those cells as conditional inputs. A value argument
+the selected cell. In short-circuit Boolean expressions, discovery reads
+the right operand only when the left operand requires it. Different cases
+can produce different conditional inputs. Discovery reports inputs and
+address errors only for lookups reached during evaluation. A value argument
 is evaluated at the call even when the routine does not use it.
 Discovery uses the same scalar conversions as execution for arguments,
 local assignments, and results.

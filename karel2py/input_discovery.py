@@ -116,6 +116,12 @@ class _TaskOrderUnknown(Exception):
     pass
 
 
+@dataclass
+class _GuardReadPending(Exception):
+    key: str | int
+    source: dict
+
+
 @dataclass(frozen=True)
 class _PathRecordSlot:
     path: '_Location'
@@ -5490,26 +5496,19 @@ class _Analyzer(TeachDiscovery):
             calls[id(call)] = checked
             return True
 
-        def reads_for(expressions, max_depth, *, short_circuit_reads=None):
-            return guard_index_names(
+        def reads_for(expressions, max_depth):
+            short_circuits = set()
+            reads = guard_index_names(
                 expressions, self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=max_depth,
                 checked_routine=lambda call: check_routine(call, self.plan, ()),
-                checked_projection=check_projection, required=short_circuit_reads)
+                checked_projection=check_projection, short_circuits=short_circuits)
+            return (reads, bool(short_circuits)) if reads is not None else None
 
         def subscript_reads(node, max_depth):
-            # Constant short-circuit expressions were already supported. A live
-            # storage read under a short-circuit operand still needs staged evaluation.
-            required = set()
-            reads = reads_for((node,), max_depth, short_circuit_reads=required)
-            if reads is None:
-                return None
-            for key in reads.keys() - required:
-                if type(key) is not str or self.task_guard_named_constant(key) is None:
-                    return None
-            return reads
+            return reads_for((node,), max_depth)
 
-        reads = reads_for(indices, MAX_CALL_DEPTH)
-        return (reads, calls, projections) if reads is not None else None
+        operands = reads_for(indices, MAX_CALL_DEPTH)
+        return (operands, calls, projections) if operands is not None else None
 
     def task_file_guard_operand(self, predicate, scope):
         while predicate['kind'] == 'group':
@@ -5638,10 +5637,10 @@ class _Analyzer(TeachDiscovery):
                     cell = self.child(parent, kind, operand, source)
                     expanded.append((cell, branch, observed))
                 elif kind == 'index' and parent.spec[0] == 'ARRAY':
-                    index, reads = operand
-                    for bindings, candidate, inputs in self.task_guard_binding_paths(
-                            reads, calls, projections, branch, observed):
-                        value = self.task_guard_index_value(index, bindings, calls).constant
+                    index, plan = operand
+                    for (selected,), candidate, inputs in self.task_guard_expression_paths(
+                            (index,), plan, calls, projections, branch, observed):
+                        value = selected.constant
                         if type(value) is not int:
                             raise _TaskOrderUnknown()
                         cell = self.child(parent, kind, value, source)
@@ -5683,17 +5682,46 @@ class _Analyzer(TeachDiscovery):
             paths = expanded
         return paths
 
+    def task_guard_expression_paths(self, expressions, plan, calls, projections, flow, required):
+        reads, short_circuit = plan
+        if not short_circuit:
+            for bindings, branch, observed in self.task_guard_binding_paths(reads, calls, projections, flow, required):
+                values = tuple(self.task_guard_index_value(expr, bindings, calls) for expr in expressions)
+                yield values, branch, observed
+            return
+
+        pending = [({}, flow, required)]
+        completed = 0
+        while pending:
+            bindings, branch, observed = pending.pop()
+            try:
+                values = tuple(self.task_guard_index_value(expr, bindings, calls, request_reads=True)
+                               for expr in expressions)
+            except _GuardReadPending as missing:
+                # Repeat the checked computation with the next reached read bound.
+                if missing.key not in reads:
+                    raise _TaskOrderUnknown() from None
+                next_paths = []
+                for value, candidate, inputs in self.task_guard_read_paths(
+                        missing.key, missing.source, calls, projections, branch, observed):
+                    next_paths.append((bindings | {missing.key: value}, candidate, inputs))
+                    if completed + len(pending) + len(next_paths) > MAX_SERVICE_CASES:
+                        raise _TaskOrderUnknown() from None
+                pending.extend(reversed(next_paths))
+            else:
+                completed += 1
+                yield values, branch, observed
+
     def task_guard_array_paths(self, root, node, flow, required):
         indices = node['args'][1:]
         shape = self.array_selection_shape(root, len(indices), allow_aggregate=True)
         checked = self.task_guard_indices(indices)
         if shape is None or checked is None:
             raise _TaskOrderUnknown()
-        reads, calls, projections = checked
+        plan, calls, projections = checked
         try:
-            paths = self.task_guard_binding_paths(reads, calls, projections, flow.copy(), required)
-            for bindings, candidate, observed in paths:
-                indices_at_case = [self.task_guard_index_value(index, bindings, calls) for index in indices]
+            paths = self.task_guard_expression_paths(indices, plan, calls, projections, flow.copy(), required)
+            for indices_at_case, candidate, observed in paths:
                 cells = self.array_choice_cells(root, shape, indices_at_case, node)
                 if cells is None or len(cells) != 1:
                     raise _TaskOrderUnknown()
@@ -5702,14 +5730,17 @@ class _Analyzer(TeachDiscovery):
             self.unresolved_at('dynamic-address', f'Computed index for {root.path} may fail or exceed analysis bounds', node)
             raise
 
-    def task_guard_index_value(self, node, names, calls, samples=None):
+    def task_guard_index_value(self, node, names, calls, samples=None, *, request_reads=False):
         self.tick()
         while node['kind'] == 'group':
             node = node['args'][0]
         kind, value = node['kind'], node['value']
         if kind in ('name', 'field', 'index'):
-            binding = names.get(value if kind == 'name' else id(node))
+            key = value if kind == 'name' else id(node)
+            binding = names.get(key)
             if binding is None:
+                if request_reads:
+                    raise _GuardReadPending(key, node)
                 raise _TaskOrderUnknown()
             return binding
         if kind == 'repeat_eval':
@@ -5718,33 +5749,36 @@ class _Analyzer(TeachDiscovery):
             return samples[id(node)]
         if kind == 'binary' and node.get('evaluation') == 'short-circuit':
             left, right = node['args']
-            first = self.task_guard_index_value(left, names, calls, samples)
+            first = self.task_guard_index_value(left, names, calls, samples, request_reads=request_reads)
             if type(first.constant) is not bool:
                 raise _TaskOrderUnknown()
             if first.constant == (value == 'OR'):
                 return first
-            second = self.task_guard_index_value(right, names, calls, samples)
+            second = self.task_guard_index_value(right, names, calls, samples, request_reads=request_reads)
             if type(second.constant) is not bool:
                 raise _TaskOrderUnknown()
             return second
         if kind in ('unary', 'binary'):
-            args = [self.task_guard_index_value(arg, names, calls, samples) for arg in node['args']]
+            args = [self.task_guard_index_value(arg, names, calls, samples, request_reads=request_reads)
+                    for arg in node['args']]
             return self.checked_task_operator(node, args)
         if kind == 'call':
             routine = calls.get(id(node))
             if routine is not None:
-                return self.task_guard_index_call(node, names, calls, routine, samples)
-            args = [self.checked_task_builtin_argument(node, index, self.task_guard_index_value(arg, names, calls, samples))
-                    for index, arg in enumerate(node['args'])]
+                return self.task_guard_index_call(node, names, calls, routine, samples, request_reads=request_reads)
+            args = []
+            for index, arg in enumerate(node['args']):
+                value = self.task_guard_index_value(arg, names, calls, samples, request_reads=request_reads)
+                args.append(self.checked_task_builtin_argument(node, index, value))
             return self.checked_task_builtin(node, args)
         if kind == 'real_literal':
             return _Value(float(value))
         return _Value(PREDEFINED_CONSTANTS.get(value, UNKNOWN) if kind == 'predefined' else value)
 
-    def task_guard_index_call(self, node, names, calls, routine, samples):
+    def task_guard_index_call(self, node, names, calls, routine, samples, *, request_reads):
         bindings = {name: _Value(value) for name, value in routine.constants.items()}
         for (formal, spec), mode, actual in zip(routine.parameters.items(), node['passing'], node['args'], strict=True):
-            value = self.task_guard_index_value(actual, names, calls, samples)
+            value = self.task_guard_index_value(actual, names, calls, samples, request_reads=request_reads)
             if mode == 'reference':
                 if not value.spec or not rt.parameter_accepts(tuple_spec(spec), tuple_spec(value.spec)):
                     raise _TaskOrderUnknown()
