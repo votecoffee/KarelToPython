@@ -68,7 +68,8 @@ from .inspection import (
     program_list_page, variable_list_page,
 )
 from .input_string_ranges import (
-    intersect_string_ranges, restrict_string_range, split_string_range, string_range_choices,
+    OPPOSITE_STRING_ORDER, StringDomain, intersect_string_ranges, project_lesser_string_ranges,
+    restrict_string_range, split_string_range, string_range_choices,
 )
 from .input_string_relations import (
     StringRelation, compare_string_groups, equal_string_group, merge_string_relations, unequal_string_neighbors,
@@ -6135,7 +6136,7 @@ class _Analyzer(TeachDiscovery):
                 if possible is not None and len(possible) == 1:
                     excluded.add(possible[0])
         values, bounds = self.restrict_string_facts(values, excluded, bounds, capacity)
-        return values, excluded, capacity, bounds
+        return StringDomain(values, excluded, capacity, bounds)
 
     @staticmethod
     def restrict_string_facts(values, excluded, bounds, capacity):
@@ -6178,15 +6179,7 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             for matched, narrowed in split_string_range(bounds, operator, limit, capacity, excluded):
                 branch = flow.copy()
-                if narrowed[0] == narrowed[1]:
-                    self.refine_task_branch_value(branch, location, (narrowed[0],))
-                else:
-                    branch.defined.add(location.key)
-                    branch.uninitialized.discard(location.key)
-                    if narrowed != bounds:
-                        branch.string_ranges[location.key] = narrowed
-                        if len(branch.string_ranges) > MAX_FACTS:
-                            raise _Limit('Analysis storage limit reached')
+                self.refine_task_string_range(branch, location, bounds, narrowed)
                 yield matched, branch, required
             return
         equal = operator == '='
@@ -6199,6 +6192,18 @@ class _Analyzer(TeachDiscovery):
         unmatched = flow.copy()
         self.refine_task_string_exclusions(unmatched, location, (limit,))
         yield not equal, unmatched, required
+
+    def refine_task_string_range(self, flow, location, bounds, narrowed):
+        if narrowed[0] == narrowed[1]:
+            self.refine_task_branch_value(flow, location, (narrowed[0],))
+        else:
+            key = location.key
+            flow.defined.add(key)
+            flow.uninitialized.discard(key)
+            if narrowed != bounds:
+                flow.string_ranges[key] = narrowed
+                if len(flow.string_ranges) > MAX_FACTS:
+                    raise _Limit('Analysis storage limit reached')
 
     def task_guard_integer_paths(self, loc, fact, operator, limit, flow, required):
         known = scalar_options(fact)
@@ -6243,9 +6248,13 @@ class _Analyzer(TeachDiscovery):
                 elif left_integral or right_integral:
                     yield from self.task_guard_integer_pair_paths(
                         operator, left, left_value, right, right_fact, candidate, inputs)
-                elif left_value.spec[0] == right_fact.spec[0] == 'STRING' and operator in ('=', '<>'):
-                    yield from self.task_guard_string_pair_paths(
-                        operator, left, left_value, right, right_fact, candidate, inputs)
+                elif left_value.spec[0] == right_fact.spec[0] == 'STRING':
+                    if operator in ('=', '<>'):
+                        yield from self.task_guard_string_pair_paths(
+                            operator, left, left_value, right, right_fact, candidate, inputs)
+                    else:
+                        yield from self.task_guard_ordered_string_pairs(
+                            operator, left, left_value, right, right_fact, candidate, inputs)
                 else:
                     for first, second in product(self.task_guard_finite_choices(left_value),
                                                  self.task_guard_finite_choices(right_fact)):
@@ -6254,6 +6263,57 @@ class _Analyzer(TeachDiscovery):
                         self.refine_task_branch_value(case, left, (first,))
                         self.refine_task_branch_value(case, right, (second,))
                         yield result.constant, case, inputs
+
+    def task_guard_ordered_string_pairs(self, operator, left, left_fact, right, right_fact, flow, required):
+        if self.leaf_uninitialized(left, flow) or self.leaf_uninitialized(right, flow):
+            raise _TaskOrderUnknown()
+        first = self.task_string_constraints(left, left_fact, flow)
+        second = self.task_string_constraints(right, right_fact, flow)
+        if first.choices == () or second.choices == ():
+            return
+
+        pair = frozenset((left.key, right.key))
+        equality = compare_string_groups(left.key, right.key, flow.string_relations)
+        if equality is True:
+            yield operator in ('<=', '>='), flow.copy(), required
+            return
+
+        difference = StringRelation(False, min(first.capacity, second.capacity))
+        if first.choices is not None or second.choices is not None:
+            # Capture the finite operand once per possibility, preserving the
+            # correlation between that value and the guard result.
+            if second.choices is None or (first.choices is not None
+                                          and len(first.choices) < len(second.choices)):
+                left, right = right, left
+                left_fact = right_fact
+                second = first
+                operator = REVERSED_COMPARISONS[operator]
+            for limit in second.choices:
+                branch = flow.copy()
+                self.refine_task_branch_value(branch, right, (limit,))
+                for matched, candidate, observed in self.task_guard_string_paths(
+                        left, left_fact, operator, limit, branch, required):
+                    comparison = operator if matched else OPPOSITE_STRING_ORDER[operator]
+                    if comparison in ('<', '>'):
+                        self.refine_task_string_relation(candidate, pair, difference)
+                    yield matched, candidate, observed
+            return
+
+        alternatives = ((True, operator), (False, OPPOSITE_STRING_ORDER[operator]))
+        for matched, comparison in alternatives:
+            strict = comparison in ('<', '>') or equality is False
+            if comparison in ('<', '<='):
+                left_part, right_part = project_lesser_string_ranges(first, second, strict=strict)
+            else:
+                right_part, left_part = project_lesser_string_ranges(second, first, strict=strict)
+            if left_part is None or right_part is None:
+                continue
+            branch = flow.copy()
+            self.refine_task_string_range(branch, left, first.bounds, left_part)
+            self.refine_task_string_range(branch, right, second.bounds, right_part)
+            if strict:
+                self.refine_task_string_relation(branch, pair, difference)
+            yield matched, branch, required
 
     def task_guard_string_pair_paths(self, operator, left, left_fact, right, right_fact, flow, required):
         if self.leaf_uninitialized(left, flow) or self.leaf_uninitialized(right, flow):

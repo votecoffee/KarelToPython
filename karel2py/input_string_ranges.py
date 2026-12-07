@@ -1,7 +1,20 @@
 """Closed intervals in Pythonic ASCII STRING order."""
 
+from typing import NamedTuple
+
+
 FIRST_CHAR = '\x00'
 LAST_CHAR = '\x7f'
+
+
+OPPOSITE_STRING_ORDER = {'<': '>=', '<=': '>', '>': '<=', '>=': '<'}
+
+
+class StringDomain(NamedTuple):
+    choices: tuple[str, ...] | None
+    excluded: set[str] | frozenset[str]
+    capacity: int
+    bounds: tuple[str, str] | None
 
 
 def next_ascii_string(value, capacity):
@@ -79,3 +92,16 @@ def string_range_choices(bounds, capacity, excluded, limit):
             values.append(lower)
         lower = next_ascii_string(lower, capacity)
     return tuple(values)
+
+
+def project_lesser_string_ranges(left, right, *, strict):
+    """Project a less-than comparison onto both nonempty operand domains."""
+    left_min, left_max = left.bounds
+    right_min, right_max = right.bounds
+    upper = previous_ascii_string(right_max, left.capacity) if strict else right_max
+    lower = next_ascii_string(left_min, right.capacity) if strict else left_min
+    if upper is None or lower is None:
+        return None, None
+    left_part = restrict_string_range((left_min, min(left_max, upper)), left.capacity, left.excluded)
+    right_part = restrict_string_range((max(right_min, lower), right_max), right.capacity, right.excluded)
+    return left_part, right_part

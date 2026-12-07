@@ -1204,8 +1204,14 @@ and exclusive endpoints, and equal cells that share the range. A small range
 can supply concrete values for an exhaustive `SELECT`, and a larger one can
 rule out labels outside the range. The range can survive a branch join and
 a synchronized pause. Writes to the cell discard its previous range.
-Discovery also follows ordering between bounded operands or between two
-references to the same cell.
+For ordered comparisons between cells, a finite operand is split into
+its possible values so the guard result stays associated with the value
+that led to it. With two ranges, discovery narrows each operand using the
+other operand's endpoints. Disjoint ranges can settle the comparison,
+and a strict outcome establishes inequality for later `CASE` dispatch.
+Overlapping ranges can still admit both outcomes. The range analysis
+retains bounds for each cell and the inequality implied by a strict
+outcome.
 Two integer cells can be compared when at least one has a bounded set of
 alternatives. A known fractional REAL bound narrows the integer cell to
 the values that satisfy the comparison. A successful range check narrows
