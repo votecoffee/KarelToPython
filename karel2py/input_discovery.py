@@ -67,6 +67,7 @@ from .inspection import (
     effective_program_list_options, merge_program_record, program_attribute_key, program_attribute_value,
     program_list_page, variable_list_page,
 )
+from .input_string_order import STRING_ORDER_SIGNS, merge_string_orders, possible_string_orders
 from .input_string_ranges import (
     OPPOSITE_STRING_ORDER, StringDomain, intersect_string_ranges, project_lesser_string_ranges,
     restrict_string_range, split_string_range, string_range_choices,
@@ -555,6 +556,8 @@ class _Flow:
     # Each pair records equality and the smaller capacity of its two STRING cells.
     string_relations: dict = field(default_factory=dict)
     string_ranges: dict = field(default_factory=dict)
+    # Directed keys record <=, strengthened to < when the value is True.
+    string_orders: dict = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -568,7 +571,7 @@ class _Flow:
                      self.position_cells.copy(),self.position_order_unknown,self.robot_tables.copy(),
                      self.teach.copy(), self.scalar_choices.copy(), self.task_queues.copy(), self.task_file_outputs,
                      self.integer_bounds.copy(), self.string_exclusions.copy(), self.string_relations.copy(),
-                     self.string_ranges.copy())
+                     self.string_ranges.copy(), self.string_orders.copy())
 
     def take(self, other):
         self.handlers = other.handlers
@@ -599,6 +602,7 @@ class _Flow:
         self.string_exclusions = other.string_exclusions
         self.string_relations = other.string_relations
         self.string_ranges = other.string_ranges
+        self.string_orders = other.string_orders
 
 
 def _merge_string_exclusions(flows, constants, choices):
@@ -742,6 +746,9 @@ def _merge(flows):
     relations = merge_string_relations(
         ((flow.string_relations, flow.constants, flow.defined) for flow in live), MAX_SERVICE_CASES,
     )
+    orders = merge_string_orders(
+        ((flow.string_orders, flow.string_relations, flow.constants, flow.defined) for flow in live), MAX_SERVICE_CASES,
+    )
     return _Flow(set.intersection(*(flow.defined for flow in live)),
                  set.intersection(*(flow.assigned for flow in live)),
                  set.union(*(flow.maybe for flow in live)),constants,False,any(flow.opaque for flow in live),
@@ -756,7 +763,7 @@ def _merge(flows):
                  RobotTableFacts.merge([flow.robot_tables for flow in live]),
                  TeachFacts.merge([flow.teach for flow in live], _merged_value), choices, queues, files, bounds,
                  _merge_string_exclusions(live, constants, choices), relations,
-                 _merge_string_ranges(live, constants, choices))
+                 _merge_string_ranges(live, constants, choices), orders)
 
 
 def _path_record_identity(part):
@@ -893,6 +900,7 @@ class _Analyzer(TeachDiscovery):
         flow.task_order_unknown = True
         flow.task_file_outputs = None
         flow.string_relations.clear()
+        flow.string_orders.clear()
 
     def opaque(self, flow, *, activation=True, task_order=True):
         if activation:
@@ -904,6 +912,7 @@ class _Analyzer(TeachDiscovery):
         flow.integer_bounds.clear()
         flow.string_exclusions.clear()
         flow.string_relations.clear()
+        flow.string_orders.clear()
         flow.string_ranges.clear()
         flow.task_queues.clear()
         flow.task_file_outputs = None
@@ -1851,10 +1860,12 @@ class _Analyzer(TeachDiscovery):
                 if len(flow.changed_path_aggregates) > MAX_FACTS:
                     raise _Limit('Analysis storage limit reached')
         stored=self.stored(loc,value,leaves,node)
-        if flow.string_relations:
+        if flow.string_relations or flow.string_orders:
             written = {leaf.key for leaf in leaves}
             flow.string_relations = {pair: relation for pair, relation in flow.string_relations.items()
                                      if pair.isdisjoint(written)}
+            flow.string_orders = {pair: strict for pair, strict in flow.string_orders.items()
+                                  if all(key not in written for key in pair)}
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
@@ -6272,36 +6283,33 @@ class _Analyzer(TeachDiscovery):
         if first.choices == () or second.choices == ():
             return
 
-        pair = frozenset((left.key, right.key))
-        equality = compare_string_groups(left.key, right.key, flow.string_relations)
-        if equality is True:
-            yield operator in ('<=', '>='), flow.copy(), required
-            return
+        if first.choices is not None and (second.choices is None or len(first.choices) < len(second.choices)):
+            left, right = right, left
+            left_fact, right_fact = right_fact, left_fact
+            first, second = second, first
+            operator = REVERSED_COMPARISONS[operator]
+        possible = possible_string_orders(left.key, right.key, flow.string_orders, flow.string_relations)
+        capacity = min(first.capacity, second.capacity)
+        for matched, comparison in ((True, operator), (False, OPPOSITE_STRING_ORDER[operator])):
+            allowed = possible & STRING_ORDER_SIGNS[comparison]
+            if not allowed:
+                continue
+            if allowed == {0}:
+                for equal, branch, observed in self.task_guard_string_pair_paths(
+                        '=', left, left_fact, right, right_fact, flow, required):
+                    if equal:
+                        yield matched, branch, observed
+                continue
 
-        difference = StringRelation(False, min(first.capacity, second.capacity))
-        if first.choices is not None or second.choices is not None:
-            # Capture the finite operand once per possibility, preserving the
-            # correlation between that value and the guard result.
-            if second.choices is None or (first.choices is not None
-                                          and len(first.choices) < len(second.choices)):
-                left, right = right, left
-                left_fact = right_fact
-                second = first
-                operator = REVERSED_COMPARISONS[operator]
-            for limit in second.choices:
-                branch = flow.copy()
-                self.refine_task_branch_value(branch, right, (limit,))
-                for matched, candidate, observed in self.task_guard_string_paths(
-                        left, left_fact, operator, limit, branch, required):
-                    comparison = operator if matched else OPPOSITE_STRING_ORDER[operator]
-                    if comparison in ('<', '>'):
-                        self.refine_task_string_relation(candidate, pair, difference)
+            strict = 0 not in allowed
+            comparison = comparison[0] if strict else comparison
+            if second.choices is not None:
+                for candidate, observed in self.task_ordered_string_value_paths(
+                        comparison, left, left_fact, right, second.choices, flow, required):
+                    self.refine_task_string_order(candidate, left, right, comparison, capacity)
                     yield matched, candidate, observed
-            return
+                continue
 
-        alternatives = ((True, operator), (False, OPPOSITE_STRING_ORDER[operator]))
-        for matched, comparison in alternatives:
-            strict = comparison in ('<', '>') or equality is False
             if comparison in ('<', '<='):
                 left_part, right_part = project_lesser_string_ranges(first, second, strict=strict)
             else:
@@ -6311,15 +6319,37 @@ class _Analyzer(TeachDiscovery):
             branch = flow.copy()
             self.refine_task_string_range(branch, left, first.bounds, left_part)
             self.refine_task_string_range(branch, right, second.bounds, right_part)
-            if strict:
-                self.refine_task_string_relation(branch, pair, difference)
+            self.refine_task_string_order(branch, left, right, comparison, capacity)
             yield matched, branch, required
+
+    def task_ordered_string_value_paths(self, comparison, left, left_fact, right, choices, flow, required):
+        for limit in choices:
+            branch = flow.copy()
+            self.refine_task_branch_value(branch, right, (limit,))
+            for holds, candidate, observed in self.task_guard_string_paths(
+                    left, left_fact, comparison, limit, branch, required):
+                if holds:
+                    yield candidate, observed
+
+    def refine_task_string_order(self, flow, left, right, comparison, capacity):
+        lower, upper = (left.key, right.key) if comparison[0] == '<' else (right.key, left.key)
+        strict = len(comparison) == 1
+        pair = (lower, upper)
+        flow.defined.update(pair)
+        flow.uninitialized.difference_update(pair)
+        if pair in flow.string_orders or len(flow.string_orders) < MAX_SERVICE_CASES:
+            flow.string_orders[pair] = strict or flow.string_orders.get(pair, False)
+        if strict:
+            self.refine_task_string_relation(flow, frozenset(pair), StringRelation(False, capacity))
 
     def task_guard_string_pair_paths(self, operator, left, left_fact, right, right_fact, flow, required):
         if self.leaf_uninitialized(left, flow) or self.leaf_uninitialized(right, flow):
             raise _TaskOrderUnknown()
         pair = frozenset((left.key, right.key))
-        known = compare_string_groups(left.key, right.key, flow.string_relations)
+        possible = possible_string_orders(left.key, right.key, flow.string_orders, flow.string_relations)
+        if not possible:
+            return
+        known = True if possible == {0} else False if 0 not in possible else None
         capacity = min(self.task_guard_string_capacity(left_fact), self.task_guard_string_capacity(right_fact))
         right_choices = scalar_options(right_fact)
         if not right_choices:
@@ -9828,6 +9858,8 @@ class _Analyzer(TeachDiscovery):
         flow.string_ranges = {key: bounds for key, bounds in flow.string_ranges.items() if key[1] != owner}
         flow.string_relations = {pair: relation for pair, relation in flow.string_relations.items()
                                  if all(key[1] != owner for key in pair)}
+        flow.string_orders = {pair: strict for pair, strict in flow.string_orders.items()
+                              if all(key[1] != owner for key in pair)}
         flow.path_orders = {key: order for key, order in flow.path_orders.items() if key is None or key[1] != owner}
         flow.retired_paths = {key: order for key, order in flow.retired_paths.items() if key[0][1] != owner}
         flow.record_storage = {key: stored for key, stored in flow.record_storage.items() if key[1] != owner}
