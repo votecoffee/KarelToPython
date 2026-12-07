@@ -1229,8 +1229,11 @@ write. This includes comparisons proved through an intermediate cell
 that the write replaces. Those facts can also survive a routine returning
 and discarding its local STRING cells. When a checked local or linked routine
 ends with an IF whose two arms return Boolean results, discovery can follow
-the corresponding arm of the caller's IF before joining the paths. This
-keeps the result associated with any STRING facts proved in the routine.
+the corresponding arm of the caller's IF or SELECT before joining the paths.
+If the caller stores the result, discovery can also carry it and its STRING
+facts through a short sequence of checked statements or a synchronized
+pause. The assignment resolves its target after the routine returns, and a
+later write to that target replaces the saved Boolean.
 Two integer cells can be compared when at least one has a bounded set of
 alternatives. A known fractional REAL bound narrows the integer cell to
 the values that satisfy the comparison. A successful range check narrows

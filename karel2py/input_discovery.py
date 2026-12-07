@@ -5483,8 +5483,8 @@ class _Analyzer(TeachDiscovery):
             self.task_blocks = ()
             self.checked_entry_segment = False
 
-    def task_frame_plan(self):
-        owner = self.frames[-1]['key'][0] if self.frames else self.task_roots[-1]
+    def task_frame_plan(self, *, skip=0):
+        owner = self.frames[-1 - skip]['key'][0] if len(self.frames) > skip else self.task_roots[-1]
         return self.linked_plans[owner]
 
     def scheduled_segment(self, blocks, child, rules, *, stop_depth=0):
@@ -6614,27 +6614,47 @@ class _Analyzer(TeachDiscovery):
                 body = node['body'] if selected else node['alternate']
                 yield ((body, 0),), branch, required
 
-        # A terminal guard in a predicate routine can return a different
-        # Boolean on each path. Run each caller arm before joining its facts.
         invocation = blocks[-2] if len(blocks) >= 3 else None
-        if (isinstance(invocation, _TaskRoutine) and isinstance(invocation.consumer, dict)
-                and invocation.consumer['kind'] == 'if'
+        if (isinstance(invocation, _TaskRoutine) and invocation.frame['result'] == ['BOOLEAN']
                 and blocks[-1][1] == len(blocks[-1][0])
                 and all(arm and arm[-1]['kind'] == 'return' for arm in (node['body'], node['alternate']))):
-            caller_depth = len(blocks) - 2
-            outcomes = self.run_task_branches(blocks, flow, rules, arms(), stop_depth=caller_depth)
-            if len(outcomes) > 1:
-                del blocks[caller_depth:]
-                self.frames.pop()
-                self.plan = self.task_frame_plan()
-            return None
+            consumer = invocation.consumer
+            if isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)) or (
+                    isinstance(consumer, dict) and consumer['kind'] in ('if', 'select')):
+                return self.run_task_predicate_returns(blocks, flow, rules, arms(), consumer)
         if guard_reads_call(guard, 'UNINIT'):
             window = self.task_file_outcome_window(blocks)
             return self.run_task_file_outcomes(blocks, flow, rules, window, arms())
         self.run_task_branches(blocks, flow, rules, arms())
         return None
 
-    def run_task_branches(self, blocks, flow, rules, candidates, *, stop_depth=None):
+    def run_task_predicate_returns(self, blocks, flow, rules, arms, consumer):
+        # Keep each return value and its facts together until the caller has
+        # handled that value. A stored Boolean can be read by later statements.
+        depth = len(blocks) - 2
+        prefix = blocks
+        pause = False
+        if isinstance(consumer, _TaskAssignment):
+            window = self.task_file_outcome_window(blocks[:depth], plan=self.task_frame_plan(skip=1))
+            if window is not None:
+                end, pause = window
+                body, start = blocks[depth - 1]
+                # Run this slice after assigning the return value, then rejoin
+                # at the first caller statement outside the slice.
+                prefix = [*blocks[:depth - 1], (body, end + int(pause)),
+                          (body[start:end], 0), *blocks[depth:]]
+        outcomes = self.run_task_branches(blocks, flow, rules, arms, stop_depth=depth, prefix=prefix)
+        if len(outcomes) == 1:
+            return None
+        blocks[:] = prefix[:depth]
+        self.frames.pop()
+        self.plan = self.task_frame_plan()
+        if pause:
+            cases = tuple(_PausedFileOutcome(branch) for branch in outcomes)
+            return _Suspension(tuple(blocks), flow.copy(), cases)
+        return None
+
+    def run_task_branches(self, blocks, flow, rules, candidates, *, stop_depth=None, prefix=None):
         arms = []
         for candidate in candidates:
             arms.append(candidate)
@@ -6649,14 +6669,15 @@ class _Analyzer(TeachDiscovery):
         if not arms or self.task_branch_depth >= MAX_CALL_DEPTH:
             raise _TaskOrderUnknown()
 
-        base = blocks if stop_depth is None else blocks[:stop_depth]
+        prefix = blocks if prefix is None else prefix
+        base = prefix[:stop_depth]
         caller_plan, caller_frames, caller_blocks = self.plan, self.frames, self.task_blocks
         caller_observer = self.required_input_observer
         outcomes, required = [], []
         self.task_branch_depth += 1
         try:
             for frames, branch, inputs in arms:
-                fork = [*blocks, *frames]
+                fork = [*prefix, *frames]
                 self.plan = caller_plan
                 self.frames = caller_frames.copy()
                 self.task_blocks = fork
@@ -7085,12 +7106,12 @@ class _Analyzer(TeachDiscovery):
 
         return self.run_task_file_outcomes(blocks, flow, scope, window, cases())
 
-    def task_file_outcome_window(self, blocks):
+    def task_file_outcome_window(self, blocks, *, plan=None):
         checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
         if not (checked_entry or self.checked_child_segment) or not blocks or not isinstance(blocks[-1], tuple):
             return None
         body, index = blocks[-1]
-        end = named_file_continuation_end(self.plan, body, index, tick=self.tick)
+        end = named_file_continuation_end(self.plan if plan is None else plan, body, index, tick=self.tick)
         pause = self.checked_child_segment and end < len(body) and explicit_pause(body[end])
         return (end, pause) if end != index or pause else None
 

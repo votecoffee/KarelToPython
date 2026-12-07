@@ -8576,6 +8576,66 @@ END CHILD
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_file_guard_uses_assigned_string_predicate_after_pause(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR seed:STRING[1] left_tag,right_tag:STRING[4] accepted:BOOLEAN
+    bank:ARRAY[1] OF FILE result,fallback,extra:INTEGER
+ROUTINE ordered(seed:STRING[1]; left_tag,right_tag:STRING[4]):BOOLEAN
+VAR local_tag:STRING[1]
+BEGIN
+  local_tag=seed
+  IF (left_tag<=local_tag) AND (local_tag<right_tag) THEN
+    RETURN TRUE
+  ELSE
+    RETURN FALSE
+  ENDIF
+END ordered
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  accepted=ordered(seed,left_tag,right_tag)
+  PAUSE
+  IF accepted THEN
+    IF right_tag<=left_tag THEN
+      result=extra
+    ELSE
+      READ bank[1](result)
+    ENDIF
+  ELSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        cases = (
+            (False, 'A', 'A', 'Z', 41), (False, 'X', 'Z', 'A', 17), (False, 'Z', 'A', 'Z', 17),
+            (True, 'X', 'Z', 'A', 83),
+        )
+        for overwrite, seed, left, right, expected in cases:
+            with self.subTest(overwrite=overwrite, seed=seed, left=left, right=right):
+                variables = [dict(program='CHILD', path='SEED', type=['STRING', 1], value=seed),
+                             dict(program='CHILD', path='LEFT_TAG', type=['STRING', 4], value=left),
+                             dict(program='CHILD', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                source = child
+                inputs = {'FALLBACK', 'LEFT_TAG', 'RIGHT_TAG', 'SEED'}
+                if overwrite:
+                    source = child.replace('  PAUSE',
+                                           '  PAUSE\n  accepted=TRUE')
+                    variables.append(dict(program='CHILD', path='EXTRA', type='INTEGER', value=83))
+                    inputs = (inputs - {'FALLBACK'}) | {'EXTRA'}
+                report, result = self.prepare([('MAIN', main), ('CHILD', source)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional') for name in sorted(inputs)])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

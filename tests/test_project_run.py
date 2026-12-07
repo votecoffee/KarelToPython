@@ -5665,6 +5665,53 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertEqual(result['status'], 'completed', result['error'])
                     self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_string_routine_assignment_and_select_keep_return_facts(self):
+        signature = 'ROUTINE accepts(seed:STRING[1]; left_tag,right_tag:STRING[4]; slot:INTEGER):BOOLEAN'
+        implementation = (
+            signature + ' VAR local_tag:STRING[1] BEGIN local_tag=seed slot=2 '
+            "IF (left_tag=local_tag) AND (local_tag=right_tag) AND (local_tag<>'X') "
+            'THEN RETURN TRUE ELSE RETURN FALSE ENDIF END accepts'
+        )
+        open_bank = "OPEN FILE bank[1]('RB','payload') slot=1 "
+        read_branch = (
+            "SELECT right_tag OF CASE('X','AA'): result=impossible "
+            "CASE('Z'): READ bank[STR_LEN(left_tag)](result) ELSE: result=fallback ENDSELECT "
+        )
+        declarations = ('VAR seed:STRING[1] left_tag,right_tag:STRING[4] flags:ARRAY[2] OF BOOLEAN slot:INTEGER '
+                        'bank:ARRAY[1] OF FILE result,fallback,impossible:INTEGER')
+        library = self.module('LIB', declarations='', routines=implementation)
+        for selected in (False, True):
+            if selected:
+                selection = ('SELECT accepts(seed,left_tag,right_tag,slot) OF CASE(TRUE): ' + read_branch
+                             + 'CASE(FALSE): result=fallback ENDSELECT ')
+                routines = implementation
+            else:
+                selection = ('flags[slot]=accepts(seed,left_tag,right_tag,slot) IF flags[2] THEN ' + read_branch
+                             + 'ELSE result=fallback ENDIF ')
+                routines = signature + ' FROM LIB'
+            main = self.module('MAIN', open_bank + selection + 'CLOSE FILE bank[1] result=result+1',
+                               declarations, routines)
+            modules = [main] if selected else [main, library]
+            for seed, left, right, expected in (('Z', 'Z', 'Z', 42), ('X', 'X', 'X', 18), ('A', 'A', 'AA', 18)):
+                with self.subTest(selected=selected, seed=seed, left=left, right=right):
+                    variables = [dict(program='MAIN', path='SEED', type=['STRING', 1], value=seed),
+                                 dict(program='MAIN', path='LEFT_TAG', type=['STRING', 4], value=left),
+                                 dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                                 dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                    doc = self.folder / f'stored-predicate-{selected}-{seed}-{left}-{right}.run.json'
+                    report = create_project_document(
+                        modules, doc, entry='MAIN', discover=True,
+                        context=dict(files={'payload': {'hex': '29000000'}}, variables=variables),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']},
+                                     {'FALLBACK', 'LEFT_TAG', 'RIGHT_TAG', 'SEED'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+                    if not selected:
+                        self.assertIs(result['programs']['MAIN']['values']['FLAGS'][1], expected == 42)
+
     def test_linked_string_order_discards_a_comparison_after_aliased_write(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') IF left_tag<right_tag THEN "
