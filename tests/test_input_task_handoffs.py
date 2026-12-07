@@ -8102,6 +8102,68 @@ END CHILD
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_file_guard_keeps_merged_string_inequality_across_shared_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR tags:ARRAY[4] OF STRING[4] bank:ARRAY[1] OF FILE choose:BOOLEAN
+    result,offset,fallback,impossible:INTEGER
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF choose THEN
+    IF (tags[1]=tags[2]) AND (tags[2]<>tags[4]) THEN
+      offset=1
+    ELSE
+      tags[1]='ALT'
+      tags[4]='RUN'
+      offset=2
+    ENDIF
+  ELSE
+    IF (tags[1]=tags[3]) AND (tags[3]<>tags[4]) THEN
+      offset=3
+    ELSE
+      tags[1]='ALT'
+      tags[4]='RUN'
+      offset=4
+    ENDIF
+  ENDIF
+  PAUSE
+  IF (tags[4]='RUN') AND NOT UNINIT(bank[1]) THEN
+    SELECT tags[1] OF
+    CASE('RUN'):
+      result=impossible
+    CASE('ALT'):
+      READ bank[STR_LEN(tags[1])-2](result)
+      result=result+offset
+    ELSE:
+      result=fallback
+    ENDSELECT
+  ELSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        cases = ((True, ['ALT', 'ALT', '', 'RUN'], 42), (False, ['ALT', '', 'ALT', 'RUN'], 44),
+                 (False, ['RUN', '', 'RUN', 'RUN'], 45), (True, ['X', 'X', '', 'RUN'], 17))
+        for choose, tags, expected in cases:
+            with self.subTest(choose=choose, tags=tags):
+                variables = [dict(program='CHILD', path='TAGS', type=['ARRAY', 4, ['STRING', 4]], value=tags),
+                             dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                           for name in ('CHOOSE', 'FALLBACK', 'TAGS[1]', 'TAGS[2]',
+                                                        'TAGS[3]', 'TAGS[4]')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

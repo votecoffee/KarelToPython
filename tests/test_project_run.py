@@ -5278,6 +5278,78 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_string_pair_merges_different_equality_proofs_and_capacities(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF choose THEN '
+                    'IF (prefs.alpha=prefs.narrow_peer) AND (prefs.narrow_peer=prefs.omega) THEN '
+                    "offset=1 ELSE prefs.alpha='X' prefs.omega='X' offset=2 ENDIF "
+                    'ELSE '
+                    'IF (prefs.alpha=prefs.wide_peer) AND (prefs.wide_peer=prefs.omega) THEN '
+                    "offset=3 ELSE prefs.alpha='RUN' prefs.omega='RUN' offset=4 ENDIF ENDIF "
+                    'SELECT prefs.alpha OF CASE(prefs.omega): '
+                    "IF prefs.omega='HUGE' THEN result=impossible ELSE "
+                    "IF prefs.omega='RUN' THEN READ bank[STR_LEN(prefs.alpha)-2](result) "
+                    'result=result+offset+bonus ELSE result=fallback ENDIF ENDIF '
+                    'ELSE: result=impossible ENDSELECT CLOSE FILE bank[1]',
+            'TYPE pref_t=STRUCTURE alpha:STRING[4] narrow_peer:STRING[1] wide_peer:STRING[3] omega:STRING[4] '
+            'ENDSTRUCTURE VAR prefs:pref_t bank:ARRAY[1] OF FILE choose:BOOLEAN '
+            'offset,result,bonus,fallback,impossible:INTEGER',
+        )
+        schema = ['STRUCTURE', 'PREF_T', [['ALPHA', ['STRING', 4]], ['NARROW_PEER', ['STRING', 1]],
+                                          ['WIDE_PEER', ['STRING', 3]], ['OMEGA', ['STRING', 4]]]]
+        cases = ((True, ('X', 'X', 'RUN', 'X'), 17), (False, ('RUN', 'X', 'RUN', 'RUN'), 45),
+                 (False, ('ALT', 'X', 'RUN', 'X'), 46))
+        for choose, tags, expected in cases:
+            with self.subTest(choose=choose, tags=tags):
+                variables = [dict(program='MAIN', path='PREFS', type=schema,
+                                  value=dict(zip(('ALPHA', 'NARROW_PEER', 'WIDE_PEER', 'OMEGA'), tags, strict=True))),
+                             dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='BONUS', type='INTEGER', value=1),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / ('merged-equality-' + str(choose) + '-'.join(tags) + '.run.json')
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('BONUS', 'conditional'), ('CHOOSE', 'required'), ('FALLBACK', 'conditional'),
+                    ('PREFS.ALPHA', 'required'), ('PREFS.NARROW_PEER', 'conditional'),
+                    ('PREFS.OMEGA', 'conditional'), ('PREFS.WIDE_PEER', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_string_pair_drops_equality_when_predecessor_proves_inequality(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF choose THEN IF (tags[1]=tags[2]) AND (tags[2]=tags[3]) THEN offset=1 '
+                    "ELSE tags[1]='RUN' tags[3]='RUN' offset=2 ENDIF "
+                    "ELSE tags[1]='RUN' tags[3]='STOP' offset=3 ENDIF "
+                    'SELECT tags[1] OF CASE(tags[3]): READ bank[1](result) result=result+offset '
+                    'ELSE: result=fallback ENDSELECT CLOSE FILE bank[1]',
+            'VAR tags:ARRAY[3] OF STRING[4] bank:ARRAY[1] OF FILE choose:BOOLEAN result,offset,fallback:INTEGER',
+        )
+        for choose, expected in ((True, 42), (False, 17)):
+            with self.subTest(choose=choose):
+                variables = [dict(program='MAIN', path='TAGS', type=['ARRAY', 3, ['STRING', 4]],
+                                  value=['RUN', 'RUN', 'RUN']),
+                             dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'conflicting-equality-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('CHOOSE', 'required'), ('FALLBACK', 'conditional'), ('TAGS[1]', 'conditional'),
+                    ('TAGS[2]', 'conditional'), ('TAGS[3]', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_select_equality_leaves_unbounded_file_index_partial(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') "

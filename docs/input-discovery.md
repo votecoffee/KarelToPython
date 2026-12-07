@@ -1193,8 +1193,11 @@ synchronized pause. A later guard can narrow one cell and another cell
 proved equal to it can supply that value to a FILE subscript or an
 aggregate read. A known value on the unequal side rules out the same
 value in the other cell. The comparison survives a branch join when all
-continuing paths agree. A write to either cell discards the relation,
-including a write through a routine reference or enclosing aggregate.
+continuing paths prove it, including proofs through different equal cells
+or known values. For equal cells, the joined length limit covers the
+longest value allowed on any continuing path. A write to either cell
+discards the relation, including a write through a routine reference or
+enclosing aggregate.
 Discovery follows STRING ordering when the possible values are bounded or
 both operands refer to the same cell.
 Two integer cells can be compared when at least one has a bounded set of

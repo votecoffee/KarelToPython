@@ -68,7 +68,7 @@ from .inspection import (
     program_list_page, variable_list_page,
 )
 from .input_string_relations import (
-    StringRelation, compare_string_groups, equal_string_group, unequal_string_neighbors,
+    StringRelation, compare_string_groups, equal_string_group, merge_string_relations, unequal_string_neighbors,
 )
 from .input_value_conversions import (
     MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
@@ -713,8 +713,9 @@ def _merge(flows):
     files = first.task_file_outputs
     if any(other.task_file_outputs != files for other in live[1:]):
         files = None
-    relations = {pair: relation for pair, relation in first.string_relations.items()
-                 if all(other.string_relations.get(pair) == relation for other in live[1:])}
+    relations = merge_string_relations(
+        ((flow.string_relations, flow.constants, flow.defined) for flow in live), MAX_SERVICE_CASES,
+    )
     return _Flow(set.intersection(*(flow.defined for flow in live)),
                  set.intersection(*(flow.assigned for flow in live)),
                  set.union(*(flow.maybe for flow in live)),constants,False,any(flow.opaque for flow in live),
@@ -6227,8 +6228,12 @@ class _Analyzer(TeachDiscovery):
     def refine_task_string_relation(flow, pair, relation):
         flow.defined.update(pair)
         flow.uninitialized.difference_update(pair)
-        if pair in flow.string_relations or len(flow.string_relations) < MAX_SERVICE_CASES:
-            flow.string_relations[pair] = relation
+        previous = flow.string_relations.get(pair)
+        if previous is None and len(flow.string_relations) >= MAX_SERVICE_CASES:
+            return
+        if previous is not None and previous.equal and relation.equal:
+            relation = StringRelation(True, min(previous.capacity, relation.capacity))
+        flow.string_relations[pair] = relation
 
     @staticmethod
     def task_guard_integer_choices(fact):

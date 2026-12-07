@@ -1,6 +1,7 @@
 """Bounded equality and inequality reasoning over canonical STRING cells."""
 
 from dataclasses import dataclass
+from itertools import chain, combinations
 
 
 @dataclass(frozen=True)
@@ -48,3 +49,74 @@ def compare_string_groups(left, right, relations):
         if not right_peers.isdisjoint(unequal):
             return False
     return None
+
+
+def merge_string_relations(paths, limit):
+    """Keep bounded comparisons proved by every continuing path."""
+    paths = tuple(paths)
+    first = paths[0][0]
+    if all(relations == first for relations, _, _ in paths[1:]):
+        return first.copy()
+
+    endpoints = [set().union(*relations) for relations, _, _ in paths]
+    eligible = set().union(*endpoints)
+    for keys, (_, constants, defined) in zip(endpoints, paths, strict=True):
+        eligible = {key for key in eligible & defined if key in keys or type(constants.get(key)) is str}
+    if len(eligible) < 2:
+        return {}
+
+    # Try existing links before implied pairs so the budget preserves direct evidence.
+    shared = (pair for pair in first if all(pair in relations for relations, _, _ in paths[1:]))
+    direct = (pair for relations, _, _ in paths for pair in relations)
+    implied = (frozenset(pair) for keys in endpoints
+               for pair in combinations(sorted(keys & eligible, key=repr), 2))
+    seen = set()
+    merged = {}
+    proofs = [_string_path_proof(relations, constants, defined) for relations, constants, defined in paths]
+    for pair in chain(shared, direct, implied):
+        if pair in seen or not pair <= eligible:
+            continue
+        seen.add(pair)
+        left, right = pair
+        relation = proofs[0](left, right)
+        if relation is None:
+            continue
+        capacity = relation.capacity
+        for proof in proofs[1:]:
+            alternative = proof(left, right)
+            if alternative is None or alternative.equal != relation.equal:
+                break
+            capacity = max(capacity, alternative.capacity)
+        else:
+            merged[pair] = StringRelation(relation.equal, capacity)
+            if len(merged) == limit:
+                break
+    return merged
+
+
+def _string_path_proof(relations, constants, defined):
+    groups = {}
+
+    def group(key):
+        if key not in groups:
+            peers, capacity = equal_string_group(key, relations)
+            known = {constants[peer] for peer in peers & defined if type(constants.get(peer)) is str}
+            value = next(iter(known)) if len(known) == 1 else None
+            if value is not None:
+                capacity = min(capacity, len(value))
+            facts = peers, capacity, unequal_string_neighbors(peers, relations), value
+            groups.update(dict.fromkeys(peers, facts))
+        return groups[key]
+
+    def prove(left, right):
+        left_peers, capacity, unequal, left_value = group(left)
+        if right in left_peers:
+            return StringRelation(True, capacity)
+        right_peers, _, _, right_value = group(right)
+        if not unequal.isdisjoint(right_peers):
+            return StringRelation(False, 254)
+        if left_value is not None and right_value is not None:
+            return StringRelation(left_value == right_value, max(len(left_value), len(right_value)))
+        return None
+
+    return prove
