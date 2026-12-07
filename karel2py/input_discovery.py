@@ -545,6 +545,8 @@ class _Flow:
     task_file_outputs: MemoryOutputs | None = field(default_factory=MemoryOutputs)
     integer_bounds: dict = field(default_factory=dict)
     string_exclusions: dict = field(default_factory=dict)
+    # Each unordered pair records whether the two unchanged STRING cells are equal.
+    string_relations: dict = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -557,7 +559,7 @@ class _Flow:
                      self.program_attributes.copy(),self.numeric_kinds.copy(),self.port_simulation.copy(),
                      self.position_cells.copy(),self.position_order_unknown,self.robot_tables.copy(),
                      self.teach.copy(), self.scalar_choices.copy(), self.task_queues.copy(), self.task_file_outputs,
-                     self.integer_bounds.copy(), self.string_exclusions.copy())
+                     self.integer_bounds.copy(), self.string_exclusions.copy(), self.string_relations.copy())
 
     def take(self, other):
         self.handlers = other.handlers
@@ -586,6 +588,7 @@ class _Flow:
         self.task_file_outputs = other.task_file_outputs
         self.integer_bounds = other.integer_bounds
         self.string_exclusions = other.string_exclusions
+        self.string_relations = other.string_relations
 
 
 def _merge_string_exclusions(flows, constants, choices):
@@ -707,6 +710,8 @@ def _merge(flows):
     files = first.task_file_outputs
     if any(other.task_file_outputs != files for other in live[1:]):
         files = None
+    relations = {pair: equal for pair, equal in first.string_relations.items()
+                 if all(other.string_relations.get(pair) is equal for other in live[1:])}
     return _Flow(set.intersection(*(flow.defined for flow in live)),
                  set.intersection(*(flow.assigned for flow in live)),
                  set.union(*(flow.maybe for flow in live)),constants,False,any(flow.opaque for flow in live),
@@ -720,7 +725,7 @@ def _merge(flows):
                  any(flow.position_order_unknown for flow in live),
                  RobotTableFacts.merge([flow.robot_tables for flow in live]),
                  TeachFacts.merge([flow.teach for flow in live], _merged_value), choices, queues, files, bounds,
-                 _merge_string_exclusions(live, constants, choices))
+                 _merge_string_exclusions(live, constants, choices), relations)
 
 
 def _path_record_identity(part):
@@ -856,6 +861,7 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         flow.task_order_unknown = True
         flow.task_file_outputs = None
+        flow.string_relations.clear()
 
     def opaque(self, flow, *, activation=True, task_order=True):
         if activation:
@@ -866,6 +872,7 @@ class _Analyzer(TeachDiscovery):
         flow.scalar_choices.clear()
         flow.integer_bounds.clear()
         flow.string_exclusions.clear()
+        flow.string_relations.clear()
         flow.task_queues.clear()
         flow.task_file_outputs = None
         flow.uninitialized.clear()
@@ -1798,6 +1805,10 @@ class _Analyzer(TeachDiscovery):
                 if len(flow.changed_path_aggregates) > MAX_FACTS:
                     raise _Limit('Analysis storage limit reached')
         stored=self.stored(loc,value,leaves,node)
+        if flow.string_relations:
+            written = {leaf.key for leaf in leaves}
+            flow.string_relations = {pair: equal for pair, equal in flow.string_relations.items()
+                                     if pair.isdisjoint(written)}
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
@@ -6137,13 +6148,39 @@ class _Analyzer(TeachDiscovery):
                         yield result.constant, case, inputs
 
     def task_guard_string_pair_paths(self, operator, left, left_fact, right, right_fact, flow, required):
-        if not scalar_options(right_fact):
+        if self.leaf_uninitialized(left, flow) or self.leaf_uninitialized(right, flow):
+            raise _TaskOrderUnknown()
+        pair = frozenset((left.key, right.key))
+        known = flow.string_relations.get(pair)
+        right_choices = scalar_options(right_fact)
+        if not right_choices:
             left, right = right, left
             left_fact, right_fact = right_fact, left_fact
+            right_choices = scalar_options(right_fact)
+        if not right_choices:
+            self.task_guard_string_capacity(left_fact)
+            self.task_guard_string_capacity(right_fact)
+            for equal in (True, False) if known is None else (known,):
+                branch = flow.copy()
+                self.refine_task_string_relation(branch, pair, equal)
+                yield equal == (operator == '='), branch, required
+            return
         for limit in self.task_guard_finite_choices(right_fact):
             branch = flow.copy()
             self.refine_task_branch_value(branch, right, (limit,))
-            yield from self.task_guard_string_paths(left, left_fact, operator, limit, branch, required)
+            for selected, candidate, inputs in self.task_guard_string_paths(
+                    left, left_fact, operator, limit, branch, required):
+                equal = selected == (operator == '=')
+                if known is None or known == equal:
+                    self.refine_task_string_relation(candidate, pair, equal)
+                    yield selected, candidate, inputs
+
+    @staticmethod
+    def refine_task_string_relation(flow, pair, equal):
+        flow.defined.update(pair)
+        flow.uninitialized.difference_update(pair)
+        if pair in flow.string_relations or len(flow.string_relations) < MAX_SERVICE_CASES:
+            flow.string_relations[pair] = equal
 
     @staticmethod
     def task_guard_integer_choices(fact):
@@ -9611,6 +9648,8 @@ class _Analyzer(TeachDiscovery):
         flow.scalar_choices = {key: values for key, values in flow.scalar_choices.items() if key[1] != owner}
         flow.integer_bounds = {key: bounds for key, bounds in flow.integer_bounds.items() if key[1] != owner}
         flow.string_exclusions = {key: values for key, values in flow.string_exclusions.items() if key[1] != owner}
+        flow.string_relations = {pair: equal for pair, equal in flow.string_relations.items()
+                                 if all(key[1] != owner for key in pair)}
         flow.path_orders = {key: order for key, order in flow.path_orders.items() if key is None or key[1] != owner}
         flow.retired_paths = {key: order for key, order in flow.retired_paths.items() if key[0][1] != owner}
         flow.record_storage = {key: stored for key, stored in flow.record_storage.items() if key[1] != owner}

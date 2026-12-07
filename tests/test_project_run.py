@@ -5044,7 +5044,78 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
-    def test_linked_select_leaves_distinct_unbounded_string_operands_partial(self):
+    def test_linked_select_reuses_editable_string_relation_in_both_arms(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') SELECT prefs.left_tag OF "
+                    'CASE(prefs.right_tag): IF choose THEN offset=1 ELSE offset=2 ENDIF '
+                    'IF prefs.right_tag<>prefs.left_tag THEN result=impossible '
+                    'ELSE READ bank[1](result) result=result+offset ENDIF '
+                    'CASE(prefs.right_tag): result=impossible '
+                    'ELSE: IF prefs.right_tag=prefs.left_tag THEN result=impossible ELSE result=fallback ENDIF '
+                    'ENDSELECT CLOSE FILE bank[1]',
+            'TYPE pref_t=STRUCTURE left_tag:STRING[4] right_tag:STRING[4] ENDSTRUCTURE '
+            'VAR prefs:pref_t bank:ARRAY[1] OF FILE choose:BOOLEAN result,offset,fallback,impossible:INTEGER',
+        )
+        schema = ['STRUCTURE', 'PREF_T', [['LEFT_TAG', ['STRING', 4]], ['RIGHT_TAG', ['STRING', 4]]]]
+        for left, right, choose, expected in (('RUN', 'RUN', True, 42), ('', '', False, 43), ('RUN', 'STOP', True, 17)):
+            with self.subTest(left=left, right=right, choose=choose):
+                variables = [dict(program='MAIN', path='PREFS', type=schema,
+                                  value={'LEFT_TAG': left, 'RIGHT_TAG': right}),
+                             dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'paired-string-select-{left}-{right}-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('CHOOSE', 'conditional'), ('FALLBACK', 'conditional'),
+                    ('PREFS.LEFT_TAG', 'required'), ('PREFS.RIGHT_TAG', 'required'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_string_pair_forgets_relation_after_possible_aliased_write(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF prefs.left_tag=prefs.right_tag THEN '
+                    'IF change_tag THEN replace_tag(prefs.right_tag,replacement) ENDIF '
+                    'IF (prefs.right_tag<>prefs.left_tag) AND NOT UNINIT(bank[1]) THEN '
+                    'READ bank[1](result) result=result+after_write ELSE result=unchanged ENDIF '
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'TYPE pref_t=STRUCTURE left_tag:STRING[4] right_tag:STRING[4] ENDSTRUCTURE '
+            'VAR prefs:pref_t bank:ARRAY[1] OF FILE change_tag:BOOLEAN replacement:STRING[4] '
+            'result,after_write,unchanged,fallback:INTEGER',
+            'ROUTINE replace_tag(dst:STRING[4]; value:STRING[4]) BEGIN dst=value END replace_tag',
+        )
+        schema = ['STRUCTURE', 'PREF_T', [['LEFT_TAG', ['STRING', 4]], ['RIGHT_TAG', ['STRING', 4]]]]
+        cases = (('RUN', True, 'X', 42), ('RUN', False, 'X', 23), ('RUN', True, 'RUN', 23),
+                 ('STOP', True, 'X', 17))
+        for right, change, replacement, expected in cases:
+            with self.subTest(right=right, change=change, replacement=replacement):
+                variables = [dict(program='MAIN', path='PREFS', type=schema,
+                                  value={'LEFT_TAG': 'RUN', 'RIGHT_TAG': right}),
+                             dict(program='MAIN', path='CHANGE_TAG', type='BOOLEAN', value=change),
+                             dict(program='MAIN', path='REPLACEMENT', type=['STRING', 4], value=replacement),
+                             dict(program='MAIN', path='AFTER_WRITE', type='INTEGER', value=1),
+                             dict(program='MAIN', path='UNCHANGED', type='INTEGER', value=23),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'paired-string-write-{right}-{change}-{replacement}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('AFTER_WRITE', 'conditional'), ('CHANGE_TAG', 'conditional'), ('FALLBACK', 'conditional'),
+                    ('PREFS.LEFT_TAG', 'required'), ('PREFS.RIGHT_TAG', 'required'), ('REPLACEMENT', 'conditional'),
+                    ('UNCHANGED', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_select_equality_leaves_unbounded_file_index_partial(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') "
                     'SELECT tag OF CASE(tag_label): READ bank[STR_LEN(tag)-2](result) '

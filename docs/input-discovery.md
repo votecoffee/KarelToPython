@@ -1068,14 +1068,15 @@ selected cell and, for a single named STRING label, that label. The `ELSE`
 arm excludes values guaranteed to match while allowing a computed label to
 miss. Fixed labels allow the same analysis for checked record fields and
 array cells in linked child tasks, including through a synchronized pause.
-Discovery can compare checked STRING variables, fields, and array cells
-when either the selector or label has a known value or a bounded set of
-values. It narrows both cells on a match and excludes incompatible values
-on a miss. A selector and label that address the same cell match even when
-its value is unknown. A comparison between distinct cells with unbounded
-values can leave discovery partial. A later label is still read after an
-earlier match, so an invalid late address can also leave discovery partial.
-Linked child arms can retain the comparison facts across a synchronized pause.
+Discovery can compare checked STRING variables, fields, and array cells.
+When either operand has bounded values, it narrows both cells on a match
+and excludes incompatible values on a miss. With two editable cells,
+discovery keeps whether they match for later checks of the same pair.
+An operation requiring a concrete value can still leave discovery partial.
+A selector and label that address the same cell always match. A later
+label is still read after an earlier match, so an invalid late address can
+leave discovery partial. Linked child arms can retain the comparison facts
+across a synchronized pause.
 STRING labels longer than the selector's capacity cannot match.
 `ELSE` follows the remaining integer ranges. Exhaustive Boolean cases can omit `ELSE`. A possible unmatched selector
 without `ELSE`, a label whose possibilities cannot be narrowed, or too many
@@ -1180,10 +1181,12 @@ Direct `UNINIT` tests in checked `IF` guards and `SELECT` with read-only labels
 refine the descriptor for each branch. Guards can combine the test with
 Boolean fields or array cells and scalar comparisons. Guards can compare
 Boolean cells, bounded STRING choices, and known finite REAL values.
-STRING equality and inequality also work when one operand is editable
-and the other is a literal or has a bounded set of values. Discovery
-keeps the matched value or rules it out for later checks of the same cell,
-including after a synchronized pause. A write replaces the old facts.
+STRING equality and inequality also work with editable operands. Discovery
+keeps the matched value or rules it out when an operand has bounded values.
+For two editable cells it can retain whether the pair is equal, including
+across a synchronized pause. The comparison survives a branch join when
+all continuing paths agree. A write to either cell discards the relation,
+including a write through a routine reference or enclosing aggregate.
 Discovery follows STRING ordering when the possible values are bounded or
 both operands refer to the same cell.
 Two integer cells can be compared when at least one has a bounded set of
