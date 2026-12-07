@@ -1181,10 +1181,14 @@ bounds. The final bound can read the initialized counter. The loop
 clears that counter on exit, including when it executes zero iterations.
 A `WHILE` loop may skip its body, while a `REPEAT` loop runs the body
 before testing `UNTIL`. An early `RETURN` exits the helper immediately.
-Discovery follows up to 32 iterations for each loop invocation and stays
-partial when a reachable case exceeds that limit or requires evaluating
-an `UNTIL` condition with `EVAL`. Helpers can use Boolean parameters and locals, comparisons, and
-short-circuit conditions. For `SELECT`, discovery checks the selector
+Discovery evaluates scalar `EVAL` captures after the first body execution
+that reaches the test. Nested captures are evaluated before the captures
+that use them. Each sample is reused until the loop exits, and every
+capture runs before the live `UNTIL` test can short-circuit. Discovery
+follows up to 32 iterations for each loop invocation and stays partial
+when a reachable case exceeds that limit or a capture can fail. Helpers
+can use Boolean parameters and locals, comparisons, and short-circuit
+conditions. For `SELECT`, discovery checks the selector
 first and every label in source order before taking the first matching
 case. A reachable label error or unmatched selector without `ELSE` leaves
 discovery partial. Expressions can call checked built-ins and other routines

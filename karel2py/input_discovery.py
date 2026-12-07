@@ -23,7 +23,7 @@ from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_guards import (
     GuardLogic, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS, comparison_paths, guard_index_names,
-    guard_index_routine, guard_paths, guard_reads_call,
+    guard_index_routine, guard_paths, guard_reads_call, guard_repeat_captures,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
@@ -5629,7 +5629,7 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             yield cells[0], candidate, observed
 
-    def task_guard_index_value(self, node, names, calls):
+    def task_guard_index_value(self, node, names, calls, samples=None):
         self.tick()
         while node['kind'] == 'group':
             node = node['args'][0]
@@ -5639,35 +5639,39 @@ class _Analyzer(TeachDiscovery):
             if binding is None:
                 raise _TaskOrderUnknown()
             return binding
+        if kind == 'repeat_eval':
+            if samples is None or id(node) not in samples:
+                raise _TaskOrderUnknown()
+            return samples[id(node)]
         if kind == 'binary' and node.get('evaluation') == 'short-circuit':
             left, right = node['args']
-            first = self.task_guard_index_value(left, names, calls)
+            first = self.task_guard_index_value(left, names, calls, samples)
             if type(first.constant) is not bool:
                 raise _TaskOrderUnknown()
             if first.constant == (value == 'OR'):
                 return first
-            second = self.task_guard_index_value(right, names, calls)
+            second = self.task_guard_index_value(right, names, calls, samples)
             if type(second.constant) is not bool:
                 raise _TaskOrderUnknown()
             return second
         if kind in ('unary', 'binary'):
-            args = [self.task_guard_index_value(arg, names, calls) for arg in node['args']]
+            args = [self.task_guard_index_value(arg, names, calls, samples) for arg in node['args']]
             return self.checked_task_operator(node, args)
         if kind == 'call':
             routine = calls.get(id(node))
             if routine is not None:
-                return self.task_guard_index_call(node, names, calls, routine)
-            args = [self.checked_task_builtin_argument(node, index, self.task_guard_index_value(arg, names, calls))
+                return self.task_guard_index_call(node, names, calls, routine, samples)
+            args = [self.checked_task_builtin_argument(node, index, self.task_guard_index_value(arg, names, calls, samples))
                     for index, arg in enumerate(node['args'])]
             return self.checked_task_builtin(node, args)
         if kind == 'real_literal':
             return _Value(float(value))
         return _Value(PREDEFINED_CONSTANTS.get(value, UNKNOWN) if kind == 'predefined' else value)
 
-    def task_guard_index_call(self, node, names, calls, routine):
+    def task_guard_index_call(self, node, names, calls, routine, samples):
         bindings = {name: _Value(value) for name, value in routine.constants.items()}
         for (formal, spec), mode, actual in zip(routine.parameters.items(), node['passing'], node['args'], strict=True):
-            value = self.task_guard_index_value(actual, names, calls)
+            value = self.task_guard_index_value(actual, names, calls, samples)
             if mode == 'reference':
                 if not value.spec or not rt.parameter_accepts(tuple_spec(spec), tuple_spec(value.spec)):
                     raise _TaskOrderUnknown()
@@ -5712,11 +5716,20 @@ class _Analyzer(TeachDiscovery):
             return self.task_guard_routine_for(node, routine, bindings, calls)
         repeat = node['kind'] == 'repeat'
         predicate, = node['args']
+        samples = None
         # The last test can exit just after the final permitted iteration.
         for iterations in range(MAX_LOOP_ITERATIONS + 1):
             self.tick()
+            if repeat and iterations == 1:
+                samples = {}
+                for capture in guard_repeat_captures(predicate, self.tick):
+                    operand, = capture['args']
+                    value = self.task_guard_index_value(operand, bindings, calls, samples)
+                    if not value.complete or value.uninitialized or value.constant is UNKNOWN:
+                        raise _TaskOrderUnknown()
+                    samples[id(capture)] = value
             if not repeat or iterations:
-                value = self.task_guard_index_value(predicate, bindings, calls).constant
+                value = self.task_guard_index_value(predicate, bindings, calls, samples).constant
                 if type(value) is not bool:
                     raise _TaskOrderUnknown()
                 if value == repeat:

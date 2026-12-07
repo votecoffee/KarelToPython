@@ -4335,6 +4335,61 @@ class SavedProjectTests(unittest.TestCase):
                 else:
                     self.assertIn(error, result['error']['message'])
 
+    def test_linked_file_guard_samples_nested_repeat_captures_once_per_activation(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') IF choose THEN slot=0 ELSE slot=2 ENDIF "
+                    'IF NOT UNINIT(bank[cell_for(slot)]) THEN READ bank[cell_for(slot)](result) '
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[3] OF FILE choose:BOOLEAN slot,result,fallback:INTEGER',
+            'ROUTINE next_value(x:INTEGER):INTEGER BEGIN RETURN x+1 END next_value '
+            'ROUTINE cell_for(n:INTEGER):INTEGER VAR phase,count,base:INTEGER BEGIN '
+            'base=n count=0 FOR phase=1 TO 2 DO count=phase+base '
+            'REPEAT count=count+1 UNTIL count>=next_value(EVAL(next_value(EVAL(count)))) '
+            'ENDFOR RETURN count-4 END cell_for',
+        )
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'repeat-sample-activation-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_keeps_eager_capture_failure_partial(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') IF choose THEN slot=2 ELSE slot=0 ENDIF "
+                    'IF NOT UNINIT(bank[cell_for(slot)]) THEN READ bank[1](result) '
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[1] OF FILE choose:BOOLEAN slot,result,fallback:INTEGER',
+            'ROUTINE cell_for(n:INTEGER):INTEGER VAR done:BOOLEAN BEGIN '
+            'REPEAT done=TRUE UNTIL done OR (EVAL(8 DIV n)=4) RETURN 1 END cell_for',
+        )
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'repeat-eager-sample-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                result = runner.run_document(doc)['results']
+                if choose:
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('Division by zero', result['error']['message'])
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

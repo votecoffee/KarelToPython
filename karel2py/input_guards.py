@@ -40,7 +40,8 @@ def guard_reads_call(guard, name):
         guard_reads_call(guard.left, name) or guard_reads_call(guard.right, name))
 
 
-def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, checked_routine=None, required=None):
+def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, checked_routine=None,
+                      required=None, repeat_condition=False):
     """Identify possible name reads and, when requested, unconditional reads."""
     names = {}
     pending = [(index, 0, True) for index in reversed(indices)]
@@ -63,6 +64,12 @@ def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, chec
             elif pure_builtins.get(value) != len(node['args']):
                 return None
             pending.extend((child, depth + 1, always) for child in reversed(node['args']))
+        elif kind == 'repeat_eval' and repeat_condition:
+            if node.get('capture_type') not in INDEX_SCALAR_TYPES:
+                return None
+            operand, = node['args']
+            # Each capture runs before short-circuiting in the live test.
+            pending.append((operand, depth + 1, True))
         elif kind == 'binary' and node.get('evaluation') == 'short-circuit':
             if required is None or value not in ('AND', 'OR'):
                 return None
@@ -77,6 +84,15 @@ def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, chec
     return names
 
 
+def guard_repeat_captures(node, tick):
+    # Preserve source node identities for checked routine calls inside captures.
+    tick()
+    for child in node['args']:
+        yield from guard_repeat_captures(child, tick)
+    if node['kind'] == 'repeat_eval':
+        yield node
+
+
 def _intersect_paths(left, right):
     # None means no paths contribute to this join.
     if left is None:
@@ -84,12 +100,12 @@ def _intersect_paths(left, right):
     return left if right is None else left & right
 
 
-def _guard_expression_reads(expressions, available, reads, expression_names):
+def _guard_expression_reads(expressions, available, reads, expression_names, *, repeat_condition=False):
     required = set()
     for expression in expressions:
         if expression is None:
             return None
-        names = expression_names(expression, required)
+        names = expression_names(expression, required, repeat_condition=repeat_condition)
         if names is None or not names.keys() <= available:
             return None
     return reads | required
@@ -138,7 +154,7 @@ def _guard_index_block(body, available, reads, locals_, expression_names, tick, 
             if available is None:
                 return None, None, return_reads
             # A continuing path reaches the UNTIL test after at least one body.
-            reads = _guard_expression_reads(args, available, reads, expression_names)
+            reads = _guard_expression_reads(args, available, reads, expression_names, repeat_condition=True)
             if reads is None:
                 return None
             continue
@@ -210,10 +226,11 @@ def guard_index_routine(call, plan, linked_plans, pure_builtins, active, check_r
                  if source not in types and source not in target['types'] and type(value) in (int, float, str, bool)}
     active = (*active, key)
 
-    def expression_names(expression, required):
+    def expression_names(expression, required, *, repeat_condition):
         return guard_index_names(
             (expression,), target['routines'], pure_builtins, tick=tick, max_depth=max_depth,
-            checked_routine=lambda nested: check_routine(nested, target, active), required=required)
+            checked_routine=lambda nested: check_routine(nested, target, active), required=required,
+            repeat_condition=repeat_condition)
 
     paths = _guard_index_block(body, parameters.keys() | constants.keys(), set(), locals_, expression_names,
                                tick, max_depth)
