@@ -33,6 +33,7 @@ from .input_position_values import (
 )
 from .input_task_segments import (
     FILE_TASK_QUERIES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, bind_repeat_samples, bounded_child,
+    checked_file_index_expression,
     explicit_pause, file_task_procedure, named_file_continuation_end, named_file_task_procedure,
     path_copy_task_call, path_task_storage,
     queue_task_call, queue_task_storage, staged_entry_rules,
@@ -305,6 +306,7 @@ class _TaskSelection:
     indices: 'tuple[_Value, ...]' = ()
     path_generation: int | None = None
     read_record_field: tuple[str, str] | None = None
+    checked_file_receiver: bool = False
 
 
 @dataclass(frozen=True)
@@ -5571,7 +5573,9 @@ class _Analyzer(TeachDiscovery):
                     return suspension
                 continue
             if isinstance(frame, _TaskSelect):
-                self.next_task_case(blocks, child, scope, frame)
+                suspension = self.next_task_case(blocks, child, rules, scope, frame)
+                if suspension is not None:
+                    return suspension
                 continue
             if isinstance(frame, _TaskRepeatCapture):
                 self.next_task_repeat_capture(blocks, child, scope, frame)
@@ -5628,6 +5632,9 @@ class _Analyzer(TeachDiscovery):
                         return suspension
                     continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'select':
+                if self.task_predicate_call(blocks, file_only=True) is not None:
+                    self.start_task_statement(blocks, child, scope, node)
+                    continue
                 guard = self.task_guard(node['args'][0], scope)
                 if guard_reads_call(guard, 'UNINIT'):
                     fixed = self.task_fixed_select(node, scope)
@@ -6662,8 +6669,10 @@ class _Analyzer(TeachDiscovery):
                 body = node['body'] if selected else node['alternate']
                 yield ((body, 0),), branch, required
 
-        call = self.task_predicate_call(blocks)
-        if call is not None and self.task_if_has_return(node):
+        call = self.task_predicate_call(blocks, file_only=True)
+        if call is None and self.frames and self.task_if_has_return(node):
+            call = self.task_predicate_call(blocks)
+        if call is not None:
             return self.run_task_predicate_returns(blocks, flow, rules, arms(), *call)
         if guard_reads_call(guard, 'UNINIT'):
             window = self.task_file_outcome_window(blocks)
@@ -6671,7 +6680,7 @@ class _Analyzer(TeachDiscovery):
         self.run_task_branches(blocks, flow, rules, arms())
         return None
 
-    def task_predicate_call(self, blocks):
+    def task_predicate_call(self, blocks, *, file_only=False):
         if not self.frames or self.frames[-1]['result'] is None:
             return None
         integral = False
@@ -6688,6 +6697,9 @@ class _Analyzer(TeachDiscovery):
                 return None
             base, consumer = destination
             if not isinstance(consumer, dict) or consumer['kind'] != 'return':
+                if file_only and not any(isinstance(frame, _TaskSelection) and frame.checked_file_receiver
+                                         for frame in blocks[base:depth]):
+                    return None
                 if integral and not any(isinstance(frame, _TaskFile) for frame in blocks[base:depth]):
                     return None
                 return depth, base, consumer
@@ -8611,7 +8623,7 @@ class _Analyzer(TeachDiscovery):
             elif path.choices and all(type(item) in (int, float) and int(item) == item for item in path.choices):
                 self.refine_task_branch_value(flow, loc, tuple(map(int, path.choices)))
 
-    def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine):
+    def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine, rules=None):
         source = node['args'][0]
         location = self.task_select_location(source, flow) if refine else None
         operand = self.task_file_guard_operand(source, scope) if refine else None
@@ -8622,7 +8634,11 @@ class _Analyzer(TeachDiscovery):
                       for closed, branch, required in self.task_file_guard_paths(operand, flow, set()))
 
         arms = self.task_select_arms(node, labels, states, location=location, refine=refine)
+        call = self.task_predicate_call(blocks, file_only=True) if rules is not None else None
+        if call is not None:
+            return self.run_task_predicate_returns(blocks, flow, rules, arms, *call)
         self.run_task_branches(blocks, flow, scope, arms)
+        return None
 
     def task_select_arms(self, node, labels, states, *, location=None, refine=False):
         cases = node['args'][1]
@@ -8657,8 +8673,9 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             blocks.append((node['body'] if value.constant else node['alternate'], 0))
             return
-        checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
-        if not checked_entry and value.constant is UNKNOWN:
+        checked_select = (self.checked_entry_segment and len(self.task_roots) == 1
+                          or self.checked_child_segment and self.task_predicate_call(blocks, file_only=True) is not None)
+        if not checked_select and value.constant is UNKNOWN:
             raise _TaskOrderUnknown()
         kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
@@ -8666,7 +8683,7 @@ class _Analyzer(TeachDiscovery):
         for item in known:
             self.checked_select_value(item, category, node)
         blocks.append(_TaskSelect(node, value, category, tuple(select_case_labels(node)),
-                                  captured_labels=() if checked_entry else None))
+                                  captured_labels=() if checked_select else None))
 
     def task_select_labels_are_read_only(self, labels, scope):
         pending = [source for _, source in labels]
@@ -8683,15 +8700,15 @@ class _Analyzer(TeachDiscovery):
                 return False
         return True
 
-    def next_task_case(self, blocks, flow, scope, selection):
+    def next_task_case(self, blocks, flow, rules, scope, selection):
         self.tick()
         if selection.index == len(selection.labels):
             node = selection.node
             blocks.pop()
             if selection.captured_labels is not None:
                 refine = self.task_select_labels_are_read_only(selection.labels, scope)
-                self.run_task_select_paths(blocks, flow, scope, node, selection.selected,
-                                           selection.captured_labels, refine=refine)
+                return self.run_task_select_paths(blocks, flow, scope, node, selection.selected,
+                                                  selection.captured_labels, refine=refine, rules=rules)
             elif selection.match is not None:
                 blocks.append((node['args'][1][selection.match][2], 0))
             elif node['has_else']:
@@ -8961,8 +8978,12 @@ class _Analyzer(TeachDiscovery):
                                               _TaskPathLength, _TaskPathAssignment, _TaskPathCopy, _TaskCollectionValue,
                                               _TaskUsing))):
             raise _TaskOrderUnknown()
+        checked_file_receiver = bool(
+            selectors and isinstance(consumer, _TaskFile) and consumer.key is None
+            and checked_file_index_expression(self.plan, self.linked_plans, node, self.tick)
+        )
         blocks.append(_TaskSelection(node, loc, tuple(reversed(selectors)), consumer,
-                                     reading=reading, assignment=assignment))
+                                     reading=reading, assignment=assignment, checked_file_receiver=checked_file_receiver))
 
     def next_task_selection(self, blocks, flow, scope, selection):
         self.tick()

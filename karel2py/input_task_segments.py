@@ -313,18 +313,24 @@ def _file_index_routine_operands(owner, routine, tick):
             if target['kind'] != 'name' or types.get(target['value'], [None])[0] not in SCALARS:
                 return None
             operands.append(args[1])
-        elif kind == 'if':
+        elif kind in ('if', 'select', 'while', 'repeat'):
             operands.append(args[0])
-            statements.extend(statement['body'])
-            statements.extend(statement['alternate'])
+            if kind == 'select':
+                operands.extend(label for _, label in select_case_labels(statement))
+        elif kind == 'for':
+            counter = _ungroup(args[0])
+            if counter['kind'] != 'name' or types.get(counter['value'], [None])[0] not in INTEGRAL_TYPES:
+                return None
+            operands.extend(args[1:3])
         elif kind == 'return' and args and args[0] is not None:
             operands.append(args[0])
         else:
             return None
+        statements.extend(step for branch in _branches(statement) for step in branch)
     return operands
 
 
-def _checked_file_index_expression(plan, linked_plans, expression, tick):
+def checked_file_index_expression(plan, linked_plans, expression, tick):
     pending = [(plan, expression, frozenset())]
     while pending:
         tick()
@@ -365,7 +371,7 @@ def named_file_continuation_end(plan, linked_plans, body, start, *, tick, routin
 
     def accept_file_receiver(operand):
         return (scope.reference_schema(operand, staged=True) == ['FILE']
-                and _checked_file_index_expression(plan, linked_plans, operand, tick))
+                and checked_file_index_expression(plan, linked_plans, operand, tick))
 
     end = min(len(body), start + _NAMED_FILE_CONTINUATION_LIMIT)
     for index in range(start, end):

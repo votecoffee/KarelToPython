@@ -6084,6 +6084,89 @@ class SavedProjectTests(unittest.TestCase):
                     values = result['programs']['MAIN']['values']
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_preserves_structured_selector_facts(self):
+        signature = 'ROUTINE slot_for(value:STRING[4]; count:INTEGER):INTEGER'
+        choose_limit = "IF value='A' THEN remaining=1 ELSE remaining=2 ENDIF"
+        for kind, routine in (
+            ('select', signature + " VAR first:STRING[4] selected:INTEGER BEGIN count=count+1 first='A' "
+             "SELECT value OF CASE(first): selected=1 CASE('A','B'): selected=2 ELSE: selected=2 ENDSELECT "
+             "RETURN selected END slot_for"),
+            ('for', signature + ' VAR remaining,selected,i:INTEGER BEGIN count=count+1 selected=0 '
+             + choose_limit + ' FOR i=1 TO remaining DO selected=selected+1 ENDFOR RETURN selected END slot_for'),
+            ('while', signature + ' VAR remaining,selected:INTEGER BEGIN count=count+1 selected=0 '
+             + choose_limit + ' WHILE remaining>0 DO remaining=remaining-1 selected=selected+1 ENDWHILE '
+             'RETURN selected END slot_for'),
+            ('repeat', signature + ' VAR remaining,selected:INTEGER BEGIN count=count+1 selected=0 '
+             + choose_limit + ' REPEAT remaining=remaining-1 selected=selected+1 UNTIL remaining=0 '
+             'RETURN selected END slot_for'),
+        ):
+            receiver = 'bank[slot_for(tag,visits)]'
+            main = self.module(
+                'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                        f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+                'VAR tag:STRING[4] bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+                signature + ' FROM LIB',
+            )
+            library = self.module('LIB', routines=routine)
+            for tag in ('A', 'Z'):
+                with self.subTest(kind=kind, tag=tag):
+                    doc = self.folder / f'file-index-{kind}-{tag}.run.json'
+                    variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)]
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True,
+                        context=dict(variables=variables, files={'payload': {'hex': '2900000049000000'}}),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_rejects_suspension_inside_structured_selector(self):
+        from karel2py.input_contract import extract
+        from karel2py.input_task_segments import named_file_continuation_end
+
+        for header, pause, end in (
+            ('SELECT 1 OF CASE(sample()): RETURN 1 ELSE: RETURN 1 ENDSELECT', '', 4),
+            ('SELECT 1 OF CASE(1): RETURN 1 CASE(sample()): RETURN 1 ELSE: RETURN 1 ENDSELECT', 'PAUSE ', 2),
+            ('FOR i=1 TO sample() DO n=n+1 ENDFOR RETURN 1', 'PAUSE ', 2),
+            ('WHILE n<1 DO n=sample() ENDWHILE RETURN 1', 'PAUSE ', 2),
+            ('REPEAT n=n+1 UNTIL sample()=1 RETURN 1', 'PAUSE ', 2),
+        ):
+            with self.subTest(header=header, pause=pause):
+                code = (
+                    'PROGRAM MAIN VAR bank:ARRAY[1] OF FILE result,n:INTEGER '
+                    f'ROUTINE sample:INTEGER BEGIN {pause}RETURN 1 END sample '
+                    f'ROUTINE slot_for:INTEGER VAR i:INTEGER BEGIN n=0 {header} END slot_for '
+                    "BEGIN OPEN FILE bank[1]('RB','payload') result=0 READ bank[slot_for()](result) "
+                    'CLOSE FILE bank[1] END MAIN'
+                )
+                plan = extract(translate(code, cooperative=True).python_source)
+                continuation = named_file_continuation_end(plan, {'MAIN': plan}, plan['body'], 1, tick=lambda: None)
+                self.assertEqual(continuation, end)
+
+    def test_linked_file_index_keeps_loop_over_analysis_budget_partial(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[slot_for(tag)]('RB','payload') READ bank[slot_for(tag)](result) "
+                    'CLOSE FILE bank[slot_for(tag)]',
+            'VAR tag:STRING[4] bank:ARRAY[2] OF FILE result:INTEGER',
+            'ROUTINE slot_for(value:STRING[4]):INTEGER VAR remaining:INTEGER '
+            "BEGIN IF value='A' THEN remaining=1 ELSE remaining=33 ENDIF "
+            'WHILE remaining>0 DO remaining=remaining-1 ENDWHILE '
+            "IF value='A' THEN RETURN 1 ELSE RETURN 2 ENDIF END slot_for",
+        )
+        variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value='Z')]
+        report = self.create(main, discover=True, context=dict(
+            variables=variables, files={'payload': {'hex': '29000000'}},
+        ))['inputs']['template']['discovery']
+        self.assertFalse(report['complete'])
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
     def test_linked_file_indexes_do_not_reuse_receiver_after_selector_write(self):
         selector = 'bank[slot_for(tag)]'
         main = self.module(

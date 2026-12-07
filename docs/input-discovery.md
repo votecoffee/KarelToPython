@@ -1249,8 +1249,12 @@ scalar routines that cannot suspend. The first FILE argument to
 the same selectors. Discovery keeps the descriptor and cursor associated
 with each path, including when a query feeds a checked comparison or a
 synchronized pause falls between a seek and a read. Each selector runs in
-source order using current values. A possible out-of-range subscript leaves
-discovery partial.
+source order using current values. Checked scalar selectors can use
+`SELECT` with read-only case labels and bounded `FOR`, `WHILE`, or
+`REPEAT` loops. Discovery keeps guard and case outcomes separate until
+the selector returns, so subsequent operations can recompute the same
+descriptor. A possible out-of-range subscript or a loop that exceeds
+the analysis budget leaves discovery partial.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a
