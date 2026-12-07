@@ -14,13 +14,13 @@ REVERSED_COMPARISONS = {'<': '>', '<=': '>=', '>': '<', '>=': '<=', '=': '=', '<
 class GuardRead:
     source: dict
     comparison: str | None = None
-    limit: int | None = None
+    limit: int | float | str | None = None
     projection: tuple | None = None
 
 
 @dataclass(frozen=True)
 class GuardComparison:
-    operator: str
+    source: dict
     left: GuardRead
     right: GuardRead
 

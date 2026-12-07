@@ -4794,6 +4794,58 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
 
+    def test_linked_file_guard_compares_bounded_string_fields(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') policy.tag='STOP' "
+                    "IF choose THEN prefs[1].tag='RUN' ELSE prefs[1].tag='STOP' ENDIF "
+                    "IF ('RUN'>=prefs[1].tag) AND (prefs[1].tag<>policy.tag) "
+                    'AND NOT UNINIT(bank[STR_LEN(prefs[1].tag)-2]) '
+                    'THEN READ bank[STR_LEN(prefs[1].tag)-2](result) ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'TYPE pref_t=STRUCTURE tag:STRING[4] ENDSTRUCTURE '
+            'VAR prefs:ARRAY[2] OF pref_t policy:pref_t bank:ARRAY[2] OF FILE choose:BOOLEAN result,fallback:INTEGER',
+        )
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                variables = [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'string-file-guard-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_narrows_integer_cells_with_real_bounds(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') policy.low=0.5 policy.high=1.5 "
+                    'IF (policy.low<policy.high) AND (policy.high>1) AND (prefs[1].slot_id>=policy.low) '
+                    'AND (policy.high>prefs[1].slot_id) AND (prefs[1].slot_id<>policy.high) '
+                    'AND NOT UNINIT(bank[prefs[1].slot_id]) '
+                    'THEN READ bank[prefs[1].slot_id](result) ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'TYPE pref_t=STRUCTURE slot_id:INTEGER ENDSTRUCTURE '
+            'TYPE policy_t=STRUCTURE low:REAL high:REAL ENDSTRUCTURE '
+            'VAR prefs:ARRAY[1] OF pref_t policy:policy_t bank:ARRAY[1] OF FILE result,fallback:INTEGER',
+        )
+        schema = ['ARRAY', 1, ['STRUCTURE', 'PREF_T', [['SLOT_ID', ['INTEGER']]]]]
+        for slot_id, expected in ((1, 41), (0, 17), (2, 17)):
+            with self.subTest(slot_id=slot_id):
+                variables = [dict(program='MAIN', path='PREFS', type=schema, value=[{'SLOT_ID': slot_id}]),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'real-bound-file-guard-{slot_id}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('FALLBACK', 'conditional'), ('PREFS[1].SLOT_ID', 'required')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

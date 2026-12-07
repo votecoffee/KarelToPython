@@ -7747,6 +7747,52 @@ BEGIN END LIB
                 self.assertEqual(values['FLAGS'][0 if choose else 1], expected == 41)
                 self.assertEqual(values['RESULT'], expected)
 
+    def test_file_flag_tracks_string_and_real_comparisons_through_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+TYPE pref_t=STRUCTURE tag:STRING[4] slot_id:INTEGER ENDSTRUCTURE
+TYPE span_t=STRUCTURE low:REAL high:REAL ENDSTRUCTURE
+VAR prefs:pref_t span:span_t bank:ARRAY[1] OF FILE flag:BOOLEAN
+    enabled:BOOLEAN result,fallback:INTEGER
+ROUTINE file_cell(v:INTEGER):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  span.low=0.5
+  span.high=1.5
+  IF enabled THEN prefs.tag='RUN' ELSE prefs.tag='STOP' ENDIF
+  flag=(prefs.tag='RUN') AND (prefs.slot_id>span.low) AND (prefs.slot_id<=span.high) AND NOT UNINIT(bank[file_cell(prefs.slot_id)])
+  PAUSE
+  IF flag THEN READ bank[file_cell(prefs.slot_id)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE file_cell(v:INTEGER):INTEGER BEGIN RETURN v END file_cell
+BEGIN END LIB
+"""
+        sources = [('MAIN', main), ('CHILD', child), ('LIB', library)]
+        schema = ['STRUCTURE', 'PREF_T', [['TAG', ['STRING', 4]], ['SLOT_ID', ['INTEGER']]]]
+        for enabled, slot_id, expected in ((True, 1, 41), (True, 2, 17), (False, None, 17)):
+            with self.subTest(enabled=enabled, slot_id=slot_id):
+                missing = {'uninitialized': True}
+                record = {'TAG': missing, 'SLOT_ID': missing if slot_id is None else slot_id}
+                variables = [dict(program='CHILD', path='ENABLED', type='BOOLEAN', value=enabled),
+                             dict(program='CHILD', path='PREFS', type=schema, value=record),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare(sources, files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                           for name in ('ENABLED', 'FALLBACK', 'PREFS.SLOT_ID')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual(values['FLAG'], expected == 41)
+                self.assertEqual(values['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

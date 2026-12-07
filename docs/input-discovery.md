@@ -1164,10 +1164,12 @@ when discovery cannot prove its descriptor state on every path.
 Different descriptor lifecycles can retain unrelated handles and file images.
 Direct `UNINIT` tests in checked `IF` guards and `SELECT` with read-only labels
 refine the descriptor for each branch. Guards can combine the test with
-Boolean fields or array cells and scalar comparisons. Two Boolean cells
-can be tested for equality or inequality. Two integer cells can be
-compared when at least one has a bounded set of alternatives. A successful
-range check narrows the selected cell for later subscripts. Repeated
+Boolean fields or array cells and scalar comparisons. Guards can compare
+Boolean cells, bounded STRING choices, and known finite REAL values.
+Two integer cells can be compared when at least one has a bounded set of
+alternatives. A known fractional REAL bound narrows the integer cell to
+the values that satisfy the comparison. A successful range check narrows
+the selected cell for later subscripts. Repeated
 references to the same cell share a value, including when the right-hand
 address depends on the left-hand operand. The same checks apply when a
 Boolean variable or cell saves the FILE state across a pause. The operand can be a declared FILE cell

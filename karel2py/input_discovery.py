@@ -5593,14 +5593,19 @@ class _Analyzer(TeachDiscovery):
                         test = self.task_guard_scalar_reference(variable, scope)
                     if test is not None:
                         return test if limit == (comparison == '=') else GuardLogic('NOT', test)
-                elif type(limit) is int and integer_value_bounds(_Value(limit)) is not None:
-                    test = self.task_guard_scalar_reference(variable, scope, comparison, limit)
+                elif type(limit) is str:
+                    test = self.task_guard_scalar_reference(variable, scope, comparison, limit, scalar_types=('STRING',))
                     if test is not None:
                         return test
-            categories = (*INTEGRAL_TYPES, 'BOOLEAN') if operator in ('=', '<>') else INTEGRAL_TYPES
-            first = self.task_guard_scalar_reference(left, scope, scalar_types=categories)
-            second = self.task_guard_scalar_reference(right, scope, scalar_types=categories)
-            return GuardComparison(operator, first, second) if first is not None and second is not None else None
+                elif (type(limit) is int and integer_value_bounds(_Value(limit)) is not None
+                      or type(limit) is float and math.isfinite(limit)):
+                    test = self.task_guard_scalar_reference(
+                        variable, scope, comparison, limit, scalar_types=(*INTEGRAL_TYPES, 'REAL'))
+                    if test is not None:
+                        return test
+            first = self.task_guard_scalar_reference(left, scope, scalar_types=INDEX_SCALAR_TYPES)
+            second = self.task_guard_scalar_reference(right, scope, scalar_types=INDEX_SCALAR_TYPES)
+            return GuardComparison(predicate, first, second) if first is not None and second is not None else None
         test = self.task_guard_scalar_reference(predicate, scope)
         if test is not None:
             return test
@@ -5939,8 +5944,16 @@ class _Analyzer(TeachDiscovery):
             return
         for location, fact, branch, observed in self.task_guard_reference_paths(test, flow, required):
             if test.comparison is not None:
-                yield from self.task_guard_integer_paths(
-                    location, fact, test.comparison, test.limit, branch, observed)
+                if fact.spec[0] in INTEGRAL_TYPES:
+                    yield from self.task_guard_integer_paths(
+                        location, fact, test.comparison, test.limit, branch, observed)
+                else:
+                    comparison = dict(kind='binary', value=test.comparison, line=test.source.get('line'))
+                    for choice in self.task_guard_finite_choices(fact):
+                        result = self.checked_task_operator(comparison, (_Value(choice), _Value(test.limit)))
+                        candidate = branch.copy()
+                        self.refine_task_branch_value(candidate, location, (choice,))
+                        yield result.constant, candidate, observed
                 continue
             for selected in self.task_guard_boolean_choices(fact):
                 candidate = branch.copy()
@@ -5977,11 +5990,34 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return choices
 
+    def task_guard_finite_choices(self, fact):
+        if fact.spec == ['BOOLEAN']:
+            return self.task_guard_boolean_choices(fact)
+        if not fact.complete or fact.uninitialized:
+            raise _TaskOrderUnknown()
+        choices = scalar_options(fact)
+        if fact.spec[0] == 'REAL':
+            if fact.constant is not UNKNOWN:
+                choices = (fact.constant,)
+            if any(type(choice) is not float or not math.isfinite(choice) for choice in choices):
+                raise _TaskOrderUnknown()
+        elif fact.spec[0] != 'STRING' or any(type(choice) is not str for choice in choices):
+            raise _TaskOrderUnknown()
+        if not choices:
+            raise _TaskOrderUnknown()
+        return choices
+
     def task_guard_integer_paths(self, loc, fact, operator, limit, flow, required):
         known = scalar_options(fact)
         bounds = integer_value_bounds(fact)
         if bounds is None:
             raise _TaskOrderUnknown()
+        if type(limit) is float:
+            # Pythonic REAL represents every KAREL INTEGER exactly.
+            if operator in ('=', '<>') and not limit.is_integer():
+                yield operator == '<>', flow.copy(), required
+                return
+            limit = math.ceil(limit) if operator in ('<', '>=') else math.floor(limit)
         for selected, interval in comparison_paths(bounds, operator, limit):
             lower, upper = interval
             choices = tuple(item for item in known if lower <= item <= upper)
@@ -5992,6 +6028,7 @@ class _Analyzer(TeachDiscovery):
             yield selected, branch, required
 
     def task_guard_pair_paths(self, test, flow, required):
+        operator = test.source['value']
         for left, left_fact, branch, observed in self.task_guard_reference_paths(test.left, flow, required):
             for right, right_fact, candidate, inputs in self.task_guard_reference_paths(test.right, branch, observed):
                 if candidate is not branch:
@@ -5999,23 +6036,26 @@ class _Analyzer(TeachDiscovery):
                     left_value, inputs = self.task_guard_scalar_fact(left, test.left.source, candidate, inputs)
                 else:
                     left_value = left_fact
+                left_integral = left_value.spec[0] in INTEGRAL_TYPES
+                right_integral = right_fact.spec[0] in INTEGRAL_TYPES
                 if left == right:
-                    if left_value.spec == ['BOOLEAN']:
-                        self.task_guard_boolean_choices(left_value)
-                    elif integer_value_bounds(left_value) is None:
-                        raise _TaskOrderUnknown()
-                    yield test.operator in ('=', '<=', '>='), candidate.copy(), inputs
-                elif left_value.spec == right_fact.spec == ['BOOLEAN']:
-                    for first, second in product(self.task_guard_boolean_choices(left_value),
-                                                 self.task_guard_boolean_choices(right_fact)):
-                        selected = (first == second) == (test.operator == '=')
+                    if left_integral:
+                        if integer_value_bounds(left_value) is None:
+                            raise _TaskOrderUnknown()
+                    else:
+                        self.task_guard_finite_choices(left_value)
+                    yield operator in ('=', '<=', '>='), candidate.copy(), inputs
+                elif left_integral or right_integral:
+                    yield from self.task_guard_integer_pair_paths(
+                        operator, left, left_value, right, right_fact, candidate, inputs)
+                else:
+                    for first, second in product(self.task_guard_finite_choices(left_value),
+                                                 self.task_guard_finite_choices(right_fact)):
+                        result = self.checked_task_operator(test.source, (_Value(first), _Value(second)))
                         case = candidate.copy()
                         self.refine_task_branch_value(case, left, (first,))
                         self.refine_task_branch_value(case, right, (second,))
-                        yield selected, case, inputs
-                else:
-                    yield from self.task_guard_integer_pair_paths(
-                        test.operator, left, left_value, right, right_fact, candidate, inputs)
+                        yield result.constant, case, inputs
 
     @staticmethod
     def task_guard_integer_choices(fact):
@@ -6028,9 +6068,16 @@ class _Analyzer(TeachDiscovery):
         return range(bounds[0], bounds[1] + 1) if bounds[1] - bounds[0] < MAX_SERVICE_CASES else ()
 
     def task_guard_integer_pair_paths(self, operator, left, left_fact, right, right_fact, flow, required):
-        left_choices = self.task_guard_integer_choices(left_fact)
-        limits = self.task_guard_integer_choices(right_fact)
-        if left_choices and (not limits or len(left_choices) < len(limits)):
+        left_integral = left_fact.spec[0] in INTEGRAL_TYPES
+        right_integral = right_fact.spec[0] in INTEGRAL_TYPES
+        if (not left_integral and left_fact.spec[0] != 'REAL'
+                or not right_integral and right_fact.spec[0] != 'REAL'):
+            raise _TaskOrderUnknown()
+        left_choices = (self.task_guard_integer_choices(left_fact) if left_integral
+                        else self.task_guard_finite_choices(left_fact))
+        limits = (self.task_guard_integer_choices(right_fact) if right_integral
+                  else self.task_guard_finite_choices(right_fact))
+        if right_integral and left_choices and (not left_integral or not limits or len(left_choices) < len(limits)):
             left, right = right, left
             left_fact = right_fact
             limits = left_choices
