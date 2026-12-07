@@ -4436,6 +4436,59 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('Array index 3 outside 1..2', result['error']['message'])
 
+    def test_linked_file_guard_correlates_cells_selected_by_constant_expressions(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1,1]('RB','payload') "
+                    'IF choose THEN routes[row_id].slots[1,col_id]=1 ELSE routes[row_id].slots[1,col_id]=2 ENDIF '
+                    'IF NOT UNINIT(bank[2*routes[row_id+0].slots[1,ABS(-col_id)]-'
+                    'routes[1].slots[1,ROUND(1.5)],cell_for(routes[row_id].slots[1,col_id])]) '
+                    'THEN READ bank[1,1](result) ELSE result=fallback ENDIF CLOSE FILE bank[1,1]',
+            'CONST row_id=1 col_id=2 '
+            'TYPE route_t=STRUCTURE slots:ARRAY[2,2] OF INTEGER spare:INTEGER ENDSTRUCTURE '
+            'VAR routes:ARRAY[2] OF route_t bank:ARRAY[2,2] OF FILE choose:BOOLEAN result,fallback:INTEGER',
+            'ROUTINE cell_for(n:INTEGER):INTEGER BEGIN RETURN n END cell_for',
+        )
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'constant-leaf-selection-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_checks_constant_expression_only_when_reached(self):
+        for skip in (True, False):
+            with self.subTest(skip=skip):
+                main = self.module(
+                    'MAIN', f"OPEN FILE bank[1]('RB','payload') skip_bad={'TRUE' if skip else 'FALSE'} "
+                            'IF skip_bad OR NOT UNINIT(bank[cell_for(routes[1 DIV divisor].cell)]) '
+                            'THEN READ bank[1](result) ENDIF CLOSE FILE bank[1]',
+                    'CONST divisor=0 TYPE route_t=STRUCTURE cell:INTEGER ENDSTRUCTURE '
+                    'VAR routes:ARRAY[2] OF route_t bank:ARRAY[1] OF FILE skip_bad:BOOLEAN result:INTEGER',
+                    'ROUTINE cell_for(n:INTEGER):INTEGER BEGIN RETURN n END cell_for',
+                )
+                context = dict(files={'payload': {'hex': '29000000'}})
+                doc = self.folder / f'constant-leaf-reachable-{skip}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertEqual(report['complete'], skip, report['unresolved'])
+                result = runner.run_document(doc)['results']
+                if skip:
+                    self.assertEqual(report['inputs'], [])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('Division by zero', result['error']['message'])
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

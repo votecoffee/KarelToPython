@@ -40,8 +40,8 @@ def guard_reads_call(guard, name):
         guard_reads_call(guard.left, name) or guard_reads_call(guard.right, name))
 
 
-def _fixed_projection(node, tick, max_depth):
-    # Cells reached here have only literal subscripts and cannot edit storage.
+def fixed_storage_projection(node, tick, max_depth, bind_subscript):
+    # Keep the subscript expressions so their checks run only on reached paths.
     selectors = []
     while max_depth > 0:
         tick()
@@ -53,15 +53,10 @@ def _fixed_projection(node, tick, max_depth):
             selectors.append(('field', node['value']))
         elif kind == 'index':
             for index in reversed(node['args'][1:]):
-                remaining = max_depth
-                while index['kind'] == 'group' and remaining > 0:
-                    tick()
-                    remaining -= 1
-                    index, = index['args']
-                tick()
-                if remaining == 0 or index['kind'] != 'literal' or type(index['value']) is not int:
+                bindings = bind_subscript(index, max_depth)
+                if bindings is None:
                     return None
-                selectors.append(('index', index['value']))
+                selectors.append(('index', (index, bindings)))
         elif kind != 'group':
             return None
         node = node['args'][0]
@@ -69,7 +64,7 @@ def _fixed_projection(node, tick, max_depth):
 
 
 def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, checked_routine=None,
-                      projections=None, required=None, repeat_condition=False):
+                      checked_projection=None, required=None, repeat_condition=False):
     """Identify possible name reads and, when requested, unconditional reads."""
     names = {}
     pending = [(index, 0, True) for index in reversed(indices)]
@@ -83,11 +78,9 @@ def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, chec
             names.setdefault(value, node)
             if always and required is not None:
                 required.add(value)
-        elif kind in ('field', 'index') and projections is not None:
-            projection = _fixed_projection(node, tick, max_depth - depth)
-            if projection is None:
+        elif kind in ('field', 'index'):
+            if checked_projection is None or not checked_projection(node, max_depth - depth):
                 return None
-            projections[id(node)] = projection
             names[id(node)] = node
         elif kind in ('predefined', 'real_literal') or kind == 'literal' and type(value) in (int, str, bool):
             continue

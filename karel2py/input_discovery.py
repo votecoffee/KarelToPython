@@ -22,8 +22,9 @@ from .fileops import check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_guards import (
-    GuardLogic, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS, comparison_paths, guard_index_names,
-    guard_index_routine, guard_paths, guard_reads_call, guard_repeat_captures,
+    GuardLogic, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS, comparison_paths,
+    fixed_storage_projection, guard_index_names, guard_index_routine, guard_paths, guard_reads_call,
+    guard_repeat_captures,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
@@ -5468,8 +5469,31 @@ class _Analyzer(TeachDiscovery):
                 return number if value == '+' else -number
         return UNKNOWN
 
+    def task_guard_subscript_constants(self, node, max_depth):
+        reads = guard_index_names(
+            (node,), self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=max_depth, required=set())
+        if reads is None:
+            return None
+        bindings = {}
+        local_slots = self.frames[-1]['slots'] if self.frames else {}
+        for name in reads:
+            if name in local_slots or name in self.plan['types']:
+                return None
+            constant = self.constant(name)
+            if type(constant) not in (int, float, str, bool):
+                return None
+            bindings[name] = _Value(constant)
+        return bindings
+
     def task_guard_indices(self, indices):
         calls, projections = {}, {}
+
+        def check_projection(node, max_depth):
+            projection = fixed_storage_projection(node, self.tick, max_depth, self.task_guard_subscript_constants)
+            if projection is None:
+                return False
+            projections[id(node)] = projection
+            return True
 
         def check_routine(call, plan, active):
             if self.suspended_depth + len(self.frames) + len(active) >= MAX_CALL_DEPTH:
@@ -5484,7 +5508,7 @@ class _Analyzer(TeachDiscovery):
 
         names = guard_index_names(
             indices, self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=MAX_CALL_DEPTH,
-            checked_routine=lambda call: check_routine(call, self.plan, ()), projections=projections)
+            checked_routine=lambda call: check_routine(call, self.plan, ()), checked_projection=check_projection)
         return (names, calls, projections) if names is not None else None
 
     def task_file_guard_operand(self, predicate, scope):
@@ -5580,6 +5604,11 @@ class _Analyzer(TeachDiscovery):
             expected = 'STRUCTURE' if kind == 'field' else 'ARRAY'
             if location.spec[0] != expected:
                 return None
+            if kind == 'index':
+                subscript, bindings = value
+                value = self.task_guard_index_value(subscript, bindings, {}).constant
+                if type(value) is not int:
+                    return None
             location = self.child(location, kind, value, source)
             if location is None:
                 return None
