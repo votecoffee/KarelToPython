@@ -95,7 +95,7 @@ def integer_range_paths(labels, bounds, tick):
 
 
 def select_paths(labels, *, choices=(), bounds=None, string_capacity=None,
-                 excluded_strings=frozenset(), tick=None):
+                 excluded_strings=frozenset(), string_range=None, tick=None):
     """Partition the selector domain by possible first matches and ELSE ranges."""
     if bounds is not None and any(isinstance(values, range) for _, values in labels):
         yield from integer_range_paths(labels, bounds, tick)
@@ -122,7 +122,8 @@ def select_paths(labels, *, choices=(), bounds=None, string_capacity=None,
         string_labels = []
         for label, arms in first_matches.items():
             if string_capacity is not None:
-                if len(label) > string_capacity or label in excluded_strings:
+                if (len(label) > string_capacity or label in excluded_strings
+                        or string_range is not None and not string_range[0] <= label <= string_range[1]):
                     continue
                 string_labels.append(label)
             for arm in arms:

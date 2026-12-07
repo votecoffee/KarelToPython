@@ -8164,6 +8164,49 @@ END CHILD
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_ordered_string_select_preserves_joined_range_across_shared_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR tag:STRING[4] bank:ARRAY[1] OF FILE choose:BOOLEAN result,offset,fallback,impossible:INTEGER
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF choose THEN
+    IF tag>='M' THEN offset=1 ELSE tag='M' offset=2 ENDIF
+  ELSE
+    IF tag>'M' THEN offset=3 ELSE tag='N' offset=4 ENDIF
+  ENDIF
+  PAUSE
+  SELECT tag OF
+  CASE('L'):
+    result=impossible
+  CASE('M','N'):
+    READ bank[STR_LEN(tag)](result)
+    result=result+offset
+  ELSE:
+    result=fallback
+  ENDSELECT
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        cases = ((True, 'M', 42), (True, 'L', 43), (False, 'L', 45), (False, 'Z', 17))
+        for choose, tag, expected in cases:
+            with self.subTest(choose=choose, tag=tag):
+                variables = [dict(program='CHILD', path='TAG', type=['STRING', 4], value=tag),
+                             dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                           for name in ('CHOOSE', 'FALLBACK', 'TAG')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
