@@ -1221,8 +1221,10 @@ inclusive comparisons establish equality. A branch join retains the order
 proved on every path and uses the inclusive bound if any path permits
 equality. The order is available after a synchronized pause. A write to
 either compared cell, including through a routine reference, discards
-the relation. Discovery preserves values, lexical bounds, and exclusions
-already proved for unchanged cells before applying the write.
+the relation. Discovery preserves values, lexical bounds, exclusions, and
+comparisons already proved between unchanged cells before applying the
+write. This includes comparisons proved through an intermediate cell
+that the write replaces.
 Two integer cells can be compared when at least one has a bounded set of
 alternatives. A known fractional REAL bound narrows the integer cell to
 the values that satisfy the comparison. A successful range check narrows

@@ -1,9 +1,9 @@
 """Bounded relative order proofs between stable STRING cells."""
 
 from functools import cache
-from itertools import chain, permutations
+from itertools import chain, combinations, permutations
 
-from .input_string_relations import compare_string_groups
+from .input_string_relations import StringRelation, compare_string_groups, equal_string_group
 
 
 STRING_ORDER_SIGNS = {
@@ -100,15 +100,58 @@ def _string_order_proof(orders, relations):
 
 def possible_string_orders(left, right, orders, relations):
     """Return the feasible comparison signs using the currently proven edges."""
+    prove = _string_order_proof(orders, relations) if orders else None
+    return _string_order_signs(left, right, relations, prove)
+
+
+def _string_order_signs(left, right, relations, prove):
     equal = compare_string_groups(left, right, relations)
     possible = {0} if equal is True else {-1, 1} if equal is False else {-1, 0, 1}
-    if orders:
-        prove = _string_order_proof(orders, relations)
+    if prove is not None:
         for lower, upper, sign in ((left, right, -1), (right, left, 1)):
             strict = prove(lower, upper)
             if strict is not None:
                 possible.intersection_update({sign} if strict else {sign, 0})
     return possible
+
+
+def detach_string_comparisons(written, peers, relations, orders, limit):
+    """Keep proofs between unchanged cells when their supporting cells change."""
+    retained_relations = {pair: relation for pair, relation in relations.items() if pair.isdisjoint(written)}
+    retained_orders = {pair: strict for pair, strict in orders.items() if all(key not in written for key in pair)}
+    survivors = sorted(peers - written, key=repr)
+    if len(survivors) < 2:
+        return retained_relations, retained_orders
+
+    before = _string_order_proof(orders, relations) if orders else None
+    after = _string_order_proof(retained_orders, retained_relations) if retained_orders else None
+    for left, right in combinations(survivors, 2):
+        known = _string_order_signs(left, right, relations, before)
+        if not known or len(known) == 3:
+            continue
+        remaining = _string_order_signs(left, right, retained_relations, after)
+        pair = frozenset((left, right))
+        added = False
+        if pair in retained_relations or len(retained_relations) < limit:
+            if known == {0}:
+                capacity = min(equal_string_group(left, relations)[1], equal_string_group(right, relations)[1])
+                retained_capacity = min(equal_string_group(left, retained_relations)[1],
+                                        equal_string_group(right, retained_relations)[1])
+                if remaining != {0} or capacity < retained_capacity:
+                    retained_relations[pair] = StringRelation(True, capacity)
+                    added = True
+            elif 0 not in known and 0 in remaining:
+                retained_relations[pair] = StringRelation(False, 254)
+                added = True
+
+        if known != {0} and not remaining <= known:
+            direction = (left, right) if known <= {-1, 0} else (right, left) if known <= {0, 1} else None
+            if direction is not None and (direction in retained_orders or len(retained_orders) < limit):
+                retained_orders[direction] = 0 not in known
+                added = True
+        if added:
+            after = _string_order_proof(retained_orders, retained_relations) if retained_orders else None
+    return retained_relations, retained_orders
 
 
 def merge_string_orders(paths, limit):

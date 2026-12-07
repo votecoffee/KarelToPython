@@ -5887,6 +5887,101 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expect)
 
+    def test_linked_string_pair_keeps_equality_after_writing_the_middle_cell(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF (tags[1]=tags[2]) AND (tags[2]=tags[3]) THEN replace_tag(tags[2],replacement) '
+                    'SELECT tags[1] OF CASE(tags[3]): READ bank[1](result) '
+                    "IF (tags[2]='STOP') AND (tags[1]='RUN') THEN result=result+bonus ENDIF "
+                    'ELSE: result=impossible ENDSELECT ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR tags:ARRAY[3] OF STRING[4] replacement:STRING[4] bank:ARRAY[1] OF FILE '
+            'result,bonus,impossible,fallback:INTEGER',
+            'ROUTINE replace_tag(dst:STRING[4]; value:STRING[4]) BEGIN dst=value END replace_tag',
+        )
+        cases = ((['RUN', 'RUN', 'RUN'], 'STOP', 42), (['RUN', 'RUN', 'RUN'], 'RUN', 41),
+                 (['RUN', 'STOP', 'RUN'], 'STOP', 17))
+        for tags, replacement, expected in cases:
+            with self.subTest(tags=tags, replacement=replacement):
+                variables = [dict(program='MAIN', path='TAGS', type=['ARRAY', 3, ['STRING', 4]], value=tags),
+                             dict(program='MAIN', path='REPLACEMENT', type=['STRING', 4], value=replacement),
+                             dict(program='MAIN', path='BONUS', type='INTEGER', value=1),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / ('equality-after-bridge-' + '-'.join(tags) + '-' + replacement + '.run.json')
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('BONUS', 'conditional'), ('FALLBACK', 'conditional'), ('REPLACEMENT', 'conditional'),
+                    ('TAGS[1]', 'required'), ('TAGS[2]', 'required'), ('TAGS[3]', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_string_pair_keeps_a_narrow_capacity_after_writing_the_bridge(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF (left_tag=bridge_tag) AND (bridge_tag=right_tag) THEN replace_tag(bridge_tag,replacement) '
+                    "SELECT right_tag OF CASE('AA'): result=impossible "
+                    "CASE('A'): READ bank[STR_LEN(left_tag)](result) ELSE: result=fallback ENDSELECT "
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR left_tag,right_tag:STRING[4] bridge_tag,replacement:STRING[1] bank:ARRAY[1] OF FILE '
+            'result,impossible,fallback:INTEGER',
+            'ROUTINE replace_tag(dst:STRING[1]; value:STRING[1]) BEGIN dst=value END replace_tag',
+        )
+        for left, bridge, right, expected in (('A', 'A', 'A', 41), ('AA', 'A', 'AA', 17), ('X', 'X', 'X', 17)):
+            with self.subTest(left=left, bridge=bridge, right=right):
+                variables = [dict(program='MAIN', path='LEFT_TAG', type=['STRING', 4], value=left),
+                             dict(program='MAIN', path='BRIDGE_TAG', type=['STRING', 1], value=bridge),
+                             dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                             dict(program='MAIN', path='REPLACEMENT', type=['STRING', 1], value='X'),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'capacity-after-bridge-{left}-{bridge}-{right}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('BRIDGE_TAG', 'required'), ('FALLBACK', 'conditional'), ('LEFT_TAG', 'required'),
+                    ('REPLACEMENT', 'conditional'), ('RIGHT_TAG', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_string_pair_keeps_inequality_after_replacing_both_bridge_fields(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF (left_tag=prefs.first_tag) AND (prefs.first_tag<>prefs.last_tag) AND (prefs.last_tag=right_tag) THEN '
+                    "replacement.first_tag='Z' replacement.last_tag='Z' prefs=replacement "
+                    'SELECT left_tag OF CASE(right_tag): result=impossible ELSE: READ bank[1](result) ENDSELECT '
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'TYPE pref_t=STRUCTURE first_tag:STRING[4] last_tag:STRING[4] ENDSTRUCTURE '
+            'VAR prefs,replacement:pref_t left_tag,right_tag:STRING[4] bank:ARRAY[1] OF FILE '
+            'result,impossible,fallback:INTEGER',
+        )
+        schema = ['STRUCTURE', 'PREF_T', [['FIRST_TAG', ['STRING', 4]], ['LAST_TAG', ['STRING', 4]]]]
+        for first, last, expected in (('RUN', 'STOP', 41), ('RUN', 'RUN', 17), ('X', 'STOP', 17)):
+            with self.subTest(first=first, last=last):
+                variables = [dict(program='MAIN', path='PREFS', type=schema,
+                                  value={'FIRST_TAG': first, 'LAST_TAG': last}),
+                             dict(program='MAIN', path='LEFT_TAG', type=['STRING', 4], value='RUN'),
+                             dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 4], value=last),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'inequality-after-record-bridge-{first}-{last}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('FALLBACK', 'conditional'), ('LEFT_TAG', 'required'), ('PREFS.FIRST_TAG', 'required'),
+                    ('PREFS.LAST_TAG', 'conditional'), ('RIGHT_TAG', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_select_equality_leaves_unbounded_file_index_partial(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') "

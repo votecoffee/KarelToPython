@@ -8424,6 +8424,55 @@ END CHILD
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_file_guard_keeps_string_order_after_resuming_and_replacing_the_bridge(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR tags:ARRAY[3] OF STRING[4] replacement:STRING[4]
+    bank:ARRAY[1] OF FILE result,bonus,fallback,impossible:INTEGER
+ROUTINE replace_tag(dst:STRING[4]; value:STRING[4])
+BEGIN
+  dst=value
+END replace_tag
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF (tags[1]<=tags[2]) AND (tags[2]<tags[3]) AND NOT UNINIT(bank[1]) THEN
+    PAUSE
+    replace_tag(tags[2],replacement)
+    IF tags[3]<=tags[1] THEN
+      result=impossible
+    ELSE
+      READ bank[1](result)
+      IF tags[2]<tags[1] THEN result=result+bonus ENDIF
+    ENDIF
+  ELSE
+    PAUSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        cases = ((['RUN', 'RUN', 'STOP'], 'A', 42), (['RUN', 'RUN', 'STOP'], 'Z', 41),
+                 (['STOP', 'RUN', 'STOP'], 'A', 17))
+        for tags, replacement, expected in cases:
+            with self.subTest(tags=tags, replacement=replacement):
+                variables = [dict(program='CHILD', path='TAGS', type=['ARRAY', 3, ['STRING', 4]], value=tags),
+                             dict(program='CHILD', path='REPLACEMENT', type=['STRING', 4], value=replacement),
+                             dict(program='CHILD', path='BONUS', type='INTEGER', value=1),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                           for name in ('BONUS', 'FALLBACK', 'REPLACEMENT',
+                                                        'TAGS[1]', 'TAGS[2]', 'TAGS[3]')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

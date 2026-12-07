@@ -68,7 +68,7 @@ from .inspection import (
     program_list_page, variable_list_page,
 )
 from .input_string_order import (
-    STRING_ORDER_SIGNS, merge_string_orders, possible_string_orders, string_order_component,
+    STRING_ORDER_SIGNS, detach_string_comparisons, merge_string_orders, possible_string_orders, string_order_component,
 )
 from .input_string_ranges import (
     LAST_CHAR, OPPOSITE_STRING_ORDER, StringDomain, intersect_string_ranges, project_lesser_string_ranges,
@@ -1909,10 +1909,9 @@ class _Analyzer(TeachDiscovery):
             if fact.choices != () and fact.bounds is not None:
                 retained.append((key, fact, capacity))
 
-        flow.string_relations = {pair: relation for pair, relation in flow.string_relations.items()
-                                 if pair.isdisjoint(written)}
-        flow.string_orders = {pair: strict for pair, strict in flow.string_orders.items()
-                              if all(key not in written for key in pair)}
+        flow.string_relations, flow.string_orders = detach_string_comparisons(
+            written, peers & flow.defined, flow.string_relations, flow.string_orders, MAX_SERVICE_CASES,
+        )
         self.prune_string_order_widths(flow)
 
         for key, fact, capacity in retained:
