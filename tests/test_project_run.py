@@ -4709,6 +4709,91 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertEqual(result['status'], 'failed')
                     self.assertIn('Array index 3 outside 1..2', result['error']['message'])
 
+    def test_linked_file_guard_compares_boolean_and_integer_cells(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') policy[1].enabled=TRUE policy[2].enabled=TRUE "
+                    'policy[1].min_slot=1 policy[1].max_slot=2 policy[2].min_slot=1 policy[2].max_slot=2 '
+                    'IF choose THEN row_id=1 ELSE row_id=2 ENDIF '
+                    'IF (prefs[row_id].enabled=policy[row_id].enabled) AND '
+                    '(policy[row_id].min_slot<=prefs[row_id].slot_id) AND '
+                    '(prefs[row_id].slot_id<=policy[row_id].max_slot) AND NOT UNINIT(bank[prefs[row_id].slot_id]) '
+                    'THEN READ bank[prefs[row_id].slot_id](result) ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'TYPE pref_t=STRUCTURE enabled:BOOLEAN slot_id:INTEGER ENDSTRUCTURE '
+            'TYPE policy_t=STRUCTURE enabled:BOOLEAN min_slot:INTEGER max_slot:INTEGER ENDSTRUCTURE '
+            'VAR prefs:ARRAY[2] OF pref_t policy:ARRAY[2] OF policy_t bank:ARRAY[2] OF FILE '
+            'choose:BOOLEAN row_id,result,fallback:INTEGER',
+        )
+        schema = ['ARRAY', 2, ['STRUCTURE', 'PREF_T', [['ENABLED', ['BOOLEAN']], ['SLOT_ID', ['INTEGER']]]]]
+        for choose, enabled, slot_id, expected in ((True, True, 1, 41), (False, True, 2, 17),
+                                                   (True, False, None, 17), (False, True, -2, 17)):
+            with self.subTest(choose=choose, enabled=enabled, slot_id=slot_id):
+                missing = {'uninitialized': True}
+                active = {'ENABLED': enabled, 'SLOT_ID': missing if slot_id is None else slot_id}
+                inactive = {'ENABLED': missing, 'SLOT_ID': missing}
+                records = [active, inactive] if choose else [inactive, active]
+                variables = [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='PREFS', type=schema, value=records),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'cell-comparison-{choose}-{enabled}-{slot_id}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('CHOOSE', 'required'), ('FALLBACK', 'conditional'), ('PREFS[1].ENABLED', 'conditional'),
+                    ('PREFS[1].SLOT_ID', 'conditional'), ('PREFS[2].ENABLED', 'conditional'),
+                    ('PREFS[2].SLOT_ID', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_reuses_left_cell_value_in_right_address(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','first') OPEN FILE bank[2]('RB','second') "
+                    'limits[1]=2 limits[2]=3 IF choose THEN slot_id=1 ELSE slot_id=2 ENDIF '
+                    'IF (slot_id<limits[slot_id]) AND NOT UNINIT(bank[slot_id]) '
+                    'THEN READ bank[slot_id](result) ELSE result=fallback ENDIF '
+                    'CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR limits:ARRAY[2] OF INTEGER bank:ARRAY[2] OF FILE choose:BOOLEAN slot_id,result,fallback:INTEGER',
+        )
+        files = {'first': {'hex': '29000000'}, 'second': {'hex': '2a000000'}}
+        for choose, expected in ((True, 41), (False, 42)):
+            with self.subTest(choose=choose):
+                context = dict(files=files, variables=[dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)])
+                doc = self.folder / f'cell-comparison-shared-address-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_compares_aliases_without_enumerating_their_value(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF choose THEN row_id=1 ELSE row_id=2 ENDIF '
+                    'IF (routes[row_id]=routes[1+row_id-1]) AND NOT UNINIT(bank[1]) '
+                    'THEN READ bank[1](result) ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR routes:ARRAY[2] OF INTEGER bank:ARRAY[1] OF FILE '
+            'choose:BOOLEAN row_id,result,fallback:INTEGER',
+        )
+        context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+            dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False),
+            dict(program='MAIN', path='ROUTES', type=['ARRAY', 2, ['INTEGER']], value=[-993, 1934567]),
+        ])
+        doc = self.folder / 'cell-comparison-alias.run.json'
+        report = create_project_document([main], doc, entry='MAIN', context=context,
+                                         discover=True)['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('CHOOSE', 'required'), ('ROUTES[1]', 'conditional'), ('ROUTES[2]', 'conditional')])
+        result = runner.run_document(doc)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

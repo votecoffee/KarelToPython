@@ -19,6 +19,13 @@ class GuardRead:
 
 
 @dataclass(frozen=True)
+class GuardComparison:
+    operator: str
+    left: GuardRead
+    right: GuardRead
+
+
+@dataclass(frozen=True)
 class GuardLogic:
     operator: str
     left: object
@@ -304,7 +311,7 @@ def comparison_paths(bounds, operator, limit):
 def guard_paths(guard, flow, required, read, tick):
     """Yield each feasible path and the inputs its evaluated operands read."""
     tick()
-    if isinstance(guard, GuardRead):
+    if isinstance(guard, (GuardRead, GuardComparison)):
         yield from read(guard, flow, required)
     elif type(guard) is bool:
         yield guard, flow, required

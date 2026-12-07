@@ -22,7 +22,7 @@ from .fileops import check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_guards import (
-    GuardLogic, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS, comparison_paths,
+    GuardComparison, GuardLogic, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS, comparison_paths,
     guard_index_names, guard_index_routine, guard_paths, guard_reads_call, guard_repeat_captures,
     storage_projection,
 )
@@ -5532,12 +5532,14 @@ class _Analyzer(TeachDiscovery):
             return None
         return operand if self.task_guard_indices(operand['args'][1:]) is not None else None
 
-    def task_guard_scalar_reference(self, source, scope, comparison=None, limit=None):
+    def task_guard_scalar_reference(self, source, scope, comparison=None, limit=None, *, scalar_types=None):
+        while source['kind'] == 'group':
+            source = source['args'][0]
         kind = source['kind']
         if kind not in ('name', 'field', 'index'):
             return None
         spec = scope.reference_schema(source, staged=True)
-        allowed = ('BOOLEAN',) if comparison is None else INTEGRAL_TYPES
+        allowed = scalar_types or (('BOOLEAN',) if comparison is None else INTEGRAL_TYPES)
         if not spec or spec[0] not in allowed:
             return None
         if kind == 'name':
@@ -5547,12 +5549,16 @@ class _Analyzer(TeachDiscovery):
             selector = receiver['kind']
             if selector not in ('field', 'index', 'group'):
                 return None
-            receiver = receiver['args'][0]
+            operand, *indices = receiver['args']
+            receiver = operand
             if selector == 'group':
                 continue
             expected = 'STRUCTURE' if selector == 'field' else 'ARRAY'
             schema = scope.reference_schema(receiver, staged=True)
             if not schema or schema[0] != expected:
+                return None
+            # A flattened index can continue from an ARRAY into one of its PATH values.
+            if selector == 'index' and len(indices) > len(_array_dimensions(schema)[0]):
                 return None
         checked = self.task_guard_indices((source,))
         if checked is None:
@@ -5591,7 +5597,10 @@ class _Analyzer(TeachDiscovery):
                     test = self.task_guard_scalar_reference(variable, scope, comparison, limit)
                     if test is not None:
                         return test
-            return None
+            categories = (*INTEGRAL_TYPES, 'BOOLEAN') if operator in ('=', '<>') else INTEGRAL_TYPES
+            first = self.task_guard_scalar_reference(left, scope, scalar_types=categories)
+            second = self.task_guard_scalar_reference(right, scope, scalar_types=categories)
+            return GuardComparison(operator, first, second) if first is not None and second is not None else None
         test = self.task_guard_scalar_reference(predicate, scope)
         if test is not None:
             return test
@@ -5922,51 +5931,116 @@ class _Analyzer(TeachDiscovery):
 
     def task_guard_read(self, test, flow, required):
         # Resolve storage only for operands that short-circuit evaluation reaches.
-        source = test.source
-        if source['kind'] == 'call':
-            yield from self.task_file_guard_paths(source['args'][0], flow, required)
+        if isinstance(test, GuardComparison):
+            yield from self.task_guard_pair_paths(test, flow, required)
             return
+        if test.source['kind'] == 'call':
+            yield from self.task_file_guard_paths(test.source['args'][0], flow, required)
+            return
+        for location, fact, branch, observed in self.task_guard_reference_paths(test, flow, required):
+            if test.comparison is not None:
+                yield from self.task_guard_integer_paths(
+                    location, fact, test.comparison, test.limit, branch, observed)
+                continue
+            for selected in self.task_guard_boolean_choices(fact):
+                candidate = branch.copy()
+                self.refine_task_branch_value(candidate, location, (selected,))
+                yield selected, candidate, observed
+
+    def task_guard_reference_paths(self, test, flow, required):
         if test.projection is not None:
             projection, calls, projections = test.projection
-            paths = self.task_guard_projected_paths(projection, source, calls, projections, flow, required)
+            paths = self.task_guard_projected_paths(projection, test.source, calls, projections, flow, required)
         else:
-            paths = ((self.task_select_location(source, flow), flow, required),)
+            paths = ((self.task_select_location(test.source, flow), flow, required),)
         for location, branch, observed in paths:
-            yield from self.task_guard_scalar_comparison_paths(test, location, branch, observed)
+            fact, inputs = self.task_guard_scalar_fact(location, test.source, branch, observed)
+            yield location, fact, branch, inputs
 
-    def task_guard_scalar_comparison_paths(self, test, loc, flow, required):
+    def task_guard_scalar_fact(self, loc, source, flow, required):
         if loc is None:
             raise _TaskOrderUnknown()
         observed = required.copy()
         prior = self.required_input_observer
         self.required_input_observer = observed
         try:
-            fact = self.read(loc, test.source, flow, False)
+            return self.read(loc, source, flow, False), observed
         finally:
             self.required_input_observer = prior
 
+    @staticmethod
+    def task_guard_boolean_choices(fact):
+        if not fact.complete or fact.uninitialized or fact.spec != ['BOOLEAN']:
+            raise _TaskOrderUnknown()
+        choices = scalar_options(fact) or (True, False)
+        if any(type(choice) is not bool for choice in choices):
+            raise _TaskOrderUnknown()
+        return choices
+
+    def task_guard_integer_paths(self, loc, fact, operator, limit, flow, required):
         known = scalar_options(fact)
-        if test.comparison is None:
-            if not fact.complete or fact.uninitialized or fact.spec != ['BOOLEAN']:
-                raise _TaskOrderUnknown()
-            for selected in known or (True, False):
-                if type(selected) is not bool:
-                    raise _TaskOrderUnknown()
-                branch = flow.copy()
-                self.refine_task_branch_value(branch, loc, (selected,))
-                yield selected, branch, observed
-            return
         bounds = integer_value_bounds(fact)
         if bounds is None:
             raise _TaskOrderUnknown()
-        for selected, interval in comparison_paths(bounds, test.comparison, test.limit):
+        for selected, interval in comparison_paths(bounds, operator, limit):
             lower, upper = interval
             choices = tuple(item for item in known if lower <= item <= upper)
             if known and not choices:
                 continue
             branch = flow.copy()
             self.refine_task_branch_value(branch, loc, choices, interval)
-            yield selected, branch, observed
+            yield selected, branch, required
+
+    def task_guard_pair_paths(self, test, flow, required):
+        for left, left_fact, branch, observed in self.task_guard_reference_paths(test.left, flow, required):
+            for right, right_fact, candidate, inputs in self.task_guard_reference_paths(test.right, branch, observed):
+                if candidate is not branch:
+                    # Right-hand addressing may have narrowed a value already read on the left.
+                    left_value, inputs = self.task_guard_scalar_fact(left, test.left.source, candidate, inputs)
+                else:
+                    left_value = left_fact
+                if left == right:
+                    if left_value.spec == ['BOOLEAN']:
+                        self.task_guard_boolean_choices(left_value)
+                    elif integer_value_bounds(left_value) is None:
+                        raise _TaskOrderUnknown()
+                    yield test.operator in ('=', '<=', '>='), candidate.copy(), inputs
+                elif left_value.spec == right_fact.spec == ['BOOLEAN']:
+                    for first, second in product(self.task_guard_boolean_choices(left_value),
+                                                 self.task_guard_boolean_choices(right_fact)):
+                        selected = (first == second) == (test.operator == '=')
+                        case = candidate.copy()
+                        self.refine_task_branch_value(case, left, (first,))
+                        self.refine_task_branch_value(case, right, (second,))
+                        yield selected, case, inputs
+                else:
+                    yield from self.task_guard_integer_pair_paths(
+                        test.operator, left, left_value, right, right_fact, candidate, inputs)
+
+    @staticmethod
+    def task_guard_integer_choices(fact):
+        bounds = integer_value_bounds(fact)
+        if bounds is None:
+            raise _TaskOrderUnknown()
+        known = scalar_options(fact)
+        if known:
+            return known
+        return range(bounds[0], bounds[1] + 1) if bounds[1] - bounds[0] < MAX_SERVICE_CASES else ()
+
+    def task_guard_integer_pair_paths(self, operator, left, left_fact, right, right_fact, flow, required):
+        left_choices = self.task_guard_integer_choices(left_fact)
+        limits = self.task_guard_integer_choices(right_fact)
+        if left_choices and (not limits or len(left_choices) < len(limits)):
+            left, right = right, left
+            left_fact = right_fact
+            limits = left_choices
+            operator = REVERSED_COMPARISONS[operator]
+        if not limits:
+            raise _TaskOrderUnknown()
+        for limit in limits:
+            branch = flow.copy()
+            self.refine_task_branch_value(branch, right, (limit,))
+            yield from self.task_guard_integer_paths(left, left_fact, operator, limit, branch, required)
 
     def task_file_flag_target(self, target, scope):
         if scope.reference_schema(target, staged=True) != ['BOOLEAN']:

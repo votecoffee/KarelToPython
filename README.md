@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1207.133730**.
+offline inspection and execution. The current build is **26.1207.134629**.
 
 ## Table of Contents
 
@@ -157,8 +157,9 @@ When a descriptor is open on every path, discovery can follow reads, writes,
 and seeks through its retained endpoints with their own bytes and cursors.
 Direct `UNINIT` tests in `IF` and read-only `SELECT` cases distinguish open and
 closed states for declared FILE cells and bounded FILE array selections.
-Those guards can test Boolean fields and compare integer cells with
-constants. Subscripts can call scalar built-ins and checked routines when
+Those guards can compare Boolean or bounded integer cells and use a
+range check to narrow a later FILE subscript. Subscripts can call scalar
+built-ins and checked routines when
 the inputs are bounded. Subscripts can use scalar structure fields,
 bounded array lookups, and short-circuit Boolean expressions. A routine
 can use scalar temporaries, call other checked helpers, and use `IF` or
