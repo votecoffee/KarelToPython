@@ -7883,6 +7883,55 @@ BEGIN END LIB
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_computed_string_select_keeps_projected_label_and_selector_across_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+TYPE pref_t=STRUCTURE tag:STRING[4] ENDSTRUCTURE
+VAR prefs:ARRAY[2] OF pref_t policy:pref_t bank:ARRAY[2] OF FILE
+    choose_run,choose_first:BOOLEAN row_id,result,fallback,impossible:INTEGER
+BEGIN
+  IF choose_run THEN policy.tag='RUN' ELSE policy.tag='STOP' ENDIF
+  IF choose_first THEN row_id=1 ELSE row_id=2 ENDIF
+  SELECT policy.tag OF
+  CASE(prefs[row_id].tag):
+    OPEN FILE bank[STR_LEN(policy.tag)-2]('RB','payload')
+    PAUSE
+    READ bank[STR_LEN(prefs[row_id].tag)-2](result)
+    CLOSE FILE bank[STR_LEN(policy.tag)-2]
+  ELSE:
+    PAUSE
+    IF (prefs[row_id].tag=policy.tag) AND UNINIT(bank[1]) THEN
+      result=impossible
+    ELSE
+      result=fallback
+    ENDIF
+  ENDSELECT
+END CHILD
+"""
+        schema = ['ARRAY', 2, ['STRUCTURE', 'PREF_T', [['TAG', ['STRING', 4]]]]]
+        cases = ((True, True, 'RUN', 41), (False, False, 'STOP', 41), (True, False, 'STOP', 17))
+        for run, first, tag, expected in cases:
+            with self.subTest(run=run, first=first, tag=tag):
+                active, unused = {'TAG': tag}, {'TAG': {'uninitialized': True}}
+                records = [active, unused] if first else [unused, active]
+                variables = [dict(program='CHILD', path='PREFS', type=schema, value=records),
+                             dict(program='CHILD', path='CHOOSE_RUN', type='BOOLEAN', value=run),
+                             dict(program='CHILD', path='CHOOSE_FIRST', type='BOOLEAN', value=first),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                           for name in ('CHOOSE_FIRST', 'CHOOSE_RUN', 'FALLBACK',
+                                                        'PREFS[1].TAG', 'PREFS[2].TAG')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

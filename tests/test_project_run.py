@@ -4948,6 +4948,50 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_select_compares_editable_string_labels_against_known_selector(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    "SELECT 'R'+'UN' OF CASE(short_tag): result=impossible "
+                    'CASE(tag_label): READ bank[STR_LEN(tag_label)-2](result) '
+                    'CASE(tag_label): result=impossible '
+                    "CASE('RUN'): IF tag_label='RUN' THEN result=impossible ELSE result=fallback ENDIF "
+                    'ENDSELECT CLOSE FILE bank[1]',
+            'VAR short_tag:STRING[1] tag_label:STRING[4] bank:ARRAY[1] OF FILE '
+            'result,fallback,impossible:INTEGER',
+        )
+        for label, expected in (('RUN', 41), ('STOP', 17), ('', 17)):
+            with self.subTest(label=label):
+                variables = [dict(program='MAIN', path='SHORT_TAG', type=['STRING', 1], value='R'),
+                             dict(program='MAIN', path='TAG_LABEL', type=['STRING', 4], value=label),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'editable-case-label-{label}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('FALLBACK', 'conditional'), ('SHORT_TAG', 'required'), ('TAG_LABEL', 'required'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_select_checks_late_string_reference_even_after_literal_match(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') row_id=2 "
+                    "SELECT 'RUN' OF CASE('RUN'): READ bank[1](result) "
+                    'CASE(tags[row_id]): result=unexpected ENDSELECT',
+            'VAR tags:ARRAY[1] OF STRING[4] bank:ARRAY[1] OF FILE row_id,result,unexpected:INTEGER',
+        )
+        context = dict(files={'payload': {'hex': '29000000'}},
+                       variables=[dict(program='MAIN', path='TAGS', type=['ARRAY', 1, ['STRING', 4]], value=['RUN'])])
+        prepared = self.create(main, discover=True, context=context)
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'], report)
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('array index 2 outside 1..1', result['error']['message'].lower())
+
     def test_linked_file_guard_forgets_string_exclusion_after_store(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') "

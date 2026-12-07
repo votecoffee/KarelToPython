@@ -1068,11 +1068,18 @@ selected cell and, for a single named STRING label, that label. The `ELSE`
 arm excludes values guaranteed to match while allowing a computed label to
 miss. Fixed labels allow the same analysis for checked record fields and
 array cells in linked child tasks, including through a synchronized pause.
+When the STRING selector has a known value or a bounded set of values,
+discovery can also compare editable STRING labels stored in checked
+variables, fields, and array cells. A match narrows the label's cell,
+and a miss excludes the captured selector value from that cell. Repeated
+label reads share these facts. A later label is still read after an earlier
+match, so an invalid late address can leave discovery partial. Linked
+child arms can retain these facts across a synchronized pause.
 STRING labels longer than the selector's capacity cannot match.
 `ELSE` follows the remaining integer ranges. Exhaustive Boolean cases can omit `ELSE`. A possible unmatched selector
 without `ELSE`, a label whose possibilities cannot be narrowed, or too many
-feasible paths can leave a partial report. Discovery considers the options for each
-computed label independently when their values are correlated.
+feasible paths can leave a partial report. The general staged analysis considers computed
+label options independently when their values are correlated.
 
 When synchronous `IF` or `SELECT` arms rejoin, discovery can keep bounded
 alternative contents for memory files with compatible descriptors, names,

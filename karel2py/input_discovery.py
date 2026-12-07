@@ -5484,6 +5484,13 @@ class _Analyzer(TeachDiscovery):
                         if suspension is not None:
                             return suspension
                         continue
+                arms = self.task_string_reference_select(node, scope, selector, child)
+                if arms is not None:
+                    window = self.task_file_outcome_window(blocks)
+                    suspension = self.run_task_file_outcomes(blocks, child, rules, window, arms)
+                    if suspension is not None:
+                        return suspension
+                    continue
                 if checked_entry:
                     self.start_task_statement(blocks, child, scope, node)
                     continue
@@ -7957,6 +7964,80 @@ class _Analyzer(TeachDiscovery):
 
         window = self.task_file_outcome_window(blocks)
         return self.run_task_file_outcomes(blocks, flow, rules, window, arms())
+
+    def task_string_reference_select(self, node, scope, selector, flow):
+        source = node['args'][0]
+        literal = self.task_fixed_select_label(source, scope) if selector is None else UNKNOWN
+        if selector is None and type(literal) is not str:
+            return None
+
+        labels = []
+        for arm, label in select_case_labels(node):
+            constant = self.task_fixed_select_label(label, scope)
+            if type(constant) is str:
+                labels.append((arm, label, constant))
+            else:
+                reference = self.task_guard_scalar_reference(label, scope, scalar_types=('STRING',))
+                if reference is None:
+                    return None
+                labels.append((arm, label, reference))
+        if not any(isinstance(label, GuardRead) for _, _, label in labels):
+            return None
+
+        # Retain each checked selector address and value before reading any label.
+        # An unbounded selector can still use the existing staged label analysis.
+        states = []
+        paths = (self.task_guard_reference_paths(selector, flow, set()) if selector is not None else
+                 ((None, _Value(literal), flow, set()),))
+        for location, fact, branch, required in paths:
+            values = scalar_options(fact)
+            if not values:
+                return None
+            for value in values:
+                selected = self.checked_select_value(value, 'STRING', source)
+                candidate = branch.copy()
+                if location is not None:
+                    self.refine_task_branch_value(candidate, location, (selected,))
+                states.append((selected, candidate, required))
+                if len(states) > MAX_SERVICE_CASES:
+                    raise _TaskOrderUnknown()
+        return self.task_string_reference_arms(node, labels, states)
+
+    def task_string_reference_arms(self, node, labels, states):
+        for selected, branch, required in states:
+            paths = [(None, branch, required)]
+            for arm, source, label in labels:
+                next_paths = []
+                for match, candidate, observed in paths:
+                    for case in self.task_string_label_paths(arm, source, label, selected, match, candidate, observed):
+                        next_paths.append(case)
+                        if len(next_paths) > MAX_SERVICE_CASES:
+                            raise _TaskOrderUnknown()
+                paths = next_paths
+            for match, candidate, observed in paths:
+                if match is None and not node['has_else']:
+                    raise _TaskOrderUnknown()
+                body = node['alternate'] if match is None else node['args'][1][match][2]
+                yield ((body, 0),), candidate, observed
+
+    def task_string_label_paths(self, arm, source, label, selected, match, flow, required):
+        self.tick()
+        if type(label) is str:
+            value = self.checked_select_value(label, 'STRING', source)
+            yield (arm if match is None and selected == value else match), flow, required
+            return
+
+        for location, fact, branch, observed in self.task_guard_reference_paths(label, flow, required):
+            if self.leaf_uninitialized(location, branch):
+                raise _TaskOrderUnknown()
+            if match is not None:
+                # A later operand must still be readable, even after the first match.
+                self.task_guard_string_capacity(fact)
+                yield match, branch, observed
+            else:
+                paths = self.task_guard_string_paths(location, fact, '=', selected, branch, observed)
+                for equal, candidate, inputs in paths:
+                    yield (arm if equal else None), candidate, inputs
 
     def run_task_fixed_select(self, blocks, flow, selection, value):
         kind = self.task_select_kind(value)
