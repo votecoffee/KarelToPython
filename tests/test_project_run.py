@@ -5948,6 +5948,9 @@ class SavedProjectTests(unittest.TestCase):
              "IF col_tag='A' THEN col_no=1 ELSE col_no=2 ENDIF "
              'WRITE bank[row_no,col_no](41) CLOSE FILE bank[row_no,col_no]'),
             ('write', f'{fixed_open} WRITE {selector}(41) {fixed_close}'),
+            ('recomputed', f"OPEN FILE {selector}('WB','out') "
+             'WRITE bank[1+offset_for(row_tag,3),1+offset_for(col_tag,4)](41) '
+             'CLOSE FILE bank[1+offset_for(row_tag,5),1+offset_for(col_tag,6)]'),
         )
         for kind, body in variants:
             main = self.module('MAIN', 'visits=0 ' + body, declarations, routine)
@@ -5964,13 +5967,84 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertEqual({entry['path'] for entry in report['inputs']}, {'ROW_TAG', 'COL_TAG'})
                     result = runner.run_document(doc)['results']
                     self.assertEqual(result['status'], 'completed', result['error'])
-                    self.assertEqual(result['programs']['MAIN']['values']['VISITS'], 12)
+                    visits = 123456 if kind == 'recomputed' else 12
+                    self.assertEqual(result['programs']['MAIN']['values']['VISITS'], visits)
                     files = result['context']['files']
-                    if kind == 'open':
+                    if kind != 'write':
                         self.assertEqual(files['out']['hex'], '29000000')
                     else:
                         self.assertEqual(files, {name: {'hex': '29000000' if name == filename else ''}
                                                  for name in ('out', 'aa', 'ab', 'ba', 'bb')})
+
+    def test_linked_file_indexes_recompute_a_pinned_routine_for_each_operation(self):
+        declaration = 'ROUTINE slot_for(value:STRING[4]; count:INTEGER):INTEGER'
+        library = self.module(
+            'LIB', routines=declaration + " BEGIN count=count+1 IF value='A' THEN RETURN 1 ELSE RETURN 2 ENDIF END slot_for",
+        )
+        receiver = 'bank[slot_for(tag,visits)]'
+        main = self.module(
+            'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') READ {receiver}(result) CLOSE FILE {receiver}",
+            'VAR tag:STRING[4] bank:ARRAY[2] OF FILE result,visits:INTEGER',
+            declaration + ' FROM LIB',
+        )
+        for tag in ('A', 'Z'):
+            with self.subTest(tag=tag):
+                variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)]
+                doc = self.folder / f'linked-recomputed-{tag}.run.json'
+                report = create_project_document(
+                    [main, library], doc, entry='MAIN', discover=True,
+                    context=dict(variables=variables, files={'payload': {'hex': '29000000'}}),
+                )['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual(values['RESULT'], 41)
+                self.assertEqual(values['VISITS'], 3)
+
+    def test_linked_file_indexes_do_not_reuse_receiver_after_selector_write(self):
+        selector = 'bank[slot_for(tag)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE {selector}('RB','payload') tag='Z' READ {selector}(result) CLOSE FILE {selector}",
+            'VAR tag:STRING[4] bank:ARRAY[2] OF FILE result:INTEGER',
+            "ROUTINE slot_for(value:STRING[4]):INTEGER BEGIN IF value='A' THEN RETURN 1 ELSE RETURN 2 ENDIF END slot_for",
+        )
+        for tag, expected_status in (('A', 'failed'), ('Z', 'completed')):
+            with self.subTest(tag=tag):
+                variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)]
+                doc = self.folder / f'changed-file-index-{tag}.run.json'
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True,
+                    context=dict(variables=variables, files={'payload': {'hex': '29000000'}}),
+                )['inputs']['template']['discovery']
+                self.assertFalse(report['complete'], report)
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], expected_status, result['error'])
+                if expected_status == 'completed':
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
+    def test_linked_file_index_continuation_stops_at_suspending_selector_or_payload_call(self):
+        from karel2py.input_contract import extract
+        from karel2py.input_task_segments import named_file_continuation_end
+
+        routine = 'ROUTINE index_for:INTEGER BEGIN RETURN find_index() END index_for '
+        for operation, pause, end in (
+            ('READ bank[index_for()](result)', '', 4),
+            ('READ bank[index_for()](result)', 'PAUSE ', 2),
+            ('WRITE bank[1](index_for())', '', 2),
+        ):
+            with self.subTest(operation=operation, pause=pause):
+                code = (
+                    'PROGRAM MAIN VAR bank:ARRAY[1] OF FILE visits,result:INTEGER '
+                    f'ROUTINE find_index:INTEGER BEGIN {pause}RETURN 1 END find_index '
+                    f"{routine} BEGIN OPEN FILE bank[1]('RW','payload') visits=0 "
+                    f'{operation} CLOSE FILE bank[1] END MAIN'
+                )
+                plan = extract(translate(code, cooperative=True).python_source)
+                self.assertEqual(named_file_continuation_end(plan, {'MAIN': plan}, plan['body'], 1, tick=lambda: None),
+                                 end)
 
     def test_linked_file_index_routine_leaves_out_of_bounds_partial(self):
         main = self.module(

@@ -23,9 +23,9 @@ FILE_TASK_PROCEDURES = frozenset(('SET_FILE_ATR', 'SET_FILE_POS', 'BYTES_AHEAD',
 NAMED_FILE_TASK_PROCEDURES = {'CHECK_NAME': 2, 'COPY_FILE': 5, 'DELETE_FILE': 3, 'RENAME_FILE': 4,
                               'FILE_LIST': 6, 'MOVE_FILE': 2, 'PRINT_FILE': 3, 'COMPARE_FILE': 6}
 _NAMED_FILE_CONTINUATION_LIMIT = 8
-_NAMED_FILE_CONTINUATION_STEPS = STRUCTURED_LOOPS | {
+_FILE_RECEIVER_STATEMENTS = frozenset(('file_open', 'file_read', 'file_write', 'file_close', 'file_cancel'))
+_NAMED_FILE_CONTINUATION_STEPS = STRUCTURED_LOOPS | _FILE_RECEIVER_STATEMENTS | {
     'assign', 'call', 'if', 'select', 'using', 'read', 'write_items',
-    'file_open', 'file_read', 'file_write', 'file_close', 'file_cancel',
 }
 _REPEAT_SAMPLE = object()
 
@@ -237,7 +237,7 @@ def named_file_task_procedure(plan, node):
     return len(node['args']) == len(node.get('signature', ())) == NAMED_FILE_TASK_PROCEDURES.get(node['value'])
 
 
-def _routine_calls(plan, node, tick):
+def _routine_calls(plan, node, tick, *, include_file_receiver=True):
     kind, args = node['kind'], node['args']
     if kind == 'call':
         call = args[0]
@@ -247,12 +247,14 @@ def _routine_calls(plan, node, tick):
                 yield from _expression_routines(plan, operand, tick)
         else:
             yield from _expression_routines(plan, call, tick, procedure=True)
-    elif kind in ('file_read', 'file_write'):
-        yield from _expression_routines(plan, args[0], tick)
-        yield from _routine_calls(plan, args[1], tick)
-    elif kind in ('file_open', 'file_close', 'file_cancel'):
-        for operand in args:
-            yield from _expression_routines(plan, operand, tick)
+    elif kind in _FILE_RECEIVER_STATEMENTS:
+        if include_file_receiver:
+            yield from _expression_routines(plan, args[0], tick)
+        if kind in ('file_read', 'file_write'):
+            yield from _routine_calls(plan, args[1], tick)
+        else:
+            for operand in args[1:]:
+                yield from _expression_routines(plan, operand, tick)
     elif kind == 'write_items':
         for item in args:
             for operand in item['args']:
@@ -283,18 +285,78 @@ def _branches(node):
     return ()
 
 
-def named_file_continuation_end(plan, body, start, *, tick):
+def _file_index_routine_operands(owner, routine, tick):
+    """Accept scalar selector code with no statements that can suspend."""
+    operands = []
+    statements = list(routine['body'])
+    types = owner['types'] | routine['types']
+    while statements:
+        tick()
+        statement = statements.pop()
+        kind, args = statement['kind'], statement['args']
+        if kind == 'assign':
+            target = _ungroup(args[0])
+            if target['kind'] != 'name' or types.get(target['value'], [None])[0] not in SCALARS:
+                return None
+            operands.append(args[1])
+        elif kind == 'if':
+            operands.append(args[0])
+            statements.extend(statement['body'])
+            statements.extend(statement['alternate'])
+        elif kind == 'return' and args and args[0] is not None:
+            operands.append(args[0])
+        else:
+            return None
+    return operands
+
+
+def _checked_file_index_expression(plan, linked_plans, expression, tick):
+    pending = [(plan, expression, frozenset())]
+    while pending:
+        tick()
+        owner, node, active = pending.pop()
+        kind = node['kind']
+        if kind in ('name', 'literal', 'real_literal', 'predefined'):
+            continue
+        if scalar_task_operator(node) or kind in ('index', 'field'):
+            pending.extend((owner, operand, active) for operand in node['args'])
+            continue
+        if kind != 'call':
+            return False
+        name = node['value']
+        interface = owner['routines'].get(name)
+        pending.extend((owner, operand, active) for operand in node['args'])
+        if interface is None:
+            if name not in CONSTANT_BUILTINS:
+                return False
+            continue
+        target, routine = resolve_routine(owner, linked_plans, name, interface)
+        if routine is None or not routine['result'] or routine['result'][0] not in SCALARS:
+            return False
+        if any(spec[0] not in SCALARS for _, spec in routine['parameters']):
+            return False
+        key = target['program'], name
+        if key in active:
+            return False
+        operands = _file_index_routine_operands(target, routine, tick)
+        if operands is None:
+            return False
+        pending.extend((target, operand, active | {key}) for operand in operands)
+    return True
+
+
+def named_file_continuation_end(plan, linked_plans, body, start, *, tick):
     """Keep a short sequence in the current block before a scheduling boundary."""
     end = min(len(body), start + _NAMED_FILE_CONTINUATION_LIMIT)
     for index in range(start, end):
         node = body[index]
-        if not _named_file_continuation_statement(plan, node, tick):
+        if not _named_file_continuation_statement(plan, linked_plans, node, tick):
             # An immediate checked branch can prove an unsupported arm unreachable.
             return index + 1 if index == start and node['kind'] in ('if', 'select') else index
     return end
 
 
-def _named_file_continuation_statement(plan, node, tick):
+def _named_file_continuation_statement(plan, linked_plans, node, tick):
     pending = [node]
     while pending:
         tick()
@@ -309,7 +371,12 @@ def _named_file_continuation_statement(plan, node, tick):
                 or queue_task_call(plan, call) or path_copy_task_call(plan, call)
             )):
                 return False
-        if any(_routine_calls(plan, current, tick)):
+        if kind in _FILE_RECEIVER_STATEMENTS:
+            receiver = current['args'][0]
+            if (any(_expression_routines(plan, receiver, tick))
+                    and not _checked_file_index_expression(plan, linked_plans, receiver, tick)):
+                return False
+        if any(_routine_calls(plan, current, tick, include_file_receiver=False)):
             return False
         pending.extend(step for branch in _branches(current) for step in branch)
     return True

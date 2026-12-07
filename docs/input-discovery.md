@@ -1241,8 +1241,10 @@ the caller's IF or SELECT before joining the paths. A checked integer routine
 can also supply a FILE array subscript, including when its result depends on
 a Boolean argument or participates in checked integer arithmetic. Discovery
 evaluates multidimensional subscripts in source order and keeps the chosen
-descriptor with that path through the FILE operation. A possible
-out-of-range subscript leaves discovery partial.
+descriptor with that path through the FILE operation. Within a short checked
+continuation, later FILE statements can recompute that receiver with scalar
+routines that cannot suspend. Each call runs in source order using current
+values. A possible out-of-range subscript leaves discovery partial.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

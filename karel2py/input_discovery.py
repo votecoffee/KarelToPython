@@ -7264,7 +7264,7 @@ class _Analyzer(TeachDiscovery):
         if not (checked_entry or self.checked_child_segment) or not blocks or not isinstance(blocks[-1], tuple):
             return None
         body, index = blocks[-1]
-        end = named_file_continuation_end(self.plan, body, index, tick=self.tick)
+        end = named_file_continuation_end(self.plan, self.linked_plans, body, index, tick=self.tick)
         pause = self.checked_child_segment and end < len(body) and explicit_pause(body[end])
         return (end, pause) if end != index or pause else None
 
