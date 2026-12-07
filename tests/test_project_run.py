@@ -4846,6 +4846,110 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_file_guard_matches_editable_strings_without_revisiting_excluded_value(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') policy.tag='RUN' "
+                    'IF choose THEN row_id=1 ELSE row_id=2 ENDIF '
+                    'IF (policy.tag=prefs[row_id].tag) AND NOT UNINIT(bank[STR_LEN(prefs[row_id].tag)-2]) '
+                    'THEN READ bank[STR_LEN(prefs[row_id].tag)-2](result) ELSE '
+                    "IF prefs[row_id].tag='RUN' THEN result=impossible ELSE result=fallback ENDIF "
+                    'ENDIF CLOSE FILE bank[1]',
+            'TYPE pref_t=STRUCTURE tag:STRING[4] ENDSTRUCTURE '
+            'VAR prefs:ARRAY[2] OF pref_t policy:pref_t bank:ARRAY[1] OF FILE '
+            'choose:BOOLEAN row_id,result,fallback,impossible:INTEGER',
+        )
+        schema = ['ARRAY', 2, ['STRUCTURE', 'PREF_T', [['TAG', ['STRING', 4]]]]]
+        for choose, tag, expected in ((True, 'RUN', 41), (False, 'RUN', 41), (True, 'X', 17)):
+            with self.subTest(choose=choose, tag=tag):
+                active, unused = {'TAG': tag}, {'TAG': {'uninitialized': True}}
+                records = [active, unused] if choose else [unused, active]
+                variables = [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='MAIN', path='PREFS', type=schema, value=records),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'editable-string-guard-{choose}-{tag}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('CHOOSE', 'required'), ('FALLBACK', 'conditional'),
+                    ('PREFS[1].TAG', 'conditional'), ('PREFS[2].TAG', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_forgets_string_exclusion_after_store(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    "IF (tag='RUN') AND NOT UNINIT(bank[1]) THEN READ bank[1](result) ELSE "
+                    "replace_tag(tag,replacement) IF tag='RUN' THEN result=recovered ELSE result=fallback ENDIF "
+                    'ENDIF CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[1] OF FILE tag:STRING[4] replacement:STRING[4] result,recovered,fallback:INTEGER',
+            'ROUTINE replace_tag(dst:STRING[4]; src:STRING[4]) BEGIN dst=src END replace_tag',
+        )
+        variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value='STOP'),
+                     dict(program='MAIN', path='REPLACEMENT', type=['STRING', 4], value='RUN'),
+                     dict(program='MAIN', path='RECOVERED', type='INTEGER', value=29),
+                     dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+        doc = self.folder / 'editable-string-replaced.run.json'
+        report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                         context=dict(files={'payload': {'hex': '29000000'}},
+                                                      variables=variables))['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+            ('FALLBACK', 'conditional'), ('RECOVERED', 'conditional'), ('REPLACEMENT', 'conditional'),
+            ('TAG', 'required'),
+        ])
+        result = runner.run_document(doc)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 29)
+
+    def test_linked_file_guard_uses_string_capacity_to_exclude_an_impossible_match(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    "IF (tag<>'RUN') AND NOT UNINIT(bank[1]) THEN READ bank[1](result) "
+                    'ELSE result=impossible ENDIF CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[1] OF FILE tag:STRING[1] result,impossible:INTEGER',
+        )
+        variables = [dict(program='MAIN', path='TAG', type=['STRING', 1], value='R')]
+        doc = self.folder / 'editable-string-capacity.run.json'
+        report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                         context=dict(files={'payload': {'hex': '29000000'}},
+                                                      variables=variables))['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                         [('TAG', 'required')])
+        result = runner.run_document(doc)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
+    def test_linked_file_guard_keeps_string_exclusion_across_merge_with_known_value(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    "IF (tag='RUN') AND NOT UNINIT(bank[1]) THEN READ bank[1](result) ELSE "
+                    "IF retag THEN tag='STOP' ELSE result=0 ENDIF "
+                    "IF tag='RUN' THEN result=impossible ELSE result=fallback ENDIF "
+                    'ENDIF CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[1] OF FILE tag:STRING[4] retag:BOOLEAN result,impossible,fallback:INTEGER',
+        )
+        for retag in (True, False):
+            with self.subTest(retag=retag):
+                variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value='PAUS'),
+                             dict(program='MAIN', path='RETAG', type='BOOLEAN', value=retag),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'editable-string-merged-{retag}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('FALLBACK', 'conditional'), ('RETAG', 'conditional'), ('TAG', 'required'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 17)
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",

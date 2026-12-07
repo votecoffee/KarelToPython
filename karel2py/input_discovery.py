@@ -544,6 +544,7 @@ class _Flow:
     task_queues: dict = field(default_factory=dict)
     task_file_outputs: MemoryOutputs | None = field(default_factory=MemoryOutputs)
     integer_bounds: dict = field(default_factory=dict)
+    string_exclusions: dict = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -556,7 +557,7 @@ class _Flow:
                      self.program_attributes.copy(),self.numeric_kinds.copy(),self.port_simulation.copy(),
                      self.position_cells.copy(),self.position_order_unknown,self.robot_tables.copy(),
                      self.teach.copy(), self.scalar_choices.copy(), self.task_queues.copy(), self.task_file_outputs,
-                     self.integer_bounds.copy())
+                     self.integer_bounds.copy(), self.string_exclusions.copy())
 
     def take(self, other):
         self.handlers = other.handlers
@@ -584,6 +585,30 @@ class _Flow:
         self.task_queues = other.task_queues
         self.task_file_outputs = other.task_file_outputs
         self.integer_bounds = other.integer_bounds
+        self.string_exclusions = other.string_exclusions
+
+
+def _merge_string_exclusions(flows, constants, choices):
+    merged = {}
+    keys = set().union(*(flow.string_exclusions for flow in flows))
+    for key in keys - constants.keys() - choices.keys():
+        exclusions = set().union(*(flow.string_exclusions.get(key, ()) for flow in flows))
+        for flow in flows:
+            if key not in flow.defined:
+                exclusions.clear()
+                break
+            value = flow.constants.get(key)
+            if type(value) is str:
+                exclusions.discard(value)
+            elif flow.scalar_choices.get(key):
+                exclusions.difference_update(flow.scalar_choices[key])
+            else:
+                exclusions.intersection_update(flow.string_exclusions.get(key, ()))
+            if not exclusions:
+                break
+        if exclusions:
+            merged[key] = frozenset(exclusions)
+    return merged
 
 
 def _merge(flows):
@@ -694,7 +719,8 @@ def _merge(flows):
                  merge_positions([flow.position_cells for flow in live], _merged_value),
                  any(flow.position_order_unknown for flow in live),
                  RobotTableFacts.merge([flow.robot_tables for flow in live]),
-                 TeachFacts.merge([flow.teach for flow in live], _merged_value), choices, queues, files, bounds)
+                 TeachFacts.merge([flow.teach for flow in live], _merged_value), choices, queues, files, bounds,
+                 _merge_string_exclusions(live, constants, choices))
 
 
 def _path_record_identity(part):
@@ -839,6 +865,7 @@ class _Analyzer(TeachDiscovery):
         flow.opaque=True;flow.defined.clear();flow.assigned.clear();flow.constants.clear()
         flow.scalar_choices.clear()
         flow.integer_bounds.clear()
+        flow.string_exclusions.clear()
         flow.task_queues.clear()
         flow.task_file_outputs = None
         flow.uninitialized.clear()
@@ -1775,6 +1802,7 @@ class _Analyzer(TeachDiscovery):
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
             flow.integer_bounds.pop(key, None)
+            flow.string_exclusions.pop(key, None)
             fact=stored.facts.get(leaf.parts[len(loc.parts):],_Value(complete=False)) if stored.facts is not None else stored
             if not fact.complete:flow.defined.discard(key)
             if definite or not fact.uninitialized:
@@ -5947,6 +5975,8 @@ class _Analyzer(TeachDiscovery):
                 if fact.spec[0] in INTEGRAL_TYPES:
                     yield from self.task_guard_integer_paths(
                         location, fact, test.comparison, test.limit, branch, observed)
+                elif fact.spec[0] == 'STRING' and test.comparison in ('=', '<>'):
+                    yield from self.task_guard_string_paths(location, fact, test.comparison, test.limit, branch, observed)
                 else:
                     comparison = dict(kind='binary', value=test.comparison, line=test.source.get('line'))
                     for choice in self.task_guard_finite_choices(fact):
@@ -6007,6 +6037,38 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return choices
 
+    @staticmethod
+    def task_guard_string_capacity(fact):
+        if not fact.complete or fact.uninitialized or not fact.spec or fact.spec[0] != 'STRING':
+            raise _TaskOrderUnknown()
+        capacity = fact.spec[1]
+        return 254 if capacity is None else capacity
+
+    def task_guard_string_paths(self, location, fact, operator, limit, flow, required):
+        capacity = self.task_guard_string_capacity(fact)
+        equal = operator == '='
+        choices = scalar_options(fact)
+        if choices:
+            for value in self.task_guard_finite_choices(fact):
+                branch = flow.copy()
+                self.refine_task_branch_value(branch, location, (value,))
+                yield (value == limit) == equal, branch, required
+            return
+        excluded = flow.string_exclusions.get(location.key, frozenset())
+        if len(limit) > capacity or limit in excluded:
+            yield not equal, flow.copy(), required
+            return
+        matched = flow.copy()
+        self.refine_task_branch_value(matched, location, (limit,))
+        yield equal, matched, required
+        if capacity != 0:
+            unmatched = flow.copy()
+            unmatched.defined.add(location.key)
+            unmatched.uninitialized.discard(location.key)
+            if len(excluded) < MAX_SERVICE_CASES:
+                unmatched.string_exclusions[location.key] = excluded | {limit}
+            yield not equal, unmatched, required
+
     def task_guard_integer_paths(self, loc, fact, operator, limit, flow, required):
         known = scalar_options(fact)
         bounds = integer_value_bounds(fact)
@@ -6042,11 +6104,16 @@ class _Analyzer(TeachDiscovery):
                     if left_integral:
                         if integer_value_bounds(left_value) is None:
                             raise _TaskOrderUnknown()
+                    elif left_value.spec[0] == 'STRING':
+                        self.task_guard_string_capacity(left_value)
                     else:
                         self.task_guard_finite_choices(left_value)
                     yield operator in ('=', '<=', '>='), candidate.copy(), inputs
                 elif left_integral or right_integral:
                     yield from self.task_guard_integer_pair_paths(
+                        operator, left, left_value, right, right_fact, candidate, inputs)
+                elif left_value.spec[0] == right_fact.spec[0] == 'STRING' and operator in ('=', '<>'):
+                    yield from self.task_guard_string_pair_paths(
                         operator, left, left_value, right, right_fact, candidate, inputs)
                 else:
                     for first, second in product(self.task_guard_finite_choices(left_value),
@@ -6056,6 +6123,15 @@ class _Analyzer(TeachDiscovery):
                         self.refine_task_branch_value(case, left, (first,))
                         self.refine_task_branch_value(case, right, (second,))
                         yield result.constant, case, inputs
+
+    def task_guard_string_pair_paths(self, operator, left, left_fact, right, right_fact, flow, required):
+        if not scalar_options(right_fact):
+            left, right = right, left
+            left_fact, right_fact = right_fact, left_fact
+        for limit in self.task_guard_finite_choices(right_fact):
+            branch = flow.copy()
+            self.refine_task_branch_value(branch, right, (limit,))
+            yield from self.task_guard_string_paths(left, left_fact, operator, limit, branch, required)
 
     @staticmethod
     def task_guard_integer_choices(fact):
@@ -6171,6 +6247,7 @@ class _Analyzer(TeachDiscovery):
         flow.constants.pop(key, None)
         flow.scalar_choices.pop(key, None)
         flow.integer_bounds.pop(key, None)
+        flow.string_exclusions.pop(key, None)
         if len(choices) == 1:
             flow.constants[key] = choices[0]
         elif choices:
@@ -9389,6 +9466,7 @@ class _Analyzer(TeachDiscovery):
         flow.constants={key:value for key,value in flow.constants.items() if key[1]!=owner}
         flow.scalar_choices = {key: values for key, values in flow.scalar_choices.items() if key[1] != owner}
         flow.integer_bounds = {key: bounds for key, bounds in flow.integer_bounds.items() if key[1] != owner}
+        flow.string_exclusions = {key: values for key, values in flow.string_exclusions.items() if key[1] != owner}
         flow.path_orders = {key: order for key, order in flow.path_orders.items() if key is None or key[1] != owner}
         flow.retired_paths = {key: order for key, order in flow.retired_paths.items() if key[0][1] != owner}
         flow.record_storage = {key: stored for key, stored in flow.record_storage.items() if key[1] != owner}
@@ -9885,6 +9963,7 @@ class _Analyzer(TeachDiscovery):
             before=flow.copy();body=flow.copy();body.constants.clear()
             body.scalar_choices.clear()
             body.integer_bounds.clear()
+            body.string_exclusions.clear()
             self.block(node['body'],body,True)
             if not body.stopped:self.expr(args[0],body,True)
             flow.take(_merge([before,body]));return
@@ -9895,6 +9974,7 @@ class _Analyzer(TeachDiscovery):
             flow.constants.clear()
             flow.scalar_choices.clear()
             flow.integer_bounds.clear()
+            flow.string_exclusions.clear()
             self.repeat_depth += 1
             try:
                 self.block(node['body'],flow,conditional)
@@ -9932,6 +10012,7 @@ class _Analyzer(TeachDiscovery):
                 before=flow.copy();body=flow.copy();body.constants.clear()
                 body.scalar_choices.clear()
                 body.integer_bounds.clear()
+                body.string_exclusions.clear()
                 self.block(node['body'],body,True);flow.take(_merge([before,body]))
             if loc:
                 self.write(loc,_Value(complete=False),flow,node)

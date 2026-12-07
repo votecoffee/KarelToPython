@@ -229,8 +229,9 @@ document and reports changed, omitted and unresolved inputs.
    fields and array cells reached through nested lookups with bounded variable
    indexes. Short-circuit Boolean expressions only read the operands used
    by each case. FILE guards compare Boolean and bounded INTEGER or STRING
-   cells, including aliases, and known REAL values. A fractional REAL
-   bound can constrain an integer subscript.
+   cells, including aliases, and known REAL values. Equality with a known
+   STRING narrows an editable cell and retains exclusions across pauses.
+   A fractional REAL bound can constrain an integer subscript.
    Checked FILE `IF` and constant-label `SELECT` arms retain their file
    and variable state through
    bounded continuations and synchronized child pauses. Each feasible arm
