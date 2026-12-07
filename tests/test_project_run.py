@@ -5627,6 +5627,44 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_string_routine_return_retains_caller_equality(self):
+        signature = 'ROUTINE accepts(seed:STRING[1]; left_tag,right_tag:STRING[4]):BOOLEAN'
+        implementation = (
+            signature + ' VAR local_tag:STRING[1] BEGIN local_tag=seed '
+            "IF (left_tag=local_tag) AND (local_tag=right_tag) AND (local_tag<>'X') "
+            'THEN RETURN TRUE ELSE RETURN FALSE ENDIF END accepts'
+        )
+        body = (
+            "OPEN FILE bank[1]('RB','payload') IF accepts(seed,left_tag,right_tag) THEN "
+            "SELECT right_tag OF CASE('X','AA'): result=impossible "
+            "CASE('Z'): READ bank[STR_LEN(left_tag)](result) ELSE: result=fallback ENDSELECT "
+            'ELSE result=fallback ENDIF CLOSE FILE bank[1] result=result+1'
+        )
+        declarations = ('VAR seed:STRING[1] left_tag,right_tag:STRING[4] '
+                        'bank:ARRAY[1] OF FILE result,fallback,impossible:INTEGER')
+        library = self.module('LIB', declarations='', routines=implementation)
+        for linked in (False, True):
+            main = self.module('MAIN', body, declarations, signature + ' FROM LIB' if linked else implementation)
+            modules = [main, library] if linked else [main]
+            for seed, left, right, expected in (('Z', 'Z', 'Z', 42), ('X', 'X', 'X', 18), ('A', 'A', 'AA', 18)):
+                with self.subTest(linked=linked, seed=seed, left=left, right=right):
+                    variables = [dict(program='MAIN', path='SEED', type=['STRING', 1], value=seed),
+                                 dict(program='MAIN', path='LEFT_TAG', type=['STRING', 4], value=left),
+                                 dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                                 dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                    doc = self.folder / f'predicate-{linked}-{seed}-{left}-{right}.run.json'
+                    saved = create_project_document(
+                        modules, doc, entry='MAIN', discover=True,
+                        context=dict(files={'payload': {'hex': '29000000'}}, variables=variables),
+                    )
+                    report = saved['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({(row['program'], row['path']) for row in report['inputs']},
+                                     {('MAIN', name) for name in ('FALLBACK', 'LEFT_TAG', 'RIGHT_TAG', 'SEED')})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_string_order_discards_a_comparison_after_aliased_write(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') IF left_tag<right_tag THEN "

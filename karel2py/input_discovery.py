@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 import hashlib
-from itertools import groupby, islice, product
+from itertools import chain, groupby, islice, product
 import math
 from pathlib import Path
 import re
@@ -1872,7 +1872,7 @@ class _Analyzer(TeachDiscovery):
                     raise _Limit('Analysis storage limit reached')
         stored=self.stored(loc,value,leaves,node)
         if flow.string_relations or flow.string_orders:
-            self.detach_written_string_facts(flow, {leaf.key for leaf in leaves})
+            self.detach_string_facts(flow, {leaf.key for leaf in leaves})
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
@@ -1897,9 +1897,9 @@ class _Analyzer(TeachDiscovery):
                         flow.integer_bounds[key] = fact.integer_bounds
         if len(flow.maybe)>MAX_FACTS:raise _Limit('Analysis storage limit reached')
 
-    def detach_written_string_facts(self, flow, written):
-        # Sample the old component before replacing any of the written values.
-        peers = affected_string_peers(written, flow.string_relations, flow.string_orders)
+    def detach_string_facts(self, flow, retired):
+        # Sample the old component while it still contains the retiring cells.
+        peers = affected_string_peers(retired, flow.string_relations, flow.string_orders)
         retained = []
         for key in sorted(peers & flow.defined, key=repr):
             self.tick()
@@ -1910,7 +1910,7 @@ class _Analyzer(TeachDiscovery):
                 retained.append((key, fact, capacity))
 
         flow.string_relations, flow.string_orders = detach_string_comparisons(
-            written, peers & flow.defined, flow.string_relations, flow.string_orders,
+            retired, peers & flow.defined, flow.string_relations, flow.string_orders,
             flow.string_order_widths, MAX_SERVICE_CASES,
         )
         self.prune_string_order_widths(flow)
@@ -6614,13 +6614,27 @@ class _Analyzer(TeachDiscovery):
                 body = node['body'] if selected else node['alternate']
                 yield ((body, 0),), branch, required
 
+        # A terminal guard in a predicate routine can return a different
+        # Boolean on each path. Run each caller arm before joining its facts.
+        invocation = blocks[-2] if len(blocks) >= 3 else None
+        if (isinstance(invocation, _TaskRoutine) and isinstance(invocation.consumer, dict)
+                and invocation.consumer['kind'] == 'if'
+                and blocks[-1][1] == len(blocks[-1][0])
+                and all(arm and arm[-1]['kind'] == 'return' for arm in (node['body'], node['alternate']))):
+            caller_depth = len(blocks) - 2
+            outcomes = self.run_task_branches(blocks, flow, rules, arms(), stop_depth=caller_depth)
+            if len(outcomes) > 1:
+                del blocks[caller_depth:]
+                self.frames.pop()
+                self.plan = self.task_frame_plan()
+            return None
         if guard_reads_call(guard, 'UNINIT'):
             window = self.task_file_outcome_window(blocks)
             return self.run_task_file_outcomes(blocks, flow, rules, window, arms())
         self.run_task_branches(blocks, flow, rules, arms())
         return None
 
-    def run_task_branches(self, blocks, flow, rules, candidates):
+    def run_task_branches(self, blocks, flow, rules, candidates, *, stop_depth=None):
         arms = []
         for candidate in candidates:
             arms.append(candidate)
@@ -6635,6 +6649,7 @@ class _Analyzer(TeachDiscovery):
         if not arms or self.task_branch_depth >= MAX_CALL_DEPTH:
             raise _TaskOrderUnknown()
 
+        base = blocks if stop_depth is None else blocks[:stop_depth]
         caller_plan, caller_frames, caller_blocks = self.plan, self.frames, self.task_blocks
         caller_observer = self.required_input_observer
         outcomes, required = [], []
@@ -6646,8 +6661,8 @@ class _Analyzer(TeachDiscovery):
                 self.frames = caller_frames.copy()
                 self.task_blocks = fork
                 self.required_input_observer = inputs.copy()
-                result = self.scheduled_segment(fork, branch, rules, stop_depth=len(blocks))
-                if result is not None or fork != blocks or branch.stopped or branch.opaque or branch.task_order_unknown:
+                result = self.scheduled_segment(fork, branch, rules, stop_depth=len(base))
+                if result is not None or fork != base or branch.stopped or branch.opaque or branch.task_order_unknown:
                     raise _TaskOrderUnknown()
                 outcomes.append(branch)
                 required.append(self.required_input_observer)
@@ -9928,7 +9943,14 @@ class _Analyzer(TeachDiscovery):
                     self.write(loc,item or _Value(complete=False),flow,node)
         return target_plan, target_routine, frame
 
+    def detach_scope_string_facts(self, flow, owner):
+        retired = {key for pair in chain(flow.string_relations, flow.string_orders)
+                   for key in pair if key[1] == owner}
+        if retired:
+            self.detach_string_facts(flow, retired)
+
     def clear_routine_storage(self, flow, owner):
+        self.detach_scope_string_facts(flow, owner)
         for field_name in ('defined','assigned','maybe','uninitialized'):
             setattr(flow,field_name,{key for key in getattr(flow,field_name) if key[1]!=owner})
         flow.constants={key:value for key,value in flow.constants.items() if key[1]!=owner}
@@ -9936,11 +9958,6 @@ class _Analyzer(TeachDiscovery):
         flow.integer_bounds = {key: bounds for key, bounds in flow.integer_bounds.items() if key[1] != owner}
         flow.string_exclusions = {key: values for key, values in flow.string_exclusions.items() if key[1] != owner}
         flow.string_ranges = {key: bounds for key, bounds in flow.string_ranges.items() if key[1] != owner}
-        flow.string_relations = {pair: relation for pair, relation in flow.string_relations.items()
-                                 if all(key[1] != owner for key in pair)}
-        flow.string_orders = {pair: strict for pair, strict in flow.string_orders.items()
-                              if all(key[1] != owner for key in pair)}
-        self.prune_string_order_widths(flow)
         flow.path_orders = {key: order for key, order in flow.path_orders.items() if key is None or key[1] != owner}
         flow.retired_paths = {key: order for key, order in flow.retired_paths.items() if key[0][1] != owner}
         flow.record_storage = {key: stored for key, stored in flow.record_storage.items() if key[1] != owner}
@@ -9974,6 +9991,10 @@ class _Analyzer(TeachDiscovery):
                 flow.handlers = caller_handlers
         if not exits:
             flow.stopped=True;return _Value(complete=False)
+        if len(exits) > 1:
+            # Different exits may use different local cells to prove the same caller fact.
+            for exited, _ in exits:
+                self.detach_scope_string_facts(exited, frame['owner'])
         merged=_merge([item[0] for item in exits])
         if caller_handlers is not None:
             merged.handlers = caller_handlers

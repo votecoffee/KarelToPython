@@ -1226,7 +1226,11 @@ either compared cell, including through a routine reference, discards
 the relation. Discovery preserves values, lexical bounds, exclusions, and
 comparisons already proved between unchanged cells before applying the
 write. This includes comparisons proved through an intermediate cell
-that the write replaces.
+that the write replaces. Those facts can also survive a routine returning
+and discarding its local STRING cells. When a checked local or linked routine
+ends with an IF whose two arms return Boolean results, discovery can follow
+the corresponding arm of the caller's IF before joining the paths. This
+keeps the result associated with any STRING facts proved in the routine.
 Two integer cells can be compared when at least one has a bounded set of
 alternatives. A known fractional REAL bound narrows the integer cell to
 the values that satisfy the comparison. A successful range check narrows

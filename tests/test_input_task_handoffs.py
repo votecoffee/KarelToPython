@@ -8526,6 +8526,56 @@ END CHILD
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_file_guard_preserves_string_order_after_resumed_predicate_returns(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR seed:STRING[1] left_tag,right_tag:STRING[4]
+    bank:ARRAY[1] OF FILE result,fallback,impossible:INTEGER
+ROUTINE ordered(seed:STRING[1]; left_tag,right_tag:STRING[4]):BOOLEAN
+VAR local_tag:STRING[1]
+BEGIN
+  local_tag=seed
+  PAUSE
+  IF (left_tag<=local_tag) AND (local_tag<right_tag) THEN
+    RETURN TRUE
+  ELSE
+    RETURN FALSE
+  ENDIF
+END ordered
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF ordered(seed,left_tag,right_tag) THEN
+    IF right_tag<=left_tag THEN
+      result=impossible
+    ELSE
+      READ bank[1](result)
+    ENDIF
+  ELSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+  result=result+1
+END CHILD
+"""
+        for seed, left, right, expected in (('A', 'A', 'Z', 42), ('X', 'Z', 'A', 18), ('Z', 'A', 'Z', 18)):
+            with self.subTest(seed=seed, left=left, right=right):
+                variables = [dict(program='CHILD', path='SEED', type=['STRING', 1], value=seed),
+                             dict(program='CHILD', path='LEFT_TAG', type=['STRING', 4], value=left),
+                             dict(program='CHILD', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                           for name in ('FALLBACK', 'LEFT_TAG', 'RIGHT_TAG', 'SEED')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
