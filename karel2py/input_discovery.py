@@ -6725,7 +6725,8 @@ class _Analyzer(TeachDiscovery):
                                  and node.get('evaluation') == 'short-circuit')
                 arithmetic = (kind == 'binary' and operator in ('+', '-', '*', 'DIV', 'MOD')
                               or kind == 'unary' and operator in ('+', '-'))
-                if kind != 'group' and not negate and not short_circuit and not arithmetic:
+                file_comparison = file_receiver and kind == 'binary' and operator in REVERSED_COMPARISONS
+                if kind != 'group' and not negate and not short_circuit and not arithmetic and not file_comparison:
                     return None
                 index_arithmetic = index_arithmetic or arithmetic
             consumer = consumer.consumer
@@ -7264,7 +7265,8 @@ class _Analyzer(TeachDiscovery):
         if not (checked_entry or self.checked_child_segment) or not blocks or not isinstance(blocks[-1], tuple):
             return None
         body, index = blocks[-1]
-        end = named_file_continuation_end(self.plan, self.linked_plans, body, index, tick=self.tick)
+        routine = self.plan['routines'][self.frames[-1]['name']] if self.frames else None
+        end = named_file_continuation_end(self.plan, self.linked_plans, body, index, tick=self.tick, routine=routine)
         pause = self.checked_child_segment and end < len(body) and explicit_pause(body[end])
         return (end, pause) if end != index or pause else None
 

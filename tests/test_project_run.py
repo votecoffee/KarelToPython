@@ -6003,6 +6003,47 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(values['RESULT'], 41)
                 self.assertEqual(values['VISITS'], 3)
 
+    def test_linked_file_queries_keep_recomputed_descriptor_and_cursor_in_a_routine(self):
+        declarations = ('VAR tag:STRING[4] bank:ARRAY[2] OF FILE visits,result,remaining,position_after,status:INTEGER '
+                        'ready:BOOLEAN')
+        slot = ("ROUTINE slot_for(value:STRING[4]; count:INTEGER):INTEGER BEGIN count=count+1 "
+                "IF value='A' THEN RETURN 1 ELSE RETURN 2 ENDIF END slot_for ")
+        receiver = 'bank[slot_for(tag,visits)]'
+        operations = (
+            f"visits=0 OPEN FILE {receiver}('RB','payload') result=17 ready=NOT UNINIT({receiver}) "
+            f'IF ready AND (BYTES_LEFT({receiver})>=4) THEN READ {receiver}(result) ENDIF '
+            f'remaining=BYTES_LEFT({receiver}) position_after=GET_FILE_POS({receiver}) '
+            f'status=IO_STATUS({receiver}) CLOSE FILE {receiver}'
+        )
+        signature = ('ROUTINE read_progress(bank:ARRAY[2] OF FILE; tag:STRING[4]; '
+                     'visits,result,remaining,position_after,status:INTEGER; ready:BOOLEAN)')
+        library = self.module('LIB', routines=slot + signature + ' BEGIN ' + operations + ' END read_progress')
+        for external in (False, True):
+            if external:
+                main = self.module(
+                    'MAIN', 'read_progress(bank,tag,visits,result,remaining,position_after,status,ready)',
+                    declarations, signature + ' FROM LIB',
+                )
+                modules = [main, library]
+            else:
+                main = self.module('MAIN', operations, declarations, slot)
+                modules = [main]
+            for tag in ('A', 'Z'):
+                with self.subTest(external=external, tag=tag):
+                    doc = self.folder / f'query-progress-{external}-{tag}.run.json'
+                    variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)]
+                    report = create_project_document(
+                        modules, doc, entry='MAIN', discover=True,
+                        context=dict(variables=variables, files={'payload': {'hex': '2900000049000000'}}),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    for key, value in dict(RESULT=41, VISITS=8, REMAINING=4, POSITION_AFTER=4, STATUS=0, READY=True).items():
+                        self.assertEqual(values[key], value, key)
+
     def test_linked_file_indexes_do_not_reuse_receiver_after_selector_write(self):
         selector = 'bank[slot_for(tag)]'
         main = self.module(
@@ -6034,10 +6075,14 @@ class SavedProjectTests(unittest.TestCase):
             ('READ bank[index_for()](result)', '', 4),
             ('READ bank[index_for()](result)', 'PAUSE ', 2),
             ('WRITE bank[1](index_for())', '', 2),
+            ('ready=UNINIT(bank[index_for()])', '', 4),
+            ('ready=UNINIT(bank[index_for()])', 'PAUSE ', 2),
+            ('ready=UNINIT(flags[index_for()])', '', 2),
+            ('result=BYTES_LEFT(bank[index_for()])', '', 4),
         ):
             with self.subTest(operation=operation, pause=pause):
                 code = (
-                    'PROGRAM MAIN VAR bank:ARRAY[1] OF FILE visits,result:INTEGER '
+                    'PROGRAM MAIN VAR bank:ARRAY[1] OF FILE flags:ARRAY[1] OF BOOLEAN ready:BOOLEAN visits,result:INTEGER '
                     f'ROUTINE find_index:INTEGER BEGIN {pause}RETURN 1 END find_index '
                     f"{routine} BEGIN OPEN FILE bank[1]('RW','payload') visits=0 "
                     f'{operation} CLOSE FILE bank[1] END MAIN'

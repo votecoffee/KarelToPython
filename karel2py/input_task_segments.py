@@ -19,6 +19,7 @@ TASK_ROUTINE_VALUES = frozenset(SCALARS) | TASK_DATA_AGGREGATES
 PATH_TASK_EDITS = frozenset(('APPEND_NODE', 'INSERT_NODE', 'DELETE_NODE'))
 QUEUE_TASK_EDITS = frozenset(QUEUE_EDIT_INPUTS) | {'INIT_QUEUE', 'COPY_QUEUE'}
 FILE_TASK_QUERIES = frozenset(('GET_FILE_POS', 'BYTES_LEFT', 'IO_STATUS'))
+_FILE_RECEIVER_QUERIES = FILE_TASK_QUERIES | {'UNINIT'}
 FILE_TASK_PROCEDURES = frozenset(('SET_FILE_ATR', 'SET_FILE_POS', 'BYTES_AHEAD', 'CLR_IO_STAT'))
 NAMED_FILE_TASK_PROCEDURES = {'CHECK_NAME': 2, 'COPY_FILE': 5, 'DELETE_FILE': 3, 'RENAME_FILE': 4,
                               'FILE_LIST': 6, 'MOVE_FILE': 2, 'PRINT_FILE': 3, 'COMPARE_FILE': 6}
@@ -191,24 +192,29 @@ def path_task_storage(spec):
     return bool(terminal and terminal[0] == 'PATH')
 
 
-def _expression_routines(plan, expression, tick, *, procedure=False):
+def _expression_routines(plan, expression, tick, *, procedure=False, accept_file_receiver=None):
     if expression is None:
         return
     tick()
     kind = expression['kind']
     builtin = (not procedure and kind == 'call' and expression['value'] not in plan['routines']
-               and (expression['value'] in ('ARRAY_LEN', 'PATH_LEN', 'UNINIT')
-                    or expression['value'] in CONSTANT_BUILTINS or expression['value'] in FILE_TASK_QUERIES))
+               and (expression['value'] in ('ARRAY_LEN', 'PATH_LEN')
+                    or expression['value'] in CONSTANT_BUILTINS or expression['value'] in _FILE_RECEIVER_QUERIES))
     if builtin or scalar_task_operator(expression) or kind in ('field', 'index', 'path_io_range', 'repeat_eval'):
-        for operand in expression['args']:
-            yield from _expression_routines(plan, operand, tick, procedure=procedure)
+        operands = expression['args']
+        if (accept_file_receiver is not None and builtin and expression['value'] in _FILE_RECEIVER_QUERIES
+                and len(operands) == 1 and accept_file_receiver(operands[0])):
+            return
+        for operand in operands:
+            yield from _expression_routines(plan, operand, tick, procedure=procedure,
+                                            accept_file_receiver=accept_file_receiver)
     else:
         call = _direct_routine_call(plan, expression, procedure=procedure)
         if call is not None:
             yield call
             for mode, operand in zip(call.get('passing', ()), call['args']):
                 if mode in ('value', 'reference'):
-                    yield from _expression_routines(plan, operand, tick)
+                    yield from _expression_routines(plan, operand, tick, accept_file_receiver=accept_file_receiver)
 
 
 def queue_task_call(plan, node):
@@ -237,42 +243,45 @@ def named_file_task_procedure(plan, node):
     return len(node['args']) == len(node.get('signature', ())) == NAMED_FILE_TASK_PROCEDURES.get(node['value'])
 
 
-def _routine_calls(plan, node, tick, *, include_file_receiver=True):
+def _routine_calls(plan, node, tick, *, accept_file_receiver=None):
+    def expression_calls(operand, *, procedure=False):
+        return _expression_routines(plan, operand, tick, procedure=procedure, accept_file_receiver=accept_file_receiver)
+
     kind, args = node['kind'], node['args']
     if kind == 'call':
         call = args[0]
         if (queue_task_call(plan, call) or file_task_procedure(plan, call)
                 or named_file_task_procedure(plan, call) or path_copy_task_call(plan, call)):
             for operand in call['args']:
-                yield from _expression_routines(plan, operand, tick)
+                yield from expression_calls(operand)
         else:
-            yield from _expression_routines(plan, call, tick, procedure=True)
+            yield from expression_calls(call, procedure=True)
     elif kind in _FILE_RECEIVER_STATEMENTS:
-        if include_file_receiver:
-            yield from _expression_routines(plan, args[0], tick)
+        if accept_file_receiver is None or not accept_file_receiver(args[0]):
+            yield from expression_calls(args[0])
         if kind in ('file_read', 'file_write'):
-            yield from _routine_calls(plan, args[1], tick)
+            yield from _routine_calls(plan, args[1], tick, accept_file_receiver=accept_file_receiver)
         else:
             for operand in args[1:]:
-                yield from _expression_routines(plan, operand, tick)
+                yield from expression_calls(operand)
     elif kind == 'write_items':
         for item in args:
             for operand in item['args']:
-                yield from _expression_routines(plan, operand, tick)
+                yield from expression_calls(operand)
     elif kind == 'read':
         for item in args:
             operands = item['args'] if item['kind'] == 'read_item' else (item,)
             for operand in operands:
-                yield from _expression_routines(plan, operand, tick)
+                yield from expression_calls(operand)
     elif kind == 'select':
-        yield from _expression_routines(plan, args[0], tick)
+        yield from expression_calls(args[0])
         for _, label in select_case_labels(node):
-            yield from _expression_routines(plan, label, tick)
+            yield from expression_calls(label)
     elif kind in ('assign', 'for', 'using'):
         for operand in args[:3] if kind == 'for' else args:
-            yield from _expression_routines(plan, operand, tick)
+            yield from expression_calls(operand)
     elif kind in ('if', 'return', 'while', 'repeat') and args:
-        yield from _expression_routines(plan, args[0], tick)
+        yield from expression_calls(args[0])
 
 
 def _branches(node):
@@ -345,18 +354,24 @@ def _checked_file_index_expression(plan, linked_plans, expression, tick):
     return True
 
 
-def named_file_continuation_end(plan, linked_plans, body, start, *, tick):
+def named_file_continuation_end(plan, linked_plans, body, start, *, tick, routine=None):
     """Keep a short sequence in the current block before a scheduling boundary."""
+    scope = _SegmentRules(plan, tick, structured=True, routine=routine)
+
+    def accept_file_receiver(operand):
+        return (scope.reference_schema(operand, staged=True) == ['FILE']
+                and _checked_file_index_expression(plan, linked_plans, operand, tick))
+
     end = min(len(body), start + _NAMED_FILE_CONTINUATION_LIMIT)
     for index in range(start, end):
         node = body[index]
-        if not _named_file_continuation_statement(plan, linked_plans, node, tick):
+        if not _named_file_continuation_statement(plan, node, tick, accept_file_receiver):
             # An immediate checked branch can prove an unsupported arm unreachable.
             return index + 1 if index == start and node['kind'] in ('if', 'select') else index
     return end
 
 
-def _named_file_continuation_statement(plan, linked_plans, node, tick):
+def _named_file_continuation_statement(plan, node, tick, accept_file_receiver):
     pending = [node]
     while pending:
         tick()
@@ -371,12 +386,7 @@ def _named_file_continuation_statement(plan, linked_plans, node, tick):
                 or queue_task_call(plan, call) or path_copy_task_call(plan, call)
             )):
                 return False
-        if kind in _FILE_RECEIVER_STATEMENTS:
-            receiver = current['args'][0]
-            if (any(_expression_routines(plan, receiver, tick))
-                    and not _checked_file_index_expression(plan, linked_plans, receiver, tick)):
-                return False
-        if any(_routine_calls(plan, current, tick, include_file_receiver=False)):
+        if any(_routine_calls(plan, current, tick, accept_file_receiver=accept_file_receiver)):
             return False
         pending.extend(step for branch in _branches(current) for step in branch)
     return True

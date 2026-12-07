@@ -8720,11 +8720,14 @@ END CHILD
   ENDIF"""
         receiver = 'bank[slot_for(is_first(tag),visits)]'
         variants = (
-            (child, 1),
-            (child.replace(original, f'  PAUSE\n  READ {receiver}(result)\n  CLOSE FILE {receiver}'), 3),
-            (child.replace(original, f'  READ {receiver}(result)\n  PAUSE\n  CLOSE FILE {receiver}'), 3),
+            (child, 1, 41),
+            (child.replace(original, f'  PAUSE\n  READ {receiver}(result)\n  CLOSE FILE {receiver}'), 3, 41),
+            (child.replace(original, f'  READ {receiver}(result)\n  PAUSE\n  CLOSE FILE {receiver}'), 3, 41),
+            (child.replace(original, f'  READ {receiver}(result)\n  PAUSE\n'
+                           f'  result=result+GET_FILE_POS({receiver})+BYTES_LEFT({receiver})\n'
+                           f'  CLOSE FILE {receiver}'), 5, 45),
         )
-        for (source, visits), tag in product(variants, ('A', 'B')):
+        for (source, visits, expected), tag in product(variants, ('A', 'B')):
             with self.subTest(tag=tag, before_pause='\n  PAUSE\n  CLOSE' in source, visits=visits):
                 variables = [dict(program='CHILD', path='TAG', type=['STRING', 4], value=tag)]
                 report, result = self.prepare([('MAIN', main), ('CHILD', source)],
@@ -8733,7 +8736,7 @@ END CHILD
                 self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
                 self.assertEqual(result['status'], 'completed', result['error'])
                 values = result['programs']['CHILD']['values']
-                self.assertEqual(values['RESULT'], 41)
+                self.assertEqual(values['RESULT'], expected)
                 self.assertEqual(values['VISITS'], visits)
 
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
