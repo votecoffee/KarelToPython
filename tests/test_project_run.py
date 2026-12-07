@@ -4992,6 +4992,76 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('array index 2 outside 1..1', result['error']['message'].lower())
 
+    def test_linked_select_matches_editable_string_selector_with_its_own_cell(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') row_id=1 "
+                    'SELECT tags[1] OF CASE(tags[row_id]): READ bank[1](result) '
+                    'ELSE: result=impossible ENDSELECT CLOSE FILE bank[1]',
+            'VAR tags:ARRAY[1] OF STRING[4] bank:ARRAY[1] OF FILE row_id,result,impossible:INTEGER',
+        )
+        for tag in ('', 'STOP'):
+            with self.subTest(tag=tag):
+                variables = [dict(program='MAIN', path='TAGS', type=['ARRAY', 1, ['STRING', 4]], value=[tag])]
+                doc = self.folder / f'aliased-case-label-{tag}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('TAGS[1]', 'required')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
+    def test_linked_select_keeps_independent_string_label_analysis_over_correlation_budget(self):
+        choices = ' '.join(f"IF choices[{i}] THEN label_{i}='RUN' ELSE label_{i}='ALT' ENDIF"
+                           for i in range(1, 6))
+        cases = ' '.join(f'CASE(label_{i}): READ bank[STR_LEN(tag)-2](result) result=result+{i}'
+                         for i in range(1, 6))
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    f'{choices} SELECT tag OF {cases} ELSE: result=fallback ENDSELECT '
+                    'CLOSE FILE bank[1]',
+            'VAR tag,label_1,label_2,label_3,label_4,label_5:STRING[4] choices:ARRAY[5] OF BOOLEAN '
+            'bank:ARRAY[1] OF FILE result,fallback:INTEGER',
+        )
+        for tag, expected in (('RUN', 43), ('ALT', 42), ('X', 17)):
+            with self.subTest(tag=tag):
+                variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                             dict(program='MAIN', path='CHOICES', type=['ARRAY', 5, ['BOOLEAN']],
+                                  value=[False, True, False, False, True])]
+                doc = self.folder / f'independent-string-cases-{tag}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    *((f'CHOICES[{i}]', 'required') for i in range(1, 6)),
+                    ('FALLBACK', 'conditional'), ('TAG', 'required'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_select_leaves_distinct_unbounded_string_operands_partial(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'SELECT tag OF CASE(tag_label): READ bank[STR_LEN(tag)-2](result) '
+                    'ELSE: result=0 ENDSELECT CLOSE FILE bank[1]',
+            'VAR tag,tag_label:STRING[4] bank:ARRAY[1] OF FILE result:INTEGER',
+        )
+        variables = [dict(program='MAIN', path=name, type=['STRING', 4], value='RUN')
+                     for name in ('TAG', 'TAG_LABEL')]
+        prepared = self.create(main, discover=True,
+                               context=dict(files={'payload': {'hex': '29000000'}}, variables=variables))
+        report = prepared['inputs']['template']['discovery']
+        self.assertFalse(report['complete'], report)
+        self.assertEqual({row['path'] for row in report['inputs']}, {'TAG', 'TAG_LABEL'})
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
     def test_linked_file_guard_forgets_string_exclusion_after_store(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') "
