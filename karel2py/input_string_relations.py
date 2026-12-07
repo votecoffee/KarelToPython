@@ -10,6 +10,21 @@ class StringRelation:
     capacity: int
 
 
+def affected_string_peers(written, relations, orders):
+    """Find unchanged cells connected to a written cell by a STRING fact."""
+    neighbors = {}
+    for left, right in chain(relations, orders):
+        neighbors.setdefault(left, set()).add(right)
+        neighbors.setdefault(right, set()).add(left)
+    reached = written & neighbors.keys()
+    pending = list(reached)
+    while pending:
+        for peer in neighbors[pending.pop()] - reached:
+            reached.add(peer)
+            pending.append(peer)
+    return reached - written
+
+
 def equal_string_group(key, relations):
     """Return all proven equal cells and their smallest known capacity."""
     peers = {key}

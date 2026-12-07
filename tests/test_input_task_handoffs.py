@@ -8375,6 +8375,55 @@ END CHILD
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_file_guard_keeps_an_unchanged_string_range_after_resume_and_write(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR tags:ARRAY[2] OF STRING[4] replacement:STRING[4]
+    bank:ARRAY[1] OF FILE result,fallback,impossible:INTEGER
+ROUTINE replace_tag(dst:STRING[4]; value:STRING[4])
+BEGIN
+  dst=value
+END replace_tag
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF (tags[1]<tags[2]) AND (tags[2]='M') AND NOT UNINIT(bank[1]) THEN
+    PAUSE
+    replace_tag(tags[2],replacement)
+    SELECT tags[1] OF
+    CASE('M','N'):
+      result=impossible
+    CASE('L'):
+      READ bank[STR_LEN(tags[1])](result)
+    ELSE:
+      result=fallback
+    ENDSELECT
+  ELSE
+    PAUSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        cases = ((['L', 'M'], 'A', 41), (['L', 'M'], 'Z', 41), (['M', 'M'], 'A', 17),
+                 (['J', 'M'], 'Z', 17))
+        for tags, replacement, expected in cases:
+            with self.subTest(tags=tags, replacement=replacement):
+                variables = [dict(program='CHILD', path='TAGS', type=['ARRAY', 2, ['STRING', 4]], value=tags),
+                             dict(program='CHILD', path='REPLACEMENT', type=['STRING', 4], value=replacement),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                           for name in ('FALLBACK', 'REPLACEMENT', 'TAGS[1]', 'TAGS[2]')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

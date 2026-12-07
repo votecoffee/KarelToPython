@@ -5797,6 +5797,96 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_string_pair_keeps_an_unchanged_value_after_a_reference_write(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    "IF (left_tag=right_tag) AND (right_tag='B') THEN "
+                    'replace_tag(right_tag,replacement) READ bank[ORD(left_tag,1)-65](result) '
+                    "IF right_tag='STOP' THEN result=result+bonus ENDIF "
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR left_tag,right_tag,replacement:STRING[4] bank:ARRAY[1] OF FILE result,bonus,fallback:INTEGER',
+            'ROUTINE replace_tag(dst:STRING[4]; value:STRING[4]) BEGIN dst=value END replace_tag',
+        )
+        cases = (('B', 'B', 'STOP', 42), ('B', 'B', 'A', 41), ('B', 'A', 'STOP', 17))
+        for left, right, replacement, expected in cases:
+            with self.subTest(left=left, right=right, replacement=replacement):
+                variables = [dict(program='MAIN', path='LEFT_TAG', type=['STRING', 4], value=left),
+                             dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                             dict(program='MAIN', path='REPLACEMENT', type=['STRING', 4], value=replacement),
+                             dict(program='MAIN', path='BONUS', type='INTEGER', value=1),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'kept-value-{left}-{right}-{replacement}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('BONUS', 'conditional'), ('FALLBACK', 'conditional'), ('LEFT_TAG', 'required'),
+                    ('REPLACEMENT', 'conditional'), ('RIGHT_TAG', 'required'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_string_pair_keeps_bounded_choices_after_its_witness_changes(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    "IF (left_tag=right_tag) AND (right_tag>='A') AND (right_tag<='B') THEN "
+                    'replace_tag(right_tag,replacement) SELECT left_tag OF '
+                    "CASE('A'): READ bank[1](result) CASE('B'): result=23 "
+                    'ENDSELECT ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR left_tag,right_tag,replacement:STRING[1] bank:ARRAY[1] OF FILE result,fallback:INTEGER',
+            'ROUTINE replace_tag(dst:STRING[1]; value:STRING[1]) BEGIN dst=value END replace_tag',
+        )
+        for left, right, expected in (('A', 'A', 41), ('B', 'B', 23), ('A', 'B', 17)):
+            with self.subTest(left=left, right=right):
+                variables = [dict(program='MAIN', path='LEFT_TAG', type=['STRING', 1], value=left),
+                             dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 1], value=right),
+                             dict(program='MAIN', path='REPLACEMENT', type=['STRING', 1], value='C'),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'kept-choices-{left}-{right}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('FALLBACK', 'conditional'), ('LEFT_TAG', 'required'),
+                    ('REPLACEMENT', 'conditional'), ('RIGHT_TAG', 'required'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_string_pair_keeps_an_exclusion_after_an_aggregate_write(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') IF (tag<>prefs.label) AND (prefs.label='M') THEN "
+                    "replacement.label='L' replacement.weight=2 prefs=replacement "
+                    "SELECT tag OF CASE('M'): result=impossible CASE('L'): READ bank[STR_LEN(tag)](result) "
+                    "IF prefs.label='L' THEN result=result+bonus ENDIF "
+                    'ELSE: result=fallback ENDSELECT ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'TYPE pref_t=STRUCTURE label:STRING[4] weight:INTEGER ENDSTRUCTURE '
+            'VAR prefs,replacement:pref_t tag:STRING[4] bank:ARRAY[1] OF FILE result,bonus,fallback,impossible:INTEGER',
+        )
+        schema = ['STRUCTURE', 'PREF_T', [['LABEL', ['STRING', 4]], ['WEIGHT', ['INTEGER']]]]
+        for tag, old_label, expect in (('L', 'M', 42), ('M', 'M', 17), ('X', 'M', 17)):
+            with self.subTest(tag=tag, old_label=old_label):
+                variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag),
+                             dict(program='MAIN', path='PREFS', type=schema, value={'LABEL': old_label, 'WEIGHT': 1}),
+                             dict(program='MAIN', path='BONUS', type='INTEGER', value=1),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'kept-exclusion-{tag}-{old_label}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('BONUS', 'conditional'), ('FALLBACK', 'conditional'), ('PREFS.LABEL', 'required'),
+                    ('TAG', 'required'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expect)
+
     def test_linked_select_equality_leaves_unbounded_file_index_partial(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') "

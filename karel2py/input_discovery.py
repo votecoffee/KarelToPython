@@ -71,11 +71,12 @@ from .input_string_order import (
     STRING_ORDER_SIGNS, merge_string_orders, possible_string_orders, string_order_component,
 )
 from .input_string_ranges import (
-    OPPOSITE_STRING_ORDER, StringDomain, intersect_string_ranges, project_lesser_string_ranges,
+    LAST_CHAR, OPPOSITE_STRING_ORDER, StringDomain, intersect_string_ranges, project_lesser_string_ranges,
     propagate_string_ranges, restrict_string_range, split_string_range, string_range_choices,
 )
 from .input_string_relations import (
-    StringRelation, compare_string_groups, equal_string_group, merge_string_relations, unequal_string_neighbors,
+    StringRelation, affected_string_peers, compare_string_groups, equal_string_group, merge_string_relations,
+    unequal_string_neighbors,
 )
 from .input_value_conversions import (
     MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
@@ -1871,12 +1872,7 @@ class _Analyzer(TeachDiscovery):
                     raise _Limit('Analysis storage limit reached')
         stored=self.stored(loc,value,leaves,node)
         if flow.string_relations or flow.string_orders:
-            written = {leaf.key for leaf in leaves}
-            flow.string_relations = {pair: relation for pair, relation in flow.string_relations.items()
-                                     if pair.isdisjoint(written)}
-            flow.string_orders = {pair: strict for pair, strict in flow.string_orders.items()
-                                  if all(key not in written for key in pair)}
-            self.prune_string_order_widths(flow)
+            self.detach_written_string_facts(flow, {leaf.key for leaf in leaves})
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
@@ -1900,6 +1896,42 @@ class _Analyzer(TeachDiscovery):
                     if fact.complete and fact.integer_bounds is not None:
                         flow.integer_bounds[key] = fact.integer_bounds
         if len(flow.maybe)>MAX_FACTS:raise _Limit('Analysis storage limit reached')
+
+    def detach_written_string_facts(self, flow, written):
+        # Sample the old component before replacing any of the written values.
+        peers = affected_string_peers(written, flow.string_relations, flow.string_orders)
+        retained = []
+        for key in sorted(peers & flow.defined, key=repr):
+            self.tick()
+            capacity = flow.string_order_widths.get(key, 254)
+            choices = self.stored_string_choices(flow, key)
+            fact = self.string_constraints_for_cell(key, capacity, choices, flow)
+            if fact.choices != () and fact.bounds is not None:
+                retained.append((key, fact, capacity))
+
+        flow.string_relations = {pair: relation for pair, relation in flow.string_relations.items()
+                                 if pair.isdisjoint(written)}
+        flow.string_orders = {pair: strict for pair, strict in flow.string_orders.items()
+                              if all(key not in written for key in pair)}
+        self.prune_string_order_widths(flow)
+
+        for key, fact, capacity in retained:
+            if fact.choices:
+                flow.constants.pop(key, None)
+                flow.scalar_choices.pop(key, None)
+                flow.string_ranges.pop(key, None)
+                flow.string_exclusions.pop(key, None)
+                if len(fact.choices) == 1:
+                    flow.constants[key] = fact.choices[0]
+                else:
+                    flow.scalar_choices[key] = fact.choices
+            else:
+                if fact.bounds != ('', LAST_CHAR * capacity):
+                    flow.string_ranges[key] = fact.bounds
+                    if len(flow.string_ranges) > MAX_FACTS:
+                        raise _Limit('Analysis storage limit reached')
+                if fact.excluded:
+                    self.refine_task_string_exclusions(flow, key, fact.excluded)
 
     def logical(self,node,left,flow,conditional,*,typed=True):
         """Follow the emitted Boolean branch; optional RHS effects never dominate."""
@@ -6140,9 +6172,11 @@ class _Analyzer(TeachDiscovery):
         return 254 if capacity is None else capacity
 
     def task_string_constraints(self, location, fact, flow):
-        key = location.key
         capacity = self.task_guard_string_capacity(fact)
         values = self.task_guard_finite_choices(fact) if scalar_options(fact) else None
+        return self.string_constraints_for_cell(location.key, capacity, values, flow)
+
+    def string_constraints_for_cell(self, key, capacity, values, flow):
         excluded, bounds = flow.string_exclusions.get(key, frozenset()), flow.string_ranges.get(key)
         peers = {key}
         if flow.string_relations and key in flow.defined:
@@ -6197,14 +6231,17 @@ class _Analyzer(TeachDiscovery):
         return values, restricted
 
     @staticmethod
-    def string_group_values(peers, flow, values=None):
+    def stored_string_choices(flow, key):
+        constant = flow.constants.get(key, UNKNOWN)
+        return (constant,) if type(constant) is str else flow.scalar_choices.get(key) or None
+
+    def string_group_values(self, peers, flow, values=None):
         excluded = set()
         bounds = None
         for peer in peers & flow.defined:
             excluded.update(flow.string_exclusions.get(peer, ()))
             bounds = intersect_string_ranges(bounds, flow.string_ranges.get(peer))
-            constant = flow.constants.get(peer, UNKNOWN)
-            peer_values = (constant,) if type(constant) is str else flow.scalar_choices.get(peer, ())
+            peer_values = self.stored_string_choices(flow, peer)
             if peer_values:
                 values = peer_values if values is None else tuple(value for value in values if value in peer_values)
         return values, excluded, bounds
@@ -6235,7 +6272,7 @@ class _Analyzer(TeachDiscovery):
         self.refine_task_branch_value(matched, location, (limit,))
         yield equal, matched, required
         unmatched = flow.copy()
-        self.refine_task_string_exclusions(unmatched, location, (limit,))
+        self.refine_task_string_exclusions(unmatched, location.key, (limit,))
         yield not equal, unmatched, required
 
     def refine_task_string_range(self, flow, location, bounds, narrowed):
@@ -6534,8 +6571,7 @@ class _Analyzer(TeachDiscovery):
         return self.run_task_file_outcomes(blocks, flow, rules, window, cases)
 
     @staticmethod
-    def refine_task_string_exclusions(flow, location, values):
-        key = location.key
+    def refine_task_string_exclusions(flow, key, values):
         flow.defined.add(key)
         flow.uninitialized.discard(key)
         excluded = flow.string_exclusions.get(key, frozenset())
@@ -8367,7 +8403,7 @@ class _Analyzer(TeachDiscovery):
             choices = tuple(float(item) for item in path.choices) if location.spec == ['REAL'] else path.choices
             self.refine_task_branch_value(flow, location, choices, path.interval)
         elif location.spec[0] == 'STRING' and path.excluded_strings:
-            self.refine_task_string_exclusions(flow, location, path.excluded_strings)
+            self.refine_task_string_exclusions(flow, location.key, path.excluded_strings)
 
     def refine_task_matching_label(self, flow, labels, path):
         if len(labels) != 1:
