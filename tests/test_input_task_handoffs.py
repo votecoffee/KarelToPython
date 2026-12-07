@@ -8726,6 +8726,10 @@ END CHILD
             (child.replace(original, f'  READ {receiver}(result)\n  PAUSE\n'
                            f'  result=result+GET_FILE_POS({receiver})+BYTES_LEFT({receiver})\n'
                            f'  CLOSE FILE {receiver}'), 5, 45),
+            (child.replace('result,visits:INTEGER', 'result,visits,status,ahead:INTEGER')
+                  .replace(original, f'  READ {receiver}(result)\n  SET_FILE_POS({receiver},0,status)\n'
+                           f'  PAUSE\n  BYTES_AHEAD({receiver},ahead,status)\n  READ {receiver}(result)\n'
+                           f'  result=result+ahead+status\n  CLOSE FILE {receiver}'), 6, 45),
         )
         for (source, visits, expected), tag in product(variants, ('A', 'B')):
             with self.subTest(tag=tag, before_pause='\n  PAUSE\n  CLOSE' in source, visits=visits):

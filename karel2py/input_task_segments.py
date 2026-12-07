@@ -250,9 +250,14 @@ def _routine_calls(plan, node, tick, *, accept_file_receiver=None):
     kind, args = node['kind'], node['args']
     if kind == 'call':
         call = args[0]
-        if (queue_task_call(plan, call) or file_task_procedure(plan, call)
+        file_procedure = file_task_procedure(plan, call)
+        if (file_procedure or queue_task_call(plan, call)
                 or named_file_task_procedure(plan, call) or path_copy_task_call(plan, call)):
-            for operand in call['args']:
+            operands = call['args']
+            if (file_procedure and operands and accept_file_receiver is not None
+                    and accept_file_receiver(operands[0])):
+                operands = operands[1:]
+            for operand in operands:
                 yield from expression_calls(operand)
         else:
             yield from expression_calls(call, procedure=True)

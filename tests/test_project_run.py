@@ -6044,6 +6044,46 @@ class SavedProjectTests(unittest.TestCase):
                     for key, value in dict(RESULT=41, VISITS=8, REMAINING=4, POSITION_AFTER=4, STATUS=0, READY=True).items():
                         self.assertEqual(values[key], value, key)
 
+    def test_linked_file_cursor_procedures_recompute_receiver(self):
+        signature = 'ROUTINE slot_for(value:STRING[4]; count:INTEGER):INTEGER'
+        slot = (signature + " BEGIN count=count+1 "
+                "IF value='A' THEN RETURN 1 ELSE RETURN 2 ENDIF END slot_for")
+        receiver = 'bank[slot_for(tag,visits)]'
+        declarations = ('VAR tag:STRING[4] bank:ARRAY[2] OF FILE result,visits,seek_status,ahead,'
+                        'ahead_status,bad_status,position_after,io_code:INTEGER')
+        cursor = (
+            f"visits=0 OPEN FILE {receiver}('RB','payload') "
+            f'SET_FILE_POS({receiver},4,seek_status) BYTES_AHEAD({receiver},ahead,ahead_status) '
+            f'SET_FILE_POS({receiver},99,bad_status) position_after=GET_FILE_POS({receiver}) '
+            f'READ {receiver}(result) CLR_IO_STAT({receiver}) io_code=IO_STATUS({receiver}) '
+            f'CLOSE FILE {receiver}'
+        )
+        attributes = (
+            f"visits=0 SET_FILE_ATR({receiver},ATR_REVERSE) OPEN FILE {receiver}('RB','reversed') "
+            f'READ {receiver}(result) CLOSE FILE {receiver}'
+        )
+        library = self.module('LIB', routines=slot)
+        for label, source, expected in (
+            ('cursor', cursor, dict(RESULT=73, VISITS=9, SEEK_STATUS=0, AHEAD=4,
+                                    AHEAD_STATUS=0, BAD_STATUS=2, POSITION_AFTER=4, IO_CODE=0)),
+            ('attribute', attributes, dict(RESULT=41, VISITS=4)),
+        ):
+            main = self.module('MAIN', source, declarations, signature + ' FROM LIB')
+            for tag in ('A', 'Z'):
+                with self.subTest(label=label, tag=tag):
+                    doc = self.folder / f'file-procedures-{label}-{tag}.run.json'
+                    variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)]
+                    files = {'payload': {'hex': '2900000049000000'}, 'reversed': {'hex': '00000029'}}
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=dict(variables=variables, files=files),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
     def test_linked_file_indexes_do_not_reuse_receiver_after_selector_write(self):
         selector = 'bank[slot_for(tag)]'
         main = self.module(
@@ -6079,10 +6119,18 @@ class SavedProjectTests(unittest.TestCase):
             ('ready=UNINIT(bank[index_for()])', 'PAUSE ', 2),
             ('ready=UNINIT(flags[index_for()])', '', 2),
             ('result=BYTES_LEFT(bank[index_for()])', '', 4),
+            ('SET_FILE_POS(bank[index_for()],0,result)', '', 4),
+            ('SET_FILE_POS(bank[index_for()],0,result)', 'PAUSE ', 2),
+            ('SET_FILE_POS(bank[1],index_for(),result)', '', 2),
+            ('BYTES_AHEAD(bank[index_for()],counts[1],result)', '', 4),
+            ('BYTES_AHEAD(bank[1],counts[index_for()],result)', 'PAUSE ', 2),
+            ('SET_FILE_ATR(standby[index_for()],ATR_REVERSE)', '', 4),
+            ('CLR_IO_STAT(bank[index_for()])', '', 4),
         ):
             with self.subTest(operation=operation, pause=pause):
                 code = (
-                    'PROGRAM MAIN VAR bank:ARRAY[1] OF FILE flags:ARRAY[1] OF BOOLEAN ready:BOOLEAN visits,result:INTEGER '
+                    'PROGRAM MAIN VAR bank,standby:ARRAY[1] OF FILE flags:ARRAY[1] OF BOOLEAN '
+                    'counts:ARRAY[1] OF INTEGER ready:BOOLEAN visits,result:INTEGER '
                     f'ROUTINE find_index:INTEGER BEGIN {pause}RETURN 1 END find_index '
                     f"{routine} BEGIN OPEN FILE bank[1]('RW','payload') visits=0 "
                     f'{operation} CLOSE FILE bank[1] END MAIN'

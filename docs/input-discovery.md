@@ -1244,10 +1244,13 @@ evaluates multidimensional subscripts in source order and keeps the chosen
 descriptor with that path through the FILE operation. Within a short checked
 continuation, later FILE statements and `UNINIT`, `BYTES_LEFT`,
 `GET_FILE_POS`, or `IO_STATUS` queries can recompute that receiver with
-scalar routines that cannot suspend. Discovery keeps the descriptor and
-cursor associated with each path, including when a query feeds a checked
-comparison. Each selector runs in source order using current values. A
-possible out-of-range subscript leaves discovery partial.
+scalar routines that cannot suspend. The first FILE argument to
+`SET_FILE_POS`, `BYTES_AHEAD`, `SET_FILE_ATR`, or `CLR_IO_STAT` can use
+the same selectors. Discovery keeps the descriptor and cursor associated
+with each path, including when a query feeds a checked comparison or a
+synchronized pause falls between a seek and a read. Each selector runs in
+source order using current values. A possible out-of-range subscript leaves
+discovery partial.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a
