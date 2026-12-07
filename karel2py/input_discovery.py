@@ -68,15 +68,15 @@ from .inspection import (
     program_list_page, variable_list_page,
 )
 from .input_string_order import (
-    STRING_ORDER_SIGNS, detach_string_comparisons, merge_string_orders, possible_string_orders, string_order_component,
+    STRING_ORDER_SIGNS, detach_string_comparisons, merge_string_orders, possible_string_orders, string_equality_proof,
+    string_order_component,
 )
 from .input_string_ranges import (
     LAST_CHAR, OPPOSITE_STRING_ORDER, StringDomain, intersect_string_ranges, project_lesser_string_ranges,
     propagate_string_ranges, restrict_string_range, split_string_range, string_range_choices,
 )
 from .input_string_relations import (
-    StringRelation, affected_string_peers, compare_string_groups, equal_string_group, merge_string_relations,
-    unequal_string_neighbors,
+    StringRelation, affected_string_peers, merge_string_relations, unequal_string_neighbors,
 )
 from .input_value_conversions import (
     MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
@@ -1910,7 +1910,8 @@ class _Analyzer(TeachDiscovery):
                 retained.append((key, fact, capacity))
 
         flow.string_relations, flow.string_orders = detach_string_comparisons(
-            written, peers & flow.defined, flow.string_relations, flow.string_orders, MAX_SERVICE_CASES,
+            written, peers & flow.defined, flow.string_relations, flow.string_orders,
+            flow.string_order_widths, MAX_SERVICE_CASES,
         )
         self.prune_string_order_widths(flow)
 
@@ -6177,37 +6178,38 @@ class _Analyzer(TeachDiscovery):
 
     def string_constraints_for_cell(self, key, capacity, values, flow):
         excluded, bounds = flow.string_exclusions.get(key, frozenset()), flow.string_ranges.get(key)
-        peers = {key}
-        if flow.string_relations and key in flow.defined:
-            peers, group_capacity = equal_string_group(key, flow.string_relations)
+        if key in flow.defined and (flow.string_relations or flow.string_orders):
+            group = string_equality_proof(flow.string_orders, flow.string_relations, flow.string_order_widths)
+            peers, group_capacity = group(key)
             capacity = min(capacity, group_capacity)
             values, excluded, bounds = self.string_group_values(peers, flow, values)
             unequal = unequal_string_neighbors(peers, flow.string_relations)
             while unequal:
-                neighbor_group, limit = equal_string_group(unequal.pop(), flow.string_relations)
+                neighbor_group, limit = group(unequal.pop())
                 unequal.difference_update(neighbor_group)
                 neighbor_values, neighbor_excluded, neighbor_bounds = self.string_group_values(neighbor_group, flow)
                 possible, _ = self.restrict_string_facts(neighbor_values, neighbor_excluded, neighbor_bounds, limit)
                 # Multiple possible neighbor values do not rule out any one value here.
                 if possible is not None and len(possible) == 1:
                     excluded.add(possible[0])
-        if key in flow.defined and any(lower in peers or upper in peers for lower, upper in flow.string_orders):
-            bounds = self.task_ordered_string_bounds(key, StringDomain(values, excluded, capacity, bounds), flow)
-            if bounds is None:
-                return StringDomain((), excluded, capacity, None)
+            if any(lower in peers or upper in peers for lower, upper in flow.string_orders):
+                bounds = self.task_ordered_string_bounds(key, StringDomain(values, excluded, capacity, bounds),
+                                                         flow, group)
+                if bounds is None:
+                    return StringDomain((), excluded, capacity, None)
         values, bounds = self.restrict_string_facts(values, excluded, bounds, capacity)
         return StringDomain(values, excluded, capacity, bounds)
 
-    def task_ordered_string_bounds(self, key, current, flow):
+    def task_ordered_string_bounds(self, key, current, flow, group):
         edges = string_order_component(key, flow.string_orders, flow.string_relations)
         domains = {}
         for peer in edges:
             if peer == key:
                 values, excluded, capacity, bounds = current
             else:
-                group, limit = equal_string_group(peer, flow.string_relations)
+                peers, limit = group(peer)
                 capacity = min(limit, flow.string_order_widths.get(peer, 254))
-                values, excluded, bounds = self.string_group_values(group, flow)
+                values, excluded, bounds = self.string_group_values(peers, flow)
             values, bounds = self.restrict_string_facts(values, excluded, bounds, capacity)
             if values is not None:
                 bounds = (values[0], values[-1]) if values else None

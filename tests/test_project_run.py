@@ -5568,6 +5568,65 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_string_order_cycle_shares_capacity_and_exclusions(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    'IF (left_tag<=bridge_tag) AND (bridge_tag<=right_tag) AND (right_tag<=left_tag) '
+                    "AND (bridge_tag<>'X') THEN "
+                    "SELECT right_tag OF CASE('X','AA'): result=impossible "
+                    "CASE('Z'): READ bank[STR_LEN(left_tag)](result) ELSE: result=fallback ENDSELECT "
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR left_tag,right_tag:STRING[4] bridge_tag:STRING[1] '
+            'bank:ARRAY[1] OF FILE result,fallback,impossible:INTEGER',
+        )
+        for left, bridge, right, expected in (
+            ('Z', 'Z', 'Z', 41), ('X', 'X', 'X', 17), ('A', 'A', 'AA', 17), ('', '', '', 17),
+        ):
+            with self.subTest(left=left, bridge=bridge, right=right):
+                variables = [dict(program='MAIN', path='LEFT_TAG', type=['STRING', 4], value=left),
+                             dict(program='MAIN', path='BRIDGE_TAG', type=['STRING', 1], value=bridge),
+                             dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'order-cycle-{left}-{bridge}-{right}.run.json'
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True,
+                    context=dict(files={'payload': {'hex': '29000000'}}, variables=variables),
+                )['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual({row['path'] for row in report['inputs']},
+                                 {'LEFT_TAG', 'BRIDGE_TAG', 'RIGHT_TAG', 'FALLBACK'})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_string_order_one_way_chain_does_not_share_capacity_or_exclusions(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    "IF (left_tag<=bridge_tag) AND (bridge_tag<=right_tag) AND (bridge_tag<>'X') THEN "
+                    "SELECT right_tag OF CASE('AA','X'): READ bank[1](result) result=result+bonus "
+                    'ELSE: result=fallback ENDSELECT ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR left_tag,right_tag:STRING[4] bridge_tag:STRING[1] '
+            'bank:ARRAY[1] OF FILE result,fallback,bonus:INTEGER',
+        )
+        for right, expected in (('AA', 42), ('X', 42), ('A', 17)):
+            with self.subTest(right=right):
+                variables = [dict(program='MAIN', path='LEFT_TAG', type=['STRING', 4], value='A'),
+                             dict(program='MAIN', path='BRIDGE_TAG', type=['STRING', 1], value='A'),
+                             dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                             dict(program='MAIN', path='BONUS', type='INTEGER', value=1)]
+                doc = self.folder / f'one-way-order-{right}.run.json'
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True,
+                    context=dict(files={'payload': {'hex': '29000000'}}, variables=variables),
+                )['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual({row['path'] for row in report['inputs']},
+                                 {'LEFT_TAG', 'BRIDGE_TAG', 'RIGHT_TAG', 'FALLBACK', 'BONUS'})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_string_order_discards_a_comparison_after_aliased_write(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') IF left_tag<right_tag THEN "

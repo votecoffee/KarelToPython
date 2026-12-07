@@ -115,7 +115,31 @@ def _string_order_signs(left, right, relations, prove):
     return possible
 
 
-def detach_string_comparisons(written, peers, relations, orders, limit):
+def string_equality_proof(orders, relations, widths):
+    """Find equal cells, including cells in a cycle of inclusive comparisons."""
+    groups = {}
+    edges = _string_order_edges({}, relations) if orders else {}
+    for (lower, upper), strict in orders.items():
+        if not strict:
+            edges.setdefault(lower, {})[upper] = False
+    reverse = _reverse_string_order_edges(edges)
+
+    def group(key):
+        if key not in groups:
+            if key in edges and key in reverse:
+                peers = _reachable_string_orders(edges, key).keys() & _reachable_string_orders(reverse, key).keys()
+                limits = (relation.capacity for pair, relation in relations.items() if relation.equal and pair <= peers)
+                capacity = min(limits, default=254)
+            else:
+                peers, capacity = equal_string_group(key, relations)
+            capacity = min(capacity, min(widths.get(peer, 254) for peer in peers))
+            groups.update(dict.fromkeys(peers, (peers, capacity)))
+        return groups[key]
+
+    return group
+
+
+def detach_string_comparisons(written, peers, relations, orders, widths, limit):
     """Keep proofs between unchanged cells when their supporting cells change."""
     retained_relations = {pair: relation for pair, relation in relations.items() if pair.isdisjoint(written)}
     retained_orders = {pair: strict for pair, strict in orders.items() if all(key not in written for key in pair)}
@@ -124,7 +148,9 @@ def detach_string_comparisons(written, peers, relations, orders, limit):
         return retained_relations, retained_orders
 
     before = _string_order_proof(orders, relations) if orders else None
+    before_group = string_equality_proof(orders, relations, widths)
     after = _string_order_proof(retained_orders, retained_relations) if retained_orders else None
+    after_group = string_equality_proof(retained_orders, retained_relations, widths)
     for left, right in combinations(survivors, 2):
         known = _string_order_signs(left, right, relations, before)
         if not known or len(known) == 3:
@@ -134,9 +160,8 @@ def detach_string_comparisons(written, peers, relations, orders, limit):
         added = False
         if pair in retained_relations or len(retained_relations) < limit:
             if known == {0}:
-                capacity = min(equal_string_group(left, relations)[1], equal_string_group(right, relations)[1])
-                retained_capacity = min(equal_string_group(left, retained_relations)[1],
-                                        equal_string_group(right, retained_relations)[1])
+                capacity = min(before_group(left)[1], before_group(right)[1])
+                retained_capacity = min(after_group(left)[1], after_group(right)[1])
                 if remaining != {0} or capacity < retained_capacity:
                     retained_relations[pair] = StringRelation(True, capacity)
                     added = True
@@ -151,6 +176,7 @@ def detach_string_comparisons(written, peers, relations, orders, limit):
                 added = True
         if added:
             after = _string_order_proof(retained_orders, retained_relations) if retained_orders else None
+            after_group = string_equality_proof(retained_orders, retained_relations, widths)
     return retained_relations, retained_orders
 
 

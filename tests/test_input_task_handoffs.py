@@ -8473,6 +8473,59 @@ END CHILD
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_file_guard_shares_string_order_cycle_exclusions_after_pause_and_write(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR left_tag,right_tag:STRING[4] bridge_tag,replacement:STRING[1]
+    bank:ARRAY[1] OF FILE result,bonus,fallback,impossible:INTEGER
+ROUTINE replace_tag(dst:STRING[1]; value:STRING[1])
+BEGIN
+  dst=value
+END replace_tag
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF (left_tag<=bridge_tag) AND (bridge_tag<=right_tag) AND (right_tag<=left_tag) AND (bridge_tag<>'X') AND NOT UNINIT(bank[1]) THEN
+    PAUSE
+    replace_tag(bridge_tag,replacement)
+    SELECT right_tag OF
+    CASE('AA','X'): result=impossible
+    CASE('Z'):
+      READ bank[STR_LEN(left_tag)](result)
+      IF bridge_tag='X' THEN result=result+bonus ENDIF
+    ELSE: result=fallback
+    ENDSELECT
+  ELSE
+    PAUSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        for left, bridge, right, replacement, expected in (
+            ('Z', 'Z', 'Z', 'X', 42), ('Z', 'Z', 'Z', 'A', 41),
+            ('X', 'X', 'X', 'Z', 17), ('AA', 'A', 'AA', 'Z', 17),
+        ):
+            with self.subTest(left=left, bridge=bridge, right=right, replacement=replacement):
+                variables = [dict(program='CHILD', path='LEFT_TAG', type=['STRING', 4], value=left),
+                             dict(program='CHILD', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                             dict(program='CHILD', path='BRIDGE_TAG', type=['STRING', 1], value=bridge),
+                             dict(program='CHILD', path='REPLACEMENT', type=['STRING', 1], value=replacement),
+                             dict(program='CHILD', path='BONUS', type='INTEGER', value=1),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                           for name in ('BONUS', 'BRIDGE_TAG', 'FALLBACK', 'LEFT_TAG',
+                                                        'REPLACEMENT', 'RIGHT_TAG')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

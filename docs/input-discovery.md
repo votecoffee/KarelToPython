@@ -1216,8 +1216,10 @@ to the next representable value in its direction, using the capacity of
 the cell it narrows. For example, between `'B'` and `'C'` a
 `STRING[2]` cell can take `'BA'`, while a `STRING[1]` cell has
 no intermediate value. These bounds can rule out `CASE` labels or give
-a singleton STRING value for a FILE subscript. Opposite
-inclusive comparisons establish equality. A branch join retains the order
+a singleton STRING value for a FILE subscript. Cells connected by a
+cycle of inclusive comparisons must all hold the same value. Discovery
+shares bounded choices, literal exclusions, and the smallest known
+STRING capacity across those cells. A branch join retains the order
 proved on every path and uses the inclusive bound if any path permits
 equality. The order is available after a synchronized pause. A write to
 either compared cell, including through a routine reference, discards
