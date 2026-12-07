@@ -1234,7 +1234,10 @@ its return expression, including through NOT or a short-circuit AND or OR.
 These operators can also combine routine results directly in the caller.
 Discovery keeps each outcome associated with its facts, evaluates operands
 in source order, and skips later operands when a short-circuit result is
-known. It follows the caller's IF or SELECT before joining the paths.
+known. A routine result can also be passed by value to a checked call.
+Discovery keeps each outcome through the remaining arguments and the
+callee, including procedures that write to the caller's storage. It follows
+the caller's IF or SELECT before joining the paths.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

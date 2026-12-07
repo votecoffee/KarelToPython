@@ -8645,7 +8645,15 @@ BEGIN
 END gate
 BEGIN""",
         ).replace('accepted=ordered(seed,left_tag,right_tag)', 'accepted=ordered(seed,left_tag,right_tag) AND gate(enabled)')
-        variants = ((child, None), (early_child, None), (combined, True), (combined, False))
+        procedure = combined.replace('END gate\nBEGIN', """END gate
+ROUTINE save_accepted(flag_value:BOOLEAN)
+BEGIN
+  accepted=flag_value
+END save_accepted
+BEGIN""").replace('accepted=ordered(seed,left_tag,right_tag) AND gate(enabled)',
+                   'save_accepted(ordered(seed,left_tag,right_tag) AND gate(enabled))')
+        variants = ((child, None), (early_child, None), (combined, True), (combined, False),
+                    (procedure, True), (procedure, False))
         for (base, enabled), (overwrite, seed, left, right, expected) in product(variants, cases):
             with self.subTest(early=base is early_child, enabled=enabled, overwrite=overwrite,
                               seed=seed, left=left, right=right):

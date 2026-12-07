@@ -263,6 +263,7 @@ class _TaskArguments:
     call: dict
     consumer: '_TaskValueConsumer | None'
     actuals: 'tuple[_Location | _Value | _TaskQueueValue, ...]' = ()
+    result_cases: list | None = None
 
 
 @dataclass(frozen=True)
@@ -6679,18 +6680,31 @@ class _Analyzer(TeachDiscovery):
         return None
 
     def task_predicate_destination(self, blocks, depth, consumer):
-        while isinstance(consumer, _TaskExpression):
-            node = consumer.node
-            kind, operator = node['kind'], node['value']
-            negate = kind == 'unary' and operator == 'NOT'
-            short_circuit = (kind == 'binary' and operator in ('AND', 'OR')
-                             and node.get('evaluation') == 'short-circuit')
-            if kind != 'group' and not negate and not short_circuit:
-                return None
+        call_argument = False
+        while isinstance(consumer, (_TaskExpression, _TaskArguments)):
             depth -= 1
-            if depth < 1 or not isinstance(blocks[depth], _TaskExpression) or blocks[depth].node is not node:
+            if depth < 1:
                 return None
+            pending = blocks[depth]
+            if isinstance(consumer, _TaskArguments):
+                index = len(consumer.actuals)
+                if (not isinstance(pending, _TaskArguments) or pending.call is not consumer.call
+                        or index >= len(consumer.call['passing']) or consumer.call['passing'][index] != 'value'):
+                    return None
+                call_argument = True
+            else:
+                node = consumer.node
+                if not isinstance(pending, _TaskExpression) or pending.node is not node:
+                    return None
+                kind, operator = node['kind'], node['value']
+                negate = kind == 'unary' and operator == 'NOT'
+                short_circuit = (kind == 'binary' and operator in ('AND', 'OR')
+                                 and node.get('evaluation') == 'short-circuit')
+                if kind != 'group' and not negate and not short_circuit:
+                    return None
             consumer = consumer.consumer
+        if consumer is None and call_argument:
+            return depth, None
         if isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)) or (
                 isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')):
             return depth, consumer
@@ -6728,30 +6742,31 @@ class _Analyzer(TeachDiscovery):
         if prefix is None:
             return None
         if base < depth:
-            return self.run_task_predicate_expression(blocks, flow, rules, base, consumer, cases)
+            return self.run_task_predicate_continuation(blocks, flow, rules, base, consumer, cases)
         return self.run_task_predicate_values(blocks, flow, rules, consumer, cases)
 
-    def run_task_predicate_expression(self, blocks, flow, rules, base, consumer, cases):
-        # Evaluate the rest of each Boolean expression before its result
-        # reaches IF, SELECT or an assignment. A second call in the same
-        # expression adds its results to this collection.
+    def run_task_predicate_continuation(self, blocks, flow, rules, base, consumer, cases):
+        # Complete the expression or call separately for each operand outcome.
+        # Subsequent operands can contribute to the same collection.
         if len(cases) == 1:
             self.run_task_branches(blocks, flow, rules, cases)
             return None
-        expression, *pending = blocks[base:]
-        results = expression.result_cases
+        caller, *pending = blocks[base:]
+        results = caller.result_cases
         if results is None:
             results = []
-        frames = (replace(expression, result_cases=results), *pending)
+        frames = (replace(caller, result_cases=results), *pending)
         del blocks[base:]
         self.run_task_branches(blocks, flow, rules,
                                ((frames + steps, branch, required) for steps, branch, required in cases))
-        if expression.result_cases is not None:
+        if caller.result_cases is not None:
             return None
         return self.run_task_predicate_values(blocks, flow, rules, consumer, results)
 
     def run_task_predicate_values(self, blocks, flow, rules, consumer, cases):
-        window = self.task_file_outcome_window(blocks) if isinstance(consumer, _TaskAssignment) else None
+        window = None
+        if consumer is None or isinstance(consumer, _TaskAssignment):
+            window = self.task_file_outcome_window(blocks)
         return self.run_task_file_outcomes(blocks, flow, rules, window, cases)
 
     def run_task_branches(self, blocks, flow, rules, candidates, *, stop_depth=None, prefix=None):
@@ -9275,7 +9290,7 @@ class _Analyzer(TeachDiscovery):
                 paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
                 cases = [((_TaskPredicateValue(expression, _Value(value, spec=['BOOLEAN'])),), branch, required)
                          for value, branch, required in islice(paths, MAX_SERVICE_CASES + 1)]
-                return self.run_task_predicate_expression(blocks, flow, scope, base, consumer, cases)
+                return self.run_task_predicate_continuation(blocks, flow, scope, base, consumer, cases)
             value = self.task_operand(operand, flow, scope, blocks, expression)
             if value is not None:
                 self.consume_task_value(blocks, flow, expression, value)
@@ -9462,7 +9477,8 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             self.plan, routine, frame = prepared
             self.frames.append(frame)
-            blocks.extend((_TaskRoutine(frame, arguments.consumer), (routine['body'], 0)))
+            invocation = _TaskRoutine(frame, arguments.consumer, return_cases=arguments.result_cases)
+            blocks.extend((invocation, (routine['body'], 0)))
             return
 
         operand = call['args'][index]
@@ -9497,8 +9513,11 @@ class _Analyzer(TeachDiscovery):
             self.consume_task_value(blocks, flow, arguments, value)
 
     def capture_task_argument(self, blocks, arguments, value):
-        index = len(arguments.actuals)
+        pending = blocks[-1]
         call = arguments.call
+        if not isinstance(pending, _TaskArguments) or pending.call is not call:
+            raise _TaskOrderUnknown()
+        index = len(pending.actuals)
         _, spec = self.plan['routines'][call['value']]['parameters'][index]
         if queue_task_storage(spec):
             checked = self.checked_task_queue_value(spec, value)
@@ -9511,7 +9530,7 @@ class _Analyzer(TeachDiscovery):
             checked = self.checked_task_data_value(spec, value)
         else:
             checked = self.checked_task_scalar_argument(spec, value, call['args'][index])
-        blocks[-1] = replace(arguments, actuals=(*arguments.actuals, checked))
+        blocks[-1] = replace(pending, actuals=(*pending.actuals, checked))
 
     def checked_task_scalar_argument(self, spec, value, node):
         if spec[0] == 'STRING':
@@ -9555,21 +9574,18 @@ class _Analyzer(TeachDiscovery):
         boundary = blocks.pop()
         self.clear_routine_storage(flow, self.frames.pop()['owner'])
         self.plan = self.task_frame_plan()
-        consumer = boundary.consumer
-        if consumer is None:
-            return
-        value = boundary.result
-        if value is None:
+        consumer, value = boundary.consumer, boundary.result
+        if consumer is not None and value is None:
             raise _TaskOrderUnknown()
         if boundary.return_cases is not None:
             self.collect_task_predicate_value(boundary.return_cases, consumer, value, flow)
-        else:
+        elif consumer is not None:
             self.consume_task_value(blocks, flow, consumer, value)
 
     def collect_task_predicate_value(self, cases, consumer, value, flow):
         if self.required_input_observer is None or len(cases) >= MAX_SERVICE_CASES:
             raise _TaskOrderUnknown()
-        frames = (_TaskPredicateValue(consumer, value),)
+        frames = (_TaskPredicateValue(consumer, value),) if consumer is not None else ()
         cases.append((frames, flow.copy(), self.required_input_observer.copy()))
 
     def consume_task_value(self, blocks, flow, consumer, value):
