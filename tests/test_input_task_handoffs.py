@@ -8637,14 +8637,29 @@ END CHILD
             (False, 'A', 'A', 'Z', 41), (False, 'X', 'Z', 'A', 17), (False, 'Z', 'A', 'Z', 17),
             (True, 'X', 'Z', 'A', 83),
         )
-        for base, (overwrite, seed, left, right, expected) in product((child, early_child), cases):
-            with self.subTest(early=base is early_child, overwrite=overwrite, seed=seed, left=left, right=right):
+        combined = early_child.replace('accepted:BOOLEAN', 'accepted,enabled:BOOLEAN').replace(
+            'END ordered\nBEGIN', """END ordered
+ROUTINE gate(flag_value:BOOLEAN):BOOLEAN
+BEGIN
+  RETURN flag_value
+END gate
+BEGIN""",
+        ).replace('accepted=ordered(seed,left_tag,right_tag)', 'accepted=ordered(seed,left_tag,right_tag) AND gate(enabled)')
+        variants = ((child, None), (early_child, None), (combined, True), (combined, False))
+        for (base, enabled), (overwrite, seed, left, right, expected) in product(variants, cases):
+            with self.subTest(early=base is early_child, enabled=enabled, overwrite=overwrite,
+                              seed=seed, left=left, right=right):
                 variables = [dict(program='CHILD', path='SEED', type=['STRING', 1], value=seed),
                              dict(program='CHILD', path='LEFT_TAG', type=['STRING', 4], value=left),
                              dict(program='CHILD', path='RIGHT_TAG', type=['STRING', 4], value=right),
                              dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
                 source = base
                 inputs = {'FALLBACK', 'LEFT_TAG', 'RIGHT_TAG', 'SEED'}
+                if enabled is not None:
+                    variables.append(dict(program='CHILD', path='ENABLED', type='BOOLEAN', value=enabled))
+                    inputs.add('ENABLED')
+                    if enabled is False and not overwrite:
+                        expected = 17
                 if overwrite:
                     source = base.replace('  PAUSE', '  PAUSE\n  accepted=TRUE')
                     variables.append(dict(program='CHILD', path='EXTRA', type='INTEGER', value=83))

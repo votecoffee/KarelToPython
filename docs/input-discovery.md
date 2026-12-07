@@ -1231,8 +1231,10 @@ and discarding its local STRING cells. Checked Boolean routines can return
 from an IF, fall through to a default return, or return a supported Boolean
 expression directly. A checked wrapper can forward a call's result in
 its return expression, including through NOT or a short-circuit AND or OR.
-Discovery keeps each return outcome associated with its facts and follows
-the caller's IF or SELECT before joining the paths.
+These operators can also combine routine results directly in the caller.
+Discovery keeps each outcome associated with its facts, evaluates operands
+in source order, and skips later operands when a short-circuit result is
+known. It follows the caller's IF or SELECT before joining the paths.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

@@ -5799,6 +5799,52 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertEqual(values['VISITS'], int(seed == 'Z'))
                     self.assertEqual(values['RESULT'], 41 if seed == 'Z' and setting != inverse else 17)
 
+    def test_linked_string_routine_calls_in_caller_short_circuit_expressions(self):
+        declarations = ('VAR seed:STRING[1] left_tag,right_tag:STRING[4] enabled:BOOLEAN '
+                        'bank:ARRAY[1] OF FILE result,fallback,impossible,matches_calls,gate_calls:INTEGER')
+        routines = (
+            'ROUTINE matches(seed:STRING[1]; left_tag,right_tag:STRING[4]; calls:INTEGER):BOOLEAN '
+            'VAR local_tag:STRING[1] BEGIN calls=calls+1 local_tag=seed '
+            "RETURN (left_tag=local_tag) AND (local_tag=right_tag) AND (local_tag<>'X') END matches "
+            'ROUTINE gate(flag_value:BOOLEAN; calls:INTEGER):BOOLEAN '
+            'BEGIN calls=calls+1 RETURN flag_value END gate'
+        )
+        call = 'matches(seed,left_tag,right_tag,matches_calls)'
+        variants = (
+            ('left-flag', 'enabled AND ' + call),
+            ('right-flag', call + ' AND enabled'),
+            ('paired', call + ' AND gate(enabled,gate_calls)'),
+        )
+        cases = (('Z', 'Z', 'Z', True), ('Z', 'Z', 'Z', False), ('X', 'X', 'X', True), ('A', 'A', 'AA', False))
+        for kind, condition in variants:
+            body = ("OPEN FILE bank[1]('RB','payload') matches_calls=0 gate_calls=0 "
+                    'IF (' + condition + ') THEN '
+                    "SELECT right_tag OF CASE('X','AA'): result=impossible "
+                    "CASE('Z'): READ bank[STR_LEN(left_tag)](result) ELSE: result=fallback ENDSELECT "
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]')
+            main = self.module('MAIN', body, declarations, routines)
+            for seed, left, right, enabled in cases:
+                with self.subTest(kind=kind, seed=seed, left=left, right=right, enabled=enabled):
+                    variables = [dict(program='MAIN', path='SEED', type=['STRING', 1], value=seed),
+                                 dict(program='MAIN', path='LEFT_TAG', type=['STRING', 4], value=left),
+                                 dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                                 dict(program='MAIN', path='ENABLED', type='BOOLEAN', value=enabled),
+                                 dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                    doc = self.folder / f'caller-{kind}-{seed}-{left}-{right}-{enabled}.run.json'
+                    report = create_project_document(
+                        [main], doc, entry='MAIN', discover=True,
+                        context=dict(files={'payload': {'hex': '29000000'}}, variables=variables),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']},
+                                     {'ENABLED', 'FALLBACK', 'LEFT_TAG', 'RIGHT_TAG', 'SEED'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual(values['MATCHES_CALLS'], int(kind != 'left-flag' or enabled))
+                    self.assertEqual(values['GATE_CALLS'], int(kind == 'paired' and seed == 'Z'))
+                    self.assertEqual(values['RESULT'], 41 if seed == 'Z' and enabled else 17)
+
     def test_linked_string_order_discards_a_comparison_after_aliased_write(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') IF left_tag<right_tag THEN "
