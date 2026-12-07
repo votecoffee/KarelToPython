@@ -342,6 +342,12 @@ class _TaskFile:
     consumer: '_TaskValueConsumer | None' = None
     key: FileKey | None = None
     values: tuple[object, ...] = ()
+    result_cases: list | None = None
+
+
+@dataclass(frozen=True)
+class _TaskFileTransfer:
+    result_cases: list
 
 
 @dataclass(frozen=True)
@@ -5532,6 +5538,10 @@ class _Analyzer(TeachDiscovery):
             if isinstance(frame, _TaskFile):
                 self.next_task_file(blocks, child, scope, frame)
                 continue
+            if isinstance(frame, _TaskFileTransfer):
+                blocks.pop()
+                self.collect_task_predicate_value(frame.result_cases, None, None, child)
+                continue
             if isinstance(frame, _TaskNamedFile):
                 result = self.next_task_named_file(blocks, child, scope, frame)
                 if result is not None:
@@ -5596,7 +5606,7 @@ class _Analyzer(TeachDiscovery):
                         return suspension
                     continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'return':
-                call = self.task_predicate_call(blocks)
+                call = self.task_predicate_call(blocks) if self.frames and self.frames[-1]['result'] == ['BOOLEAN'] else None
                 operand = node['args'][0]
                 if call is not None and operand is not None and operand['kind'] != 'literal':
                     guard = self.task_guard(operand, scope)
@@ -6662,26 +6672,31 @@ class _Analyzer(TeachDiscovery):
         return None
 
     def task_predicate_call(self, blocks):
-        if not self.frames or self.frames[-1]['result'] != ['BOOLEAN']:
+        if not self.frames or self.frames[-1]['result'] is None:
             return None
+        integral = False
         for depth in range(len(blocks) - 2, 0, -1):
             invocation = blocks[depth]
             if not isinstance(invocation, _TaskRoutine):
                 continue
-            if invocation.frame['result'] != ['BOOLEAN']:
+            result = invocation.frame['result']
+            if result is None or result[0] not in INTEGRAL_TYPES and result != ['BOOLEAN']:
                 return None
+            integral = integral or result[0] in INTEGRAL_TYPES
             destination = self.task_predicate_destination(blocks, depth, invocation.consumer)
             if destination is None:
                 return None
             base, consumer = destination
             if not isinstance(consumer, dict) or consumer['kind'] != 'return':
+                if integral and not any(isinstance(frame, _TaskFile) for frame in blocks[base:depth]):
+                    return None
                 return depth, base, consumer
             # A forwarding RETURN can unwind to a caller beyond this routine.
         return None
 
     def task_predicate_destination(self, blocks, depth, consumer):
-        call_argument = False
-        while isinstance(consumer, (_TaskExpression, _TaskArguments)):
+        call_argument = file_receiver = index_arithmetic = False
+        while isinstance(consumer, (_TaskExpression, _TaskArguments, _TaskSelection, _TaskFile)):
             depth -= 1
             if depth < 1:
                 return None
@@ -6692,6 +6707,14 @@ class _Analyzer(TeachDiscovery):
                         or index >= len(consumer.call['passing']) or consumer.call['passing'][index] != 'value'):
                     return None
                 call_argument = True
+            elif isinstance(consumer, _TaskSelection):
+                if (not isinstance(pending, _TaskSelection) or pending.node is not consumer.node
+                        or not isinstance(consumer.consumer, _TaskFile) or consumer.consumer.key is not None):
+                    return None
+                file_receiver = True
+            elif isinstance(consumer, _TaskFile):
+                if not isinstance(pending, _TaskFile) or pending.node is not consumer.node:
+                    return None
             else:
                 node = consumer.node
                 if not isinstance(pending, _TaskExpression) or pending.node is not node:
@@ -6700,10 +6723,15 @@ class _Analyzer(TeachDiscovery):
                 negate = kind == 'unary' and operator == 'NOT'
                 short_circuit = (kind == 'binary' and operator in ('AND', 'OR')
                                  and node.get('evaluation') == 'short-circuit')
-                if kind != 'group' and not negate and not short_circuit:
+                arithmetic = (kind == 'binary' and operator in ('+', '-', '*', 'DIV', 'MOD')
+                              or kind == 'unary' and operator in ('+', '-'))
+                if kind != 'group' and not negate and not short_circuit and not arithmetic:
                     return None
+                index_arithmetic = index_arithmetic or arithmetic
             consumer = consumer.consumer
-        if consumer is None and call_argument:
+        if index_arithmetic and not file_receiver:
+            return None
+        if consumer is None and (call_argument or file_receiver):
             return depth, None
         if isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)) or (
                 isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')):
@@ -7018,11 +7046,12 @@ class _Analyzer(TeachDiscovery):
             else:
                 self.run_task_file_endpoint_choices(blocks, flow, scope, pending, states)
                 return
-        if kind == 'file_write':
-            blocks[-1] = _TaskWrite(args[1], file_key=key)
-            return
-        if kind == 'file_read':
-            blocks[-1] = _TaskRead(args[1], file_key=key)
+        if kind in ('file_write', 'file_read'):
+            transfer = _TaskWrite(args[1], file_key=key) if kind == 'file_write' else _TaskRead(args[1], file_key=key)
+            blocks.pop()
+            if pending.result_cases is not None:
+                blocks.append(_TaskFileTransfer(pending.result_cases))
+            blocks.append(transfer)
             return
         service = kind == 'call' and pending.consumer is None
         index = len(pending.values) + 1
@@ -7041,6 +7070,7 @@ class _Analyzer(TeachDiscovery):
         blocks.pop()
         if service:
             self.apply_task_file_procedure(flow, pending, outputs)
+            self.finish_task_file(blocks, flow, pending)
             return
         if kind == 'call':
             if node['value'] == 'UNINIT':
@@ -7049,7 +7079,7 @@ class _Analyzer(TeachDiscovery):
                 result = outputs.query(key, node['value'])
                 if result is None:
                     raise _TaskOrderUnknown()
-            self.consume_task_value(blocks, flow, pending.consumer, result)
+            self.finish_task_file(blocks, flow, pending, result)
             return
         if kind == 'file_cancel':
             # Checked memory transfers start after selectors and formats and run to completion
@@ -7057,6 +7087,7 @@ class _Analyzer(TeachDiscovery):
             descriptor = outputs.descriptor(key)
             if descriptor is None or descriptor.closed:
                 raise _TaskOrderUnknown()
+            self.finish_task_file(blocks, flow, pending)
             return
 
         self.tick(len(outputs.handles) + len(outputs.sizes))
@@ -7072,10 +7103,17 @@ class _Analyzer(TeachDiscovery):
         if outputs is None:
             raise _TaskOrderUnknown()
         flow.task_file_outputs = outputs
+        self.finish_task_file(blocks, flow, pending)
+
+    def finish_task_file(self, blocks, flow, pending, value=None):
+        if pending.result_cases is not None:
+            self.collect_task_predicate_value(pending.result_cases, pending.consumer, value, flow)
+        elif pending.consumer is not None:
+            self.consume_task_value(blocks, flow, pending.consumer, value)
 
     def run_task_file_endpoint_choices(self, blocks, flow, scope, pending, states):
-        results = _TaskCallResults() if pending.consumer is not None else None
-        frame = replace(pending, consumer=results)
+        results = _TaskCallResults() if pending.consumer is not None and pending.result_cases is None else None
+        frame = replace(pending, consumer=results) if results is not None else pending
         blocks.pop()
 
         def arms():
@@ -9018,7 +9056,9 @@ class _Analyzer(TeachDiscovery):
                               and position == len(selection.indices) and not tail)
                     location = self.select_task_path_record(location, index, node, flow, archived=archived, borrow=borrow)
                 else:
-                    location = self.checked_task_selection(self.index_child(location, index, node, flow))
+                    location = self.index_child(location, index, node, flow)
+                    if location is None:
+                        raise _TaskOrderUnknown()
         if (tail and tail[0]['kind'] == 'index' and not location.retains_path_record
                 and path_task_storage(location.root_spec) and not path_task_storage(location.spec)):
             location = self.retain_task_path_record(location, node, flow)
@@ -9662,7 +9702,10 @@ class _Analyzer(TeachDiscovery):
             if not isinstance(value, _Location) or value.spec != ['FILE']:
                 raise _TaskOrderUnknown()
             key = value.root if value.kind == 'predefined-file' else value.key
-            blocks[-1] = replace(consumer, key=key)
+            pending = blocks[-1]
+            if not isinstance(pending, _TaskFile) or pending.node is not consumer.node:
+                raise _TaskOrderUnknown()
+            blocks[-1] = replace(pending, key=key)
         elif isinstance(consumer, _TaskNamedFile) and consumer.node['value'] not in ('CHECK_NAME', 'COMPARE_FILE'):
             blocks[-1] = replace(consumer, values=(*consumer.values, value))
         elif isinstance(consumer, (_TaskPathRead, _TaskFile, _TaskNamedFile)):

@@ -1237,7 +1237,12 @@ in source order, and skips later operands when a short-circuit result is
 known. A routine result can also be passed by value to a checked call.
 Discovery keeps each outcome through the remaining arguments and the
 callee, including procedures that write to the caller's storage. It follows
-the caller's IF or SELECT before joining the paths.
+the caller's IF or SELECT before joining the paths. A checked integer routine
+can also supply a FILE array subscript, including when its result depends on
+a Boolean argument or participates in checked integer arithmetic. Discovery
+evaluates multidimensional subscripts in source order and keeps the chosen
+descriptor with that path through the FILE operation. A possible
+out-of-range subscript leaves discovery partial.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

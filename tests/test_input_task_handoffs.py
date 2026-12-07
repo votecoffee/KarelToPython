@@ -8679,6 +8679,49 @@ BEGIN""").replace('accepted=ordered(seed,left_tag,right_tag) AND gate(enabled)',
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_file_guard_keeps_predicate_open_index_after_pause(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR tag:STRING[4] bank:ARRAY[2] OF FILE result,visits:INTEGER
+ROUTINE is_first(value:STRING[4]):BOOLEAN
+BEGIN
+  RETURN value='A'
+END is_first
+ROUTINE slot_for(flag_value:BOOLEAN; count:INTEGER):INTEGER
+BEGIN
+  count=count+1
+  IF flag_value THEN RETURN 1 ELSE RETURN 2 ENDIF
+END slot_for
+BEGIN
+  visits=0
+  OPEN FILE bank[slot_for(is_first(tag),visits)]('RB','payload')
+  PAUSE
+  IF tag='A' THEN
+    READ bank[1](result)
+    CLOSE FILE bank[1]
+  ELSE
+    READ bank[2](result)
+    CLOSE FILE bank[2]
+  ENDIF
+END CHILD
+"""
+        for tag in ('A', 'B'):
+            with self.subTest(tag=tag):
+                variables = [dict(program='CHILD', path='TAG', type=['STRING', 4], value=tag)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', 'TAG', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual(values['RESULT'], 41)
+                self.assertEqual(values['VISITS'], 1)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

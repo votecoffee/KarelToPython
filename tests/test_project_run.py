@@ -5899,6 +5899,95 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertEqual(values['CALL_ORDER'], 123 if kind == 'procedure' else 23)
                     self.assertEqual(values['RESULT'], 41 if seed == 'Z' and (enabled or kind == 'procedure') else 17)
 
+    def test_linked_file_indexes_use_predicate_arguments_for_read_and_uninit(self):
+        declarations = 'VAR tag:STRING[4] bank:ARRAY[2] OF FILE visits,result:INTEGER'
+        routines = (
+            "ROUTINE matches(value:STRING[4]):BOOLEAN BEGIN RETURN value='A' END matches "
+            'ROUTINE slot_for(flag_value:BOOLEAN; count:INTEGER):INTEGER '
+            'BEGIN count=count+1 IF flag_value THEN RETURN 1 ELSE RETURN 2 ENDIF END slot_for'
+        )
+        selector = 'bank[slot_for(matches(tag),visits)]'
+        variants = (
+            ('read', "OPEN FILE bank[2]('RB','other') READ " + selector + '(result) CLOSE FILE bank[2]', 73),
+            ('uninit', 'IF NOT UNINIT(' + selector + ') THEN READ bank[1](result) ELSE result=17 ENDIF', 17),
+        )
+        for kind, action, fallback in variants:
+            main = self.module('MAIN', "visits=0 OPEN FILE bank[1]('RB','payload') " + action + ' CLOSE FILE bank[1]',
+                               declarations, routines)
+            for tag, expected in (('A', 41), ('Z', fallback)):
+                with self.subTest(kind=kind, tag=tag):
+                    variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)]
+                    doc = self.folder / f'file-routine-{kind}-{tag}.run.json'
+                    report = create_project_document(
+                        [main], doc, entry='MAIN', discover=True,
+                        context=dict(files={'payload': {'hex': '29000000'}, 'other': {'hex': '49000000'}},
+                                     variables=variables),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual(values['RESULT'], expected)
+                    self.assertEqual(values['VISITS'], 1)
+
+    def test_linked_file_indexes_keep_multidimensional_order_before_write(self):
+        declarations = 'VAR row_tag,col_tag:STRING[4] bank:ARRAY[2,2] OF FILE visits,row_no,col_no:INTEGER'
+        routine = (
+            'ROUTINE offset_for(tag:STRING[4]; digit:INTEGER):INTEGER '
+            "BEGIN visits=visits*10+digit IF tag='A' THEN RETURN 0 ELSE RETURN 1 ENDIF END offset_for"
+        )
+        selector = 'bank[1+offset_for(row_tag,1),1+offset_for(col_tag,2)]'
+        cells = (('A', 'A', 'aa', 'bank[1,1]'), ('A', 'B', 'ab', 'bank[1,2]'),
+                 ('B', 'A', 'ba', 'bank[2,1]'), ('B', 'B', 'bb', 'bank[2,2]'))
+        fixed_open = ' '.join(f"OPEN FILE {address}('WB','{name}')" for _, _, name, address in cells)
+        fixed_close = ' '.join(f'CLOSE FILE {address}' for _, _, _, address in cells)
+        variants = (
+            ('open', f"OPEN FILE {selector}('WB','out') "
+             "IF row_tag='A' THEN row_no=1 ELSE row_no=2 ENDIF "
+             "IF col_tag='A' THEN col_no=1 ELSE col_no=2 ENDIF "
+             'WRITE bank[row_no,col_no](41) CLOSE FILE bank[row_no,col_no]'),
+            ('write', f'{fixed_open} WRITE {selector}(41) {fixed_close}'),
+        )
+        for kind, body in variants:
+            main = self.module('MAIN', 'visits=0 ' + body, declarations, routine)
+            for row, col, filename, _ in cells:
+                with self.subTest(kind=kind, row=row, col=col):
+                    variables = [dict(program='MAIN', path=name, type=['STRING', 4], value=value)
+                                 for name, value in (('ROW_TAG', row), ('COL_TAG', col))]
+                    doc = self.folder / f'file-index-{kind}-{row}-{col}.run.json'
+                    report = create_project_document(
+                        [main], doc, entry='MAIN', discover=True,
+                        context=dict(variables=variables, files={'out': {'hex': ''}}),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({entry['path'] for entry in report['inputs']}, {'ROW_TAG', 'COL_TAG'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['VISITS'], 12)
+                    files = result['context']['files']
+                    if kind == 'open':
+                        self.assertEqual(files['out']['hex'], '29000000')
+                    else:
+                        self.assertEqual(files, {name: {'hex': '29000000' if name == filename else ''}
+                                                 for name in ('out', 'aa', 'ab', 'ba', 'bb')})
+
+    def test_linked_file_index_routine_leaves_out_of_bounds_partial(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') READ bank[slot_for(tag)](result) CLOSE FILE bank[1]",
+            'VAR tag:STRING[4] bank:ARRAY[2] OF FILE result:INTEGER',
+            "ROUTINE slot_for(value:STRING[4]):INTEGER BEGIN IF value='A' THEN RETURN 1 ELSE RETURN 3 ENDIF END slot_for",
+        )
+        variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value='Z')]
+        report = self.create(main, discover=True, context=dict(
+            variables=variables, files={'payload': {'hex': '29000000'}},
+        ))['inputs']['template']['discovery']
+        self.assertFalse(report['complete'], report)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('array index 3 outside 1..2', result['error']['message'].lower())
+
     def test_linked_string_order_discards_a_comparison_after_aliased_write(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') IF left_tag<right_tag THEN "
