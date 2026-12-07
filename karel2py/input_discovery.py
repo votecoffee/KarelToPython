@@ -5680,6 +5680,11 @@ class _Analyzer(TeachDiscovery):
         for statement in body:
             self.tick()
             kind, args = statement['kind'], statement['args']
+            if kind in ('while', 'repeat'):
+                result = self.task_guard_routine_loop(statement, routine, bindings, calls)
+                if result is not None:
+                    return result
+                continue
             source = args[0] if kind == 'select' else args[-1]
             value = self.task_guard_index_value(source, bindings, calls)
             if kind == 'return':
@@ -5698,6 +5703,24 @@ class _Analyzer(TeachDiscovery):
             if result is not None:
                 return result
         return None
+
+    def task_guard_routine_loop(self, node, routine, bindings, calls):
+        repeat = node['kind'] == 'repeat'
+        predicate, = node['args']
+        # The last test can exit just after the final permitted iteration.
+        for iterations in range(MAX_LOOP_ITERATIONS + 1):
+            self.tick()
+            if not repeat or iterations:
+                value = self.task_guard_index_value(predicate, bindings, calls).constant
+                if type(value) is not bool:
+                    raise _TaskOrderUnknown()
+                if value == repeat:
+                    return None
+            if iterations == MAX_LOOP_ITERATIONS:
+                raise _TaskOrderUnknown()
+            result = self.task_guard_routine_body(node['body'], routine, bindings, calls)
+            if result is not None:
+                return result
 
     def task_guard_routine_select(self, node, value, bindings, calls):
         source, clauses = node['args']

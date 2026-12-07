@@ -84,6 +84,17 @@ def _intersect_paths(left, right):
     return left if right is None else left & right
 
 
+def _guard_expression_reads(expressions, available, reads, expression_names):
+    required = set()
+    for expression in expressions:
+        if expression is None:
+            return None
+        names = expression_names(expression, required)
+        if names is None or not names.keys() <= available:
+            return None
+    return reads | required
+
+
 def _guard_index_block(body, available, reads, locals_, expression_names, tick, max_depth, depth=0):
     if depth >= max_depth:
         return None
@@ -91,20 +102,29 @@ def _guard_index_block(body, available, reads, locals_, expression_names, tick, 
     for statement in body:
         tick()
         kind, args = statement['kind'], statement['args']
-        if kind not in ('assign', 'if', 'select', 'return'):
+        if kind == 'repeat':
+            paths = _guard_index_block(statement['body'], available, reads, locals_, expression_names,
+                                       tick, max_depth, depth + 1)
+            if paths is None:
+                return None
+            available, reads, body_returns = paths
+            return_reads = _intersect_paths(return_reads, body_returns)
+            if available is None:
+                return None, None, return_reads
+            # A continuing path reaches the UNTIL test after at least one body.
+            reads = _guard_expression_reads(args, available, reads, expression_names)
+            if reads is None:
+                return None
+            continue
+        if kind not in ('assign', 'if', 'select', 'while', 'return'):
             return None
         if kind == 'select':
             expressions = (args[0], *(label for _, label in select_case_labels(statement)))
         else:
             expressions = (args[-1],)
-        required = set()
-        for expression in expressions:
-            if expression is None:
-                return None
-            names = expression_names(expression, required)
-            if names is None or not names.keys() <= available:
-                return None
-        reads = reads | required
+        reads = _guard_expression_reads(expressions, available, reads, expression_names)
+        if reads is None:
+            return None
         if kind == 'return':
             return None, None, _intersect_paths(return_reads, reads)
         if kind == 'assign':
@@ -117,6 +137,9 @@ def _guard_index_block(body, available, reads, locals_, expression_names, tick, 
 
         if kind == 'if':
             branches = (statement['body'], statement['alternate'])
+        elif kind == 'while':
+            # The first test can exit before any assignment in the body.
+            branches = (statement['body'], ())
         else:
             branches = tuple(arm for _, _, arm in args[1])
             if statement['has_else']:
