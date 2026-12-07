@@ -1073,8 +1073,11 @@ When either operand has bounded values, it narrows both cells on a match
 and excludes incompatible values on a miss. Discovery retains equality
 between editable cells. Equal cells share bounded values, excluded strings,
 and the smallest declared capacity, including through a chain of equality
-comparisons. An operation requiring a concrete value can still leave
-discovery partial when no equal cell has a bounded value.
+comparisons. One proven inequality also rules out matches between the two
+groups of equal cells. If one group later has a single known value, discovery
+can exclude that value from the other group, including in literal `CASE`
+labels. An operation requiring a concrete value can still leave discovery
+partial when no equal cell has a bounded value.
 A selector and label that address the same cell always match. A later
 label is still read after an earlier match, so an invalid late address can
 leave discovery partial. Linked child arms can retain the comparison facts
@@ -1185,12 +1188,13 @@ Boolean fields or array cells and scalar comparisons. Guards can compare
 Boolean cells, bounded STRING choices, and known finite REAL values.
 STRING equality and inequality also work with editable operands. Discovery
 keeps the matched value or rules it out when an operand has bounded values.
-For two editable cells it can retain whether the pair is equal, including
-across a synchronized pause. A later guard can narrow one cell and another
-cell proved equal to it can supply that value to a FILE subscript or an
-aggregate read. The comparison survives a branch join when all continuing
-paths agree. A write to either cell discards the relation, including a write
-through a routine reference or enclosing aggregate.
+For two editable cells it can retain equality or inequality across a
+synchronized pause. A later guard can narrow one cell and another cell
+proved equal to it can supply that value to a FILE subscript or an
+aggregate read. A known value on the unequal side rules out the same
+value in the other cell. The comparison survives a branch join when all
+continuing paths agree. A write to either cell discards the relation,
+including a write through a routine reference or enclosing aggregate.
 Discovery follows STRING ordering when the possible values are bounded or
 both operands refer to the same cell.
 Two integer cells can be compared when at least one has a bounded set of

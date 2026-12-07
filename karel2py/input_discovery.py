@@ -67,6 +67,9 @@ from .inspection import (
     effective_program_list_options, merge_program_record, program_attribute_key, program_attribute_value,
     program_list_page, variable_list_page,
 )
+from .input_string_relations import (
+    StringRelation, compare_string_groups, equal_string_group, unequal_string_neighbors,
+)
 from .input_value_conversions import (
     MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
     array_dimensions as _array_dimensions,
@@ -502,12 +505,6 @@ class _PathOrder:
         return self.nodes[slot.position - 1] if 1 <= slot.position <= len(self.nodes) else None
 
 
-@dataclass(frozen=True)
-class _StringRelation:
-    equal: bool
-    capacity: int
-
-
 @dataclass
 class _Flow:
     defined: set = field(default_factory=set)
@@ -553,23 +550,6 @@ class _Flow:
     string_exclusions: dict = field(default_factory=dict)
     # Each pair records equality and the smaller capacity of its two STRING cells.
     string_relations: dict = field(default_factory=dict)
-
-    def string_equal_group(self, key):
-        peers = {key}
-        capacity = 254
-        pending = [(pair, relation.capacity) for pair, relation in self.string_relations.items() if relation.equal]
-        while pending:
-            disconnected = []
-            for pair, limit in pending:
-                if pair.isdisjoint(peers):
-                    disconnected.append((pair, limit))
-                else:
-                    peers.update(pair)
-                    capacity = min(capacity, limit)
-            if len(disconnected) == len(pending):
-                break
-            pending = disconnected
-        return peers, capacity
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -6113,19 +6093,33 @@ class _Analyzer(TeachDiscovery):
         excluded = flow.string_exclusions.get(key, frozenset())
         if not flow.string_relations or key not in flow.defined:
             return values, excluded, capacity
-        peers, group_capacity = flow.string_equal_group(key)
+        peers, group_capacity = equal_string_group(key, flow.string_relations)
         capacity = min(capacity, group_capacity)
-        for peer in peers - {key}:
-            if peer not in flow.defined:
-                continue
-            excluded = excluded.union(flow.string_exclusions.get(peer, ()))
+        values, excluded = self.string_group_values(peers, flow, values)
+        unequal = unequal_string_neighbors(peers, flow.string_relations)
+        while unequal:
+            neighbor_group, limit = equal_string_group(unequal.pop(), flow.string_relations)
+            unequal.difference_update(neighbor_group)
+            neighbor_values, neighbor_excluded = self.string_group_values(neighbor_group, flow)
+            possible = tuple(value for value in (neighbor_values or ())
+                             if len(value) <= limit and value not in neighbor_excluded)
+            # Multiple possible neighbor values do not rule out any one value here.
+            if len(possible) == 1:
+                excluded.add(possible[0])
+        if values is not None:
+            values = tuple(sorted(value for value in values if len(value) <= capacity and value not in excluded))
+        return values, excluded, capacity
+
+    @staticmethod
+    def string_group_values(peers, flow, values=None):
+        excluded = set()
+        for peer in peers & flow.defined:
+            excluded.update(flow.string_exclusions.get(peer, ()))
             constant = flow.constants.get(peer, UNKNOWN)
             peer_values = (constant,) if type(constant) is str else flow.scalar_choices.get(peer, ())
             if peer_values:
                 values = peer_values if values is None else tuple(value for value in values if value in peer_values)
-        if values is not None:
-            values = tuple(sorted(value for value in values if len(value) <= capacity and value not in excluded))
-        return values, excluded, capacity
+        return values, excluded
 
     def task_guard_string_paths(self, location, fact, operator, limit, flow, required):
         choices, excluded, capacity = self.task_string_constraints(location, fact, flow)
@@ -6206,10 +6200,7 @@ class _Analyzer(TeachDiscovery):
         if self.leaf_uninitialized(left, flow) or self.leaf_uninitialized(right, flow):
             raise _TaskOrderUnknown()
         pair = frozenset((left.key, right.key))
-        relation = flow.string_relations.get(pair)
-        known = relation.equal if relation is not None else None
-        if known is None and flow.string_relations and right.key in flow.string_equal_group(left.key)[0]:
-            known = True
+        known = compare_string_groups(left.key, right.key, flow.string_relations)
         capacity = min(self.task_guard_string_capacity(left_fact), self.task_guard_string_capacity(right_fact))
         right_choices = scalar_options(right_fact)
         if not right_choices:
@@ -6219,7 +6210,7 @@ class _Analyzer(TeachDiscovery):
         if not right_choices:
             for equal in (True, False) if known is None else (known,):
                 branch = flow.copy()
-                self.refine_task_string_relation(branch, pair, _StringRelation(equal, capacity))
+                self.refine_task_string_relation(branch, pair, StringRelation(equal, capacity))
                 yield equal == (operator == '='), branch, required
             return
         for limit in self.task_guard_finite_choices(right_fact):
@@ -6229,7 +6220,7 @@ class _Analyzer(TeachDiscovery):
                     left, left_fact, operator, limit, branch, required):
                 equal = selected == (operator == '=')
                 if known is None or known == equal:
-                    self.refine_task_string_relation(candidate, pair, _StringRelation(equal, capacity))
+                    self.refine_task_string_relation(candidate, pair, StringRelation(equal, capacity))
                     yield selected, candidate, inputs
 
     @staticmethod

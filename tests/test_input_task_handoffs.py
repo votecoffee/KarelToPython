@@ -8058,6 +8058,50 @@ END CHILD
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_file_guard_uses_unequal_string_exclusion_for_select_after_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+TYPE pref_t=STRUCTURE tag:STRING[4] ENDSTRUCTURE
+VAR prefs:ARRAY[3] OF pref_t bank:ARRAY[1] OF FILE result,fallback,impossible:INTEGER
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF (prefs[1].tag<>prefs[2].tag) AND (prefs[2].tag=prefs[3].tag) AND (prefs[3].tag='RUN') AND NOT UNINIT(bank[1]) THEN
+    PAUSE
+    SELECT prefs[1].tag OF
+    CASE('RUN'):
+      result=impossible
+    CASE('ALT'):
+      READ bank[STR_LEN(prefs[1].tag)-2](result)
+    ELSE:
+      result=fallback
+    ENDSELECT
+  ELSE
+    PAUSE
+    result=fallback
+  ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        schema = ['ARRAY', 3, ['STRUCTURE', 'PREF_T', [['TAG', ['STRING', 4]]]]]
+        cases = ((('ALT', 'RUN', 'RUN'), 41), (('X', 'RUN', 'RUN'), 17),
+                 (('RUN', 'RUN', 'RUN'), 17), (('ALT', 'STOP', 'RUN'), 17))
+        for tags, expected in cases:
+            with self.subTest(tags=tags):
+                variables = [dict(program='CHILD', path='PREFS', type=schema, value=[{'TAG': tag} for tag in tags]),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)],
+                                              files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                           for name in ('FALLBACK', 'PREFS[1].TAG', 'PREFS[2].TAG', 'PREFS[3].TAG')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
