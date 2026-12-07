@@ -67,9 +67,11 @@ from .inspection import (
     effective_program_list_options, merge_program_record, program_attribute_key, program_attribute_value,
     program_list_page, variable_list_page,
 )
-from .input_string_order import STRING_ORDER_SIGNS, merge_string_orders, possible_string_orders
+from .input_string_order import (
+    STRING_ORDER_SIGNS, merge_string_orders, possible_string_orders, related_string_orders,
+)
 from .input_string_ranges import (
-    OPPOSITE_STRING_ORDER, StringDomain, intersect_string_ranges, project_lesser_string_ranges,
+    OPPOSITE_STRING_ORDER, StringDomain, apply_string_order_bounds, intersect_string_ranges, project_lesser_string_ranges,
     restrict_string_range, split_string_range, string_range_choices,
 )
 from .input_string_relations import (
@@ -1754,7 +1756,7 @@ class _Analyzer(TeachDiscovery):
                       scalar_choices=flow.scalar_choices.get(key, ()) if defined else (),
                       integer_bounds=flow.integer_bounds.get(key) if defined else None)
         if (defined and complete and not uninitialized and loc.spec[0] == 'STRING'
-                and (flow.string_relations or key in flow.string_ranges)):
+                and (flow.string_relations or flow.string_orders or key in flow.string_ranges)):
             values, _, _, _ = self.task_string_constraints(loc, fact, flow)
             if values:
                 self.set_string_fact_values(fact, values)
@@ -6133,6 +6135,7 @@ class _Analyzer(TeachDiscovery):
         capacity = self.task_guard_string_capacity(fact)
         values = self.task_guard_finite_choices(fact) if scalar_options(fact) else None
         excluded, bounds = flow.string_exclusions.get(key, frozenset()), flow.string_ranges.get(key)
+        peers = {key}
         if flow.string_relations and key in flow.defined:
             peers, group_capacity = equal_string_group(key, flow.string_relations)
             capacity = min(capacity, group_capacity)
@@ -6146,8 +6149,30 @@ class _Analyzer(TeachDiscovery):
                 # Multiple possible neighbor values do not rule out any one value here.
                 if possible is not None and len(possible) == 1:
                     excluded.add(possible[0])
+        if key in flow.defined and any(lower in peers or upper in peers for lower, upper in flow.string_orders):
+            bounds = self.task_ordered_string_bounds(key, capacity, bounds, flow)
+            if bounds is None:
+                return StringDomain((), excluded, capacity, None)
         values, bounds = self.restrict_string_facts(values, excluded, bounds, capacity)
         return StringDomain(values, excluded, capacity, bounds)
+
+    def task_ordered_string_bounds(self, key, capacity, bounds, flow):
+        predecessors, successors = related_string_orders(key, flow.string_orders, flow.string_relations)
+        domains = {}
+
+        def limits(proofs, endpoint):
+            for peer, strict in proofs.items():
+                if peer not in domains:
+                    group, limit = equal_string_group(peer, flow.string_relations)
+                    values, excluded, previous = self.string_group_values(group, flow)
+                    values, previous = self.restrict_string_facts(values, excluded, previous, limit)
+                    if values is not None:
+                        previous = (values[0], values[-1]) if values else None
+                    domains.update(dict.fromkeys(group, previous))
+                if domains[peer] is not None:
+                    yield domains[peer][endpoint], strict
+
+        return apply_string_order_bounds(bounds, capacity, limits(predecessors, 0), limits(successors, 1))
 
     @staticmethod
     def restrict_string_facts(values, excluded, bounds, capacity):

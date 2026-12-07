@@ -1210,11 +1210,14 @@ that led to it. With two ranges, discovery narrows each operand using the
 other operand's endpoints. Disjoint ranges can settle the comparison,
 and a strict outcome establishes inequality for later `CASE` dispatch.
 Later guards can reuse the proven order, including reversed comparisons
-and comparisons across a chain of cells. Opposite inclusive comparisons
-establish equality. A branch join retains the order proved on every path
-and uses the inclusive bound if any path permits equality. The order is
-available after a synchronized pause. A write to either compared cell,
-including through a routine reference, discards the relation.
+and comparisons across a chain of cells. A bound learned later can narrow
+another cell through the retained order. These bounds can rule out `CASE`
+labels or give a singleton STRING value for a FILE subscript. Opposite
+inclusive comparisons establish equality. A branch join retains the order
+proved on every path and uses the inclusive bound if any path permits
+equality. The order is available after a synchronized pause. A write to
+either compared cell, including through a routine reference, discards
+the relation.
 Two integer cells can be compared when at least one has a bounded set of
 alternatives. A known fractional REAL bound narrows the integer cell to
 the values that satisfy the comparison. A successful range check narrows

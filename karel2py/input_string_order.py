@@ -12,7 +12,7 @@ STRING_ORDER_SIGNS = {
 }
 
 
-def _string_order_proof(orders, relations):
+def _string_order_edges(orders, relations):
     edges = {}
     for pair, relation in relations.items():
         if relation.equal:
@@ -21,19 +21,43 @@ def _string_order_proof(orders, relations):
             edges.setdefault(right, {})[left] = False
     for (lower, upper), strict in orders.items():
         edges.setdefault(lower, {})[upper] = strict or compare_string_groups(lower, upper, relations) is False
+    return edges
+
+
+def _reachable_string_orders(edges, source):
+    known = {source: False}
+    pending = [source]
+    while pending:
+        lower = pending.pop()
+        for upper, strict in edges.get(lower, {}).items():
+            strict = strict or known[lower]
+            if upper not in known or (strict and not known[upper]):
+                known[upper] = strict
+                pending.append(upper)
+    return known
+
+
+def related_string_orders(key, orders, relations):
+    """Return cells proved before and after key, with strictness for each path."""
+    edges = _string_order_edges(orders, relations)
+    reverse = {}
+    for lower, successors in edges.items():
+        for upper, strict in successors.items():
+            reverse.setdefault(upper, {})[lower] = strict
+
+    def related(graph):
+        return {peer: strict or compare_string_groups(key, peer, relations) is False
+                for peer, strict in _reachable_string_orders(graph, key).items() if peer != key}
+
+    return related(reverse), related(edges)
+
+
+def _string_order_proof(orders, relations):
+    edges = _string_order_edges(orders, relations)
 
     @cache
     def reachable(source):
-        known = {source: False}
-        pending = [source]
-        while pending:
-            lower = pending.pop()
-            for upper, strict in edges.get(lower, {}).items():
-                strict = strict or known[lower]
-                if upper not in known or strict and not known[upper]:
-                    known[upper] = strict
-                    pending.append(upper)
-        return known
+        return _reachable_string_orders(edges, source)
 
     def prove(left, right):
         strict = reachable(left).get(right)

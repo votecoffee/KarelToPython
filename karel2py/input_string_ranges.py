@@ -105,3 +105,19 @@ def project_lesser_string_ranges(left, right, *, strict):
     left_part = restrict_string_range((left_min, min(left_max, upper)), left.capacity, left.excluded)
     right_part = restrict_string_range((max(right_min, lower), right_max), right.capacity, right.excluded)
     return left_part, right_part
+
+
+def apply_string_order_bounds(bounds, capacity, lower_limits, upper_limits):
+    """Project proven predecessor minima and successor maxima onto a cell."""
+    lower, upper = bounds if bounds is not None else ('', LAST_CHAR * capacity)
+    for value, strict in lower_limits:
+        limit = next_ascii_string(value, capacity) if strict else value
+        if limit is None:
+            return None
+        lower = max(lower, limit)
+    for value, strict in upper_limits:
+        limit = previous_ascii_string(value, capacity) if strict else value
+        if limit is None:
+            return None
+        upper = min(upper, limit)
+    return lower, upper

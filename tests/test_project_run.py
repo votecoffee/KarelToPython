@@ -5599,6 +5599,89 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_string_order_applies_a_later_upper_bound_through_a_chain(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    "IF (tags[1]<tags[2]) AND (tags[2]<=tags[3]) AND (tags[3]<='M') THEN "
+                    "SELECT tags[1] OF CASE('M','N'): result=impossible "
+                    "CASE('L'): READ bank[STR_LEN(tags[1])](result) ELSE: result=fallback ENDSELECT "
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR tags:ARRAY[3] OF STRING[4] bank:ARRAY[1] OF FILE result,fallback,impossible:INTEGER',
+        )
+        cases = ((['L', 'M', 'M'], 41), (['M', 'N', 'N'], 17), (['K', 'L', 'M'], 17))
+        for tags, expected in cases:
+            with self.subTest(tags=tags):
+                variables = [dict(program='MAIN', path='TAGS', type=['ARRAY', 3, ['STRING', 4]], value=tags),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / ('late-upper-bound-' + '-'.join(tags) + '.run.json')
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('FALLBACK', 'conditional'), ('TAGS[1]', 'required'), ('TAGS[2]', 'required'),
+                    ('TAGS[3]', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_string_order_later_bound_can_determine_a_file_subscript(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') "
+                    "IF (tag>='B') AND (tag<upper_tag) AND (upper_tag='C') THEN "
+                    'READ bank[ORD(tag,1)-65](result) ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR tag:STRING[1] upper_tag:STRING[4] bank:ARRAY[1] OF FILE result,fallback:INTEGER',
+        )
+        for tag, upper, expected in (('B', 'C', 41), ('C', 'C', 17), ('B', 'D', 17)):
+            with self.subTest(tag=tag, upper=upper):
+                variables = [dict(program='MAIN', path='TAG', type=['STRING', 1], value=tag),
+                             dict(program='MAIN', path='UPPER_TAG', type=['STRING', 4], value=upper),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'late-singleton-{tag}-{upper}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('FALLBACK', 'conditional'), ('TAG', 'required'), ('UPPER_TAG', 'conditional'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_string_order_does_not_apply_a_new_bound_after_alias_write(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') IF left_tag<right_tag THEN "
+                    'IF change_tag THEN replace_tag(right_tag,replacement) ENDIF '
+                    "IF right_tag='M' THEN SELECT left_tag OF CASE('M'): READ bank[1](result) "
+                    'result=result+adjustment ELSE: result=fallback ENDSELECT '
+                    'ELSE result=fallback ENDIF ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR left_tag,right_tag,replacement:STRING[4] bank:ARRAY[1] OF FILE change_tag:BOOLEAN '
+            'result,adjustment,fallback:INTEGER',
+            'ROUTINE replace_tag(dst:STRING[4]; value:STRING[4]) BEGIN dst=value END replace_tag',
+        )
+        for left, right, change, expected in (('M', 'Z', True, 42), ('M', 'Z', False, 17), ('L', 'M', False, 17)):
+            with self.subTest(left=left, right=right, change=change):
+                variables = [dict(program='MAIN', path='LEFT_TAG', type=['STRING', 4], value=left),
+                             dict(program='MAIN', path='RIGHT_TAG', type=['STRING', 4], value=right),
+                             dict(program='MAIN', path='CHANGE_TAG', type='BOOLEAN', value=change),
+                             dict(program='MAIN', path='REPLACEMENT', type=['STRING', 4], value='M'),
+                             dict(program='MAIN', path='ADJUSTMENT', type='INTEGER', value=1),
+                             dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17)]
+                doc = self.folder / f'late-bound-after-write-{left}-{right}-{change}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', discover=True,
+                                                 context=dict(files={'payload': {'hex': '29000000'}},
+                                                              variables=variables))['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [(row['code'], row['message']) for row in report['unresolved']])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [
+                    ('ADJUSTMENT', 'conditional'), ('CHANGE_TAG', 'conditional'), ('FALLBACK', 'conditional'),
+                    ('LEFT_TAG', 'required'), ('REPLACEMENT', 'conditional'), ('RIGHT_TAG', 'required'),
+                ])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_select_equality_leaves_unbounded_file_index_partial(self):
         main = self.module(
             'MAIN', "OPEN FILE bank[1]('RB','payload') "
