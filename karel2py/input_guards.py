@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from .compiler_language import INTEGRAL_TYPES
-from .input_task_segments import resolve_routine
+from .input_task_segments import resolve_routine, select_case_labels
 
 
 INDEX_SCALAR_TYPES = (*INTEGRAL_TYPES, 'REAL', 'STRING', 'BOOLEAN')
@@ -91,15 +91,19 @@ def _guard_index_block(body, available, reads, locals_, expression_names, tick, 
     for statement in body:
         tick()
         kind, args = statement['kind'], statement['args']
-        if kind not in ('assign', 'if', 'return'):
+        if kind not in ('assign', 'if', 'select', 'return'):
             return None
-        expression = args[-1]
-        if expression is None:
-            return None
+        if kind == 'select':
+            expressions = (args[0], *(label for _, label in select_case_labels(statement)))
+        else:
+            expressions = (args[-1],)
         required = set()
-        names = expression_names(expression, required)
-        if names is None or not names.keys() <= available:
-            return None
+        for expression in expressions:
+            if expression is None:
+                return None
+            names = expression_names(expression, required)
+            if names is None or not names.keys() <= available:
+                return None
         reads = reads | required
         if kind == 'return':
             return None, None, _intersect_paths(return_reads, reads)
@@ -111,19 +115,26 @@ def _guard_index_block(body, available, reads, locals_, expression_names, tick, 
             available = available | {local}
             continue
 
-        then = _guard_index_block(statement['body'], available, reads, locals_, expression_names,
-                                  tick, max_depth, depth + 1)
-        alternate = _guard_index_block(statement['alternate'], available, reads, locals_, expression_names,
+        if kind == 'if':
+            branches = (statement['body'], statement['alternate'])
+        else:
+            branches = tuple(arm for _, _, arm in args[1])
+            if statement['has_else']:
+                branches += (statement['alternate'],)
+            # With no ELSE, an unmatched selector fails during concrete evaluation.
+        joined_available = joined_reads = None
+        for branch in branches:
+            paths = _guard_index_block(branch, available, reads, locals_, expression_names,
                                        tick, max_depth, depth + 1)
-        if then is None or alternate is None:
-            return None
-        then_available, then_reads, then_returns = then
-        else_available, else_reads, else_returns = alternate
-        return_reads = _intersect_paths(return_reads, _intersect_paths(then_returns, else_returns))
-        available = _intersect_paths(then_available, else_available)
-        if available is None:
+            if paths is None:
+                return None
+            branch_available, branch_reads, branch_returns = paths
+            return_reads = _intersect_paths(return_reads, branch_returns)
+            joined_available = _intersect_paths(joined_available, branch_available)
+            joined_reads = _intersect_paths(joined_reads, branch_reads)
+        if joined_available is None:
             return None, None, return_reads
-        reads = _intersect_paths(then_reads, else_reads)
+        available, reads = joined_available, joined_reads
     return available, reads, return_reads
 
 

@@ -1173,10 +1173,13 @@ Pythonic execution, including rounding and numeric domain checks.
 
 An index can also call a local routine or a routine in a pinned linked
 module with a matching interface. Discovery checks assignments to scalar
-locals, `IF` branches, and early returns. Every checked path must return
-a scalar, and a local must be assigned before its value is read. Helpers
-can use Boolean parameters and locals, comparisons, and short-circuit
-conditions. Expressions can call checked built-ins and other routines
+locals, `IF` and `SELECT` branches, and early returns. Every checked path
+must return a scalar, and a local must be assigned before its value is
+read. Helpers can use Boolean parameters and locals, comparisons, and
+short-circuit conditions. For `SELECT`, discovery checks the selector
+first and every label in source order before taking the first matching
+case. A reachable label error or unmatched selector without `ELSE` leaves
+discovery partial. Expressions can call checked built-ins and other routines
 that meet the same rules. Recursive calls and writes through parameters or
 to shared variables require further analysis. A reference argument must be
 a simple scalar variable that every return path reads. A value argument is

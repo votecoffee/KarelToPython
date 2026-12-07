@@ -5680,20 +5680,43 @@ class _Analyzer(TeachDiscovery):
         for statement in body:
             self.tick()
             kind, args = statement['kind'], statement['args']
-            value = self.task_guard_index_value(args[-1], bindings, calls)
+            source = args[0] if kind == 'select' else args[-1]
+            value = self.task_guard_index_value(source, bindings, calls)
             if kind == 'return':
                 return self.checked_task_scalar(routine.result, value, statement, result=True)
             if kind == 'assign':
                 local = args[0]['value']
                 bindings[local] = self.checked_task_scalar(routine.local_types[local], value, statement)
                 continue
-            if type(value.constant) is not bool:
-                raise _TaskOrderUnknown()
-            branch = statement['body'] if value.constant else statement['alternate']
+            if kind == 'select':
+                branch = self.task_guard_routine_select(statement, value, bindings, calls)
+            else:
+                if type(value.constant) is not bool:
+                    raise _TaskOrderUnknown()
+                branch = statement['body'] if value.constant else statement['alternate']
             result = self.task_guard_routine_body(branch, routine, bindings, calls)
             if result is not None:
                 return result
         return None
+
+    def task_guard_routine_select(self, node, value, bindings, calls):
+        source, clauses = node['args']
+        kind = self.task_select_kind(value)
+        category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
+        selector = self.checked_select_value(value.constant, category, source)
+        cases = []
+        for _, labels, _ in clauses:
+            values = tuple(
+                self.checked_select_value(self.task_guard_index_value(label, bindings, calls).constant, category, label)
+                for label in labels
+            )
+            cases.append(values)
+        try:
+            with rt._numeric_scope('pythonic'):
+                arm = rt.select_case(selector, cases, node['has_else'], node.get('line'), category=category)
+        except rt.KarelRuntimeError:
+            raise _TaskOrderUnknown() from None
+        return clauses[arm][2] if arm < len(clauses) else node['alternate']
 
     def task_guard_read(self, test, flow, required):
         # Resolve storage only for operands that short-circuit evaluation reaches.

@@ -7210,6 +7210,65 @@ END LIB
                     self.assertEqual(values['FLAGS'][1 if right_side else 0], choose)
                     self.assertEqual(values['RESULT'], 41 if choose else 17)
 
+    def test_file_flag_tracks_pinned_select_helpers_with_numeric_and_string_cases(self):
+        main="""PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child="""PROGRAM CHILD
+VAR bank:ARRAY[2] OF FILE flags:ARRAY[2] OF BOOLEAN choose,left_side:BOOLEAN side:STRING[1]
+    slot,result,fallback:INTEGER
+ROUTINE file_cell(v:INTEGER):INTEGER FROM LIB
+ROUTINE flag_cell(key:STRING[1]):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF choose THEN slot=-1 ELSE slot=0 ENDIF
+  IF left_side THEN side='L' ELSE side='R' ENDIF
+  flags[flag_cell(side)]=NOT UNINIT(bank[file_cell(slot)])
+  PAUSE
+  IF flags[flag_cell(side)] THEN READ bank[file_cell(slot)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        library="""PROGRAM LIB
+ROUTINE file_cell(v:INTEGER):INTEGER
+BEGIN
+  SELECT v OF
+    CASE(-1): RETURN 1
+    CASE(0): RETURN 2
+  ENDSELECT
+END file_cell
+ROUTINE flag_cell(key:STRING[1]):INTEGER
+VAR selected:INTEGER
+BEGIN
+  SELECT key OF
+    CASE('L'): selected=1
+    ELSE: selected=2
+  ENDSELECT
+  RETURN selected
+END flag_cell
+BEGIN
+END LIB
+"""
+        sources = [('MAIN', main), ('CHILD', child), ('LIB', library)]
+        for choose, left_side in ((True, True), (True, False), (False, True), (False, False)):
+            with self.subTest(choose=choose, left_side=left_side):
+                variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='LEFT_SIDE', type='BOOLEAN', value=left_side),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare(sources, files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                            for name in ('CHOOSE', 'FALLBACK', 'LEFT_SIDE')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual(values['FLAGS'][0 if left_side else 1], choose)
+                self.assertEqual(values['RESULT'], 41 if choose else 17)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

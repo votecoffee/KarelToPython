@@ -4173,6 +4173,60 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
 
+    def test_linked_file_guard_tracks_first_matching_case_in_selector_helper(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') IF choose THEN slot=1 ELSE slot=3 ENDIF "
+                    'IF NOT UNINIT(bank[cell_for(slot)]) THEN READ bank[cell_for(slot)](result) '
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[3] OF FILE choose:BOOLEAN slot,result,fallback:INTEGER',
+            'ROUTINE cell_for(arg:INTEGER):INTEGER VAR selected:INTEGER '
+            'BEGIN SELECT arg OF CASE(1,2): selected=1 CASE(arg DIV 1): selected=2 '
+            'ELSE: selected=3 ENDSELECT RETURN selected END cell_for',
+        )
+        for choose, expected in ((True, 41), (False, 17)):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'helper-select-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('CHOOSE', 'required'), ('FALLBACK', 'conditional')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_guard_checks_labels_after_first_matching_case_in_helper(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') IF choose THEN denom=1 ELSE denom=0 ENDIF "
+                    'IF NOT UNINIT(bank[cell_for(denom)]) THEN READ bank[1](result) '
+                    'ELSE result=fallback ENDIF CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[2] OF FILE choose:BOOLEAN denom,result,fallback:INTEGER',
+            'ROUTINE cell_for(arg:INTEGER):INTEGER '
+            'BEGIN SELECT 1 OF CASE(1): RETURN 1 CASE(4 DIV arg): RETURN 2 '
+            'ELSE: RETURN 2 ENDSELECT END cell_for',
+        )
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                context = dict(files={'payload': {'hex': '29000000'}}, variables=[
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose),
+                    dict(program='MAIN', path='FALLBACK', type='INTEGER', value=17),
+                ])
+                doc = self.folder / f'late-helper-label-{choose}.run.json'
+                report = create_project_document([main], doc, entry='MAIN', context=context,
+                                                 discover=True)['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed' if choose else 'failed', result['error'])
+                if choose:
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertIn('Division by zero', result['error']['message'])
+
     def test_linked_unguarded_maybe_closed_file_read_stays_partial(self):
         main = self.module(
             'MAIN', "IF choose THEN OPEN FILE stream('RB','payload') ENDIF result=77 READ stream(result)",
