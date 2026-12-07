@@ -7649,6 +7649,54 @@ BEGIN END LIB
                 self.assertEqual(values['FLAGS'][0 if enabled else 1], choose)
                 self.assertEqual(values['RESULT'], 41 if choose else 17)
 
+    def test_file_flag_tracks_projected_scalar_guards_through_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+TYPE pref_t=STRUCTURE enabled:BOOLEAN slot_id:INTEGER ENDSTRUCTURE
+VAR prefs:ARRAY[2] OF pref_t bank:ARRAY[2] OF FILE flags:ARRAY[2] OF BOOLEAN
+    choose:BOOLEAN row_id,result,fallback:INTEGER
+ROUTINE file_cell(v:INTEGER):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','payload')
+  IF choose THEN row_id=1 ELSE row_id=2 ENDIF
+  flags[row_id]=prefs[row_id].enabled AND (prefs[row_id].slot_id>=1) AND (2>=prefs[row_id].slot_id) AND NOT UNINIT(bank[file_cell(prefs[row_id].slot_id)])
+  PAUSE
+  IF flags[row_id] THEN READ bank[file_cell(prefs[row_id].slot_id)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE file_cell(v:INTEGER):INTEGER BEGIN RETURN v END file_cell
+BEGIN END LIB
+"""
+        sources = [('MAIN', main), ('CHILD', child), ('LIB', library)]
+        for choose, enabled, slot_id, expected in ((True, True, 1, 41), (False, True, 2, 17),
+                                                   (False, False, None, 17)):
+            with self.subTest(choose=choose, enabled=enabled, slot_id=slot_id):
+                missing = {'uninitialized': True}
+                record = {'ENABLED': enabled, 'SLOT_ID': slot_id if slot_id is not None else missing}
+                unused = {'ENABLED': missing, 'SLOT_ID': missing}
+                records = [record, unused] if choose else [unused, record]
+                schema = ['STRUCTURE', 'PREF_T', [['ENABLED', ['BOOLEAN']], ['SLOT_ID', ['INTEGER']]]]
+                variables = [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                             dict(program='CHILD', path='PREFS', type=['ARRAY', 2, schema], value=records),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare(sources, files={'payload': {'hex': '29000000'}}, variables=variables)
+                self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional') for name in (
+                    'CHOOSE', 'FALLBACK', 'PREFS[1].ENABLED', 'PREFS[1].SLOT_ID',
+                    'PREFS[2].ENABLED', 'PREFS[2].SLOT_ID',
+                )])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual(values['FLAGS'][0 if choose else 1], expected == 41)
+                self.assertEqual(values['RESULT'], expected)
+
     def test_file_guard_arms_keep_descriptor_and_selector_through_common_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

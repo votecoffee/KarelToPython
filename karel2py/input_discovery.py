@@ -5532,6 +5532,34 @@ class _Analyzer(TeachDiscovery):
             return None
         return operand if self.task_guard_indices(operand['args'][1:]) is not None else None
 
+    def task_guard_scalar_reference(self, source, scope, comparison=None, limit=None):
+        kind = source['kind']
+        if kind not in ('name', 'field', 'index'):
+            return None
+        spec = scope.reference_schema(source, staged=True)
+        allowed = ('BOOLEAN',) if comparison is None else INTEGRAL_TYPES
+        if not spec or spec[0] not in allowed:
+            return None
+        if kind == 'name':
+            return GuardRead(source, comparison, limit)
+        receiver = source
+        while receiver['kind'] != 'name':
+            selector = receiver['kind']
+            if selector not in ('field', 'index', 'group'):
+                return None
+            receiver = receiver['args'][0]
+            if selector == 'group':
+                continue
+            expected = 'STRUCTURE' if selector == 'field' else 'ARRAY'
+            schema = scope.reference_schema(receiver, staged=True)
+            if not schema or schema[0] != expected:
+                return None
+        checked = self.task_guard_indices((source,))
+        if checked is None:
+            return None
+        _, calls, projections = checked
+        return GuardRead(source, comparison, limit, (projections[id(source)], calls, projections))
+
     def task_guard(self, predicate, scope, depth=0):
         if depth >= MAX_CALL_DEPTH:
             return None
@@ -5551,20 +5579,22 @@ class _Analyzer(TeachDiscovery):
             for variable, constant, comparison in candidates:
                 while variable['kind'] == 'group':
                     variable = variable['args'][0]
-                if comparison in ('=', '<>') and self.task_file_guard_operand(variable, scope) is not None:
-                    limit = self.task_guard_literal(constant, scope)
-                    if type(limit) is bool:
-                        test = GuardRead(variable)
-                        return test if limit == (comparison == '=') else GuardLogic('NOT', test)
-                schema = scope.types.get(variable['value']) if variable['kind'] == 'name' else None
-                if not schema or schema[0] not in INTEGRAL_TYPES:
-                    continue
                 limit = self.task_guard_literal(constant, scope)
-                if type(limit) is int and integer_value_bounds(_Value(limit)) is not None:
-                    return GuardRead(variable, comparison, limit)
+                if type(limit) is bool and comparison in ('=', '<>'):
+                    if self.task_file_guard_operand(variable, scope) is not None:
+                        test = GuardRead(variable)
+                    else:
+                        test = self.task_guard_scalar_reference(variable, scope)
+                    if test is not None:
+                        return test if limit == (comparison == '=') else GuardLogic('NOT', test)
+                elif type(limit) is int and integer_value_bounds(_Value(limit)) is not None:
+                    test = self.task_guard_scalar_reference(variable, scope, comparison, limit)
+                    if test is not None:
+                        return test
             return None
-        if kind == 'name' and scope.types.get(operator) == ['BOOLEAN']:
-            return GuardRead(predicate)
+        test = self.task_guard_scalar_reference(predicate, scope)
+        if test is not None:
+            return test
         if self.task_file_guard_operand(predicate, scope) is not None:
             return GuardRead(predicate)
         literal = self.task_guard_literal(predicate, scope)
@@ -5896,15 +5926,22 @@ class _Analyzer(TeachDiscovery):
         if source['kind'] == 'call':
             yield from self.task_file_guard_paths(source['args'][0], flow, required)
             return
-        loc = self.slot(source['value'], source, flow)
-        if (loc is None or loc.kind not in ('local', 'variable') or loc.path_slot is not None
-                or loc.retains_path_record or not loc.spec):
+        if test.projection is not None:
+            projection, calls, projections = test.projection
+            paths = self.task_guard_projected_paths(projection, source, calls, projections, flow, required)
+        else:
+            paths = ((self.task_select_location(source, flow), flow, required),)
+        for location, branch, observed in paths:
+            yield from self.task_guard_scalar_comparison_paths(test, location, branch, observed)
+
+    def task_guard_scalar_comparison_paths(self, test, loc, flow, required):
+        if loc is None:
             raise _TaskOrderUnknown()
         observed = required.copy()
         prior = self.required_input_observer
         self.required_input_observer = observed
         try:
-            fact = self.read(loc, source, flow, False)
+            fact = self.read(loc, test.source, flow, False)
         finally:
             self.required_input_observer = prior
 

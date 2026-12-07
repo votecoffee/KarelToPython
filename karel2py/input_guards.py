@@ -15,6 +15,7 @@ class GuardRead:
     source: dict
     comparison: str | None = None
     limit: int | None = None
+    projection: tuple | None = None
 
 
 @dataclass(frozen=True)

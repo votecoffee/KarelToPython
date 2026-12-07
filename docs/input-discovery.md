@@ -1163,7 +1163,11 @@ retained cursor or remaining length is exact. A later operation remains partial
 when discovery cannot prove its descriptor state on every path.
 Different descriptor lifecycles can retain unrelated handles and file images.
 Direct `UNINIT` tests in checked `IF` guards and `SELECT` with read-only labels
-refine the descriptor for each branch. The operand can be a declared FILE cell
+refine the descriptor for each branch. Guards can combine the test with
+Boolean fields or array cells and integer comparisons against constants.
+A successful integer range check narrows the selected cell for later
+subscripts. The same checks apply when a Boolean variable or cell saves
+the FILE state across a pause. The operand can be a declared FILE cell
 or a fixed FILE array cell selected by bounded subscripts. Each subscript
 must evaluate to an integer. Discovery supports arithmetic, integer bitwise
 operators, and checked scalar built-ins such as `ABS`, `ROUND`, `TRUNC`,
