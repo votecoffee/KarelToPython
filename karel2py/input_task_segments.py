@@ -303,25 +303,27 @@ def _file_index_routine_operands(owner, routine, tick):
     """Accept scalar selector code with no statements that can suspend."""
     operands = []
     statements = list(routine['body'])
-    types = owner['types'] | routine['types']
+    scope = _SegmentRules(owner, tick, structured=True, routine=routine)
     while statements:
         tick()
         statement = statements.pop()
         kind, args = statement['kind'], statement['args']
         if kind == 'assign':
-            target = _ungroup(args[0])
-            if target['kind'] != 'name' or types.get(target['value'], [None])[0] not in SCALARS:
+            target = args[0]
+            spec = scope.reference_schema(target, staged=True)
+            if not spec or spec[0] not in SCALARS or scope.path_storage(target):
                 return None
-            operands.append(args[1])
+            operands.extend(args)
         elif kind in ('if', 'select', 'while', 'repeat'):
             operands.append(args[0])
             if kind == 'select':
                 operands.extend(label for _, label in select_case_labels(statement))
         elif kind == 'for':
-            counter = _ungroup(args[0])
-            if counter['kind'] != 'name' or types.get(counter['value'], [None])[0] not in INTEGRAL_TYPES:
+            counter = args[0]
+            spec = scope.reference_schema(counter, staged=True)
+            if not spec or spec[0] not in INTEGRAL_TYPES or scope.path_storage(counter):
                 return None
-            operands.extend(args[1:3])
+            operands.extend(args[:3])
         elif kind == 'return' and args and args[0] is not None:
             operands.append(args[0])
         else:

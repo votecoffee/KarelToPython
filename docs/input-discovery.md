@@ -1250,7 +1250,11 @@ the same selectors. Discovery keeps the descriptor and cursor associated
 with each path, including when a query feeds a checked comparison or a
 synchronized pause falls between a seek and a read. Each selector runs in
 source order using current values. Checked scalar selectors can use
-`SELECT` and bounded `FOR`, `WHILE`, or `REPEAT` loops. A checked
+`SELECT` and bounded `FOR`, `WHILE`, or `REPEAT` loops. Scalar assignments
+can target typed array cells and record fields. A bounded `FOR` can use an
+integral cell as its counter. Discovery checks destination subscripts as
+well as value expressions before following the selector. A child slice
+still leaves access to another module's globals partial. A checked
 `CASE` label routine can write to other scalar cells while discovery
 keeps the captured selector associated with its source cell. Labels
 that return different values through checked branches retain each

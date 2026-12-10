@@ -6127,6 +6127,77 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_preserves_typed_cell_writes_in_selector(self):
+        signature = 'ROUTINE slot_for(value:STRING[4]; trace:INTEGER):INTEGER'
+        choose = "IF value='A' THEN slot=1 ELSE slot=2 ENDIF"
+        record = 'TYPE pick_t=STRUCTURE selected:INTEGER ENDSTRUCTURE'
+        receiver = 'bank[slot_for(tag,trace)]'
+        main = self.module(
+            'MAIN', f"trace=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                    f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+            'VAR tag:STRING[4] bank:ARRAY[2] OF FILE trace,status,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        for case, declaration, routine in (
+            ('matrix', '', 'ROUTINE col:INTEGER BEGIN RETURN 2 END col ' + signature
+             + ' VAR work:ARRAY[2,2] OF INTEGER slot:INTEGER BEGIN trace=trace+1 ' + choose
+             + ' work[slot,col()]=slot RETURN work[slot,col()] END slot_for'),
+            ('field', record, signature + ' VAR work:pick_t BEGIN trace=trace+1 '
+             "IF value='A' THEN work.selected=1 ELSE work.selected=2 ENDIF RETURN work.selected END slot_for"),
+            ('array-field', record, signature + ' VAR work:ARRAY[2] OF pick_t slot:INTEGER BEGIN trace=trace+1 '
+             + choose + ' work[slot].selected=slot RETURN work[slot].selected END slot_for'),
+            ('owner-field', record + ' VAR audit:pick_t',
+             'ROUTINE note(trace:INTEGER):STRING[4] BEGIN audit.selected=trace+1 trace=audit.selected '
+             "RETURN 'A' END note " + signature
+             + ' BEGIN SELECT value OF CASE(note(trace)): RETURN 1 ELSE: RETURN 2 ENDSELECT END slot_for'),
+            ('counter', '', signature + ' VAR work:ARRAY[2] OF INTEGER slot,visited:INTEGER '
+             'BEGIN trace=trace+1 visited=0 ' + choose
+             + ' FOR work[2]=1 TO slot DO visited=visited+1 ENDFOR RETURN visited END slot_for'),
+        ):
+            library = self.module('LIB', declarations=declaration, routines=routine)
+            for tag in ('A', 'Z'):
+                with self.subTest(case=case, tag=tag):
+                    doc = self.folder / f'file-selector-cell-{case}-{tag}.run.json'
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True,
+                        context=dict(variables=[dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)],
+                                     files={'payload': {'hex': '2900000049000000'}}),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(TRACE=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+                    if case == 'owner-field':
+                        self.assertEqual(result['programs']['LIB']['values']['AUDIT'], {'SELECTED': 5})
+
+    def test_linked_file_index_leaves_invalid_cell_write_partial(self):
+        receiver = 'bank[slot_for(tag)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE {receiver}('RB','payload') READ {receiver}(result) CLOSE FILE {receiver}",
+            'VAR tag:STRING[4] bank:ARRAY[1] OF FILE result:INTEGER',
+            'ROUTINE slot_for(value:STRING[4]):INTEGER VAR work:ARRAY[1] OF INTEGER slot:INTEGER '
+            "BEGIN IF value='A' THEN slot=1 ELSE slot=2 ENDIF work[slot]=1 RETURN work[slot] END slot_for",
+        )
+        for tag, status in (('A', 'completed'), ('Z', 'failed')):
+            with self.subTest(tag=tag):
+                doc = self.folder / f'file-selector-invalid-write-{tag}.run.json'
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True,
+                    context=dict(variables=[dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)],
+                                 files={'payload': {'hex': '29000000'}}),
+                )['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], status, result['error'])
+                if status == 'completed':
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertIn('array index 2 outside 1..1', result['error']['message'].lower())
+
     def test_linked_file_index_preserves_conditional_case_label_outcomes(self):
         for spec, tag_type, label_type, left, true_label, false_label, seeds, control in (
             (['STRING', 4], 'STRING[4]', 'STRING[4]', "'A'", "'A'", "'B'", ('A', 'Z'), 'if'),
@@ -6262,6 +6333,10 @@ class SavedProjectTests(unittest.TestCase):
             ('SELECT 1 OF CASE(sample()): RETURN 1 ELSE: RETURN 1 ENDSELECT', '', 4),
             ('SELECT 1 OF CASE(1): RETURN 1 CASE(sample()): RETURN 1 ELSE: RETURN 1 ENDSELECT', 'PAUSE ', 2),
             ('FOR i=1 TO sample() DO n=n+1 ENDFOR RETURN 1', 'PAUSE ', 2),
+            ('slots[sample()]=1 RETURN slots[1]', '', 4),
+            ('slots[sample()]=1 RETURN slots[1]', 'PAUSE ', 2),
+            ('FOR slots[sample()]=1 TO 2 DO n=n+1 ENDFOR RETURN 1', '', 4),
+            ('FOR slots[sample()]=1 TO 2 DO n=n+1 ENDFOR RETURN 1', 'PAUSE ', 2),
             ('WHILE n<1 DO n=sample() ENDWHILE RETURN 1', 'PAUSE ', 2),
             ('REPEAT n=n+1 UNTIL sample()=1 RETURN 1', 'PAUSE ', 2),
         ):
@@ -6269,7 +6344,7 @@ class SavedProjectTests(unittest.TestCase):
                 code = (
                     'PROGRAM MAIN VAR bank:ARRAY[1] OF FILE result,n:INTEGER '
                     f'ROUTINE sample:INTEGER BEGIN {pause}RETURN 1 END sample '
-                    f'ROUTINE slot_for:INTEGER VAR i:INTEGER BEGIN n=0 {header} END slot_for '
+                    f'ROUTINE slot_for:INTEGER VAR i:INTEGER slots:ARRAY[1] OF INTEGER BEGIN n=0 {header} END slot_for '
                     "BEGIN OPEN FILE bank[1]('RB','payload') result=0 READ bank[slot_for()](result) "
                     'CLOSE FILE bank[1] END MAIN'
                 )
