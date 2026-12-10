@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, RECORD_TYPES, REGISTER_PROCEDURES
-from .extended import PREDEFINED_FILE_NAMES
+from .extended import OUTPUT_PORTS, PREDEFINED_FILE_NAMES
 from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
 from .input_value_conversions import SCALARS, Value, array_dimensions
@@ -349,6 +349,12 @@ def _file_index_routine_operands(scope, routine, tick):
         kind, args = statement['kind'], statement['args']
         if kind == 'assign':
             target, source = args
+            port = scope.port_operand(target)
+            if port is not None:
+                if port[0] not in OUTPUT_PORTS:
+                    return None
+                operands.extend((arg, False) for arg in args)
+                continue
             spec = scope.reference_schema(target, staged=True)
             if path_task_storage(spec) or queue_task_storage(spec):
                 source_spec = _selector_collection_value(scope, source)
@@ -786,6 +792,16 @@ class _SegmentRules:
         if (name in PREDEFINED_FILE_NAMES and name not in self.types and name not in self.constants
                 and name not in self.plan['routines']):
             return name
+        return None
+
+    def port_operand(self, node):
+        if node['kind'] != 'index' or len(node['args']) != 2:
+            return None
+        receiver, subscript = node['args']
+        if receiver['kind'] == 'name':
+            name = receiver['value']
+            if name not in self.types and name in self.plan.get('port_types', {}):
+                return name, subscript
         return None
 
     def reference_schema(self, node, *, staged=False):

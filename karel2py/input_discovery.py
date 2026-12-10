@@ -298,6 +298,16 @@ class _TaskBankCall:
 class _TaskAssignment:
     node: dict
     spec: list
+    port: tuple[str, dict] | None = None
+
+
+@dataclass(frozen=True)
+class _TaskPortAccess:
+    node: dict
+    port: str
+    index: dict
+    consumer: '_TaskValueConsumer | None'
+    value: _Value | None = None
 
 
 @dataclass(frozen=True)
@@ -479,7 +489,7 @@ class _TaskCollectionWrite:
 
 _TaskValueConsumer = (dict | _TaskSelect | _TaskFixedSelect | _TaskForHeader | _TaskLoop | _TaskExpression |
                       _TaskArguments | _TaskCallResults | _TaskAssignment | _TaskSelection | _TaskResultSelection |
-                      _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | _TaskQueueCall | _TaskBankCall |
+                      _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | _TaskQueueCall | _TaskBankCall | _TaskPortAccess |
                       _TaskCollectionWrite |
                       _TaskFile | _TaskNamedFile | _TaskRead | _TaskPathRead | _TaskPathCopy | _TaskPathEdit |
                       _TaskPathAssignment | _TaskPathQuery |
@@ -518,7 +528,7 @@ class _PausedFileOutcome:
 class _Suspension:
     blocks: tuple[tuple[list, int] | _TaskLoop | _TaskRoutine | _TaskSelect |
                   _TaskForHeader | _TaskExpression | _TaskArguments | _TaskSelection | _TaskWrite |
-                  _TaskQueueCall | _TaskBankCall | _TaskCollectionWrite | _TaskFile | _TaskNamedFile | _TaskRead |
+                  _TaskQueueCall | _TaskBankCall | _TaskPortAccess | _TaskCollectionWrite | _TaskFile | _TaskNamedFile | _TaskRead |
                   _TaskPathRead | _TaskPathCopy | _TaskPathEdit |
                   _TaskUsing, ...]
     flow: '_Flow'
@@ -5629,6 +5639,11 @@ class _Analyzer(TeachDiscovery):
             if isinstance(frame, _TaskBankCall):
                 self.next_task_bank_call(blocks, child, scope, frame)
                 continue
+            if isinstance(frame, _TaskPortAccess):
+                value = self.task_operand(frame.index, child, scope, blocks, frame)
+                if value is not None:
+                    self.consume_task_value(blocks, child, frame, value)
+                continue
             if isinstance(frame, _TaskExpression):
                 suspension = self.next_task_expression(blocks, child, rules, scope, frame)
                 if suspension is not None:
@@ -6885,7 +6900,7 @@ class _Analyzer(TeachDiscovery):
             or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
                                      _TaskAssignment, _TaskRepeatCapture, _TaskPathEdit, _TaskPathCopy,
                                      _TaskPathAssignment, _TaskPathQuery, _TaskQueueCall, _TaskQueueAssignment,
-                                     _TaskNamedFile, _TaskPathRead, _TaskCollectionWrite, _TaskBankCall))
+                                     _TaskNamedFile, _TaskPathRead, _TaskCollectionWrite, _TaskBankCall, _TaskPortAccess))
             or isinstance(consumer, (_TaskRead, _TaskWrite)) and consumer.file_key is not None)
         if index_arithmetic and not (file_receiver or checked_storage or selector_step):
             return None
@@ -7106,6 +7121,9 @@ class _Analyzer(TeachDiscovery):
         spec = None
         if kind == 'assign':
             spec = scope.reference_schema(args[0], staged=True)
+            port = scope.port_operand(args[0])
+            if port is not None:
+                spec = [PORT_TYPES[port[0]]]
             if queue_task_storage(spec):
                 self.start_task_collection_value(blocks, flow, scope, args[1], _TaskQueueAssignment(node))
                 return
@@ -7117,7 +7135,7 @@ class _Analyzer(TeachDiscovery):
             if (not spec or spec[0] not in TASK_ROUTINE_VALUES
                     or spec[0] in TASK_DATA_AGGREGATES and node.get('data_assignment') is not True):
                 raise _TaskOrderUnknown()
-            consumer = _TaskAssignment(node, spec)
+            consumer = _TaskAssignment(node, spec, port)
             operand = args[1]
         elif kind in ('if', 'select'):
             operand = args[0]
@@ -9056,6 +9074,11 @@ class _Analyzer(TeachDiscovery):
             blocks.append(_TaskExpression(node, consumer))
             return None
         if node['kind'] in ('index', 'field'):
+            port = scope.port_operand(node)
+            if port is not None:
+                name, index = port
+                blocks.append(_TaskPortAccess(node, name, index, consumer))
+                return None
             if self.selects_routine_result(node):
                 blocks.append(_TaskResultSelection(node, consumer))
                 return None
@@ -9070,6 +9093,26 @@ class _Analyzer(TeachDiscovery):
             if loc is not None:
                 return self.read_task_scalar(loc, node, flow)
         return self.expr(node, flow, not self.checked_entry_segment)
+
+    def finish_task_port_access(self, blocks, flow, access, index):
+        port, number = access.port, index.constant
+        banks = getattr(self.saved_bindings, 'ports', None)
+        if type(number) is not int or banks is None or not banks.contains(port, number):
+            raise _TaskOrderUnknown()
+        location = _Location('port', '', port, (('index', number),), [PORT_TYPES[port]])
+        self.context('ports', location.path)
+        if access.value is not None:
+            value = access.value
+            bounds = integer_value_bounds(value)
+            if port not in OUTPUT_PORTS or not value.complete or (
+                location.spec == ['INTEGER'] and (bounds is None or bounds[0] < 0)
+            ):
+                raise _TaskOrderUnknown()
+            self.write(location, value, flow, access.node)
+        blocks.pop()
+        if access.consumer is not None:
+            value = self.read_task_scalar(location, access.node, flow)
+            self.consume_task_value(blocks, flow, access.consumer, value)
 
     def task_data_operand(self, node, flow, scope, blocks, consumer):
         while node['kind'] == 'group':
@@ -10068,6 +10111,8 @@ class _Analyzer(TeachDiscovery):
             self.consume_task_value(blocks, flow, consumer.consumer, _Value(uninitialized, spec=['BOOLEAN']))
         elif isinstance(consumer, (_TaskQueueCall, _TaskBankCall)):
             blocks[-1] = replace(consumer, actuals=(*consumer.actuals, value))
+        elif isinstance(consumer, _TaskPortAccess):
+            self.finish_task_port_access(blocks, flow, consumer, value)
         elif isinstance(consumer, _TaskArguments):
             self.capture_task_argument(blocks, consumer, value)
         elif isinstance(consumer, _TaskExpression):
@@ -10082,6 +10127,11 @@ class _Analyzer(TeachDiscovery):
             self.finish_task_loop_test(blocks, flow, consumer, value)
         elif isinstance(consumer, _TaskAssignment):
             node, spec = consumer.node, consumer.spec
+            if consumer.port is not None:
+                value = self.checked_task_scalar(spec, value, node)
+                name, index = consumer.port
+                blocks.append(_TaskPortAccess(node, name, index, None, value))
+                return
             if spec[0] in TASK_DATA_AGGREGATES:
                 conversion = node.get('data_assignment_conversion')
                 if conversion and conversion[0] != 'receiver':

@@ -6470,9 +6470,27 @@ class SavedProjectTests(unittest.TestCase):
              'SET_PORT_VAL(10,slot,TRUE,code) IF code<>4 THEN RETURN 0 ENDIF '
              'IF bit_value THEN RETURN 1 ENDIF RETURN 2',
              {'ports': {'counts': {'DIN': 2}, 'type_codes': {'10': 'DIN'}}}),
+            ('direct-digital-write', 'VAR sensed:BOOLEAN slot,code,trace:INTEGER',
+             'trace=0 slot=pick(early) DOUT[port_cell(slot,trace)]=port_value_for(early,trace) '
+             'GET_PORT_VAL(20,slot,sensed,code) '
+             'IF (code<>0) OR (trace<>12) OR (sensed<>DOUT[slot]) THEN RETURN 0 ENDIF '
+             'IF sensed THEN RETURN 1 ENDIF RETURN 2',
+             {'ports': {'counts': {'DOUT': 2}, 'type_codes': {'20': 'DOUT'}}}),
+            ('direct-group-and-analog', 'VAR slot:INTEGER',
+             'slot=pick(early) GOUT[slot]=slot AOUT[pick(early)]=GOUT[slot]+0.25 '
+             'IF GOUT[slot]<>TRUNC(AOUT[slot]) THEN RETURN 0 ENDIF RETURN GOUT[slot]',
+             {'ports': {'counts': {'GOUT': 2, 'AOUT': 2}}}),
+            ('direct-zero-based-read', 'VAR slot,code:INTEGER',
+             'slot=pick(early) SET_PORT_SIM(10,0,slot=1,code) IF code<>0 THEN RETURN 0 ENDIF '
+             'IF OPIN[0] THEN RETURN 1 ENDIF RETURN 2',
+             {'ports': {'counts': {'OPIN': 1}, 'type_codes': {'10': 'OPIN'}}}),
         ):
             library = self.module(
-                'LIB', routines=f'{pick} {signature} {storage} BEGIN visits=visits+1 {body} END slot_for',
+                'LIB', routines=pick + 'ROUTINE port_cell(slot,trace:INTEGER):INTEGER '
+                                      'BEGIN trace=trace*10+2 RETURN slot END port_cell '
+                                      'ROUTINE port_value_for(early:BOOLEAN; trace:INTEGER):BOOLEAN '
+                                      'BEGIN trace=trace*10+1 RETURN early END port_value_for '
+                                      f'{signature} {storage} BEGIN visits=visits+1 {body} END slot_for',
             )
             for early, expected in ((True, 73), (False, 97)):
                 with self.subTest(case=case, early=early):
@@ -6519,6 +6537,21 @@ class SavedProjectTests(unittest.TestCase):
                 result = runner.run_document(target)['results']
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_file_index_leaves_invalid_direct_port_address_partial(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[slot_for()]('RB','payload') CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE', signature + ' FROM LIB',
+        )
+        library = self.module('LIB', routines=signature + ' BEGIN DOUT[3]=ON RETURN 1 END slot_for')
+        doc = self.create(main, library, discover=True, context=dict(
+            files={'payload': {'hex': '29000000'}}, ports={'counts': {'DOUT': 2}},
+        ))
+        self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('outside its explicit bank', result['error']['message'].lower())
 
     def test_linked_file_index_uses_named_memory_operations(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; probe:FILE; visits:INTEGER):INTEGER'

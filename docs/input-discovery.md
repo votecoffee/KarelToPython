@@ -1385,7 +1385,11 @@ offline banks. Discovery tracks the numeric type selected by a source
 write, string truncation, and range failures that update only the status.
 An initial string register remains editable when a checked comparison
 uses it to select a FILE. Indirect port reads, writes, and simulation
-changes use the configured offline type-code mapping.
+changes use the configured offline type-code mapping. Direct port
+accesses use the same offline bank. Discovery checks analog and group
+values, zero-based addresses, and the order of value and subscript
+evaluation for output assignments. A port address outside the
+configured bank leaves discovery partial.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a
