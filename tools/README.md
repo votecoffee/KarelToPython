@@ -18,6 +18,20 @@ interface and a desktop workbench: commands display the version in their help
 and normal stderr banners, with `--version` available for direct lookup. The GUI
 displays it in the title, header and About dialog.
 
+## Build the Windows executable
+
+Use x64 Python with Tk on Windows. The build writes a standalone desktop
+executable with the current version resource and application icon.
+
+```powershell
+python -m pip install PyInstaller==6.18.0
+python tools/build_windows.py .local/windows-build
+```
+
+Open `.local/windows-build/KarelToPython-Windows-x64.exe` to test the
+bundled workbench. Publish the executable and its SHA-256 checksum as
+GitHub Release assets.
+
 ## Public checks
 
 Routine iterations use targeted tests for affected behavior and a relevant CLI

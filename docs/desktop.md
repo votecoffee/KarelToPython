@@ -1,13 +1,14 @@
 # Desktop workbench
 
-Launch with `python -m karel2py.gui` or the installed `karel2py-gui` command.
-The latter is a windowed launcher on Windows. An optional source filename opens
+Open the [standalone Windows x64 executable](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe), or launch a Python installation with `python -m karel2py.gui` or `karel2py-gui`.
+The installed `karel2py-gui` command is a windowed launcher on Windows. An optional source filename opens
 that file at startup. `python -m karel2py.gui --version` prints the fixed UTC
 build timestamp without creating a window. The title, header and About dialog
 display the same version as the CLI and package.
 
-The GUI requires Python 3.11+ with Tkinter and a graphical display. It adds no
-third-party runtime packages. Use the existing CLI on machines without a desktop.
+The Windows executable bundles Python and Tk. Source installations require
+Python 3.11+ with Tkinter and a graphical display. Use the CLI on machines
+without a desktop.
 
 The supplied icon set is bundled as original transparent PNGs at 16, 20, 24,
 32, 48, 64, 128 and 256 pixels. The header uses the 48-pixel image; the window

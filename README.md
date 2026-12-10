@@ -1,9 +1,13 @@
 # KarelToPython
 
-![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
+<img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1210.181219**.
+offline inspection and execution. The current build is **26.1210.183141**.
+
+[Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
+
+![KarelToPython workbench showing a KAREL program and its generated Python side by side](docs/media/workbench.png)
 
 ## Table of Contents
 
@@ -24,6 +28,12 @@ using supplied data. See the [language support guide](docs/language-support.md)
 and [remaining support inventory](docs/unsupported.md).
 
 ## Install
+
+### Windows app
+
+[Download KarelToPython for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) and open the executable. It bundles Python and Tk so you can run the desktop workbench directly.
+
+### Install from source
 
 Requires **Python 3.11 or later**. The desktop workbench also requires Tkinter.
 From a virtual environment:
@@ -53,9 +63,9 @@ and `--version` to check the installed build. For linked sources, see the
 
 ### Desktop GUI
 
-```sh
-python -m karel2py.gui
-```
+Launch the Windows executable or run `python -m karel2py.gui` from a Python installation.
+
+![22-second demonstration of translating KAREL, discovering and setting an input, and running the generated Python to produce Batch total 42](docs/media/pipeline-demo.gif)
 
 Open KAREL, choose **Translate to Python**, then **Save Python**. Choose
 **Run Python**, then **New from Python** to select the generated file and

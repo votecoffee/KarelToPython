@@ -15,7 +15,7 @@ PRIVATE_RUN_SCHEMAS = ('karel2py.run.v1', 'karel2py.project-run.v1')
 PROFILE_PATH = re.compile(r'(?i)(?:[a-z]:[/\\]+(?:users|documents and settings|~localwork)[/\\]|/(?:users|home)/[^/\s]+/)')
 LINK = re.compile(r'(?<!!)\[[^\]\n]+\]\(([^)\n]+)\)')
 
-# The supplied application artwork is the only approved binary source content.
+# Keep the supplied application artwork byte-for-byte intact.
 APP_ICON_HASHES={f'karel2py/assets/icons/karel_to_python_icon_{size}x{size}.png':digest for size,digest in (
     (16,'b3178ba6af12fe91416de8a76e9a841ee92eb2d26c38b5e9cf43a8db56ac30eb'),
     (20,'06a75a956a543009077137aed72fc6bedfde2115f7d061390c596a1f1e95c077'),
@@ -25,6 +25,15 @@ APP_ICON_HASHES={f'karel2py/assets/icons/karel_to_python_icon_{size}x{size}.png'
     (64,'a76f5780ab26aea5da31118617e57d7b7a38052cb048f65d1a8e2008084feb33'),
     (128,'0c53482a295f1b13f9574f628cd5bc3a7d7f0555884b03820ae8bdfc8fa07737'),
     (256,'08f0ece9d4a24d76839e5446a42470837d8d45cd53f1d04a0019e83dd0b1c921'))}
+
+
+# The README and repository preview use these approved documentation images.
+DOC_MEDIA = {
+    'docs/media/project-logo.png': (b'\x89PNG\r\n\x1a\n',),
+    'docs/media/github-social-preview.png': (b'\x89PNG\r\n\x1a\n',),
+    'docs/media/workbench.png': (b'\x89PNG\r\n\x1a\n',),
+    'docs/media/pipeline-demo.gif': (b'GIF87a', b'GIF89a'),
+}
 
 
 def public_files(root):
@@ -69,6 +78,10 @@ def check_repository(root=ROOT):
         if relative in APP_ICON_HASHES:
             if hashlib.sha256(path.read_bytes()).hexdigest()!=APP_ICON_HASHES[relative]:
                 errors.append(relative + ': application icon differs from approved original artwork')
+            continue
+        if relative in DOC_MEDIA:
+            if not path.read_bytes().startswith(DOC_MEDIA[relative]):
+                errors.append(relative + ': documentation image format differs from its extension')
             continue
         try:
             text = path.read_text(encoding='utf-8')

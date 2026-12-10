@@ -1,5 +1,10 @@
 # Changelog
 
+## 26.1210.183141 - 2026-12-10
+
+- Publish a standalone Windows x64 workbench on GitHub Releases with a SHA-256 checksum.
+- Add a workbench screenshot, a 22-second translation and replay demo, and project artwork.
+
 ## 26.1123.140638 - 2026-11-23
 
 - Follow grouped current robot snapshots and masks through CURPOS and CURJPOS.
