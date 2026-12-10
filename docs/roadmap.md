@@ -238,11 +238,11 @@ document and reports changed, omitted and unresolved inputs.
    A fractional REAL bound can constrain an integer subscript.
    Checked FILE `IF` and constant-label `SELECT` arms retain their file
    and variable state through
-   bounded continuations and synchronized child pauses. Each feasible arm
-   can resume from its own direct `PAUSE` and retain its local state through
-   checked branch work. Extend tracking when one arm pauses before rejoining
-   and another pauses after the join, for selectors with more complex
-   routine bodies or wider input domains, and for longer sequences, relationships
+   bounded continuations and synchronized child pauses. An arm can pause
+   before rejoining while another reaches the shared `PAUSE` after the
+   join. Each path keeps its own continuation and file cursor.
+   Extend tracking to more complex routine bodies, wider input domains,
+   longer sequences, relationships
    among handles beyond exclusive ownership, and reads beyond byte
    retention limits.
    Retain more collection states after topology changes.

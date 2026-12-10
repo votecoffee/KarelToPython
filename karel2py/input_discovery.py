@@ -521,7 +521,7 @@ class _TaskRoutine:
 @dataclass(frozen=True)
 class _PausedFileOutcome:
     flow: '_Flow'
-    continuation: tuple[list, int] | None = None
+    continuation: tuple[tuple[list, int], ...] = ()
 
 
 @dataclass(eq=False, frozen=True)
@@ -5475,7 +5475,8 @@ class _Analyzer(TeachDiscovery):
         name = plan['program']
         synchronized = False
         rules = None
-        nested = suspension is not None and len(suspension.blocks) > 1
+        nested = suspension is not None and (
+            len(suspension.blocks) > 1 or any(outcome.continuation for outcome in suspension.file_outcomes))
         if segment and handoff is not None:
             target = None
             if suspension is None or not suspension.file_outcomes:
@@ -7036,13 +7037,13 @@ class _Analyzer(TeachDiscovery):
             window = self.task_file_outcome_window(blocks)
         return self.run_task_file_outcomes(blocks, flow, rules, window, cases)
 
-    def run_task_branches(self, blocks, flow, rules, candidates, *, stop_depth=None, prefix=None):
+    def run_task_branches(self, blocks, flow, rules, candidates, *, stop_depth=None, prefix=None, suspensions=None):
         arms = []
         for candidate in candidates:
             arms.append(candidate)
             if len(arms) > MAX_SERVICE_CASES:
                 raise _TaskOrderUnknown()
-        if len(arms) == 1:
+        if len(arms) == 1 and suspensions is None:
             frames, branch, required = arms[0]
             self.require_task_branch_inputs(required)
             flow.take(branch)
@@ -7052,7 +7053,7 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
 
         prefix = blocks if prefix is None else prefix
-        base = prefix[:stop_depth]
+        base = prefix[:stop_depth] if suspensions is None else []
         caller_plan, caller_frames, caller_blocks = self.plan, self.frames, self.task_blocks
         caller_observer = self.required_input_observer
         outcomes, required = [], []
@@ -7065,8 +7066,15 @@ class _Analyzer(TeachDiscovery):
                 self.task_blocks = fork
                 self.required_input_observer = inputs.copy()
                 result = self.scheduled_segment(fork, branch, rules, stop_depth=len(base))
-                if result is not None or fork != base or branch.stopped or branch.opaque or branch.task_order_unknown:
+                if branch.stopped or branch.opaque or branch.task_order_unknown:
                     raise _TaskOrderUnknown()
+                if suspensions is None:
+                    if result is not None or fork != base:
+                        raise _TaskOrderUnknown()
+                else:
+                    if result is None and fork:
+                        raise _TaskOrderUnknown()
+                    suspensions.append(result)
                 outcomes.append(branch)
                 required.append(self.required_input_observer)
         finally:
@@ -7531,16 +7539,17 @@ class _Analyzer(TeachDiscovery):
         pauses = []
         for frames, branch, required in cases:
             if len(frames) != 1 or not isinstance(frames[0], tuple):
-                return None
+                pauses.append(None)
+                continue
             (body, index), = frames
             for pause in range(index, len(body)):
                 self.tick()
                 if explicit_pause(body[pause]):
+                    continuation = ((body, pause + 1),) if pause + 1 < len(body) else ()
+                    pauses.append((((body[:pause], index),), branch, required, continuation))
                     break
             else:
-                return None
-            continuation = (body, pause + 1) if pause + 1 < len(body) else None
-            pauses.append((((body[:pause], index),), branch, required, continuation))
+                pauses.append(None)
         return pauses
 
     def run_task_file_outcomes(self, blocks, flow, rules, window, cases):
@@ -7555,7 +7564,7 @@ class _Analyzer(TeachDiscovery):
             return None
         if self.checked_child_segment:
             pauses = self.file_branch_pauses(cases)
-            if pauses is not None:
+            if all(pauses):
                 # Each prefix must reach its selected PAUSE without suspending sooner.
                 prefixes = ((frames, branch, required) for frames, branch, required, _ in pauses)
                 flows = self.run_task_branches(blocks, flow, rules, prefixes)
@@ -7570,6 +7579,10 @@ class _Analyzer(TeachDiscovery):
                     remaining.pop()
                 self.tick()
                 return _Suspension(tuple(remaining), flow.copy(), outcomes)
+            if window is not None and window[1] and any(pauses):
+                # Some arms pause inside their body. The others keep running
+                # through the enclosing block to its common PAUSE.
+                return self.run_task_file_continuations(blocks, flow, rules, cases)
         if window is None:
             self.run_task_branches(blocks, flow, rules, cases)
             return None
@@ -7585,9 +7598,33 @@ class _Analyzer(TeachDiscovery):
             return _Suspension(tuple(blocks), flow.copy(), tuple(_PausedFileOutcome(branch) for branch in outcomes))
         return None
 
+    def run_task_file_continuations(self, blocks, flow, rules, cases):
+        # The alternatives can reach different source blocks, but they must
+        # agree on whether this synchronized slice pauses or finishes.
+        if self.frames or any(not isinstance(block, tuple) for block in blocks):
+            raise _TaskOrderUnknown()
+        suspensions = []
+        self.run_task_branches(blocks, flow, rules, cases, suspensions=suspensions)
+        if all(cursor is None for cursor in suspensions):
+            blocks.clear()
+            return None
+        if any(cursor is None for cursor in suspensions):
+            raise _TaskOrderUnknown()
+        outcomes = []
+        for cursor in suspensions:
+            for outcome in cursor.file_outcomes or (_PausedFileOutcome(cursor.flow),):
+                continuation = cursor.blocks + outcome.continuation
+                if any(not isinstance(block, tuple) for block in continuation):
+                    raise _TaskOrderUnknown()
+                outcomes.append(_PausedFileOutcome(outcome.flow, continuation))
+                if len(outcomes) > MAX_SERVICE_CASES:
+                    raise _TaskOrderUnknown()
+        blocks.clear()
+        return _Suspension((), flow.copy(), tuple(outcomes))
+
     def resume_task_file_outcomes(self, blocks, flow, rules, suspension, shared):
         window = self.task_file_outcome_window(blocks)
-        if window is None and all(outcome.continuation is None for outcome in suspension.file_outcomes):
+        if window is None and not any(outcome.continuation for outcome in suspension.file_outcomes):
             return None
         # A different slice can change the real files even when the resulting
         # abstract images compare equal to the earlier shared state.
@@ -7601,9 +7638,10 @@ class _Analyzer(TeachDiscovery):
                 self.refresh_task_shared(branch, shared, resumed=True)
                 if unchanged:
                     branch.task_file_outputs = outcome.flow.task_file_outputs
-                frames = (outcome.continuation,) if outcome.continuation is not None else ()
-                yield frames, branch, set()
+                yield outcome.continuation, branch, set()
 
+        if not blocks:
+            return self.run_task_file_continuations(blocks, flow, rules, cases())
         return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
 
     def apply_task_file_comparison(self, node, operands, status, flow, backend, outputs):

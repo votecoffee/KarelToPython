@@ -1413,6 +1413,10 @@ write ports or variables. Discovery keeps the original selector for the
 first matching arm, even when later labels change port values.
 Checked read-only Boolean labels can also retain the selected FILE
 state through a synchronized child pause.
+A checked memory-FILE branch can pause inside one arm and at a shared
+`PAUSE` after another arm. Discovery resumes each path from its own
+statement and keeps its descriptor and cursor. If a later requested
+pause is reachable on only some paths, the wait remains unresolved.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

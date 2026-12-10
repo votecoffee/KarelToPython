@@ -6870,6 +6870,67 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_child_keeps_files_through_mixed_arm_pauses(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        opened = 'early=TRUE READ left_file(first) PAUSE READ left_file(second)'
+        alternate = 'early=FALSE READ right_file(first)'
+        files = {'data-a': {'hex': '130000002900000049000000'}, 'data-z': {'hex': '170000003500000061000000'},
+                 'gate': {'hex': ''}}
+        for mode, setup, selection in (
+            ('if', "IF choose THEN OPEN FILE gate('RB','gate') ENDIF ",
+             f'IF NOT UNINIT(gate) THEN {opened} ELSE {alternate} ENDIF '),
+            ('case', '',
+             f'SELECT TRUE OF CASE(DOUT[GIN[1] MOD 2+1]): {opened} ELSE: {alternate} ENDSELECT '),
+        ):
+            child = self.module(
+                'CHILD', "OPEN FILE left_file('RB','data-a') OPEN FILE right_file('RB','data-z') "
+                         f'{setup}{selection}PAUSE '
+                         'IF early THEN READ left_file(result) ELSE READ right_file(second) PAUSE '
+                         'READ right_file(result) ENDIF CLOSE FILE left_file CLOSE FILE right_file '
+                         'IF NOT UNINIT(gate) THEN CLOSE FILE gate ENDIF',
+                'VAR choose,early:BOOLEAN left_file,right_file,gate:FILE first,second,result:INTEGER',
+            )
+            for odd, expected in ((True, (19, 41, 73)), (False, (23, 53, 97))):
+                with self.subTest(mode=mode, odd=odd):
+                    ports = {'counts': {'GIN': 1, 'DOUT': 2},
+                             'values': {'GIN': {'1': 123456788 + odd}, 'DOUT': {'1': False, '2': True}}}
+                    variables = [{'program': 'CHILD', 'path': 'CHOOSE', 'type': 'BOOLEAN', 'value': odd}]
+                    target = self.folder / f'mixed-pause-{mode}-{odd}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True,
+                                                  context=dict(ports=ports, files=files, variables=variables))
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling', 'task-wait', 'task-continuation',
+                                      'task-wait', 'task-continuation'])
+                    inputs = {'CHOOSE'} if mode == 'if' else {'GIN[1]', 'DOUT[1]', 'DOUT[2]'}
+                    self.assertEqual({row['path'] for row in report['inputs']}, inputs)
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual(tuple(values[key] for key in ('FIRST', 'SECOND', 'RESULT')), expected)
+
+    def test_linked_child_mixed_pauses_leave_unreachable_second_wait_partial(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2]",
+        )
+        child = self.module(
+            'CHILD', "OPEN FILE stream('RB','data') SELECT TRUE OF CASE(DOUT[1]): PAUSE "
+                     'ELSE: n=17 ENDSELECT PAUSE READ stream(n) CLOSE FILE stream',
+            'VAR stream:FILE n:INTEGER',
+        )
+        context = dict(files={'data': {'hex': '29000000'}},
+                       ports={'counts': {'DOUT': 1}, 'values': {'DOUT': {'1': False}}})
+        doc = self.create(main, child, discover=True, context=context)
+        codes = [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']]
+        self.assertIn('condition-source', codes)
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('Scheduler cycle budget exceeded', result['error']['message'])
+
     def test_linked_child_keeps_boolean_case_file_choices_across_pause(self):
         main = self.module('MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
                                    "WAIT FOR PAUSE PROGRAM[2] DOUT[1]=TRUE DOUT[2]=FALSE CONT_TASK('CHILD',s)")
