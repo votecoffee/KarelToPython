@@ -6182,7 +6182,8 @@ class SavedProjectTests(unittest.TestCase):
         types = ('TYPE pick_t=STRUCTURE enabled:BOOLEAN ENDSTRUCTURE '
                  'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
                  'TYPE source_t=STRUCTURE amount:REAL ENDSTRUCTURE '
-                 'TYPE route_t=PATH NODEDATA=node_t real_route_t=PATH NODEDATA=source_t')
+                 'TYPE route_t=PATH NODEDATA=node_t real_route_t=PATH NODEDATA=source_t '
+                 'TYPE routes_t=ARRAY[2] OF route_t')
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']]]]
         signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
         pick = ('ROUTINE pick(settings:pick_t):INTEGER BEGIN USING settings DO '
@@ -6253,6 +6254,13 @@ class SavedProjectTests(unittest.TestCase):
              'item.amount=9 APPEND_NODE(replacement,item,code) '
              'COPY_PATH(origin,swap(origin,replacement),1,dest,code) '
              'IF (code<>0) OR (origin[1].amount<>9) THEN RETURN 0 ENDIF RETURN dest[1].amount'),
+            ('returned-path-bank', pick + ' ROUTINE build:routes_t VAR rows:routes_t item:node_t code:INTEGER '
+             'BEGIN item.amount=1 APPEND_NODE(rows[1],item,code) item.amount=2 APPEND_NODE(rows[2],item,code) '
+             'RETURN rows END build',
+             'VAR rows:routes_t dest:route_t code:INTEGER',
+             'rows=build() COPY_PATH(build()[pick(settings)],0,0,dest,code) '
+             'IF (code<>0) OR (PATH_LEN(build()[1])<>1) OR (NODE_SIZE(rows[2])<>4) THEN RETURN 0 ENDIF '
+             'IF dest[1].amount<>rows[pick(settings),1].amount THEN RETURN 0 ENDIF RETURN dest[1].amount'),
         ):
             library = self.module(
                 'LIB', declarations=types,
@@ -6389,7 +6397,8 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertIn('array index 3 outside 1..2', result['error']['message'].lower())
 
     def test_linked_file_index_follows_queue_state(self):
-        record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN ENDSTRUCTURE'
+        record = ('TYPE pick_t=STRUCTURE enabled:BOOLEAN ENDSTRUCTURE '
+                  'TYPE queue_row_t=ARRAY[2] OF QUEUE_TYPE queue_grid_t=ARRAY[2] OF queue_row_t')
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']]]]
         signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
         pick = ('ROUTINE pick(settings:pick_t):INTEGER BEGIN USING settings DO '
@@ -6448,6 +6457,22 @@ class SavedProjectTests(unittest.TestCase):
              'VAR q:QUEUE_TYPE buf:ARRAY[1] OF INTEGER item,key,code,chosen:INTEGER',
              'INIT_QUEUE(q) APPEND_QUEUE(pick(settings),q,buf,key,code) chosen=consume((q)) '
              'GET_QUEUE(q,buf,item,key,code) IF (code<>0) OR (item<>chosen) THEN RETURN 0 ENDIF RETURN item'),
+            ('returned-queue-bank', pick + ' ROUTINE build:queue_grid_t VAR grid:queue_grid_t '
+             'buf:ARRAY[1] OF INTEGER key,code:INTEGER '
+             'BEGIN INIT_QUEUE(grid[1,1]) APPEND_QUEUE(1,grid[1,1],buf,key,code) '
+             'INIT_QUEUE(grid[1,2]) APPEND_QUEUE(2,grid[1,2],buf,key,code) RETURN grid END build',
+             'VAR row:queue_row_t q:QUEUE_TYPE buf:ARRAY[1] OF INTEGER item,key,code:INTEGER',
+             'row=build()[1] q=row[pick(settings)] '
+             'IF (ARRAY_LEN(build()[1],1)<>2) OR NOT UNINIT(build()[2,2]) THEN RETURN 0 ENDIF '
+             'GET_QUEUE(q,buf,item,key,code) IF (key<>1) OR (code<>0) THEN RETURN 0 ENDIF RETURN item'),
+            ('returned-queue-row-assignment', pick + ' ROUTINE build(slot:INTEGER):queue_row_t '
+             'VAR row:queue_row_t buf:ARRAY[1] OF INTEGER key,code:INTEGER '
+             'BEGIN INIT_QUEUE(row[1]) APPEND_QUEUE(slot,row[1],buf,key,code) RETURN row END build',
+             'VAR grid:queue_grid_t buf:ARRAY[1] OF INTEGER item,key,code:INTEGER',
+             'grid[pick(settings)]=build(pick(settings)) '
+             'IF NOT UNINIT(grid[pick(settings),2]) THEN RETURN 0 ENDIF '
+             'GET_QUEUE(grid[pick(settings),1],buf,item,key,code) '
+             'IF (key<>1) OR (code<>0) THEN RETURN 0 ENDIF RETURN item'),
         ):
             library = self.module(
                 'LIB', declarations=record,
@@ -6515,12 +6540,13 @@ class SavedProjectTests(unittest.TestCase):
             'VAR origin:QUEUE_TYPE bank:ARRAY[2] OF FILE early:BOOLEAN result:INTEGER', signature + ' FROM LIB',
         )
         library = self.module(
-            'LIB', routines='ROUTINE prepare(source:QUEUE_TYPE; early:BOOLEAN):QUEUE_TYPE '
-                            'VAR q:QUEUE_TYPE buf:ARRAY[2] OF INTEGER item,key,code:INTEGER '
-                            'BEGIN q=source IF early THEN RETURN q ENDIF GET_QUEUE(q,buf,item,key,code) '
-                            'RETURN q END prepare '
+            'LIB', declarations='TYPE bank_t=ARRAY[2] OF QUEUE_TYPE',
+            routines='ROUTINE prepare(source:QUEUE_TYPE; early:BOOLEAN):bank_t '
+                            'VAR items:bank_t buf:ARRAY[2] OF INTEGER item,key,code:INTEGER '
+                            'BEGIN items[1]=source IF early THEN RETURN items ENDIF '
+                            'GET_QUEUE(items[1],buf,item,key,code) RETURN items END prepare '
                             + signature + ' VAR q:QUEUE_TYPE buf:ARRAY[2] OF INTEGER item,key,code:INTEGER '
-                            'BEGIN q=prepare(source,early) GET_QUEUE(q,buf,item,key,code) '
+                            'BEGIN q=prepare(source,early)[1] GET_QUEUE(q,buf,item,key,code) '
                             'IF code<>0 THEN RETURN 0 ENDIF RETURN key END slot_for',
         )
         saved = dict(program='MAIN', path='ORIGIN', type=['QUEUE_TYPE'],
@@ -6563,11 +6589,14 @@ class SavedProjectTests(unittest.TestCase):
         for case, operation in (
             ('init', 'INIT_QUEUE(items[pick(valid)])'),
             ('query', 'IF UNINIT(items[pick(valid)]) THEN RETURN 1 ENDIF'),
+            ('returned-query', 'IF UNINIT(build()[pick(valid)]) THEN RETURN 1 ENDIF'),
         ):
             main = self.module(
                 'MAIN', f"OPEN FILE bank[1]('RB','payload') READ {receiver}(result) CLOSE FILE bank[1]",
+                'TYPE queues_t=ARRAY[2] OF QUEUE_TYPE '
                 'VAR enabled:BOOLEAN bank:ARRAY[1] OF FILE result:INTEGER',
                 'ROUTINE pick(valid:BOOLEAN):INTEGER BEGIN IF valid THEN RETURN 1 ENDIF RETURN 3 END pick '
+                'ROUTINE build:queues_t VAR items:queues_t BEGIN RETURN items END build '
                 'ROUTINE slot_for(valid:BOOLEAN):INTEGER VAR items:ARRAY[2] OF QUEUE_TYPE '
                 f'BEGIN {operation} RETURN 1 END slot_for',
             )
@@ -7694,6 +7723,10 @@ class SavedProjectTests(unittest.TestCase):
             ('COPY_PATH(route,sample(),1,routes[1],i) RETURN 1', 'PAUSE ', 2),
             ('RETURN NODE_SIZE(make_path())-3', '', 4),
             ('RETURN NODE_SIZE(make_path())-3', 'PAUSE ', 2),
+            ('IF UNINIT(make_queues()[1]) THEN RETURN 1 ENDIF RETURN 1', '', 4),
+            ('IF UNINIT(make_queues()[1]) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
+            ('routes=make_routes() RETURN 1', '', 4),
+            ('routes=make_routes() RETURN 1', 'PAUSE ', 2),
             ('DELETE_NODE(route,1,slots[sample()]) RETURN 1', '', 4),
             ('DELETE_NODE(route,1,slots[sample()]) RETURN 1', 'PAUSE ', 2),
             ('item.selected=sample() APPEND_NODE(route,item,i) RETURN 1', '', 4),
@@ -7741,6 +7774,10 @@ class SavedProjectTests(unittest.TestCase):
                     f'ROUTINE make_array:ARRAY[1] OF INTEGER VAR cell:ARRAY[1] OF INTEGER '
                     f'BEGIN {pause}cell[1]=1 RETURN cell END make_array '
                     f'ROUTINE make_path:route_t VAR v:route_t BEGIN {pause}RETURN v END make_path '
+                    f'ROUTINE make_queues:ARRAY[1] OF QUEUE_TYPE VAR v:ARRAY[1] OF QUEUE_TYPE '
+                    f'BEGIN {pause}RETURN v END make_queues '
+                    f'ROUTINE make_routes:ARRAY[1] OF route_t VAR v:ARRAY[1] OF route_t '
+                    f'BEGIN {pause}RETURN v END make_routes '
                     f'ROUTINE prepare(cells:ARRAY[1] OF INTEGER) BEGIN {pause}cells[1]=1 END prepare '
                     'ROUTINE slot_for:INTEGER VAR i:INTEGER slots,copied:ARRAY[1] OF INTEGER '
                     'rows:ARRAY[1] OF item_t points:ARRAY[1] OF VECTOR route:route_t '

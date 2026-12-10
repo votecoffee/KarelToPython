@@ -35,7 +35,7 @@ from .input_task_segments import (
     DATA_UNINIT_TYPES, FILE_TASK_QUERIES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
     bind_repeat_samples, bounded_child,
     checked_file_index_expression,
-    explicit_pause, file_task_procedure, named_file_continuation_end, named_file_task_procedure,
+    explicit_pause, file_selector_result, file_task_procedure, named_file_continuation_end, named_file_task_procedure,
     path_copy_task_call, path_task_storage,
     queue_task_call, queue_task_storage, staged_entry_rules,
     repeat_capture_parts, resolve_routine,
@@ -6769,7 +6769,7 @@ class _Analyzer(TeachDiscovery):
                 continue
             if result is None or not (
                     result[0] in INTEGRAL_TYPES or result == ['BOOLEAN']
-                    or file_only and (task_data_storage(result) or result[0] in ('PATH', 'QUEUE_TYPE'))):
+                    or file_only and file_selector_result(result)):
                 return None
             integral = integral or result[0] in INTEGRAL_TYPES
             destination = self.task_predicate_destination(blocks, depth, invocation.consumer, file_only=file_only)
@@ -6818,7 +6818,7 @@ class _Analyzer(TeachDiscovery):
                                            _TaskArguments, _TaskArrayLength, _TaskCollectionValue))
                     path_selection = path_task_storage(location.spec) and isinstance(
                         selection_target, (_TaskPathQuery, _TaskArguments, _TaskArrayLength,
-                                           _TaskPathEdit, _TaskPathCopy, _TaskPathAssignment))
+                                           _TaskPathEdit, _TaskPathCopy, _TaskPathAssignment, _TaskCollectionValue))
                     if (not file_only or location.path_slot is not None or location.retains_path_record
                             or not (task_data_storage(location.root_spec) or queue_selection or path_selection)):
                         return None

@@ -1313,9 +1313,11 @@ non-suspending helpers choose their subscripts. It keeps the destination
 cells that an empty or full operation leaves untouched.
 Helpers can borrow queues and queue arrays by reference or accept private
 copies. A returned queue can be assigned and used with a new backing
-array. Discovery keeps saved queue order when the selector uses entry
-IDs. `ARRAY_LEN` can inspect a queue array row without reading queue
-contents. A call with a mismatched backing array leaves discovery partial.
+array. A helper can also return a queue bank. A selector can assign a
+returned row, check the shape with `ARRAY_LEN`, or use `UNINIT` on a
+returned cell. Initialized and uninitialized cells retain their own state.
+Discovery keeps saved queue order when the selector uses entry IDs.
+A call with a mismatched backing array leaves discovery partial.
 A selector can query `PATH_LEN` or `NODE_SIZE` on a declared path or
 path array cell, including storage borrowed by reference from a linked
 caller. Discovery follows `APPEND_NODE`, `INSERT_NODE`, and
@@ -1332,6 +1334,9 @@ can run without a robot model. Rejected bounds leave the destination
 intact and set status 2. Discovery preserves the captured source when a
 later argument replaces it. A non-suspending helper can return a path
 for copying, assignment to a path of the same type, or a metadata query.
+A helper can also return a PATH bank. Selectors can assign the bank or
+select a cell from it for `COPY_PATH`, `PATH_LEN`, or `NODE_SIZE`.
+Out-of-range result subscripts leave discovery partial.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

@@ -203,6 +203,10 @@ def path_task_storage(spec):
     return bool(terminal and terminal[0] == 'PATH')
 
 
+def file_selector_result(spec):
+    return task_data_storage(spec) or path_task_storage(spec) or queue_task_storage(spec)
+
+
 def _expression_routines(plan, expression, tick, *, procedure=False, accept_file_receiver=None):
     if expression is None:
         return
@@ -321,8 +325,14 @@ def _file_index_routine_operands(scope, routine, tick):
         if kind == 'assign':
             target, source = args
             spec = scope.reference_schema(target, staged=True)
-            if (_selector_path_reference(scope, target) and _selector_path_value(scope, source)
-                    or _selector_queue_reference(scope, target) and _selector_queue_value(scope, source)):
+            if path_task_storage(spec) or queue_task_storage(spec):
+                source_spec = _selector_collection_value(scope, source)
+                target_dims, target_cell = array_dimensions(spec)
+                source_dims, source_cell = array_dimensions(source_spec)
+                storage = _selector_storage_schema(scope, target)
+                if (not (path_task_storage(storage) or queue_task_storage(storage))
+                        or target_cell != source_cell or len(target_dims) != len(source_dims)):
+                    return None
                 operands.extend((arg, False) for arg in args)
                 continue
             if not spec or not task_data_storage(spec) or scope.path_storage(target):
@@ -376,11 +386,32 @@ def _selector_storage_schema(scope, target):
     return scope.reference_schema(target, staged=True)
 
 
+def _selector_collection_value(scope, operand):
+    """Find the schema of collection storage, a helper result, or its selected cell."""
+    spec = scope.reference_schema(operand, staged=True)
+    if path_task_storage(spec) or queue_task_storage(spec):
+        storage = _selector_storage_schema(scope, operand)
+        return spec if path_task_storage(storage) or queue_task_storage(storage) else None
+    node = _ungroup(operand)
+    if node['kind'] == 'index':
+        receiver, *indices = node['args']
+        shape, element = array_dimensions(_selector_collection_value(scope, receiver))
+        if len(indices) <= len(shape):
+            remaining = shape[len(indices):]
+            return ['ARRAY', remaining, element] if remaining else element
+    elif node['kind'] == 'call':
+        routine = scope.plan['routines'].get(node['value'])
+        result = routine['result'] if routine is not None else None
+        if path_task_storage(result) or queue_task_storage(result):
+            return result
+    return None
+
+
 def _selector_uninit(scope, call):
     if call['value'] != 'UNINIT' or len(call['args']) != 1:
         return False
     target, = call['args']
-    if _selector_queue_reference(scope, target):
+    if _selector_collection_value(scope, target) == ['QUEUE_TYPE']:
         return True
     spec = scope.reference_schema(target, staged=True)
     storage = _selector_storage_schema(scope, target)
@@ -390,11 +421,6 @@ def _selector_uninit(scope, call):
 def _selector_queue_reference(scope, target):
     return (scope.reference_schema(target, staged=True) == ['QUEUE_TYPE']
             and queue_task_storage(_selector_storage_schema(scope, target)))
-
-
-def _selector_queue_value(scope, operand):
-    return (_selector_queue_reference(scope, operand)
-            or _direct_routine_call(scope.plan, operand, results={'QUEUE_TYPE'}) is not None)
 
 
 def _selector_queue_call(scope, call):
@@ -420,21 +446,19 @@ def _selector_path_reference(scope, target):
     return bool(spec and spec[0] == 'PATH' and path_task_storage(_selector_storage_schema(scope, target)))
 
 
-def _selector_path_value(scope, operand):
-    return (_selector_path_reference(scope, operand)
-            or _direct_routine_call(scope.plan, operand, results={'PATH'}) is not None)
-
-
 def _selector_path_query(scope, call):
-    return (call['value'] in ('PATH_LEN', 'NODE_SIZE') and len(call['args']) == 1
-            and _selector_path_value(scope, call['args'][0]))
+    if call['value'] not in ('PATH_LEN', 'NODE_SIZE') or len(call['args']) != 1:
+        return False
+    spec = _selector_collection_value(scope, call['args'][0])
+    return bool(spec and spec[0] == 'PATH')
 
 
 def _selector_path_copy(scope, call):
     if not path_copy_task_call(scope.plan, call):
         return False
     source, _, _, target, status, *_ = call['args']
-    return (_selector_path_value(scope, source) and _selector_path_reference(scope, target)
+    spec = _selector_collection_value(scope, source)
+    return (spec and spec[0] == 'PATH' and _selector_path_reference(scope, target)
             and scope.reference_schema(status, staged=True) == ['INTEGER'])
 
 
@@ -487,9 +511,7 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         if routine is None:
             return False
         result = routine['result']
-        if procedure != (result is None) or result is not None and not (
-            task_data_storage(result) or result[0] in ('PATH', 'QUEUE_TYPE')
-        ):
+        if procedure != (result is None) or result is not None and not file_selector_result(result):
             return False
         formals, passing = routine['parameters'], node.get('passing', ())
         if len(formals) != len(passing) or any(
