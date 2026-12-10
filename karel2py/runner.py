@@ -251,6 +251,8 @@ def _store_edited_inputs(path, document, original, target_paths, protected):
         from .project_run import check_project_pin_bytes
 
         check_project_pin_bytes(path, document['target'])
+    elif hashlib.sha256(_read(target_paths[0])).hexdigest() != document['target']['sha256']:
+        raise RunDocumentError('Python target changed during input preparation.')
     return _store(path, document, expected=original, protected=(*target_paths, *protected))
 
 
@@ -303,15 +305,10 @@ def save_context(path, text, *, expected, protected=()):
     return document, revision
 
 
-def _save_discovered_value(path, selected, update, *, expected, protected):
+def _apply_input_edit(document, target_paths, prepared, selected, update):
     from .input_template import _prepare
     from .runner_values import input_key
 
-    path, original, document = _read_revision(path, expected)
-    target_paths = _edit_target_paths(path, document)
-    if 'template' not in document['inputs']:
-        raise RunDocumentError('Discover inputs before editing a selected value.')
-    prepared = _prepare_edited_context(document, target_paths, document['inputs']['context'])
     template, context = prepared['template'], prepared['context']
     report = template['discovery']
     if not isinstance(selected, (tuple, list)) or len(selected) not in (3, 4):
@@ -329,15 +326,30 @@ def _save_discovered_value(path, selected, update, *, expected, protected):
         backing = candidate['program'], candidate['root_path']
         refresh_layout = refresh_layout or any((row['program'], row['path']) == backing
                                                for row in report.get('binding_storage', ()))
-    updated = (_prepare_edited_context(document, target_paths, context) if refresh_layout
-               else _prepare(report, context, materialize=False))
-    _replace_prepared_inputs(document, updated)
+    if refresh_layout:
+        return _prepare_edited_context(document, target_paths, context)
+    return _prepare(report, context, materialize=False)
+
+
+def _save_input_edits(path, edits, *, expected, protected):
+    path, original, document = _read_revision(path, expected)
+    target_paths = _edit_target_paths(path, document)
+    if 'template' not in document['inputs']:
+        raise RunDocumentError('Discover inputs before editing a selected value.')
+    prepared = _prepare_edited_context(document, target_paths, document['inputs']['context'])
+    for index, (selected, update) in enumerate(edits, 1):
+        try:
+            prepared = _apply_input_edit(document, target_paths, prepared, selected, update)
+        except ValueError as error:
+            if len(edits) == 1:
+                raise
+            raise RunDocumentError(f'Input edit {index}: {error}') from error
+    _replace_prepared_inputs(document, prepared)
     revision = _store_edited_inputs(path, document, original, target_paths, protected)
     return document, revision
 
 
-def save_input_value(path, selected, kind, text, *, expected, protected=()):
-    """Save one discovered scalar using a freshly validated target binding."""
+def _scalar_edit(kind, text):
     from .input_teach_discovery import TEACH_SCALAR_SECTIONS
     from .runner_values import scalar_slot
 
@@ -348,11 +360,10 @@ def save_input_value(path, selected, kind, text, *, expected, protected=()):
             return True
         return binding['status'] == 'missing' and candidate['kind'] in ('numeric_register', 'string_register', 'port')
 
-    return _save_discovered_value(path, selected, update, expected=expected, protected=protected)
+    return update
 
 
-def save_input_structure(path, selected, payload, *, expected, protected=()):
-    """Save a checked aggregate or position draft with one file publication."""
+def _structured_edit(payload):
     from .structured_inputs import POSITION_INPUTS, structured_slot
 
     def update(context, candidate, binding):
@@ -367,7 +378,53 @@ def save_input_structure(path, selected, payload, *, expected, protected=()):
             return rt.array_leaf_spec(root)[0] == 'PATH'
         return candidate['kind'] in POSITION_INPUTS and binding['status'] == 'missing'
 
-    return _save_discovered_value(path, selected, update, expected=expected, protected=protected)
+    return update
+
+
+def save_input_value(path, selected, kind, text, *, expected, protected=()):
+    """Save one discovered scalar using a freshly validated target binding."""
+    return _save_input_edits(path, ((selected, _scalar_edit(kind, text)),), expected=expected, protected=protected)
+
+
+def save_input_structure(path, selected, payload, *, expected, protected=()):
+    """Save a checked aggregate or position draft with one file publication."""
+    return _save_input_edits(path, ((selected, _structured_edit(payload)),), expected=expected, protected=protected)
+
+
+def _edit_key(kind, owner, path, root=None):
+    selected = (kind, owner.upper() if owner is not None else None, path.upper() if kind == 'variable' else path)
+    if root is not None:
+        if kind != 'variable':
+            raise RunDocumentError('A saved root only applies to variable inputs.')
+        selected += (root.upper(),)
+    return selected
+
+
+def _input_batch(rows):
+    if type(rows) is not list or not rows:
+        raise RunDocumentError('Input edits must be a nonempty JSON array.')
+    required = {'kind', 'program', 'path', 'value'}
+    allowed = required | {'root_path', 'type'}
+    for index, row in enumerate(rows, 1):
+        if type(row) is not dict or not required <= row.keys() <= allowed:
+            raise RunDocumentError(f'Input edit {index} needs kind, program, path and value.')
+        kind, owner, path, value = (row[key] for key in ('kind', 'program', 'path', 'value'))
+        root = row.get('root_path')
+        if (not isinstance(kind, str) or not isinstance(path, str)
+                or owner is not None and not isinstance(owner, str)
+                or 'root_path' in row and (kind != 'variable' or not isinstance(root, str))):
+            raise RunDocumentError(f'Input edit {index} has an invalid owner, kind, path or root.')
+        selected = _edit_key(kind, owner, path, root)
+        if 'type' in row:
+            scalar_type = row['type']
+            if (not isinstance(scalar_type, str)
+                    or scalar_type.upper() == 'STRING' and not isinstance(value, str)):
+                raise RunDocumentError(f'Input edit {index} needs a scalar type and a compatible JSON value.')
+            scalar_type = scalar_type.upper()
+            text = value if scalar_type == 'STRING' else json.dumps(value, allow_nan=False)
+            yield selected, _scalar_edit(scalar_type, text)
+        else:
+            yield selected, _structured_edit(value)
 
 
 def refresh_document(source, destination, *, target=None, expected=None, protected=()):
@@ -593,6 +650,9 @@ def main(argv=None):
     value = edit.add_mutually_exclusive_group(required=True)
     value.add_argument('--value', help='Scalar value, as text for STRING or a JSON literal otherwise')
     value.add_argument('--json', type=Path, metavar='FILE', help='JSON payload for a structured input')
+    batch = subparsers.add_parser('set-inputs', help='Save an ordered JSON batch of discovered input edits')
+    batch.add_argument('document', type=Path)
+    batch.add_argument('edits', type=Path, help='JSON file containing the input edits')
     refresh = subparsers.add_parser('refresh', help='Rediscover into a new run document, retaining compatible edited inputs')
     refresh.add_argument('source', type=Path)
     refresh.add_argument('document', type=Path)
@@ -630,19 +690,19 @@ def main(argv=None):
         if args.command == 'set-input':
             if (args.value is None) != (args.scalar_type is None):
                 edit.error('--type is required with --value and only applies to scalar edits')
-            if args.root is not None and args.kind != 'variable':
-                edit.error('--root only applies to variable inputs')
             owner = None if args.program == '-' else args.program.upper()
-            path = args.path.upper() if args.kind == 'variable' else args.path
-            selected = (args.kind, owner, path)
-            if args.root is not None:
-                selected += (args.root.upper(),)
+            selected = _edit_key(args.kind, owner, args.path, args.root)
             if args.json is not None:
                 payload = _decode(_read(args.json))
                 save_input_structure(args.document, selected, payload, expected=None, protected=(args.json,))
             else:
                 save_input_value(args.document, selected, args.scalar_type.upper(), args.value, expected=None)
-            print(json.dumps(dict(status='saved', kind=args.kind, program=owner, path=path)))
+            print(json.dumps(dict(status='saved', kind=args.kind, program=owner, path=selected[2])))
+            return 0
+        if args.command == 'set-inputs':
+            edits = tuple(_input_batch(_decode(_read(args.edits))))
+            _save_input_edits(args.document, edits, expected=None, protected=(args.edits,))
+            print(json.dumps(dict(status='saved', edits=len(edits))))
             return 0
         if args.command in ('refresh', 'refresh-project'):
             if args.command == 'refresh-project':

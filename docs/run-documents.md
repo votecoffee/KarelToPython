@@ -73,6 +73,29 @@ lists the program as `null`, such as a numeric register. The command checks
 the current discovery binding and source pins. It saves the input without
 execution and preserves any existing results until the next explicit run.
 
+### Save a batch
+
+`set-inputs DOCUMENT EDITS.json` applies a nonempty JSON array of edits in file
+order. Each edit uses `kind`, `program`, `path`, and `value`. Specify
+`root_path` if the variable path is ambiguous. Use JSON `null` for the owner
+of a shared input. A scalar edit includes its KAREL `type` and a JSON value
+of that type. For a structured input, omit `type` and use its JSON array or
+object directly as `value`.
+
+For the example above, save this as `.local/edits.json` and run
+`python -m karel2py.runner set-inputs .local/discovery.run.json .local/edits.json`.
+
+```json
+[
+  {"kind": "variable", "program": "DISCOVERY_INPUTS", "path": "SELECTOR", "type": "BOOLEAN", "value": true},
+  {"kind": "variable", "program": "DISCOVERY_INPUTS", "path": "SOURCE.B", "root_path": "SOURCE", "type": "INTEGER", "value": 42}
+]
+```
+
+Each later edit uses the input bindings available after earlier edits. If
+one fails, the saved document is preserved byte for byte. A successful batch
+updates the inputs once and keeps the previous results.
+
 ## Linked project runs
 
 Export checked cooperative Python from a source directory, select the exported

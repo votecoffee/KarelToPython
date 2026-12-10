@@ -105,6 +105,25 @@ class RunnerTests(_RunnerFixture):
         self.assertEqual(result['context']['group_locks']['motion'],{})
         self.assertEqual(result['capture_errors'],{})
 
+    def test_input_batch_rechecks_standalone_pin_before_publication(self):
+        from karel2py.runner_values import scalar_slot
+
+        self.prepare('n=x+y', 'x,y,n:INTEGER', context={}, discover=True)
+        before = self.document.read_bytes()
+        rows = [dict(kind='variable', program='T', path=name, type='INTEGER', value=value)
+                for name, value in (('X', 14), ('Y', 28))]
+
+        def change_pin(context, candidate, binding):
+            if candidate['path'] == 'Y':
+                with self.target.open('ab') as stream:
+                    stream.write(b'\n# Changed during the batch.\n')
+            return scalar_slot(context, candidate, binding)
+
+        with mock.patch('karel2py.runner_values.scalar_slot', side_effect=change_pin):
+            with self.assertRaisesRegex(runner.RunDocumentError, 'target changed during input preparation'):
+                runner._save_input_edits(self.document, tuple(runner._input_batch(rows)), expected=before, protected=())
+        self.assertEqual(self.document.read_bytes(), before)
+
     def test_keyboard_interrupt_is_recorded_as_cancelled(self):
         self.prepare(context={})
         self.target.write_bytes(self.target.read_bytes()+b'\nraise KeyboardInterrupt()\n')
@@ -329,6 +348,54 @@ class RunnerCliTests(_RunnerFixture):
         result = runner.run_document(self.document)['results']
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual((result['variables']['FLAG'], result['variables']['R']), (True, 2.5))
+
+    def test_cli_batches_scalar_and_structured_edits_in_one_save(self):
+        context = {'variables': [
+            dict(program='T', path='VALUES', type=['ARRAY', 2, ['INTEGER']], value=[7, 5]),
+            dict(program='T', path='CELLS', type=['ARRAY', 2, ['INTEGER']], value=[9, 1]),
+        ]}
+        self.prepare('copied=values n=copied[1]+cells[2]', 'values,copied,cells:ARRAY[2] OF INTEGER n:INTEGER',
+                     context=context, discover=True)
+        old_result = runner.run_document(self.document)['results']
+        before = self.document.read_bytes()
+        edits = self.folder / 'edits.json'
+        rows = [dict(kind='variable', program='t', path='cells[2]', root_path='cells', type='INTEGER', value=11),
+                dict(kind='variable', program='T', path='VALUES', value=[31])]
+        edits.write_text(json.dumps(rows), encoding='utf-8')
+        rejected = self.cli('set-inputs', self.document, edits)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertIn('Input edit 2:', rejected.stderr)
+        self.assertEqual(self.document.read_bytes(), before)
+
+        rows[1]['value'] = [31, 13]
+        edits.write_text(json.dumps(rows), encoding='utf-8')
+        batch = edits.read_bytes()
+        accepted = self.cli('set-inputs', self.document, edits)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(json.loads(accepted.stdout), dict(status='saved', edits=2))
+        self.assertEqual(self.saved()['results'], old_result)
+        self.assertEqual(edits.read_bytes(), batch)
+        self.assertEqual(runner.run_document(self.document)['results']['variables']['N'], 42)
+
+    def test_cli_batch_rechecks_inputs_after_supplied_register_changes_a_branch(self):
+        self.prepare('GET_STR_REG(1,label,s) IF s=0 THEN n=ready ELSE n=fallback ENDIF',
+                     'label:STRING[8] n,s,ready,fallback:INTEGER',
+                     context={'strings': {'count': 1, 'capacity': 8, 'values': {}}}, discover=True)
+        before = self.document.read_bytes()
+        file = self.folder / 'edits.json'
+        rows = [dict(kind='string_register', program=None, path='1', type='STRING', value='READY'),
+                dict(kind='variable', program='T', path='FALLBACK', type='INTEGER', value=42)]
+        file.write_text(json.dumps(rows), encoding='utf-8')
+        rejected = self.cli('set-inputs', self.document, file)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertIn('Input edit 2: This input is no longer', rejected.stderr)
+        self.assertEqual(self.document.read_bytes(), before)
+
+        rows[1]['path'] = 'READY'
+        file.write_text(json.dumps(rows), encoding='utf-8')
+        accepted = self.cli('set-inputs', self.document, file)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(runner.run_document(self.document)['results']['variables']['N'], 42)
 
     def test_cli_version_and_context_input_protection(self):
         from karel2py import __version__

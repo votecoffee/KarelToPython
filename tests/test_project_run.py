@@ -8362,6 +8362,16 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(completed['inputs']['context']['variables'],
                          [dict(program='LIB', path='SLOTS', type=['ARRAY', 2, ['INTEGER']], value=[21, 22])])
 
+        edits = self.folder / 'linked-edits.json'
+        rows = [dict(kind='variable', program='LIB', path=f'SLOTS[{index}]', root_path='SLOTS',
+                     type='INTEGER', value=value) for index, value in ((1, 4), (2, 9))]
+        edits.write_text(json.dumps(rows), encoding='utf-8')
+        process = self.cli('karel2py.runner', 'set-inputs', self.document, edits)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(runner.read_document(self.document)[0]['results'], completed['results'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['programs']['MAIN']['values']['N'], 13)
+
     def test_refresh_project_preserves_owners_limits_and_compatible_array_cells(self):
         main = self.module('MAIN', 's=n+read_n()+gone+values[1]+values[2] n=99',
                            'VAR n,s,gone:INTEGER values:ARRAY[2] OF INTEGER', 'ROUTINE read_n:INTEGER FROM LIB')
