@@ -32,7 +32,7 @@ from .input_position_values import (
     checked_position_facts, merge_positions, position_register_result,
 )
 from .input_task_segments import (
-    FILE_TASK_QUERIES, SCALAR_UNINIT_TYPES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
+    DATA_UNINIT_TYPES, FILE_TASK_QUERIES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
     bind_repeat_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_task_procedure, named_file_continuation_end, named_file_task_procedure,
@@ -337,7 +337,7 @@ class _TaskArrayLength:
 
 
 @dataclass(frozen=True)
-class _TaskScalarUninit:
+class _TaskDataUninit:
     consumer: '_TaskValueConsumer'
 
 
@@ -472,7 +472,7 @@ _TaskValueConsumer = (dict | _TaskSelect | _TaskFixedSelect | _TaskForHeader | _
                       _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | _TaskQueueCall | _TaskCollectionWrite |
                       _TaskFile | _TaskNamedFile | _TaskRead | _TaskPathRead | _TaskPathCopy |
                       _TaskPathAssignment | _TaskPathLength |
-                      _TaskQueueAssignment | _TaskQueueUninit | _TaskScalarUninit | _TaskUsing)
+                      _TaskQueueAssignment | _TaskQueueUninit | _TaskDataUninit | _TaskUsing)
 
 
 @dataclass(frozen=True)
@@ -6799,7 +6799,7 @@ class _Analyzer(TeachDiscovery):
                     if isinstance(selection_target, _TaskArguments) and not pending.reading:
                         # The subscript supplies an address to the next argument frame.
                         argument_mode = 'reference'
-                    if isinstance(selection_target, _TaskScalarUninit):
+                    if isinstance(selection_target, _TaskDataUninit):
                         # UNINIT is evaluated at selection completion and has no separate frame.
                         consumer = selection_target.consumer
                         continue
@@ -8899,8 +8899,8 @@ class _Analyzer(TeachDiscovery):
             if uninit_schema == ['QUEUE_TYPE']:
                 self.start_task_selection(blocks, flow, args[0], _TaskQueueUninit(consumer))
                 return None
-            if uninit_schema and uninit_schema[0] in SCALAR_UNINIT_TYPES:
-                self.start_task_selection(blocks, flow, args[0], _TaskScalarUninit(consumer), reading=True)
+            if uninit_schema and uninit_schema[0] in DATA_UNINIT_TYPES:
+                self.start_task_selection(blocks, flow, args[0], _TaskDataUninit(consumer), reading=True)
                 return None
             if name == 'UNINIT' and len(args) == 1:
                 receiver = args[0]
@@ -9141,7 +9141,7 @@ class _Analyzer(TeachDiscovery):
                     self.consume_task_value(blocks, flow, selection, value)
                 return
             consumer = selection.consumer
-            reading = selection.reading and not isinstance(consumer, (_TaskScalarUninit, _TaskArrayLength))
+            reading = selection.reading and not isinstance(consumer, (_TaskDataUninit, _TaskArrayLength))
             assigning = isinstance(consumer, _TaskAssignment) and selection.assignment is not None
             read_target = isinstance(consumer, (_TaskRead, _TaskPathRead))
             passing_reference = isinstance(consumer, _TaskArguments) and not selection.reading
@@ -9228,18 +9228,48 @@ class _Analyzer(TeachDiscovery):
             return replace(record, retains_path_record=True)
         return record
 
+    def task_data_uninitialized(self, loc, node, flow):
+        if loc.spec[0] in SCALARS:
+            if self.leaf_uninitialized(loc, flow):
+                return True
+            return False if loc.key in flow.defined else UNKNOWN
+        if (loc.path_slot is not None or loc.retains_path_record or not task_data_storage(loc.root_spec)
+                or flow.opaque or flow.task_order_unknown):
+            raise _TaskOrderUnknown()
+        leaves = self.leaves(loc)
+        if leaves is None:
+            raise _TaskOrderUnknown()
+        if loc.spec[0] == 'JOINTPOS':
+            # JOINTPOS queries test axis initialization without inspecting axis values.
+            if any(self.leaf_uninitialized(axis, flow) for axis in leaves):
+                return True
+            if all(axis.key in flow.defined for axis in leaves):
+                return False
+            raise _TaskOrderUnknown()
+        # Collect storage facts without registering a value read. Runtime UNINIT
+        # also checks the validity of initialized fields, even in a partial record.
+        facts = {
+            leaf.parts[len(loc.parts):]: self.storage_read_fact(
+                leaf, flow, leaf.key in flow.defined, uninitialized=self.leaf_uninitialized(leaf, flow))
+            for leaf in leaves
+        }
+        try:
+            with rt._numeric_scope('pythonic'):
+                value = materialized_value(_Value(spec=loc.spec, facts=facts), allow_missing=True)
+                if value is not UNKNOWN:
+                    return rt.uninit(value, node.get('line'))
+        except (rt.KarelRuntimeError, TypeError, ValueError):
+            raise _TaskOrderUnknown() from None
+        raise _TaskOrderUnknown()
+
     def finish_task_selection(self, blocks, flow, selection):
         loc, consumer = selection.location, selection.consumer
         passing_slot = (isinstance(consumer, (_TaskArguments, _TaskUsing))
                         and not selection.reading and loc.path_slot is not None)
         if not passing_slot and self.variable_path_storage(loc, flow, False) is not True:
             raise _TaskOrderUnknown()
-        if isinstance(consumer, _TaskScalarUninit):
-            missing = UNKNOWN
-            if self.leaf_uninitialized(loc, flow):
-                missing = True
-            elif loc.key in flow.defined:
-                missing = False
+        if isinstance(consumer, _TaskDataUninit):
+            missing = self.task_data_uninitialized(loc, selection.node, flow)
             self.consume_task_value(blocks, flow, consumer.consumer, _Value(missing, spec=['BOOLEAN']))
         elif selection.reading:
             if isinstance(consumer, _TaskArrayLength):

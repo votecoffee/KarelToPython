@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .compiler_language import CONSTANT_BUILTINS, INTEGRAL_TYPES, RECORD_TYPES
+from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, RECORD_TYPES
 from .extended import PREDEFINED_FILE_NAMES
 from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
@@ -14,7 +14,7 @@ from .teach import TPE_NAMES
 SHARED_TEACH_CALLS = TPE_NAMES | {'GET_ATTR_PRG', 'SET_ATTR_PRG', 'LOAD_STATUS'}
 STRUCTURED_LOOPS = frozenset(('for', 'while', 'repeat'))
 SCALAR_BINARY_OPERATORS = frozenset(('+', '-', '*', '/', 'DIV', 'MOD', '=', '<>', '<', '<=', '>', '>=', 'AND', 'OR'))
-SCALAR_UNINIT_TYPES = frozenset(('INTEGER', 'SHORT', 'BOOLEAN', 'REAL', 'STRING'))
+DATA_UNINIT_TYPES = frozenset(('INTEGER', 'SHORT', 'BOOLEAN', 'REAL', 'STRING', 'JOINTPOS', *DATA_RECORD_TYPES))
 TASK_DATA_AGGREGATES = frozenset(('ARRAY', 'JOINTPOS', *RECORD_TYPES))
 TASK_ROUTINE_VALUES = frozenset(SCALARS) | TASK_DATA_AGGREGATES
 PATH_TASK_EDITS = frozenset(('APPEND_NODE', 'INSERT_NODE', 'DELETE_NODE'))
@@ -364,12 +364,12 @@ def _file_index_routine_operands(scope, routine, tick):
     return operands
 
 
-def _selector_scalar_uninit(scope, call):
+def _selector_data_uninit(scope, call):
     if call['value'] != 'UNINIT' or len(call['args']) != 1:
         return False
     target, = call['args']
     spec = scope.reference_schema(target, staged=True)
-    if not spec or spec[0] not in SCALAR_UNINIT_TYPES:
+    if not spec or spec[0] not in DATA_UNINIT_TYPES:
         return False
     root = target
     while root['kind'] in ('field', 'index', 'group'):
@@ -406,7 +406,7 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         pending.extend((scope, operand, False, active) for operand in node['args'])
         if interface is None:
             if procedure or not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
-                                 or _selector_scalar_uninit(scope, node)):
+                                 or _selector_data_uninit(scope, node)):
                 return False
             continue
         target, routine = resolve_routine(owner, linked_plans, name, interface)

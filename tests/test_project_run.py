@@ -6178,6 +6178,97 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_follows_record_and_joint_uninit_checks(self):
+        record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN axis_value:INTEGER ENDSTRUCTURE'
+        spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['AXIS_VALUE', ['INTEGER']]]]
+        signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
+        receiver = 'bank[slot_for(settings,visits)]'
+        main = self.module(
+            'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                    f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+            record + ' VAR settings:pick_t bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        for case, types, helpers, locals_, body in (
+            ('partial-vector', '', '', 'VAR point:VECTOR',
+             'point.x=1 point.y=2 IF NOT settings.enabled THEN point.z=3 ENDIF '
+             'IF UNINIT(point) THEN RETURN 1 ENDIF RETURN 2'),
+            ('selected-vector', '', 'ROUTINE pick(settings:pick_t):INTEGER BEGIN USING settings DO '
+             'IF enabled THEN RETURN 1 ENDIF RETURN 2 ENDUSING END pick', 'VAR points:ARRAY[2] OF VECTOR',
+             'points[1].x=1 points[2].x=1 points[2].y=2 points[2].z=3 '
+             'IF UNINIT(points[pick(settings)]) THEN RETURN 1 ENDIF RETURN 2'),
+            ('joint-field', 'TYPE holder_t=STRUCTURE axes:JOINTPOS2 ENDSTRUCTURE',
+             'ROUTINE missing(settings:pick_t):BOOLEAN VAR work:holder_t BEGIN USING work DO '
+             'axes[1]=1 IF NOT settings.enabled THEN axes[2]=2 ENDIF RETURN UNINIT(axes) ENDUSING END missing', '',
+             'IF missing(settings) THEN RETURN 1 ENDIF RETURN 2'),
+            ('editable-axis', '', '', 'VAR axes:JOINTPOS2',
+             'axes[1]=settings.axis_value IF NOT settings.enabled THEN axes[2]=2 ENDIF '
+             'IF UNINIT(axes) THEN RETURN 1 ENDIF RETURN 2'),
+            ('nested-config', '', '', 'VAR pose:XYZWPR',
+             'pose.x=1 pose.y=2 pose.z=3 pose.w=0 pose.p=0 pose.r=0 '
+             'USING pose.config_data DO cfg_turn_no1=0 cfg_turn_no2=0 cfg_turn_no3=0 '
+             'cfg_flip=FALSE cfg_left=FALSE cfg_up=TRUE IF NOT settings.enabled THEN cfg_front=TRUE ENDIF ENDUSING '
+             'IF UNINIT(pose) THEN RETURN 1 ENDIF RETURN 2'),
+        ):
+            library = self.module(
+                'LIB', declarations=f'{record} {types}',
+                routines=f'{helpers} {signature} {locals_} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for enabled in (False, True):
+                with self.subTest(case=case, enabled=enabled):
+                    doc = self.folder / f'file-selector-record-uninit-{case}-{enabled}.run.json'
+                    axis_value = 7 if case == 'editable-axis' else {'uninitialized': True}
+                    context = dict(variables=[
+                        dict(program='MAIN', path='SETTINGS', type=spec,
+                             value=dict(ENABLED=enabled, AXIS_VALUE=axis_value)),
+                    ], files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    inputs = {'SETTINGS.ENABLED': 'required'}
+                    if case == 'editable-axis':
+                        inputs['SETTINGS.AXIS_VALUE'] = 'required'
+                    self.assertEqual({row['path']: row['certainty'] for row in report['inputs']}, inputs)
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_keeps_invalid_record_uninit_paths_partial(self):
+        receiver = 'bank[slot_for(enabled)]'
+        for case, local, body, message in (
+            ('bounds', 'points:ARRAY[2] OF VECTOR picked:INTEGER',
+             'IF valid THEN picked=1 ELSE picked=3 ENDIF IF UNINIT(points[picked]) THEN RETURN 1 ENDIF RETURN 1',
+             'Array index 3 outside 1..2'),
+            ('config-domain', 'cfg:CONFIG turns:INTEGER',
+             'IF valid THEN turns=0 ELSE turns=8 ENDIF cfg.cfg_turn_no1=turns '
+             'IF UNINIT(cfg) THEN RETURN 1 ENDIF RETURN 1', 'CONFIG turn numbers'),
+        ):
+            main = self.module(
+                'MAIN', f"OPEN FILE bank[1]('RB','payload') READ {receiver}(result) CLOSE FILE bank[1]",
+                'VAR enabled:BOOLEAN bank:ARRAY[1] OF FILE result:INTEGER',
+                f'ROUTINE slot_for(valid:BOOLEAN):INTEGER VAR {local} BEGIN {body} END slot_for',
+            )
+            for enabled in (False, True):
+                with self.subTest(case=case, enabled=enabled):
+                    doc = self.folder / f'file-selector-invalid-record-uninit-{case}-{enabled}.run.json'
+                    context = dict(variables=[dict(program='MAIN', path='ENABLED', type='BOOLEAN', value=enabled)],
+                                   files={'payload': {'hex': '29000000'}})
+                    report = create_project_document(
+                        [main], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertFalse(report['complete'])
+                    self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                    result = runner.run_document(doc)['results']
+                    if enabled:
+                        self.assertEqual(result['status'], 'completed', result['error'])
+                        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                    else:
+                        self.assertEqual(result['status'], 'failed')
+                        self.assertIn(message, result['error']['message'])
+
     def test_linked_file_index_follows_scalar_uninit_checks(self):
         record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN unused:INTEGER ENDSTRUCTURE'
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['UNUSED', ['INTEGER']]]]
@@ -7170,6 +7261,8 @@ class SavedProjectTests(unittest.TestCase):
             ('slots[1]=1 RETURN slots[sample()]', 'PAUSE ', 2),
             ('IF UNINIT(slots[sample()]) THEN RETURN 1 ENDIF RETURN 1', '', 4),
             ('IF UNINIT(slots[sample()]) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
+            ('IF UNINIT(points[sample()]) THEN RETURN 1 ENDIF RETURN 1', '', 4),
+            ('IF UNINIT(points[sample()]) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
             ('IF UNINIT(bank[1]) THEN RETURN 1 ENDIF RETURN 1', '', 2),
             ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 2),
             ('RETURN sample() AND 1', '', 4),
@@ -7214,7 +7307,8 @@ class SavedProjectTests(unittest.TestCase):
                     f'BEGIN {pause}cell[1]=1 RETURN cell END make_array '
                     f'ROUTINE prepare(cells:ARRAY[1] OF INTEGER) BEGIN {pause}cells[1]=1 END prepare '
                     'ROUTINE slot_for:INTEGER VAR i:INTEGER slots:ARRAY[1] OF INTEGER '
-                    f'rows:ARRAY[1] OF item_t route:route_t BEGIN n=0 {header} END slot_for '
+                    f'rows:ARRAY[1] OF item_t points:ARRAY[1] OF VECTOR route:route_t '
+                    f'BEGIN n=0 {header} END slot_for '
                     "BEGIN OPEN FILE bank[1]('RB','payload') result=0 READ bank[slot_for()](result) "
                     'CLOSE FILE bank[1] END MAIN'
                 )
