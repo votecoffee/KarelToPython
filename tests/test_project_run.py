@@ -6127,6 +6127,78 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_preserves_conditional_case_label_outcomes(self):
+        for spec, tag_type, label_type, left, true_label, false_label, seeds, control in (
+            (['STRING', 4], 'STRING[4]', 'STRING[4]', "'A'", "'A'", "'B'", ('A', 'Z'), 'if'),
+            (['INTEGER'], 'INTEGER', 'INTEGER', '1', '1', '2', (1, 3), 'select'),
+            (['INTEGER'], 'INTEGER', 'REAL', '1', '1.0', '2.0', (1, 3), 'if'),
+        ):
+            signature = f'ROUTINE slot_for(code:{tag_type}; trace:INTEGER):INTEGER'
+            matching = f'trace=trace+1 RETURN {true_label}'
+            unmatched = f'trace=trace+2 RETURN {false_label}'
+            if control == 'select':
+                branch = f'SELECT code OF CASE({left}): {matching} ELSE: {unmatched} ENDSELECT'
+            else:
+                branch = f'IF code={left} THEN {matching} ENDIF {unmatched}'
+            mark = (f'ROUTINE mark(code:{tag_type}; trace:INTEGER):{label_type} '
+                    f'BEGIN {branch} END mark')
+            later = (f'ROUTINE later(trace:INTEGER):{label_type} '
+                     f'BEGIN trace=trace*2+1 RETURN {true_label} END later')
+            slot = (signature + ' BEGIN SELECT code OF CASE(mark(code,trace)): RETURN 1 '
+                    'CASE(later(trace)): RETURN 2 ELSE: RETURN 2 ENDSELECT END slot_for')
+            receiver = 'bank[slot_for(tag,trace)]'
+            main = self.module(
+                'MAIN', f"trace=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                        f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+                f'VAR tag:{tag_type} bank:ARRAY[2] OF FILE trace,status,position_after,result:INTEGER',
+                signature + ' FROM LIB',
+            )
+            library = self.module('LIB', routines=' '.join((mark, later, slot)))
+            for tag, trace in zip(seeds, (93, 155), strict=True):
+                with self.subTest(label_type=label_type, tag=tag):
+                    doc = self.folder / f'conditional-case-{control}-{tag}.run.json'
+                    variables = [dict(program='MAIN', path='TAG', type=spec, value=tag)]
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True,
+                        context=dict(variables=variables, files={'payload': {'hex': '2900000049000000'}}),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                    completed = runner.run_document(doc)['results']
+                    self.assertEqual(completed['status'], 'completed', completed['error'])
+                    values = completed['programs']['MAIN']['values']
+                    expected = dict(TRACE=trace, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_leaves_partial_when_conditional_label_changes_receiver(self):
+        library = (
+            "ROUTINE label(code:STRING[4]):STRING[4] "
+            "BEGIN IF code='A' THEN code='Z' RETURN 'A' ENDIF RETURN 'B' END label "
+            "ROUTINE slot_for(code:STRING[4]):INTEGER "
+            "BEGIN SELECT code OF CASE(label(code)): RETURN 1 ELSE: RETURN 2 ENDSELECT END slot_for"
+        )
+        receiver = 'bank[slot_for(tag)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE {receiver}('RB','payload') READ {receiver}(result) CLOSE FILE {receiver}",
+            'VAR tag:STRING[4] bank:ARRAY[2] OF FILE result:INTEGER', library,
+        )
+        for tag, status in (('A', 'failed'), ('Z', 'completed')):
+            with self.subTest(tag=tag):
+                doc = self.folder / f'conditional-case-write-{tag}.run.json'
+                variables = [dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)]
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True,
+                    context=dict(variables=variables, files={'payload': {'hex': '29000000'}}),
+                )['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], status, result['error'])
+                if status == 'completed':
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertIn('not open', result['error']['message'].lower())
+
     def test_linked_file_index_keeps_case_label_writes_to_disjoint_array_cells(self):
         signature = 'ROUTINE slot_for(value, scratch:STRING[4]):INTEGER'
         receiver = 'bank[slot_for(labels[1],labels[2])]'

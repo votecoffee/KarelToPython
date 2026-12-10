@@ -5646,7 +5646,7 @@ class _Analyzer(TeachDiscovery):
                     continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'select':
                 if self.task_predicate_call(blocks, file_only=True) is not None:
-                    self.start_task_statement(blocks, child, scope, node)
+                    self.start_task_statement(blocks, child, scope, node, stage_select=True)
                     continue
                 guard = self.task_guard(node['args'][0], scope)
                 if guard_reads_call(guard, 'UNINIT'):
@@ -6696,6 +6696,16 @@ class _Analyzer(TeachDiscovery):
     def task_predicate_call(self, blocks, *, file_only=False):
         if not self.frames or self.frames[-1]['result'] is None:
             return None
+        if file_only:
+            for index in range(len(blocks) - 2, 0, -1):
+                selection = blocks[index]
+                if isinstance(selection, _TaskSelect) and selection.captured_labels is not None:
+                    # A label result must stay with its branch through the rest
+                    # of SELECT and the enclosing FILE index routine's return.
+                    call = self.task_predicate_call(blocks[:index], file_only=True)
+                    if call is not None:
+                        return call
+                    break
         integral = False
         for depth in range(len(blocks) - 2, 0, -1):
             invocation = blocks[depth]
@@ -6905,7 +6915,7 @@ class _Analyzer(TeachDiscovery):
             entries.append((entry, old if old == new else UNKNOWN))
         return replace(first, entries=tuple(entries), buffer=first.buffer or last.buffer)
 
-    def start_task_statement(self, blocks, flow, scope, node):
+    def start_task_statement(self, blocks, flow, scope, node, *, stage_select=False):
         self.tick()
         kind, args = node['kind'], node['args']
         if kind == 'call':
@@ -6982,7 +6992,7 @@ class _Analyzer(TeachDiscovery):
             operand = args[1]
         elif kind in ('if', 'select'):
             operand = args[0]
-            if kind == 'select' and self.checked_entry_segment and len(self.task_roots) == 1:
+            if kind == 'select' and not stage_select and self.checked_entry_segment and len(self.task_roots) == 1:
                 fixed = self.task_fixed_select(node, scope)
                 if fixed is not None:
                     consumer = fixed
@@ -8640,6 +8650,13 @@ class _Analyzer(TeachDiscovery):
         source = node['args'][0]
         location = self.task_select_location(source, flow) if refine else retained_source
         operand = self.task_file_guard_operand(source, scope) if refine else None
+        if retained_source is not None:
+            # Guards inside a label can narrow the captured value when its
+            # source cell has remained unchanged.
+            key = retained_source.key
+            value = replace(value, constant=flow.constants.get(key, value.constant),
+                            scalar_choices=flow.scalar_choices.get(key, value.scalar_choices),
+                            integer_bounds=flow.integer_bounds.get(key, value.integer_bounds))
         states = ((value, flow, set()),)
         if operand is not None:
             # Read-only labels leave the descriptor and checked subscripts stable.

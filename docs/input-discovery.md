@@ -1252,10 +1252,12 @@ synchronized pause falls between a seek and a read. Each selector runs in
 source order using current values. Checked scalar selectors can use
 `SELECT` and bounded `FOR`, `WHILE`, or `REPEAT` loops. A checked
 `CASE` label routine can write to other scalar cells while discovery
-keeps the captured selector associated with its source cell. A possible
-write to the source, including through a reference passed to a label
-routine, ends that association. The first matching case still uses the
-value captured before any labels run. Discovery keeps guard and case
+keeps the captured selector associated with its source cell. Labels
+that return different values through checked branches retain each
+result and its facts through later labels and the FILE index routine's
+return. A possible write to the source ends that association, including
+a write through a reference passed to a label routine. The first matching
+case still uses the value captured before any labels run. Discovery keeps guard and case
 outcomes separate until the selector returns, so subsequent operations
 can recompute the same descriptor. A possible out-of-range subscript or
 a loop that exceeds the analysis budget leaves discovery partial.
