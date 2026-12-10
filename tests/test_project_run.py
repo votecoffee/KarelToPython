@@ -6178,6 +6178,88 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_retains_helper_results_in_scalar_builtins(self):
+        record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN unused:INTEGER ENDSTRUCTURE'
+        spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['UNUSED', ['INTEGER']]]]
+        signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
+        real_helper = ('ROUTINE measure(settings:pick_t):REAL BEGIN USING settings DO '
+                       'IF enabled THEN RETURN 2.88 ENDIF RETURN 7.22 ENDUSING END measure')
+        string_helper = ('ROUTINE label_for(settings:pick_t):STRING[4] BEGIN USING settings DO '
+                         "IF enabled THEN RETURN 'X' ENDIF RETURN 'YY' ENDUSING END label_for")
+        for case, helpers, locals_, body in (
+            ('direct-abs', '', '', 'USING settings DO IF enabled THEN RETURN -1 ENDIF RETURN -2 ENDUSING'),
+            ('numeric-chain', real_helper, '', 'RETURN ROUND(SQRT(measure(settings)/2.0))'),
+            ('stored-numeric', real_helper, 'VAR selected:INTEGER',
+             'selected=ROUND(SQRT(measure(settings)/2.0)) RETURN selected'),
+            ('sampled-numeric', real_helper, 'VAR n:INTEGER',
+             'n=0 REPEAT n=n+1 UNTIL n>=EVAL(ROUND(SQRT(measure(settings)/2.0))) RETURN n'),
+            ('string-length', string_helper, '', 'RETURN STR_LEN(label_for(settings))'),
+            ('stored-result', string_helper, 'VAR selected:INTEGER',
+             'selected=STR_LEN(label_for(settings)) RETURN selected'),
+            ('argument-order', 'ROUTINE haystack(settings:pick_t; saved:INTEGER):STRING[4] '
+             "BEGIN USING settings DO IF enabled THEN saved=1 RETURN 'AX' ENDIF saved=2 RETURN 'YB' ENDUSING END haystack "
+             "ROUTINE needle(saved:INTEGER):STRING[4] BEGIN IF saved=1 THEN RETURN 'A' ELSE RETURN 'B' ENDIF END needle",
+             'VAR saved:INTEGER', 'saved=0 RETURN INDEX(haystack(settings,saved),needle(saved))'),
+            ('builtin-in-if', 'ROUTINE label_for(settings:pick_t):STRING[4] BEGIN USING settings DO '
+             "IF enabled THEN RETURN 'XY' ENDIF RETURN 'ABZ' ENDUSING END label_for", '',
+             'IF ORD(SUB_STR(label_for(settings),2,1),1)=89 THEN RETURN 1 ENDIF RETURN 2'),
+        ):
+            index = 'ABS(slot_for(settings,visits))' if case == 'direct-abs' else 'slot_for(settings,visits)'
+            receiver = f'bank[{index}]'
+            main = self.module(
+                'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                        f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+                record + ' VAR settings:pick_t bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+                signature + ' FROM LIB',
+            )
+            library = self.module(
+                'LIB', declarations=record,
+                routines=f'{helpers} {signature} {locals_} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for enabled in (False, True):
+                with self.subTest(case=case, enabled=enabled):
+                    doc = self.folder / f'file-selector-builtin-{case}-{enabled}.run.json'
+                    context = dict(variables=[
+                        dict(program='MAIN', path='SETTINGS', type=spec,
+                             value=dict(ENABLED=enabled, UNUSED={'uninitialized': True})),
+                    ], files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('SETTINGS.ENABLED', 'required')])
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_leaves_reachable_builtin_domain_error_partial(self):
+        receiver = 'bank[ROUND(SQRT(measure(enabled)))]'
+        main = self.module(
+            'MAIN', f"OPEN FILE bank[1]('RB','payload') READ {receiver}(result) CLOSE FILE bank[1]",
+            'VAR enabled:BOOLEAN bank:ARRAY[1] OF FILE result:INTEGER',
+            'ROUTINE measure(valid:BOOLEAN):REAL BEGIN IF valid THEN RETURN 1.0 ENDIF RETURN -1.0 END measure',
+        )
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                doc = self.folder / f'file-selector-sqrt-domain-{enabled}.run.json'
+                context = dict(variables=[dict(program='MAIN', path='ENABLED', type='BOOLEAN', value=enabled)],
+                               files={'payload': {'hex': '29000000'}})
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True, context=context,
+                )['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                result = runner.run_document(doc)['results']
+                if enabled:
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('SQRT', result['error']['message'])
+
     def test_linked_file_index_preserves_helper_outcomes_in_control_flow(self):
         record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN unused:INTEGER ENDSTRUCTURE'
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['UNUSED', ['INTEGER']]]]
@@ -6907,6 +6989,8 @@ class SavedProjectTests(unittest.TestCase):
             ('FOR slots[sample()]=1 TO 2 DO n=n+1 ENDFOR RETURN 1', 'PAUSE ', 2),
             ('RETURN ARRAY_LEN(slots,sample())', '', 4),
             ('RETURN ARRAY_LEN(slots,sample())', 'PAUSE ', 2),
+            ('RETURN ABS(sample())', '', 4),
+            ('RETURN ABS(sample())', 'PAUSE ', 2),
             ('RETURN make_array()[1]', '', 4),
             ('RETURN make_array()[1]', 'PAUSE ', 2),
             ('slots=make_array() RETURN slots[1]', '', 4),

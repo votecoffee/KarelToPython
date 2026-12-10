@@ -6747,7 +6747,7 @@ class _Analyzer(TeachDiscovery):
                 continue
             if result is None or not (
                     result[0] in INTEGRAL_TYPES or result == ['BOOLEAN']
-                    or file_only and result[0] in TASK_DATA_AGGREGATES and task_data_storage(result)):
+                    or file_only and task_data_storage(result)):
                 return None
             integral = integral or result[0] in INTEGRAL_TYPES
             destination = self.task_predicate_destination(blocks, depth, invocation.consumer, file_only=file_only)
@@ -6802,23 +6802,26 @@ class _Analyzer(TeachDiscovery):
                 negate = kind == 'unary' and operator == 'NOT'
                 short_circuit = (kind == 'binary' and operator in ('AND', 'OR')
                                  and node.get('evaluation') == 'short-circuit')
-                arithmetic = (kind == 'binary' and operator in ('+', '-', '*', 'DIV', 'MOD')
+                arithmetic = (kind == 'binary' and (operator in ('+', '-', '*', 'DIV', 'MOD')
+                                                    or file_only and operator == '/')
                               or kind == 'unary' and operator in ('+', '-'))
                 comparison = ((file_only or file_receiver) and kind == 'binary'
                               and operator in REVERSED_COMPARISONS)
-                if kind != 'group' and not negate and not short_circuit and not arithmetic and not comparison:
+                scalar_builtin = (file_only and kind == 'call' and operator not in self.plan['routines']
+                                  and SCALAR_PURE.get(operator) == len(node['args']))
+                if not (kind == 'group' or negate or short_circuit or arithmetic or comparison or scalar_builtin):
                     return None
                 index_arithmetic = index_arithmetic or arithmetic
             consumer = consumer.consumer
         branch = isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')
-        selector_step = file_only and (branch or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader,
-                                                                      _TaskFixedSelect)))
+        selector_step = file_only and (
+            branch or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
+                                            _TaskAssignment, _TaskRepeatCapture)))
         if index_arithmetic and not (file_receiver or selector_step):
             return None
         if consumer is None and (call_argument or file_receiver):
             return depth, None
-        if (selector_step or branch or isinstance(consumer, (_TaskAssignment, _TaskFixedSelect))
-                or file_only and isinstance(consumer, _TaskRepeatCapture)):
+        if selector_step or branch or isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)):
             return depth, consumer
         return None
 

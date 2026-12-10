@@ -1305,9 +1305,13 @@ Boolean variable or cell saves the FILE state across a pause. The operand can be
 or a fixed FILE array cell selected by bounded subscripts. Each subscript
 must evaluate to an integer. Discovery supports arithmetic, integer bitwise
 operators, and checked scalar built-ins such as `ABS`, `ROUND`, `TRUNC`,
-`SQRT`, and `STR_LEN`. Known REAL values and bounded STRING choices can
-supply operands for these expressions. Calls use the same checks as
+`SQRT`, and `STR_LEN`. Built-ins can consume branch-dependent helper
+results, including REAL and STRING results. Discovery evaluates arguments
+in source order, so later arguments see writes made by earlier helpers.
+The result can supply the subscript directly, be saved in a local, or be
+sampled by `EVAL` in a checked `REPEAT`. Calls use the same checks as
 Pythonic execution, including rounding and numeric domain checks.
+A reachable domain error leaves discovery partial.
 
 An index can also call a local routine or a routine in a pinned linked
 module with a matching interface. Discovery checks assignments to scalar
