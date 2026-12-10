@@ -6872,7 +6872,8 @@ class _Analyzer(TeachDiscovery):
             branch or isinstance(consumer, dict) and consumer['kind'] == 'for'
             or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
                                      _TaskAssignment, _TaskRepeatCapture, _TaskPathEdit, _TaskPathCopy,
-                                     _TaskPathAssignment, _TaskPathQuery, _TaskQueueCall, _TaskQueueAssignment)))
+                                     _TaskPathAssignment, _TaskPathQuery, _TaskQueueCall, _TaskQueueAssignment))
+            or isinstance(consumer, (_TaskRead, _TaskWrite)) and consumer.file_key is not None)
         if index_arithmetic and not (file_receiver or checked_storage or selector_step):
             return None
         if consumer is None and (call_argument or file_receiver):

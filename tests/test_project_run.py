@@ -6192,6 +6192,108 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('not open', result['error']['message'].lower())
 
+    def test_linked_file_index_transfers_through_memory_files(self):
+        signature = 'ROUTINE slot_for(early:BOOLEAN; probe:FILE; visits:INTEGER):INTEGER'
+        pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '
+        receiver = 'bank[slot_for(early,probe,visits)]'
+        main = self.module(
+            'MAIN', "visits=0 OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    f'SET_FILE_POS({receiver},4,s) position_after=GET_FILE_POS({receiver}) READ {receiver}(result) '
+                    'probe_closed=UNINIT(probe) CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR early,probe_closed:BOOLEAN probe:FILE bank:ARRAY[2] OF FILE visits,s,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        for case, storage, body in (
+            ('local-binary', 'VAR stream:FILE chosen:INTEGER',
+             "OPEN FILE stream('WB','selection') WRITE stream(pick(early)) CLOSE FILE stream "
+             "OPEN FILE stream('RB','selection') READ stream(chosen) CLOSE FILE stream RETURN chosen"),
+            ('borrowed-text', 'VAR chosen:INTEGER',
+             "OPEN FILE probe('WO','selection') WRITE probe(pick(early)::2,CR) CLOSE FILE probe "
+             "OPEN FILE probe('RO','selection') READ probe(chosen::2,CR) CLOSE FILE probe RETURN chosen"),
+            ('borrowed-record', 'VAR sent,captured:choice_t',
+             "sent.cell=pick(early) sent.marker=71 OPEN FILE probe('WB','selection') "
+             "WRITE probe(sent) CLOSE FILE probe OPEN FILE probe('RB','selection') "
+             'READ probe(captured) CLOSE FILE probe IF captured.marker<>71 THEN RETURN 0 ENDIF RETURN captured.cell'),
+            ('computed-read-target', 'VAR values:ARRAY[2] OF INTEGER',
+             "OPEN FILE probe('WB','selection') WRITE probe(pick(early)) CLOSE FILE probe "
+             "OPEN FILE probe('RB','selection') CANCEL FILE probe READ probe(values[pick(early)]) CLOSE FILE probe "
+             'RETURN values[pick(early)]'),
+            ('path-transfer', 'VAR sent,captured:route_t row:choice_t code:INTEGER',
+             'row.cell=pick(early) row.marker=71 APPEND_NODE(sent,row,code) APPEND_NODE(captured,code) '
+             "OPEN FILE probe('WB','selection') WRITE probe(sent) CLOSE FILE probe "
+             "OPEN FILE probe('RB','selection') READ probe(captured) CLOSE FILE probe "
+             'IF captured[1].marker<>71 THEN RETURN 0 ENDIF RETURN captured[1].cell'),
+            ('queue-transfer', 'VAR sent,captured:QUEUE_TYPE input_buf,output_buf:ARRAY[1] OF INTEGER '
+             'key,code,chosen:INTEGER',
+             'INIT_QUEUE(sent) INIT_QUEUE(captured) APPEND_QUEUE(pick(early),sent,input_buf,key,code) '
+             "APPEND_QUEUE(0,captured,output_buf,key,code) OPEN FILE probe('WB','selection') WRITE probe(sent) "
+             "CLOSE FILE probe OPEN FILE probe('RB','selection') READ probe(captured) CLOSE FILE probe "
+             'GET_QUEUE(captured,output_buf,chosen,key,code) IF code<>0 THEN RETURN 0 ENDIF RETURN chosen'),
+        ):
+            library = self.module(
+                'LIB', declarations='TYPE choice_t=STRUCTURE cell:INTEGER marker:INTEGER ENDSTRUCTURE '
+                                    'route_t=PATH NODEDATA=choice_t',
+                routines=f'{pick} {signature} {storage} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for early, expected in ((True, 73), (False, 97)):
+                with self.subTest(case=case, early=early):
+                    target = self.folder / f'file-selector-transfer-{case}-{early}.run.json'
+                    files = {'data-a': {'hex': '2900000049000000'}, 'data-z': {'hex': '5300000061000000'}}
+                    variables = [] if case == 'computed-read-target' else [
+                        dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early),
+                    ]
+                    doc = create_project_document(
+                        [main, library], target, entry='MAIN', discover=True, context=dict(files=files, variables=variables),
+                    )
+                    report = doc['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], [row['code'] for row in report['unresolved']])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('EARLY', 'required')])
+                    if case == 'computed-read-target':
+                        runner.save_input_value(target, ('variable', 'MAIN', 'EARLY'), 'BOOLEAN', json.dumps(early),
+                                                expected=target.read_bytes())
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['VISITS'], values['POSITION_AFTER'], values['RESULT']), (3, 4, expected))
+                    self.assertTrue(values['PROBE_CLOSED'])
+
+    def test_linked_file_index_advances_callers_cursor(self):
+        signature = 'ROUTINE slot_for(probe:FILE):INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE probe('RWB','selection') WRITE probe(2,71) SET_FILE_POS(probe,0,s) "
+                    "OPEN FILE bank[2]('RB','payload') READ bank[slot_for(probe)](result) "
+                    'position_after=GET_FILE_POS(probe) READ probe(tail) CLOSE FILE probe CLOSE FILE bank[2]',
+            'VAR probe:FILE bank:ARRAY[2] OF FILE s,result,position_after,tail:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines=signature + ' VAR slot:INTEGER BEGIN READ probe(slot) RETURN slot END slot_for',
+        )
+        doc = self.create(main, library, discover=True, context={'files': {'payload': {'hex': '29000000'}}})
+        report = doc['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertFalse(report['inputs'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['RESULT'], values['POSITION_AFTER'], values['TAIL']), (41, 4, 71))
+
+    def test_linked_file_index_leaves_missing_helper_endpoint_partial(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[slot_for()]('RB','payload') CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines=signature + " VAR probe:FILE BEGIN OPEN FILE probe('RB','missing') "
+                                        'CLOSE FILE probe RETURN 1 END slot_for',
+        )
+        doc = self.create(main, library, discover=True, context={'files': {'payload': {'hex': '29000000'}}})
+        self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('file does not exist', result['error']['message'].lower())
+
     def test_linked_file_index_preserves_structured_selector_facts(self):
         signature = 'ROUTINE slot_for(value:STRING[4]; count:INTEGER):INTEGER'
         choose_limit = "IF value='A' THEN remaining=1 ELSE remaining=2 ENDIF"
@@ -7844,6 +7946,12 @@ class SavedProjectTests(unittest.TestCase):
             ('RETURN (GET_FILE_POS(bank[sample()]) DIV 4)+1', 'PAUSE ', 2),
             ('BYTES_AHEAD(bank[sample()],n,i) RETURN 1', '', 4),
             ('BYTES_AHEAD(bank[sample()],n,i) RETURN 1', 'PAUSE ', 2),
+            ('OPEN FILE bank[sample()](\'RB\',\'payload\') RETURN 1', '', 4),
+            ('OPEN FILE bank[sample()](\'RB\',\'payload\') RETURN 1', 'PAUSE ', 2),
+            ('READ bank[1](slots[sample()]) RETURN 1', '', 4),
+            ('READ bank[1](slots[sample()]) RETURN 1', 'PAUSE ', 2),
+            ('WRITE bank[1](sample()) RETURN 1', '', 4),
+            ('WRITE bank[1](sample()) RETURN 1', 'PAUSE ', 2),
             ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 2),
             ('RETURN sample() AND 1', '', 4),
             ('RETURN sample() AND 1', 'PAUSE ', 2),

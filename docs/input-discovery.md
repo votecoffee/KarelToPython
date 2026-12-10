@@ -1260,6 +1260,14 @@ example, a guard can compare a `BYTES_AHEAD` result with a later
 `BYTES_LEFT` query through the same recomputed subscript. A position
 query on a closed descriptor leaves discovery partial.
 
+Selector helpers can open, read, write, and close explicit memory-backed
+FILEs, including local and borrowed handles. Discovery uses bytes
+written by the program to follow later selector reads. It tracks
+formatted text, binary values, and checked STRUCTURE, PATH, and QUEUE
+transfers. A read through a borrowed handle advances the caller's
+cursor. A helper that reaches an unavailable endpoint or can suspend
+during a transfer leaves discovery partial.
+
 Checked scalar selectors can use
 `SELECT` and bounded `FOR`, `WHILE`, or `REPEAT` loops. Scalar assignments
 can target typed array cells and record fields. A bounded `FOR` can use an

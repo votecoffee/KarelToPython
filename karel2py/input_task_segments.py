@@ -348,6 +348,11 @@ def _file_index_routine_operands(scope, routine, tick):
             operands.extend((arg, False) for arg in args)
         elif kind == 'call':
             operands.append((args[0], True))
+        elif kind in _FILE_RECEIVER_STATEMENTS:
+            file_operands = _selector_file_statement_operands(scope, statement, tick)
+            if file_operands is None:
+                return None
+            operands.extend((arg, False) for arg in file_operands)
         elif kind == 'using':
             captures = statement.get('using_captures')
             if not captures or len(captures) != len(args):
@@ -467,6 +472,43 @@ def _selector_file_procedure(scope, call):
         )
         for operand, (mode, _) in zip(operands, call['signature'][1:])
     )
+
+
+def _selector_file_statement_operands(scope, statement, tick):
+    kind, args = statement['kind'], statement['args']
+    receiver, *tail = args
+    if receiver is None or not _selector_file_reference(scope, receiver):
+        return None
+    if kind not in ('file_read', 'file_write'):
+        return args
+    transfer, = tail
+    operands = [receiver]
+    for item in transfer['args']:
+        tick()
+        if kind == 'file_write':
+            if item['kind'] == 'write_cr':
+                continue
+            collection = item.get('write_collection')
+            if collection is not None:
+                if not (path_task_storage(collection) or queue_task_storage(collection)):
+                    return None
+            elif item.get('write_type') not in TASK_ROUTINE_VALUES:
+                return None
+            operands.extend(item['args'])
+        else:
+            if item['kind'] == 'read_cr':
+                continue
+            destination, *formats = item['args'] if item['kind'] == 'read_item' else (item,)
+            spec = scope.reference_schema(destination, staged=True)
+            storage = _selector_storage_schema(scope, destination)
+            if not (spec and storage and (
+                task_data_storage(spec) and task_data_storage(storage)
+                or path_task_storage(spec) and path_task_storage(storage)
+                or queue_task_storage(spec) and queue_task_storage(storage)
+            )):
+                return None
+            operands.extend((destination, *formats))
+    return operands
 
 
 def _selector_path_reference(scope, target):
