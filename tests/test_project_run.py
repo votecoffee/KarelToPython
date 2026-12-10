@@ -6180,7 +6180,8 @@ class SavedProjectTests(unittest.TestCase):
 
     def test_linked_file_index_tracks_path_lengths_and_node_edits(self):
         types = ('TYPE pick_t=STRUCTURE enabled:BOOLEAN ENDSTRUCTURE '
-                 'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t')
+                 'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'TYPE source_t=STRUCTURE amount:REAL ENDSTRUCTURE route_t=PATH NODEDATA=node_t')
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']]]]
         signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
         pick = ('ROUTINE pick(settings:pick_t):INTEGER BEGIN USING settings DO '
@@ -6209,6 +6210,19 @@ class SavedProjectTests(unittest.TestCase):
              'BEGIN APPEND_NODE(v,code) n=PATH_LEN(v) END grow',
              'VAR items:ARRAY[2] OF route_t code,n:INTEGER',
              'APPEND_NODE(items[2],code) grow(items[pick(settings)+0],n) RETURN n'),
+            ('computed-edit', pick, 'VAR items:ARRAY[2] OF route_t code:INTEGER codes:ARRAY[2] OF INTEGER',
+             'APPEND_NODE(items[2],code) APPEND_NODE(items[pick(settings)+0],codes[pick(settings)]) '
+             'IF codes[pick(settings)]<>0 THEN RETURN 0 ENDIF RETURN PATH_LEN(items[pick(settings)])'),
+            ('seeded-append', '', 'VAR route:route_t item:node_t code:INTEGER',
+             'item.amount=1 IF NOT settings.enabled THEN item.amount=2 ENDIF '
+             'APPEND_NODE(route,item,code) IF code<>0 THEN RETURN 0 ENDIF RETURN route[1].amount'),
+            ('converted-insert', 'ROUTINE allow(source:source_t):BOOLEAN BEGIN source.amount=9.0 RETURN TRUE END allow',
+             'VAR route:route_t seed:source_t code:INTEGER',
+             'seed.amount=1.75 IF NOT settings.enabled THEN seed.amount=2.75 ENDIF '
+             'INSERT_NODE(route,PATH_LEN(route)+1,seed,code,allow(seed)) '
+             'IF (code<>0) OR (seed.amount<>9.0) THEN RETURN 0 ENDIF RETURN route[1].amount'),
+            ('node-size', pick, 'VAR items:ARRAY[2] OF route_t slot:INTEGER',
+             'slot=pick(settings) IF NODE_SIZE(items[slot])<>4 THEN RETURN 0 ENDIF RETURN slot'),
         ):
             library = self.module(
                 'LIB', declarations=types,
@@ -6231,6 +6245,25 @@ class SavedProjectTests(unittest.TestCase):
                     values = result['programs']['MAIN']['values']
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_leaves_incomplete_path_seed_partial(self):
+        types = ('TYPE node_t=STRUCTURE amount:INTEGER other:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=node_t')
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[slot_for()]('RB','payload') "
+                    'READ bank[1](result) CLOSE FILE bank[1]',
+            'VAR bank:ARRAY[1] OF FILE result:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', declarations=types,
+            routines=signature + ' VAR route:route_t seed:node_t code:INTEGER '
+                                 'BEGIN seed.amount=1 APPEND_NODE(route,seed,code) RETURN PATH_LEN(route) END slot_for',
+        )
+        report = self.create(main, library, discover=True, context={'files': {'payload': {'hex': '29000000'}}})
+        self.assertFalse(report['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertNotEqual(result['status'], 'completed')
 
     def test_linked_file_index_queries_saved_path_lengths_by_reference(self):
         types = 'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t'
@@ -7507,8 +7540,14 @@ class SavedProjectTests(unittest.TestCase):
             ('RETURN PATH_LEN(routes[sample()])+1', '', 4),
             ('RETURN PATH_LEN(routes[sample()])+1', 'PAUSE ', 2),
             ('APPEND_NODE(route,i) RETURN PATH_LEN(route)', '', 4),
-            ('APPEND_NODE(routes[sample()],i) RETURN PATH_LEN(route)+1', '', 2),
-            ('item.selected=1 APPEND_NODE(route,item,i) RETURN 1', '', 2),
+            ('APPEND_NODE(routes[sample()],i) RETURN PATH_LEN(route)+1', '', 4),
+            ('APPEND_NODE(routes[sample()],i) RETURN PATH_LEN(route)+1', 'PAUSE ', 2),
+            ('INSERT_NODE(route,sample(),i) RETURN 1', '', 4),
+            ('INSERT_NODE(route,sample(),i) RETURN 1', 'PAUSE ', 2),
+            ('DELETE_NODE(route,1,slots[sample()]) RETURN 1', '', 4),
+            ('DELETE_NODE(route,1,slots[sample()]) RETURN 1', 'PAUSE ', 2),
+            ('item.selected=sample() APPEND_NODE(route,item,i) RETURN 1', '', 4),
+            ('item.selected=sample() APPEND_NODE(route,item,i) RETURN 1', 'PAUSE ', 2),
             ('IF UNINIT(bank[1]) THEN RETURN 1 ENDIF RETURN 1', '', 2),
             ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 2),
             ('RETURN sample() AND 1', '', 4),

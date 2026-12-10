@@ -209,7 +209,7 @@ def _expression_routines(plan, expression, tick, *, procedure=False, accept_file
     tick()
     kind = expression['kind']
     builtin = (not procedure and kind == 'call' and expression['value'] not in plan['routines']
-               and (expression['value'] in ('ARRAY_LEN', 'PATH_LEN')
+               and (expression['value'] in ('ARRAY_LEN', 'PATH_LEN', 'NODE_SIZE')
                     or expression['value'] in CONSTANT_BUILTINS or expression['value'] in _FILE_RECEIVER_QUERIES))
     if builtin or scalar_task_operator(expression) or kind in ('field', 'index', 'path_io_range', 'repeat_eval'):
         operands = expression['args']
@@ -396,17 +396,22 @@ def _selector_path_reference(scope, target):
     return bool(spec and spec[0] == 'PATH' and path_task_storage(_selector_storage_schema(scope, target)))
 
 
-def _selector_path_len(scope, call):
-    return (call['value'] == 'PATH_LEN' and len(call['args']) == 1
+def _selector_path_query(scope, call):
+    return (call['value'] in ('PATH_LEN', 'NODE_SIZE') and len(call['args']) == 1
             and _selector_path_reference(scope, call['args'][0]))
 
 
-def _selector_path_edit(scope, call):
+def selector_path_edit(scope, call):
     name, args = call['value'], call['args']
-    if name not in PATH_TASK_EDITS or len(args) != (2 if name == 'APPEND_NODE' else 3):
+    if name not in PATH_TASK_EDITS or name in scope.plan['routines']:
         return False
-    return (scope.path_edit_call(call) and _selector_path_reference(scope, args[0])
-            and scope.reference_schema(args[-1], staged=True) == ['INTEGER'])
+    # The compiler places the status after any seed and before the optional flag.
+    modes = tuple(spec[0] for spec in call.get('signature', ()))
+    prefix = ('r',) if name == 'APPEND_NODE' else ('r', 'i')
+    forms = (('o',),) if name == 'DELETE_NODE' else (('o',), ('i', 'o'), ('i', 'o', 'i'))
+    return (len(modes) == len(args) and modes[:len(prefix)] == prefix and modes[len(prefix):] in forms
+            and _selector_path_reference(scope, args[0])
+            and scope.reference_schema(args[modes.index('o')], staged=True) == ['INTEGER'])
 
 
 def checked_file_index_expression(plan, linked_plans, expression, tick, *, routine=None):
@@ -434,10 +439,10 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         pending.extend((scope, operand, False, active) for operand in node['args'])
         if interface is None:
             if procedure:
-                if not (_selector_init_queue(scope, node) or _selector_path_edit(scope, node)):
+                if not (_selector_init_queue(scope, node) or selector_path_edit(scope, node)):
                     return False
             elif not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
-                      or _selector_uninit(scope, node) or _selector_path_len(scope, node)):
+                      or _selector_uninit(scope, node) or _selector_path_query(scope, node)):
                 return False
             continue
         target, routine = resolve_routine(owner, linked_plans, name, interface)

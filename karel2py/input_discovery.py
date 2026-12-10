@@ -40,7 +40,7 @@ from .input_task_segments import (
     queue_task_call, queue_task_storage, staged_entry_rules,
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
-    select_case_labels,
+    select_case_labels, selector_path_edit,
     structured_child, task_data_storage, task_handoff_window, task_resource_storage,
 )
 from .input_teach_catalog import TEACH_CATALOG_SERVICES, TEACH_EDIT_SERVICES
@@ -342,8 +342,9 @@ class _TaskDataUninit:
 
 
 @dataclass(frozen=True)
-class _TaskPathLength:
+class _TaskPathQuery:
     consumer: '_TaskValueConsumer'
+    node_size: bool = False
 
 
 @dataclass(frozen=True)
@@ -457,6 +458,12 @@ class _TaskPathCopy:
 
 
 @dataclass(frozen=True)
+class _TaskPathEdit:
+    node: dict
+    operands: tuple[_Location | _Value, ...] = ()
+
+
+@dataclass(frozen=True)
 class _TaskCollectionWrite:
     operand: dict
     schema: list
@@ -470,8 +477,8 @@ class _TaskCollectionWrite:
 _TaskValueConsumer = (dict | _TaskSelect | _TaskFixedSelect | _TaskForHeader | _TaskLoop | _TaskExpression |
                       _TaskArguments | _TaskCallResults | _TaskAssignment | _TaskSelection | _TaskResultSelection |
                       _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | _TaskQueueCall | _TaskCollectionWrite |
-                      _TaskFile | _TaskNamedFile | _TaskRead | _TaskPathRead | _TaskPathCopy |
-                      _TaskPathAssignment | _TaskPathLength |
+                      _TaskFile | _TaskNamedFile | _TaskRead | _TaskPathRead | _TaskPathCopy | _TaskPathEdit |
+                      _TaskPathAssignment | _TaskPathQuery |
                       _TaskQueueAssignment | _TaskQueueUninit | _TaskDataUninit | _TaskUsing)
 
 
@@ -508,7 +515,7 @@ class _Suspension:
     blocks: tuple[tuple[list, int] | _TaskLoop | _TaskRoutine | _TaskSelect |
                   _TaskForHeader | _TaskExpression | _TaskArguments | _TaskSelection | _TaskWrite |
                   _TaskQueueCall | _TaskCollectionWrite | _TaskFile | _TaskNamedFile | _TaskRead |
-                  _TaskPathRead | _TaskPathCopy |
+                  _TaskPathRead | _TaskPathCopy | _TaskPathEdit |
                   _TaskUsing, ...]
     flow: '_Flow'
     file_outcomes: tuple[_PausedFileOutcome, ...] = ()
@@ -1252,6 +1259,8 @@ class _Analyzer(TeachDiscovery):
                     if frame.source_generation is not None:
                         self.pending_path_values.append((frame.operands[0].key, frame.source_generation))
                     pending.extend(frame.operands[3:5])
+                elif isinstance(frame, _TaskPathEdit):
+                    pending.extend(operand for operand in frame.operands if isinstance(operand, _Location))
                 elif isinstance(frame, _TaskCollectionWrite) and frame.generation is not None:
                     self.pending_path_values.append((frame.location.key, frame.generation))
                 elif isinstance(frame, _TaskSelection) and frame.path_generation is not None:
@@ -2490,11 +2499,14 @@ class _Analyzer(TeachDiscovery):
         if flow.stopped and not flow.opaque:
             return _Value(complete=False)
 
-        conditional_effect = conditional and not task_segment
-        overlap = self.path_service_overlap(path, status, flow, conditional_effect)
+        return self.apply_path_edit(node, path, index, seed, status, convert, flow, conditional and not task_segment)
+
+    def apply_path_edit(self, node, path, index, seed, status, convert, flow, conditional):
+        name = node['value']
+        overlap = self.path_service_overlap(path, status, flow, conditional)
         if overlap is True:
             return self.reject_service_overlap(node, flow)
-        count = self.known_path_count(path, flow, conditional_effect) if path is not None and path.spec[0] == 'PATH' else None
+        count = self.known_path_count(path, flow, conditional) if path is not None and path.spec[0] == 'PATH' else None
         if count is not None and overlap is False and not self.repeat_depth:
             removing = name == 'DELETE_NODE'
             last = count if removing else count + 1
@@ -2518,7 +2530,7 @@ class _Analyzer(TeachDiscovery):
                 removed = order.nodes[offset] if removing else None
                 if layout == 'kinematic':
                     self.context('robot', None)
-                if (self.can_publish_path(path, flow, conditional_effect, argument_edit=True)
+                if (self.can_publish_path(path, flow, conditional, argument_edit=True)
                         and self.node_edit_preserves_borrows(path, order, prefix, shifted, removed)):
                     detached = order.detached
                     inserted = order.inserted
@@ -5574,6 +5586,9 @@ class _Analyzer(TeachDiscovery):
             if isinstance(frame, _TaskPathCopy):
                 self.next_task_path_copy(blocks, child, scope, frame)
                 continue
+            if isinstance(frame, _TaskPathEdit):
+                self.next_task_path_edit(blocks, child, scope, frame)
+                continue
             if isinstance(frame, _TaskFile):
                 self.next_task_file(blocks, child, scope, frame)
                 continue
@@ -6802,7 +6817,7 @@ class _Analyzer(TeachDiscovery):
                         isinstance(selection_target, (_TaskQueueUninit, _TaskArguments, _TaskArrayLength))
                         or isinstance(selection_target, _TaskQueueCall) and selection_target.call['value'] == 'INIT_QUEUE')
                     path_selection = path_task_storage(location.spec) and isinstance(
-                        selection_target, (_TaskPathLength, _TaskArguments, _TaskArrayLength))
+                        selection_target, (_TaskPathQuery, _TaskArguments, _TaskArrayLength, _TaskPathEdit))
                     if (not file_only or location.path_slot is not None or location.retains_path_record
                             or not (task_data_storage(location.root_spec) or queue_selection or path_selection)):
                         return None
@@ -6810,7 +6825,7 @@ class _Analyzer(TeachDiscovery):
                     if isinstance(selection_target, _TaskArguments) and not pending.reading:
                         # The subscript supplies an address to the next argument frame.
                         argument_mode = 'reference'
-                    if isinstance(selection_target, (_TaskDataUninit, _TaskQueueUninit, _TaskPathLength)):
+                    if isinstance(selection_target, (_TaskDataUninit, _TaskQueueUninit, _TaskPathQuery)):
                         # These queries finish with the storage selection and have no separate frame.
                         consumer = selection_target.consumer
                         continue
@@ -6844,7 +6859,7 @@ class _Analyzer(TeachDiscovery):
         selector_step = file_only and (
             branch or isinstance(consumer, dict) and consumer['kind'] == 'for'
             or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
-                                     _TaskAssignment, _TaskRepeatCapture))
+                                     _TaskAssignment, _TaskRepeatCapture, _TaskPathEdit))
             or isinstance(consumer, _TaskQueueCall) and consumer.call['value'] == 'INIT_QUEUE')
         if index_arithmetic and not (file_receiver or checked_storage or selector_step):
             return None
@@ -7000,6 +7015,10 @@ class _Analyzer(TeachDiscovery):
         kind, args = node['kind'], node['args']
         if kind == 'call':
             builtin = args[0]
+            if (builtin['kind'] == 'call' and selector_path_edit(scope, builtin)
+                    and any(isinstance(frame, _TaskSelection) and frame.checked_file_receiver for frame in blocks)):
+                blocks.append(_TaskPathEdit(builtin))
+                return
             if builtin['kind'] == 'call' and scope.path_edit_call(builtin):
                 with self.capture_task_path_operands(blocks):
                     self.path_edit(builtin, flow, True, task_segment=True)
@@ -7668,6 +7687,34 @@ class _Analyzer(TeachDiscovery):
         blocks.pop()
         with self.capture_task_path_operands(blocks):
             self.apply_path_copy(node, operands, pending.source_generation, flow, False, staged=True)
+        if flow.opaque or flow.stopped:
+            raise _TaskOrderUnknown()
+
+    def next_task_path_edit(self, blocks, flow, scope, pending):
+        self.tick()
+        node, operands = pending.node, pending.operands
+        step = len(operands)
+        if step < len(node['args']):
+            operand = node['args'][step]
+            mode, spec = node['signature'][step]
+            if mode in ('r', 'o'):
+                self.start_task_selection(blocks, flow, operand, pending)
+            else:
+                capture = self.task_data_operand if spec == 'PATH_NODE' else self.task_operand
+                value = capture(operand, flow, scope, blocks, pending)
+                if value is not None:
+                    self.consume_task_value(blocks, flow, pending, value)
+            return
+        path, *values = operands
+        index = values.pop(0).constant if node['value'] != 'APPEND_NODE' else None
+        seed = values.pop(0) if isinstance(values[0], _Value) else None
+        status, *flags = values
+        convert = flags[0].constant if flags else None
+        if flags and type(convert) is not bool:
+            raise _TaskOrderUnknown()
+        blocks.pop()
+        with self.capture_task_path_operands(blocks):
+            self.apply_path_edit(node, path, index, seed, status, convert, flow, False)
         if flow.opaque or flow.stopped:
             raise _TaskOrderUnknown()
 
@@ -8930,9 +8977,9 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 self.start_task_file(blocks, flow, scope, node, consumer)
                 return None
-            if name == 'PATH_LEN' and len(args) == 1:
-                query = _TaskPathLength(consumer)
-                if self.selects_routine_result(args[0]):
+            if name in ('PATH_LEN', 'NODE_SIZE') and len(args) == 1:
+                query = _TaskPathQuery(consumer, node_size=name == 'NODE_SIZE')
+                if not query.node_size and self.selects_routine_result(args[0]):
                     self.start_task_collection_value(blocks, flow, scope, args[0], query)
                 else:
                     self.start_task_selection(blocks, flow, args[0], query)
@@ -9111,7 +9158,8 @@ class _Analyzer(TeachDiscovery):
         capturing_counter = isinstance(consumer, dict) and consumer['kind'] == 'for'
         if (root_type and root_type[0] == 'PATH' and not reading and assignment is None and not capturing_counter
                 and not isinstance(consumer, (_TaskArguments, _TaskCollectionWrite, _TaskRead, _TaskPathRead,
-                                              _TaskPathLength, _TaskPathAssignment, _TaskPathCopy, _TaskCollectionValue,
+                                              _TaskPathQuery, _TaskPathAssignment, _TaskPathCopy, _TaskPathEdit,
+                                              _TaskCollectionValue,
                                               _TaskUsing))):
             raise _TaskOrderUnknown()
         checked_file_receiver = bool(
@@ -9158,7 +9206,7 @@ class _Analyzer(TeachDiscovery):
             read_target = isinstance(consumer, (_TaskRead, _TaskPathRead))
             passing_reference = isinstance(consumer, _TaskArguments) and not selection.reading
             file_receiver = isinstance(consumer, _TaskFile) and consumer.key is None
-            collection_query = isinstance(consumer, (_TaskPathLength, _TaskQueueUninit))
+            collection_query = isinstance(consumer, (_TaskPathQuery, _TaskQueueUninit))
             collection_value = isinstance(consumer, _TaskCollectionValue)
             allow_aggregate = (reading or read_target or passing_reference or file_receiver
                                or collection_query or collection_value)
@@ -9326,6 +9374,11 @@ class _Analyzer(TeachDiscovery):
                 if generation is None:
                     raise _TaskOrderUnknown()
             blocks[-1] = replace(consumer, operands=(*consumer.operands, loc), source_generation=generation)
+        elif isinstance(consumer, _TaskPathEdit):
+            expected = 'INTEGER' if consumer.operands else 'PATH'
+            if loc.spec[0] != expected:
+                raise _TaskOrderUnknown()
+            blocks[-1] = replace(consumer, operands=(*consumer.operands, loc))
         elif isinstance(consumer, _TaskPathAssignment):
             self.finish_task_path_assignment(blocks, flow, loc, selection)
         elif isinstance(consumer, _TaskQueueAssignment):
@@ -9335,7 +9388,7 @@ class _Analyzer(TeachDiscovery):
         elif isinstance(consumer, _TaskCollectionValue):
             value = self.capture_task_selected_collection(loc, selection.node, flow)
             self.consume_task_value(blocks, flow, consumer.consumer, value)
-        elif isinstance(consumer, (_TaskPathLength, _TaskQueueUninit)):
+        elif isinstance(consumer, (_TaskPathQuery, _TaskQueueUninit)):
             value = self.task_selected_collection_query(loc, flow, consumer)
             self.consume_task_value(blocks, flow, consumer.consumer, value)
         elif isinstance(consumer, _TaskFile):
@@ -9615,7 +9668,14 @@ class _Analyzer(TeachDiscovery):
         return _Value(result)
 
     def task_selected_collection_query(self, loc, flow, query):
-        if isinstance(query, _TaskPathLength) and loc.spec[0] == 'PATH':
+        if isinstance(query, _TaskPathQuery) and loc.spec[0] == 'PATH':
+            if query.node_size:
+                schema = self.path_node_schema(loc) or rt.PREDEFINED_STRUCTURES['STD_PTH_NODE']
+                try:
+                    size = rt.integer(path_node_size(tuple_spec(schema)))
+                except (rt.KarelRuntimeError, TypeError, ValueError, IndexError, RecursionError):
+                    raise _TaskOrderUnknown() from None
+                return _Value(size, spec=['INTEGER'])
             count = self.known_path_count(loc, flow, False)
             if count is not None:
                 return _Value(count, spec=['INTEGER'])
@@ -9919,8 +9979,15 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 operand = self.checked_task_path_value(value.spec, value)
             blocks[-1] = replace(consumer, operands=(*consumer.operands, operand))
-        elif isinstance(consumer, _TaskPathLength):
-            if not value.spec or value.spec[0] != 'PATH' or value.path_records is None:
+        elif isinstance(consumer, _TaskPathEdit):
+            _, spec = consumer.node['signature'][len(consumer.operands)]
+            if spec == 'PATH_NODE':
+                if not value.spec or value.spec[0] != 'STRUCTURE' or _known_missing(value):
+                    raise _TaskOrderUnknown()
+                self.checked_task_data_capture(value)
+            blocks[-1] = replace(consumer, operands=(*consumer.operands, value))
+        elif isinstance(consumer, _TaskPathQuery):
+            if consumer.node_size or not value.spec or value.spec[0] != 'PATH' or value.path_records is None:
                 raise _TaskOrderUnknown()
             count = len(value.path_records) - int(value.spec[2] is not None)
             self.consume_task_value(blocks, flow, consumer.consumer, _Value(count, spec=['INTEGER']))
