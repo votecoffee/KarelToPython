@@ -321,7 +321,8 @@ def _file_index_routine_operands(scope, routine, tick):
         if kind == 'assign':
             target, source = args
             spec = scope.reference_schema(target, staged=True)
-            if _selector_path_reference(scope, target) and _selector_path_value(scope, source):
+            if (_selector_path_reference(scope, target) and _selector_path_value(scope, source)
+                    or _selector_queue_reference(scope, target) and _selector_queue_value(scope, source)):
                 operands.extend((arg, False) for arg in args)
                 continue
             if not spec or not task_data_storage(spec) or scope.path_storage(target):
@@ -379,19 +380,39 @@ def _selector_uninit(scope, call):
     if call['value'] != 'UNINIT' or len(call['args']) != 1:
         return False
     target, = call['args']
+    if _selector_queue_reference(scope, target):
+        return True
     spec = scope.reference_schema(target, staged=True)
     storage = _selector_storage_schema(scope, target)
-    if spec == ['QUEUE_TYPE']:
-        return queue_task_storage(storage)
     return bool(spec and spec[0] in DATA_UNINIT_TYPES and storage and task_data_storage(storage))
 
 
-def _selector_init_queue(scope, call):
-    if call['value'] != 'INIT_QUEUE' or len(call['args']) != 1 or not queue_task_call(scope.plan, call):
-        return False
-    target, = call['args']
+def _selector_queue_reference(scope, target):
     return (scope.reference_schema(target, staged=True) == ['QUEUE_TYPE']
             and queue_task_storage(_selector_storage_schema(scope, target)))
+
+
+def _selector_queue_value(scope, operand):
+    return (_selector_queue_reference(scope, operand)
+            or _direct_routine_call(scope.plan, operand, results={'QUEUE_TYPE'}) is not None)
+
+
+def _selector_queue_call(scope, call):
+    if not queue_task_call(scope.plan, call):
+        return False
+    for operand, (mode, kind) in zip(call['args'], call['signature'], strict=True):
+        if mode == 'i':
+            continue
+        if kind == 'QUEUE_TYPE' and _selector_queue_reference(scope, operand):
+            continue
+        storage = _selector_storage_schema(scope, operand)
+        if not storage or not task_data_storage(storage):
+            return False
+        spec = scope.reference_schema(operand, staged=True)
+        shape, member = array_dimensions(spec)
+        if member != ['INTEGER'] or (len(shape), kind) not in ((0, 'INTEGER'), (1, 'INT_ARRAY')):
+            return False
+    return True
 
 
 def _selector_path_reference(scope, target):
@@ -455,7 +476,7 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         pending.extend((scope, operand, False, active) for operand in node['args'])
         if interface is None:
             if procedure:
-                if not (_selector_init_queue(scope, node) or selector_path_edit(scope, node)
+                if not (_selector_queue_call(scope, node) or selector_path_edit(scope, node)
                         or _selector_path_copy(scope, node)):
                     return False
             elif not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
@@ -467,13 +488,13 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
             return False
         result = routine['result']
         if procedure != (result is None) or result is not None and not (
-            task_data_storage(result) or result[0] == 'PATH'
+            task_data_storage(result) or result[0] in ('PATH', 'QUEUE_TYPE')
         ):
             return False
         formals, passing = routine['parameters'], node.get('passing', ())
         if len(formals) != len(passing) or any(
-                not (task_data_storage(spec)
-                     or mode == 'reference' and (queue_task_storage(spec) or path_task_storage(spec)))
+                not (task_data_storage(spec) or queue_task_storage(spec)
+                     or mode == 'reference' and path_task_storage(spec))
                 for (_, spec), mode in zip(formals, passing, strict=True)):
             return False
         key = target['program'], name

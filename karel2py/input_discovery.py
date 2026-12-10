@@ -6769,7 +6769,7 @@ class _Analyzer(TeachDiscovery):
                 continue
             if result is None or not (
                     result[0] in INTEGRAL_TYPES or result == ['BOOLEAN']
-                    or file_only and (task_data_storage(result) or result[0] == 'PATH')):
+                    or file_only and (task_data_storage(result) or result[0] in ('PATH', 'QUEUE_TYPE'))):
                 return None
             integral = integral or result[0] in INTEGRAL_TYPES
             destination = self.task_predicate_destination(blocks, depth, invocation.consumer, file_only=file_only)
@@ -6813,9 +6813,9 @@ class _Analyzer(TeachDiscovery):
                     file_receiver = True
                 else:
                     location = pending.location
-                    queue_selection = queue_task_storage(location.root_spec) and (
-                        isinstance(selection_target, (_TaskQueueUninit, _TaskArguments, _TaskArrayLength))
-                        or isinstance(selection_target, _TaskQueueCall) and selection_target.call['value'] == 'INIT_QUEUE')
+                    queue_selection = queue_task_storage(location.root_spec) and isinstance(
+                        selection_target, (_TaskQueueUninit, _TaskQueueCall, _TaskQueueAssignment,
+                                           _TaskArguments, _TaskArrayLength, _TaskCollectionValue))
                     path_selection = path_task_storage(location.spec) and isinstance(
                         selection_target, (_TaskPathQuery, _TaskArguments, _TaskArrayLength,
                                            _TaskPathEdit, _TaskPathCopy, _TaskPathAssignment))
@@ -6826,8 +6826,9 @@ class _Analyzer(TeachDiscovery):
                     if isinstance(selection_target, _TaskArguments) and not pending.reading:
                         # The subscript supplies an address to the next argument frame.
                         argument_mode = 'reference'
-                    if isinstance(selection_target, (_TaskDataUninit, _TaskQueueUninit, _TaskPathQuery)):
-                        # These queries finish with the storage selection and have no separate frame.
+                    if isinstance(selection_target, (_TaskDataUninit, _TaskQueueUninit, _TaskPathQuery,
+                                                     _TaskCollectionValue)):
+                        # These captures finish with the storage selection and have no separate frame.
                         consumer = selection_target.consumer
                         continue
             elif isinstance(consumer, _TaskFile):
@@ -6861,8 +6862,7 @@ class _Analyzer(TeachDiscovery):
             branch or isinstance(consumer, dict) and consumer['kind'] == 'for'
             or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
                                      _TaskAssignment, _TaskRepeatCapture, _TaskPathEdit, _TaskPathCopy,
-                                     _TaskPathAssignment, _TaskPathQuery))
-            or isinstance(consumer, _TaskQueueCall) and consumer.call['value'] == 'INIT_QUEUE')
+                                     _TaskPathAssignment, _TaskPathQuery, _TaskQueueCall, _TaskQueueAssignment)))
         if index_arithmetic and not (file_receiver or checked_storage or selector_step):
             return None
         if consumer is None and (call_argument or file_receiver):

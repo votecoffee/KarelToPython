@@ -1306,11 +1306,16 @@ path that selected the cell and
 follows Boolean short-circuiting. It stays partial when the address,
 initialization state, or validity of the record cannot be established.
 A selector can also use `INIT_QUEUE` and check `UNINIT` on a declared
-queue or a queue array cell. Helpers can borrow queues and queue arrays
-by reference. Discovery retains the selected queue identity, tracks its
-initialization on each branch, and uses saved queue state when available.
-`ARRAY_LEN` can inspect a selected queue array row without reading the
-queues' contents.
+queue or a queue array cell. It can append, insert, modify, delete, get,
+and copy entries using the checked queue services. Discovery follows
+entry IDs, status outputs, and backing-array updates, including when
+non-suspending helpers choose their subscripts. It keeps the destination
+cells that an empty or full operation leaves untouched.
+Helpers can borrow queues and queue arrays by reference or accept private
+copies. A returned queue can be assigned and used with a new backing
+array. Discovery keeps saved queue order when the selector uses entry
+IDs. `ARRAY_LEN` can inspect a queue array row without reading queue
+contents. A call with a mismatched backing array leaves discovery partial.
 A selector can query `PATH_LEN` or `NODE_SIZE` on a declared path or
 path array cell, including storage borrowed by reference from a linked
 caller. Discovery follows `APPEND_NODE`, `INSERT_NODE`, and

@@ -6388,7 +6388,7 @@ class SavedProjectTests(unittest.TestCase):
                     self.assertEqual(result['status'], 'failed')
                     self.assertIn('array index 3 outside 1..2', result['error']['message'].lower())
 
-    def test_linked_file_index_follows_queue_init_and_uninit(self):
+    def test_linked_file_index_follows_queue_state(self):
         record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN ENDSTRUCTURE'
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']]]]
         signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
@@ -6417,6 +6417,37 @@ class SavedProjectTests(unittest.TestCase):
              'VAR items:ARRAY[2,2] OF QUEUE_TYPE selected,n:INTEGER',
              'INIT_QUEUE(items[2,1]) n=ARRAY_LEN(items[row_for(settings,selected)]) '
              'IF (n=2) AND UNINIT(items[selected,1]) THEN RETURN 1 ENDIF RETURN 2'),
+            ('edit-order', pick, 'VAR q:QUEUE_TYPE buf:ARRAY[3] OF INTEGER first,key,code,item:INTEGER',
+             'INIT_QUEUE(q) APPEND_QUEUE(9,q,buf,first,code) '
+             'INSERT_QUEUE(7,first,q,buf,code) MODIFY_QUEUE(pick(settings),2,q,buf,code) '
+             'DELETE_QUEUE(first,q,buf,code) IF code<>0 THEN RETURN 0 ENDIF '
+             'GET_QUEUE(q,buf,item,key,code) IF (key<>2) OR (code<>0) THEN RETURN 0 ENDIF RETURN item'),
+            ('copy-count', pick, 'VAR q:QUEUE_TYPE buf,copied:ARRAY[2] OF INTEGER key,code,n:INTEGER',
+             'INIT_QUEUE(q) APPEND_QUEUE(1,q,buf,key,code) APPEND_QUEUE(2,q,buf,key,code) copied[2]=99 '
+             'COPY_QUEUE(q,buf,0,pick(settings)-1,copied,n,code) '
+             'IF code<>0 THEN RETURN 0 ENDIF IF (n=1) AND (copied[2]<>99) THEN RETURN 0 ENDIF RETURN copied[1]'),
+            ('full-and-empty', pick, 'VAR q:QUEUE_TYPE buf:ARRAY[1] OF INTEGER first,attempt,key,code,item:INTEGER',
+             'INIT_QUEUE(q) APPEND_QUEUE(pick(settings),q,buf,first,code) attempt=87 '
+             'APPEND_QUEUE(9,q,buf,attempt,code) IF (code<>2) OR (attempt<>87) THEN RETURN 0 ENDIF '
+             'GET_QUEUE(q,buf,item,key,code) GET_QUEUE(q,buf,item,key,code) '
+             'IF (first<>1) OR (key<>1) OR (code<>61002) THEN RETURN 0 ENDIF RETURN item'),
+            ('computed-queue', pick, 'VAR items:ARRAY[2] OF QUEUE_TYPE rows:ARRAY[2,2] OF INTEGER '
+             'codes:ARRAY[2] OF INTEGER key,item:INTEGER',
+             'INIT_QUEUE(items[pick(settings)]) APPEND_QUEUE(pick(settings),items[pick(settings)],'
+             'rows[pick(settings)],key,codes[pick(settings)]) '
+             'GET_QUEUE(items[pick(settings)],rows[pick(settings)],item,key,codes[pick(settings)]) '
+             'IF codes[pick(settings)]<>0 THEN RETURN 0 ENDIF RETURN item'),
+            ('returned-queue', pick + ' ROUTINE build(slot:INTEGER):QUEUE_TYPE VAR q:QUEUE_TYPE '
+             'buf:ARRAY[1] OF INTEGER key,code:INTEGER '
+             'BEGIN INIT_QUEUE(q) APPEND_QUEUE(slot,q,buf,key,code) RETURN q END build',
+             'VAR q:QUEUE_TYPE buf:ARRAY[1] OF INTEGER item,key,code:INTEGER',
+             'q=build(pick(settings)) IF UNINIT(q) THEN RETURN 0 ENDIF '
+             'GET_QUEUE(q,buf,item,key,code) IF (key<>1) OR (code<>0) THEN RETURN 0 ENDIF RETURN item'),
+            ('private-queue', pick + ' ROUTINE consume(q:QUEUE_TYPE):INTEGER VAR buf:ARRAY[1] OF INTEGER '
+             'item,key,code:INTEGER BEGIN GET_QUEUE(q,buf,item,key,code) RETURN item END consume',
+             'VAR q:QUEUE_TYPE buf:ARRAY[1] OF INTEGER item,key,code,chosen:INTEGER',
+             'INIT_QUEUE(q) APPEND_QUEUE(pick(settings),q,buf,key,code) chosen=consume((q)) '
+             'GET_QUEUE(q,buf,item,key,code) IF (code<>0) OR (item<>chosen) THEN RETURN 0 ENDIF RETURN item'),
         ):
             library = self.module(
                 'LIB', declarations=record,
@@ -6475,6 +6506,57 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(values['QUEUES'], [
                     dict(initialized=queue['initialized'], entries=queue['entries']) for queue in queues
                 ])
+
+    def test_linked_file_index_tracks_saved_queue_order_across_branches(self):
+        signature = 'ROUTINE slot_for(early:BOOLEAN; source:QUEUE_TYPE):INTEGER'
+        receiver = 'bank[slot_for(early,origin)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE {receiver}('RB','payload') READ {receiver}(result) CLOSE FILE {receiver}",
+            'VAR origin:QUEUE_TYPE bank:ARRAY[2] OF FILE early:BOOLEAN result:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines='ROUTINE prepare(source:QUEUE_TYPE; early:BOOLEAN):QUEUE_TYPE '
+                            'VAR q:QUEUE_TYPE buf:ARRAY[2] OF INTEGER item,key,code:INTEGER '
+                            'BEGIN q=source IF early THEN RETURN q ENDIF GET_QUEUE(q,buf,item,key,code) '
+                            'RETURN q END prepare '
+                            + signature + ' VAR q:QUEUE_TYPE buf:ARRAY[2] OF INTEGER item,key,code:INTEGER '
+                            'BEGIN q=prepare(source,early) GET_QUEUE(q,buf,item,key,code) '
+                            'IF code<>0 THEN RETURN 0 ENDIF RETURN key END slot_for',
+        )
+        saved = dict(program='MAIN', path='ORIGIN', type=['QUEUE_TYPE'],
+                     value=dict(initialized=True, sequence=2, entries=[[1, 41], [2, 73]]))
+        doc = self.create(main, library, discover=True, context=dict(
+            variables=[saved], files={'payload': {'hex': '29000000'}},
+        ))
+        report = doc['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertIn(dict(program='MAIN', path='ORIGIN', type=['QUEUE_TYPE']), report['binding_storage'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('EARLY', 'required')])
+        for early in (False, True):
+            with self.subTest(early=early):
+                runner.save_input_value(self.document, ('variable', 'MAIN', 'EARLY'), 'BOOLEAN', json.dumps(early),
+                                        expected=self.document.read_bytes())
+                result = runner.run_document(self.document)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['ORIGIN']['entries'], [[1, 41], [2, 73]])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
+    def test_linked_file_index_leaves_queue_backing_mismatch_partial(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[slot_for()]('RB','payload') CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines=signature + ' VAR q:QUEUE_TYPE buf,other:ARRAY[1] OF INTEGER item,key,code:INTEGER '
+                            'BEGIN INIT_QUEUE(q) APPEND_QUEUE(1,q,buf,key,code) '
+                            'GET_QUEUE(q,other,item,key,code) RETURN 1 END slot_for',
+        )
+        doc = self.create(main, library, discover=True, context={'files': {'payload': {'hex': '29000000'}}})
+        self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('original backing ARRAY', result['error']['message'])
 
     def test_linked_file_index_leaves_invalid_queue_selection_partial(self):
         receiver = 'bank[slot_for(enabled)]'
@@ -7596,7 +7678,11 @@ class SavedProjectTests(unittest.TestCase):
             ('INIT_QUEUE(queues[sample()]) RETURN 1', 'PAUSE ', 2),
             ('IF UNINIT(queues[sample()]) THEN RETURN 1 ENDIF RETURN 1', '', 4),
             ('IF UNINIT(queues[sample()]) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
-            ('APPEND_QUEUE(1,queues[1],slots,n,i) RETURN 1', '', 2),
+            ('APPEND_QUEUE(1,queues[1],slots,n,i) RETURN 1', '', 4),
+            ('APPEND_QUEUE(sample(),queues[1],slots,n,i) RETURN 1', '', 4),
+            ('APPEND_QUEUE(sample(),queues[1],slots,n,i) RETURN 1', 'PAUSE ', 2),
+            ('COPY_QUEUE(queues[1],slots,0,sample(),copied,n,i) RETURN 1', '', 4),
+            ('COPY_QUEUE(queues[1],slots,0,sample(),copied,n,i) RETURN 1', 'PAUSE ', 2),
             ('RETURN PATH_LEN(routes[sample()])+1', '', 4),
             ('RETURN PATH_LEN(routes[sample()])+1', 'PAUSE ', 2),
             ('APPEND_NODE(route,i) RETURN PATH_LEN(route)', '', 4),
@@ -7656,7 +7742,7 @@ class SavedProjectTests(unittest.TestCase):
                     f'BEGIN {pause}cell[1]=1 RETURN cell END make_array '
                     f'ROUTINE make_path:route_t VAR v:route_t BEGIN {pause}RETURN v END make_path '
                     f'ROUTINE prepare(cells:ARRAY[1] OF INTEGER) BEGIN {pause}cells[1]=1 END prepare '
-                    'ROUTINE slot_for:INTEGER VAR i:INTEGER slots:ARRAY[1] OF INTEGER '
+                    'ROUTINE slot_for:INTEGER VAR i:INTEGER slots,copied:ARRAY[1] OF INTEGER '
                     'rows:ARRAY[1] OF item_t points:ARRAY[1] OF VECTOR route:route_t '
                     'queues:ARRAY[1] OF QUEUE_TYPE routes:ARRAY[1] OF route_t item:item_t '
                     f'BEGIN n=0 {header} END slot_for '
