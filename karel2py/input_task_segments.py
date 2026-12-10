@@ -319,8 +319,11 @@ def _file_index_routine_operands(scope, routine, tick):
         statement = statements.pop()
         kind, args = statement['kind'], statement['args']
         if kind == 'assign':
-            target = args[0]
+            target, source = args
             spec = scope.reference_schema(target, staged=True)
+            if _selector_path_reference(scope, target) and _selector_path_value(scope, source):
+                operands.extend((arg, False) for arg in args)
+                continue
             if not spec or not task_data_storage(spec) or scope.path_storage(target):
                 return None
             if spec[0] in TASK_DATA_AGGREGATES:
@@ -396,9 +399,22 @@ def _selector_path_reference(scope, target):
     return bool(spec and spec[0] == 'PATH' and path_task_storage(_selector_storage_schema(scope, target)))
 
 
+def _selector_path_value(scope, operand):
+    return (_selector_path_reference(scope, operand)
+            or _direct_routine_call(scope.plan, operand, results={'PATH'}) is not None)
+
+
 def _selector_path_query(scope, call):
     return (call['value'] in ('PATH_LEN', 'NODE_SIZE') and len(call['args']) == 1
-            and _selector_path_reference(scope, call['args'][0]))
+            and _selector_path_value(scope, call['args'][0]))
+
+
+def _selector_path_copy(scope, call):
+    if not path_copy_task_call(scope.plan, call):
+        return False
+    source, _, _, target, status, *_ = call['args']
+    return (_selector_path_value(scope, source) and _selector_path_reference(scope, target)
+            and scope.reference_schema(status, staged=True) == ['INTEGER'])
 
 
 def selector_path_edit(scope, call):
@@ -439,7 +455,8 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         pending.extend((scope, operand, False, active) for operand in node['args'])
         if interface is None:
             if procedure:
-                if not (_selector_init_queue(scope, node) or selector_path_edit(scope, node)):
+                if not (_selector_init_queue(scope, node) or selector_path_edit(scope, node)
+                        or _selector_path_copy(scope, node)):
                     return False
             elif not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
                       or _selector_uninit(scope, node) or _selector_path_query(scope, node)):
@@ -449,7 +466,9 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         if routine is None:
             return False
         result = routine['result']
-        if procedure != (result is None) or result is not None and not task_data_storage(result):
+        if procedure != (result is None) or result is not None and not (
+            task_data_storage(result) or result[0] == 'PATH'
+        ):
             return False
         formals, passing = routine['parameters'], node.get('passing', ())
         if len(formals) != len(passing) or any(

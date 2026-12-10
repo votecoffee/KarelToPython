@@ -1320,7 +1320,13 @@ come from a complete seed, including an opted-in compatible record
 conversion. Discovery captures the seed before evaluating the status
 reference and conversion flag. `PATH_LEN` keeps node counts separate by
 branch and preserves saved path bindings. `NODE_SIZE` uses the declared
-node layout. Neither query reads node fields.
+node layout. Neither query reads node fields when applied to storage.
+A selector can also copy a whole path or a forward or reversed range
+with `COPY_PATH`. Compatible record conversions are checked when they
+can run without a robot model. Rejected bounds leave the destination
+intact and set status 2. Discovery preserves the captured source when a
+later argument replaces it. A non-suspending helper can return a path
+for copying, assignment to a path of the same type, or a metadata query.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

@@ -6181,7 +6181,8 @@ class SavedProjectTests(unittest.TestCase):
     def test_linked_file_index_tracks_path_lengths_and_node_edits(self):
         types = ('TYPE pick_t=STRUCTURE enabled:BOOLEAN ENDSTRUCTURE '
                  'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
-                 'TYPE source_t=STRUCTURE amount:REAL ENDSTRUCTURE route_t=PATH NODEDATA=node_t')
+                 'TYPE source_t=STRUCTURE amount:REAL ENDSTRUCTURE '
+                 'TYPE route_t=PATH NODEDATA=node_t real_route_t=PATH NODEDATA=source_t')
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']]]]
         signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
         pick = ('ROUTINE pick(settings:pick_t):INTEGER BEGIN USING settings DO '
@@ -6223,6 +6224,35 @@ class SavedProjectTests(unittest.TestCase):
              'IF (code<>0) OR (seed.amount<>9.0) THEN RETURN 0 ENDIF RETURN route[1].amount'),
             ('node-size', pick, 'VAR items:ARRAY[2] OF route_t slot:INTEGER',
              'slot=pick(settings) IF NODE_SIZE(items[slot])<>4 THEN RETURN 0 ENDIF RETURN slot'),
+            ('reversed-copy', pick, 'VAR origin,dest:route_t item:node_t code:INTEGER',
+             'item.amount=1 APPEND_NODE(origin,item,code) item.amount=2 APPEND_NODE(origin,item,code) '
+             'COPY_PATH(origin,pick(settings)+0,1,dest,code) '
+             'IF code<>0 THEN RETURN 0 ENDIF RETURN dest[1].amount'),
+            ('borrowed-conversion', pick + ' ROUTINE move_rows(origin:real_route_t; dest:route_t; slot:INTEGER) '
+             'VAR code:INTEGER BEGIN COPY_PATH(origin,slot,slot,dest,code,TRUE) END move_rows',
+             'VAR origin:real_route_t dest:route_t item:source_t code:INTEGER',
+             'item.amount=1.75 APPEND_NODE(origin,item,code) item.amount=2.75 APPEND_NODE(origin,item,code) '
+             'move_rows(origin,dest,pick(settings)) RETURN dest[1].amount'),
+            ('rejected-copy', '', 'VAR origin,dest:route_t item:node_t code:INTEGER',
+             'item.amount=1 IF NOT settings.enabled THEN item.amount=2 ENDIF APPEND_NODE(dest,item,code) '
+             'COPY_PATH(origin,1,1,dest,code) IF code<>2 THEN RETURN 0 ENDIF RETURN dest[1].amount'),
+            ('returned-copy', pick + ' ROUTINE build(slot:INTEGER):route_t VAR rows:route_t item:node_t code:INTEGER '
+             'BEGIN item.amount=slot APPEND_NODE(rows,item,code) RETURN rows END build',
+             'VAR dest:route_t code:INTEGER',
+             'COPY_PATH(build(pick(settings)),0,0,dest,code) '
+             'IF (code<>0) OR (PATH_LEN(dest)<>1) THEN RETURN 0 ENDIF RETURN dest[1].amount'),
+            ('returned-assignment', pick + ' ROUTINE build(slot:INTEGER):route_t VAR rows:route_t item:node_t code:INTEGER '
+             'BEGIN item.amount=slot APPEND_NODE(rows,item,code) RETURN rows END build',
+             'VAR dest:route_t',
+             'dest=build(pick(settings)) '
+             'IF (NODE_SIZE(build(9))<>4) OR (PATH_LEN(build(9))<>1) THEN RETURN 0 ENDIF RETURN dest[1].amount'),
+            ('captured-copy-source', 'ROUTINE swap(v:route_t; replacement:route_t):INTEGER VAR code:INTEGER '
+             'BEGIN COPY_PATH(replacement,0,0,v,code) IF code<>0 THEN RETURN 0 ENDIF RETURN 1 END swap',
+             'VAR origin,replacement,dest:route_t item:node_t code:INTEGER',
+             'item.amount=1 IF NOT settings.enabled THEN item.amount=2 ENDIF APPEND_NODE(origin,item,code) '
+             'item.amount=9 APPEND_NODE(replacement,item,code) '
+             'COPY_PATH(origin,swap(origin,replacement),1,dest,code) '
+             'IF (code<>0) OR (origin[1].amount<>9) THEN RETURN 0 ENDIF RETURN dest[1].amount'),
         ):
             library = self.module(
                 'LIB', declarations=types,
@@ -6245,6 +6275,36 @@ class SavedProjectTests(unittest.TestCase):
                     values = result['programs']['MAIN']['values']
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_keeps_returned_paths_on_their_branches(self):
+        types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=node_t')
+        signature = 'ROUTINE slot_for(early:BOOLEAN):INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[slot_for(early)]('RB','payload') "
+                    'READ bank[slot_for(early)](result) CLOSE FILE bank[slot_for(early)]',
+            'VAR bank:ARRAY[2] OF FILE early:BOOLEAN result:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', declarations=types,
+            routines='ROUTINE build(early:BOOLEAN):route_t VAR rows:route_t item:node_t code:INTEGER '
+                     'BEGIN item.amount=1 APPEND_NODE(rows,item,code) IF early THEN RETURN rows ENDIF '
+                     'item.amount=2 APPEND_NODE(rows,item,code) RETURN rows END build '
+                     + signature + ' VAR dest:route_t code:INTEGER '
+                     'BEGIN COPY_PATH(build(early),0,0,dest,code) '
+                     'IF code<>0 THEN RETURN 0 ENDIF RETURN PATH_LEN(dest) END slot_for',
+        )
+        doc = self.create(main, library, discover=True, context={'files': {'payload': {'hex': '29000000'}}})
+        report = doc['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('EARLY', 'required')])
+        for early in (False, True):
+            with self.subTest(early=early):
+                runner.save_input_value(self.document, ('variable', 'MAIN', 'EARLY'), 'BOOLEAN', json.dumps(early),
+                                        expected=self.document.read_bytes())
+                result = runner.run_document(self.document)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
 
     def test_linked_file_index_leaves_incomplete_path_seed_partial(self):
         types = ('TYPE node_t=STRUCTURE amount:INTEGER other:INTEGER ENDSTRUCTURE '
@@ -7544,6 +7604,10 @@ class SavedProjectTests(unittest.TestCase):
             ('APPEND_NODE(routes[sample()],i) RETURN PATH_LEN(route)+1', 'PAUSE ', 2),
             ('INSERT_NODE(route,sample(),i) RETURN 1', '', 4),
             ('INSERT_NODE(route,sample(),i) RETURN 1', 'PAUSE ', 2),
+            ('COPY_PATH(route,sample(),1,routes[1],i) RETURN 1', '', 4),
+            ('COPY_PATH(route,sample(),1,routes[1],i) RETURN 1', 'PAUSE ', 2),
+            ('RETURN NODE_SIZE(make_path())-3', '', 4),
+            ('RETURN NODE_SIZE(make_path())-3', 'PAUSE ', 2),
             ('DELETE_NODE(route,1,slots[sample()]) RETURN 1', '', 4),
             ('DELETE_NODE(route,1,slots[sample()]) RETURN 1', 'PAUSE ', 2),
             ('item.selected=sample() APPEND_NODE(route,item,i) RETURN 1', '', 4),
@@ -7590,6 +7654,7 @@ class SavedProjectTests(unittest.TestCase):
                     'ROUTINE from_file(handle:FILE):INTEGER BEGIN RETURN 1 END from_file '
                     f'ROUTINE make_array:ARRAY[1] OF INTEGER VAR cell:ARRAY[1] OF INTEGER '
                     f'BEGIN {pause}cell[1]=1 RETURN cell END make_array '
+                    f'ROUTINE make_path:route_t VAR v:route_t BEGIN {pause}RETURN v END make_path '
                     f'ROUTINE prepare(cells:ARRAY[1] OF INTEGER) BEGIN {pause}cells[1]=1 END prepare '
                     'ROUTINE slot_for:INTEGER VAR i:INTEGER slots:ARRAY[1] OF INTEGER '
                     'rows:ARRAY[1] OF item_t points:ARRAY[1] OF VECTOR route:route_t '
