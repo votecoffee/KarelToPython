@@ -6308,6 +6308,54 @@ class SavedProjectTests(unittest.TestCase):
                     changed = values['CHOICES'][1][0] if name == 'matrix' else values['CHOICES'][0]['SPARE']
                     self.assertEqual(changed, 'MARK')
 
+    def test_linked_file_index_preserves_select_domain_before_a_label_write(self):
+        for case, kind, spec, when, marker, alternate, seeds, expected_cell, complete in (
+            ('exclusion', 'STRING[4]', ['STRING', 4], "cell<>'A'", "'A'", "'B'", ('Q', 'A'), 'A', True),
+            ('string-order', 'STRING[4]', ['STRING', 4], "cell<'M'", "'Z'", "'Q'", ('B', 'Q'), 'Z', True),
+            ('integer-range', 'INTEGER', ['INTEGER'], 'cell<0', '0', '1', (-7, 9), 0, True),
+            ('integer-window', 'INTEGER', ['INTEGER'], '(cell>=1) AND (cell<=2)', '3', '0', (2, 9), 3, True),
+            ('overlap', 'STRING[4]', ['STRING', 4], "cell>='A'", "'A'", "'B'", ('A', 'Q'), 'A', False),
+        ):
+            routines = (
+                f'ROUTINE label_for(cell:{kind}; changed:BOOLEAN):{kind} BEGIN '
+                f'IF {when} THEN changed=TRUE cell={marker} RETURN {marker} ENDIF '
+                f'changed=FALSE RETURN {alternate} END label_for '
+                'ROUTINE slot_for(picked:INTEGER):INTEGER VAR changed:BOOLEAN BEGIN '
+                'SELECT tag OF CASE(label_for(tag,changed)): '
+                'IF changed THEN picked=3 ELSE picked=2 ENDIF '
+                'ELSE: IF changed THEN picked=1 ELSE picked=2 ENDIF ENDSELECT RETURN picked END slot_for'
+            )
+            main = self.module(
+                'MAIN', "OPEN FILE bank[slot_for(slot)]('RB','payload') SET_FILE_POS(bank[slot],4,status) "
+                        'READ bank[slot](result) CLOSE FILE bank[slot] '
+                        f'IF slot=1 THEN IF tag={marker} THEN result=result+1 ELSE result=bad ENDIF '
+                        'ELSE result=result+2 ENDIF',
+                f'VAR tag:{kind} bank:ARRAY[2] OF FILE slot,status,result,bad:INTEGER', routines,
+            )
+            for index, seed in enumerate(seeds):
+                with self.subTest(case=case, seed=seed):
+                    doc = self.folder / f'select-domain-{case}-{index}.run.json'
+                    context = dict(variables=[dict(program='MAIN', path='TAG', type=spec, value=seed)],
+                                   files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertEqual(report['complete'], complete, report['unresolved'])
+                    if complete:
+                        self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                    else:
+                        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+                    result = runner.run_document(doc)['results']
+                    if case == 'overlap' and index == 0:
+                        self.assertEqual(result['status'], 'failed')
+                        self.assertIn('array index 3 outside 1..2', result['error']['message'].lower())
+                    else:
+                        modified = index == 0 or case == 'overlap'
+                        self.assertEqual(result['status'], 'completed', result['error'])
+                        values = result['programs']['MAIN']['values']
+                        self.assertEqual((values['SLOT'], values['STATUS'], values['RESULT'], values['TAG']),
+                                         (1, 0, 74, expected_cell) if modified else (2, 0, 75, seed))
+
     def test_linked_file_index_keeps_proven_select_value_after_two_label_writes(self):
         for selector, declaration, path, spec, initial, expected_cell, first, other, changed, final, later in (
             ('tags[1]', 'tags:ARRAY[2] OF STRING[4]', 'TAGS', ['ARRAY', 2, ['STRING', 4]],

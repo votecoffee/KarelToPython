@@ -246,7 +246,11 @@ class _TaskSelect:
 @dataclass(frozen=True)
 class _SelectSnapshot:
     owner: str
-    value: bool | int | float | str
+    constant: object
+    choices: tuple
+    integer_bounds: tuple[int, int] | None
+    string_exclusions: frozenset[str]
+    string_range: tuple[str, str] | None
 
 
 @dataclass(frozen=True)
@@ -592,7 +596,7 @@ class _Flow:
     # Directed keys record <=, strengthened to < when the value is True.
     string_orders: dict = field(default_factory=dict)
     string_order_widths: dict = field(default_factory=dict)
-    # After a label writes to the source, retain only a proven old value.
+    # After a label writes to the source, retain facts from before the write.
     select_sources: dict[object, _Location | _SelectSnapshot] = field(default_factory=dict)
 
     def copy(self):
@@ -1913,11 +1917,12 @@ class _Analyzer(TeachDiscovery):
             written = {leaf.key for leaf in leaves}
             for capture, source in tuple(flow.select_sources.items()):
                 if isinstance(source, _Location) and source.key in written:
-                    previous = flow.constants.get(source.key, UNKNOWN)
-                    if type(previous) in (bool, int, float, str):
-                        flow.select_sources[capture] = _SelectSnapshot(source.owner, previous)
-                    else:
-                        del flow.select_sources[capture]
+                    key = source.key
+                    flow.select_sources[capture] = _SelectSnapshot(
+                        source.owner, flow.constants.get(key, UNKNOWN), flow.scalar_choices.get(key, ()),
+                        flow.integer_bounds.get(key), flow.string_exclusions.get(key, frozenset()),
+                        flow.string_ranges.get(key),
+                    )
             if flow.string_relations or flow.string_orders:
                 self.detach_string_facts(flow, written)
         for leaf in leaves:
@@ -8662,11 +8667,19 @@ class _Analyzer(TeachDiscovery):
 
     def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine, rules=None, retained_source=None):
         source = node['args'][0]
-        location = retained_source
+        snapshot = retained_source if isinstance(retained_source, _SelectSnapshot) else None
+        location = retained_source if snapshot is None else None
+        if snapshot is not None:
+            # These facts belong to the captured value. The live cell may
+            # already have been read or written again by later labels.
+            refine = False
+            value = replace(value, constant=snapshot.constant,
+                            scalar_choices=snapshot.choices or value.scalar_choices,
+                            integer_bounds=snapshot.integer_bounds or value.integer_bounds)
         if location is None and refine:
             location = self.task_select_location(source, flow)
         operand = self.task_file_guard_operand(source, scope) if refine else None
-        if retained_source is not None:
+        if isinstance(retained_source, _Location):
             # Guards inside a label can narrow the captured value when its
             # source cell has remained unchanged.
             key = retained_source.key
@@ -8679,24 +8692,30 @@ class _Analyzer(TeachDiscovery):
             states = ((_Value(closed, spec=['BOOLEAN']), branch, required)
                       for closed, branch, required in self.task_file_guard_paths(operand, flow, set()))
 
-        arms = self.task_select_arms(node, labels, states, location=location, refine=refine)
+        arms = self.task_select_arms(node, labels, states, location=location, refine=refine, snapshot=snapshot)
         call = self.task_predicate_call(blocks, file_only=True) if rules is not None else None
         if call is not None:
             return self.run_task_predicate_returns(blocks, flow, rules, arms, *call)
         self.run_task_branches(blocks, flow, scope, arms)
         return None
 
-    def task_select_arms(self, node, labels, states, *, location=None, refine=False):
+    def task_select_arms(self, node, labels, states, *, location=None, refine=False, snapshot=None):
         cases = node['args'][1]
         for selected, candidate, required in states:
             excluded, capacity, bounds = frozenset(), None, None
+            values = None
             if location is not None and location.spec[0] == 'STRING':
                 values, excluded, capacity, bounds = self.task_string_constraints(location, selected, candidate)
-                if values == ():
-                    continue
-                if values is not None:
-                    selected = replace(selected)
-                    self.set_string_fact_values(selected, values)
+            elif snapshot is not None and selected.spec and selected.spec[0] == 'STRING':
+                capacity = self.task_guard_string_capacity(selected)
+                excluded = snapshot.string_exclusions
+                values, bounds = self.restrict_string_facts(scalar_options(selected) or None, excluded,
+                                                            snapshot.string_range, capacity)
+            if values == ():
+                continue
+            if values is not None:
+                selected = replace(selected)
+                self.set_string_fact_values(selected, values)
             for path in self.task_select_paths(node, selected, labels, excluded_strings=excluded,
                                                string_capacity=capacity, string_range=bounds):
                 if path.arm is None and not node['has_else']:
@@ -8764,12 +8783,7 @@ class _Analyzer(TeachDiscovery):
             if selection.captured_labels is not None:
                 refine = self.task_select_labels_are_read_only(selection.labels, scope)
                 retained = flow.select_sources.pop(selection.source_capture, None)
-                selected = selection.selected
-                if isinstance(retained, _SelectSnapshot):
-                    selected = replace(selected, constant=retained.value, scalar_choices=(), integer_bounds=None)
-                    retained = None
-                    refine = False
-                return self.run_task_select_paths(blocks, flow, scope, node, selected,
+                return self.run_task_select_paths(blocks, flow, scope, node, selection.selected,
                                                   selection.captured_labels, refine=refine, rules=rules,
                                                   retained_source=retained)
             elif selection.match is not None:
