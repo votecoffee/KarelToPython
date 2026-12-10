@@ -24,7 +24,7 @@ from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, U
 from .input_guards import (
     GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
     comparison_paths, guard_index_names, guard_index_routine, guard_integer_index_key, guard_paths, guard_reads_call,
-    guard_repeat_captures, storage_projection,
+    guard_reads_port, guard_repeat_captures, storage_projection,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
@@ -5532,7 +5532,7 @@ class _Analyzer(TeachDiscovery):
                 return None, None
             child = suspension.flow.copy() if suspension is not None else _Flow()
             if shared is not None:
-                self.refresh_task_shared(child, shared)
+                self.refresh_task_shared(child, shared, resumed=suspension is not None)
             blocks = list(suspension.blocks) if suspension is not None else [(plan['body'], 0)]
             self.task_blocks = blocks
             self.frames = [block.frame for block in blocks if isinstance(block, _TaskRoutine)]
@@ -5548,12 +5548,16 @@ class _Analyzer(TeachDiscovery):
             self.frames, self.exits, self.capture_values = caller_frames, caller_exits, caller_values
             self.checked_child_segment, self.task_blocks = caller_checked_segment, caller_blocks
 
-    @staticmethod
-    def refresh_task_shared(child, shared):
+    def refresh_task_shared(self, child, shared, *, resumed):
         child.teach = shared.teach.copy()
         child.program_attributes = shared.program_attributes.copy()
         child.requested_tasks = shared.requested_tasks.copy()
         child.task_file_outputs = shared.task_file_outputs
+        if resumed:
+            # Another task can change a live port during the pause. Booleans
+            # already stored in the child's variables keep their own values.
+            self.invalidate_bank_constants('port', child)
+            child.port_simulation = {None: UNKNOWN}
 
     def discover_staged_entry(self, flow, rules):
         """Attempt a synchronous entry with checked collection operations."""
@@ -5703,26 +5707,25 @@ class _Analyzer(TeachDiscovery):
                             return suspension
                         continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'assign':
-                continuation = self.task_file_flag_assignment(blocks, scope, node)
+                continuation = self.task_guard_assignment(blocks, scope, node)
                 if continuation is not None:
-                    guard, selection, window = continuation
-                    suspension = self.run_task_file_flag_assignment(
-                        blocks, child, rules, node, guard, selection, window)
+                    suspension = self.run_task_guard_assignment(blocks, child, rules, node, *continuation)
                     if suspension is not None:
                         return suspension
                     continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'select':
-                if self.task_predicate_call(blocks, file_only=True) is not None:
-                    self.start_task_statement(blocks, child, scope, node, stage_select=True)
-                    continue
+                call = self.task_predicate_call(blocks, file_only=True)
                 guard = self.task_guard(node['args'][0], scope)
-                if guard_reads_call(guard, 'UNINIT'):
+                if guard_reads_port(guard) or call is None and guard_reads_call(guard, 'UNINIT'):
                     fixed = self.task_fixed_select(node, scope)
                     if fixed is not None:
-                        suspension = self.run_task_file_guard_select(blocks, child, rules, fixed, guard)
+                        suspension = self.run_task_guard_select(blocks, child, rules, fixed, guard, call=call)
                         if suspension is not None:
                             return suspension
                         continue
+                if call is not None:
+                    self.start_task_statement(blocks, child, scope, node, stage_select=True)
+                    continue
                 selector = self.task_guard_scalar_reference(node['args'][0], scope, scalar_types=('STRING',))
                 if selector is not None:
                     fixed = self.task_fixed_select(node, scope)
@@ -6696,7 +6699,7 @@ class _Analyzer(TeachDiscovery):
             self.refine_task_branch_value(branch, right, (limit,))
             yield from self.task_guard_integer_paths(left, left_fact, operator, limit, branch, required)
 
-    def task_file_flag_target(self, target, scope):
+    def task_guard_assignment_target(self, target, scope):
         if scope.reference_schema(target, staged=True) != ['BOOLEAN']:
             return None
         selectors = []
@@ -6721,18 +6724,20 @@ class _Analyzer(TeachDiscovery):
         # Use ordinary location lookup when every index is constant.
         return (target, tuple(reversed(selectors))) if dynamic else ()
 
-    def task_file_flag_assignment(self, blocks, scope, node):
+    def task_guard_assignment(self, blocks, scope, node):
         target, source = node['args']
-        selection = self.task_file_flag_target(target, scope)
+        selection = self.task_guard_assignment_target(target, scope)
         if selection is None:
             return None
         guard = self.task_guard(source, scope)
-        if not guard_reads_call(guard, 'UNINIT'):
+        port = guard_reads_port(guard)
+        if not port and not guard_reads_call(guard, 'UNINIT'):
             return None
-        window = self.task_file_outcome_window(blocks)
-        return (guard, selection, window) if window is not None else None
+        call = self.task_predicate_call(blocks, file_only=True) if port else None
+        window = self.task_file_outcome_window(blocks) if call is None else None
+        return (guard, selection, call, window) if call is not None or window is not None else None
 
-    def task_file_flag_locations(self, target, selection, flow, required):
+    def task_guard_assignment_locations(self, target, selection, flow, required):
         if not selection:
             return ((self.locate(target, flow, False), flow, required),)
         root, selectors = selection
@@ -6756,20 +6761,23 @@ class _Analyzer(TeachDiscovery):
             paths = next_paths
         return paths
 
-    def run_task_file_flag_assignment(self, blocks, flow, rules, node, guard, selection, window):
-        cases = []
+    def run_task_guard_assignment(self, blocks, flow, rules, node, guard, selection, call, window):
         target = node['args'][0]
-        for selected, branch, required in guard_paths(guard, flow, set(), self.task_guard_read, self.tick):
-            # The value is evaluated before resolving its destination.
-            for location, candidate, observed in self.task_file_flag_locations(target, selection, branch.copy(), required):
-                if (location is None or location.spec != ['BOOLEAN'] or location.kind not in ('local', 'variable')
-                        or location.path_slot is not None or location.retains_path_record):
-                    raise _TaskOrderUnknown()
-                self.write(location, _Value(selected, spec=['BOOLEAN']), candidate, node)
-                cases.append(((), candidate, observed))
-                if len(cases) > MAX_SERVICE_CASES:
-                    raise _TaskOrderUnknown()
-        return self.run_task_file_outcomes(blocks, flow, rules, window, cases)
+
+        def cases():
+            for selected, branch, required in guard_paths(guard, flow, set(), self.task_guard_read, self.tick):
+                # Evaluate the right-hand side before resolving its destination.
+                for location, candidate, observed in self.task_guard_assignment_locations(
+                        target, selection, branch.copy(), required):
+                    if (location is None or location.spec != ['BOOLEAN'] or location.kind not in ('local', 'variable')
+                            or location.path_slot is not None or location.retains_path_record):
+                        raise _TaskOrderUnknown()
+                    self.write(location, _Value(selected, spec=['BOOLEAN']), candidate, node)
+                    yield (), candidate, observed
+
+        if call is not None:
+            return self.run_task_predicate_returns(blocks, flow, rules, cases(), *call)
+        return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
 
     @staticmethod
     def refine_task_string_exclusions(flow, key, values):
@@ -7586,7 +7594,7 @@ class _Analyzer(TeachDiscovery):
         def cases():
             for outcome in suspension.file_outcomes:
                 branch = outcome.flow.copy()
-                self.refresh_task_shared(branch, shared)
+                self.refresh_task_shared(branch, shared, resumed=True)
                 if unchanged:
                     branch.task_file_outputs = outcome.flow.task_file_outputs
                 frames = (outcome.continuation,) if outcome.continuation is not None else ()
@@ -8736,12 +8744,14 @@ class _Analyzer(TeachDiscovery):
             return select_paths(labels, bounds=bounds, tick=self.tick)
         return select_paths(labels)
 
-    def run_task_file_guard_select(self, blocks, flow, rules, selection, guard):
+    def run_task_guard_select(self, blocks, flow, rules, selection, guard, *, call=None):
         labels = [(arm, (self.checked_select_value(label, 'BOOLEAN', source),))
                   for arm, source, label in selection.labels]
         paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
         states = ((_Value(selected, spec=['BOOLEAN']), branch, required) for selected, branch, required in paths)
         arms = self.task_select_arms(selection.node, labels, states)
+        if call is not None:
+            return self.run_task_predicate_returns(blocks, flow, rules, arms, *call)
         window = self.task_file_outcome_window(blocks)
         return self.run_task_file_outcomes(blocks, flow, rules, window, arms)
 

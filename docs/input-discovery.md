@@ -1401,6 +1401,14 @@ uses one cell, so the input template marks reads from
 alternative cells as conditional. Discovery stays partial when any
 reachable calculation can fail, any address may fall outside the bank,
 or the address set exceeds the analysis limit.
+A checked port condition can also be saved to a Boolean variable,
+array cell, or record field. Discovery keeps its possible values with
+the corresponding file state through a bounded sequence or synchronized
+child pause. The condition is evaluated before selecting its destination.
+On resume, the saved Boolean keeps its value and discovery treats live
+port values and simulation state as potentially changed by another task.
+Boolean `SELECT` can evaluate a checked port condition directly with
+constant labels and uses the first matching arm.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

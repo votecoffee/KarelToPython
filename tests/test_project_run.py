@@ -6686,6 +6686,125 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
 
+    def test_linked_file_index_preserves_saved_port_guard_values(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    'READ bank[slot_for()](result) CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR bank:ARRAY[2] OF FILE result:INTEGER', signature + ' FROM LIB',
+        )
+        files = {'data-a': {'hex': '29000000'}, 'data-z': {'hex': '53000000'}}
+        for name, storage, body, required in (
+            ('short-circuit', 'VAR saved:BOOLEAN',
+             'saved=DIN[GIN[1] MOD 2+1] AND (NOT DIN[(GIN[1] MOD 2)+1] AND DIN[3]) '
+             'IF saved THEN RETURN 0 ENDIF saved=DIN[GIN[1] MOD 2+1] '
+             'IF saved THEN RETURN 1 ENDIF RETURN 2',
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}),
+            ('array-destination', 'VAR flags:ARRAY[2] OF BOOLEAN slot:INTEGER',
+             'slot=GIN[1] MOD 2+1 flags[slot]=DIN[GIN[1] MOD 2+1] '
+             'SELECT flags[slot] OF CASE(TRUE): RETURN 1 ELSE: RETURN 2 ENDSELECT',
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}),
+            ('record-field', 'VAR cell:port_flag_t',
+             'cell.ready=DIN[GIN[1] MOD 2+1] IF cell.ready THEN RETURN 1 ENDIF RETURN 2',
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}),
+            ('direct-select', '',
+             'SELECT (DIN[GIN[1] MOD 2+1] AND NOT DIN[(GIN[1] MOD 2)+1]) OR DIN[GIN[1] MOD 2+1] OF '
+             'CASE(TRUE): RETURN 1 CASE(TRUE): RETURN 0 ELSE: RETURN 2 ENDSELECT',
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}),
+            ('snapshot', 'VAR saved:BOOLEAN',
+             'DOUT[1]=FALSE DOUT[2]=TRUE saved=DOUT[GOUT[1] MOD 2+1] '
+             'GOUT[1]=0 DOUT[2]=FALSE IF saved THEN RETURN 1 ENDIF RETURN 2',
+             {'GOUT[1]': 'required'}),
+        ):
+            library = self.module(
+                'LIB', declarations='TYPE port_flag_t=STRUCTURE ready:BOOLEAN ENDSTRUCTURE',
+                routines=f'{signature} {storage} BEGIN {body} END slot_for',
+            )
+            for odd, expected in ((True, 41), (False, 83)):
+                with self.subTest(name=name, odd=odd):
+                    ports = {
+                        'counts': {'GIN': 1, 'DIN': 2, 'DOUT': 2, 'GOUT': 1},
+                        'values': {'GIN': {'1': 123456788 + odd}, 'DIN': {'1': False, '2': True}, 'GOUT': {'1': int(odd)}},
+                    }
+                    target = self.folder / f'saved-port-{name}-{odd}.run.json'
+                    doc = create_project_document(
+                        [main, library], target, entry='MAIN', discover=True, context=dict(ports=ports, files=files),
+                    )
+                    report = doc['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], {row['code'] for row in report['unresolved']})
+                    self.assertEqual({row['path']: row['certainty'] for row in report['inputs']}, required)
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_saved_port_guard_keeps_selected_file_across_child_pause(self):
+        main = self.module('MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                                   "WAIT FOR PAUSE PROGRAM[2] DOUT[1]=TRUE DOUT[2]=FALSE CONT_TASK('CHILD',s)")
+        child = self.module(
+            'CHILD', 'ready=DOUT[GIN[1] MOD 2+1] '
+                     "IF ready THEN OPEN FILE left_file('RB','data-a') "
+                     "ELSE OPEN FILE right_file('RB','data-z') ENDIF PAUSE "
+                     'IF ready THEN READ left_file(result) CLOSE FILE left_file '
+                     'ELSE READ right_file(result) CLOSE FILE right_file ENDIF',
+            'VAR ready:BOOLEAN left_file,right_file:FILE result:INTEGER',
+        )
+        for odd, expected in ((True, 41), (False, 83)):
+            with self.subTest(odd=odd):
+                target = self.folder / f'saved-port-child-{odd}.run.json'
+                ports = {'counts': {'DOUT': 2, 'GIN': 1},
+                         'values': {'GIN': {'1': 123456788 + odd}, 'DOUT': {'1': False, '2': True}}}
+                files = {'data-a': {'hex': '29000000'}, 'data-z': {'hex': '53000000'}}
+                doc = create_project_document(
+                    [main, child], target, entry='MAIN', discover=True, context=dict(ports=ports, files=files),
+                )
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual({row['path'] for row in report['inputs']}, {'GIN[1]', 'DOUT[1]', 'DOUT[2]'})
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+    def test_linked_saved_port_guard_does_not_prove_a_live_port_unchanged_after_pause(self):
+        main = self.module('MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                                   "WAIT FOR PAUSE PROGRAM[2] DOUT[1]=FALSE CONT_TASK('CHILD',s)")
+        child = self.module(
+            'CHILD', "ready=DOUT[1] IF ready THEN OPEN FILE stream('RB','data') ENDIF PAUSE "
+                     'IF ready THEN READ stream(result) CLOSE FILE stream ENDIF '
+                     'IF ready AND NOT DOUT[1] THEN READ stream(result) ENDIF',
+            'VAR ready:BOOLEAN stream:FILE result:INTEGER',
+        )
+        files = {'data': {'hex': '29000000'}}
+        ports = {'counts': {'DOUT': 1}, 'values': {'DOUT': {'1': True}}}
+        doc = self.create(main, child, discover=True, context=dict(ports=ports, files=files))
+        report = doc['inputs']['template']['discovery']
+        self.assertTrue(any(row['code'] in {'file-state', 'file-transport', 'input-stream'}
+                            and row['location']['program'] == 'CHILD' for row in report['unresolved']),
+                        report['unresolved'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('FILE is not open', result['error']['message'])
+
+    def test_linked_saved_port_guard_keeps_possible_invalid_destination_partial(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') READ bank[slot_for()](result) CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE result:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines=signature + ' VAR flags:ARRAY[1] OF BOOLEAN slot:INTEGER '
+                            'BEGIN slot=GIN[1] MOD 2 flags[slot]=DIN[1] '
+                            'IF flags[1] THEN RETURN 1 ENDIF RETURN 0 END slot_for',
+        )
+        context = dict(files={'payload': {'hex': '29000000'}},
+                       ports={'counts': {'DIN': 1, 'GIN': 1},
+                              'values': {'DIN': {'1': True}, 'GIN': {'1': 123456789}}})
+        doc = self.create(main, library, discover=True, context=context)
+        self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
     def test_linked_file_index_keeps_different_computed_port_guards_independent(self):
         signature = 'ROUTINE slot_for:INTEGER'
         main = self.module(

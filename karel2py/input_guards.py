@@ -60,11 +60,21 @@ class GuardIndexRoutine:
     body: list
 
 
-def guard_reads_call(guard, name):
+def guard_reads(guard, matches):
     if isinstance(guard, GuardRead):
-        return guard.source['kind'] == 'call' and guard.source['value'] == name
-    return isinstance(guard, GuardLogic) and (
-        guard_reads_call(guard.left, name) or guard_reads_call(guard.right, name))
+        return matches(guard)
+    if isinstance(guard, (GuardLogic, GuardComparison)):
+        return guard_reads(guard.left, matches) or guard_reads(guard.right, matches)
+    return False
+
+
+def guard_reads_call(guard, name):
+    return guard_reads(guard, lambda operand: operand.source['kind'] == 'call' and operand.source['value'] == name)
+
+
+def guard_reads_port(guard):
+    return guard_reads(guard, lambda operand: operand.projection is not None
+                       and isinstance(operand.projection[0], GuardPortProjection))
 
 
 def guard_integer_index_key(node, tick, depth):
