@@ -6178,6 +6178,93 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_keeps_bitwise_and_computed_array_selections(self):
+        record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN unused:INTEGER ENDSTRUCTURE'
+        spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['UNUSED', ['INTEGER']]]]
+        signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
+        pick = ('ROUTINE pick(settings:pick_t; selected:INTEGER):INTEGER BEGIN USING settings DO '
+                'IF enabled THEN selected=1 ELSE selected=2 ENDIF RETURN selected ENDUSING END pick')
+        for case, helpers, locals_, body in (
+            ('bitwise', '', '', 'USING settings DO IF enabled THEN RETURN -3 ENDIF RETURN -2 ENDUSING'),
+            ('eager-bitwise', 'ROUTINE mask(settings:pick_t):INTEGER BEGIN USING settings DO '
+             'IF enabled THEN RETURN 0 ENDIF RETURN 1 ENDUSING END mask '
+             'ROUTINE mark(visits:INTEGER):INTEGER BEGIN visits=visits+1 RETURN 1 END mark', '',
+             'RETURN (mask(settings) AND mark(visits))+1'),
+            ('indexed-read', pick, 'VAR data:ARRAY[2,2] OF INTEGER selected:INTEGER',
+             'data[1,2]=1 data[2,2]=2 RETURN data[pick(settings,selected),2]'),
+            ('indexed-write', 'ROUTINE destination(settings:pick_t; source,selected:INTEGER):INTEGER BEGIN '
+             'source=99 USING settings DO IF enabled THEN selected=1 ELSE selected=2 ENDIF ENDUSING '
+             'RETURN selected END destination', 'VAR data:ARRAY[2] OF INTEGER source,selected:INTEGER',
+             'source=7 data[destination(settings,source,selected)]=source RETURN (data[selected]-7)+selected'),
+            ('indexed-counter', pick, 'VAR counters:ARRAY[2] OF INTEGER selected,total:INTEGER',
+             'selected=0 total=0 FOR counters[pick(settings,selected)]=1 TO 2 DO total=total+selected ENDFOR '
+             'RETURN total DIV 2'),
+            ('indexed-reference', pick + ' ROUTINE move_cursor(selected:INTEGER):INTEGER '
+             'BEGIN selected=3 RETURN 0 END move_cursor '
+             'ROUTINE use_cell(cell,extra,observed:INTEGER) BEGIN cell=cell+extra observed=cell END use_cell',
+             'VAR data:ARRAY[3] OF INTEGER selected,observed:INTEGER',
+             'data[1]=1 data[2]=2 use_cell(data[pick(settings,selected)+0],move_cursor(selected),observed) '
+             'RETURN observed'),
+        ):
+            index = '(slot_for(settings,visits) AND 3) OR 0' if case == 'bitwise' else 'slot_for(settings,visits)'
+            receiver = f'bank[{index}]'
+            main = self.module(
+                'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                        f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+                record + ' VAR settings:pick_t bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+                signature + ' FROM LIB',
+            )
+            library = self.module(
+                'LIB', declarations=record,
+                routines=f'{helpers} {signature} {locals_} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for enabled in (False, True):
+                with self.subTest(case=case, enabled=enabled):
+                    doc = self.folder / f'file-selector-data-array-{case}-{enabled}.run.json'
+                    context = dict(variables=[
+                        dict(program='MAIN', path='SETTINGS', type=spec,
+                             value=dict(ENABLED=enabled, UNUSED={'uninitialized': True})),
+                    ], files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('SETTINGS.ENABLED', 'required')])
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    visits = 10 if case == 'eager-bitwise' else 5
+                    expected = dict(VISITS=visits, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_leaves_invalid_ordinary_array_subscript_partial(self):
+        receiver = 'bank[slot_for(enabled)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE bank[1]('RB','payload') READ {receiver}(result) CLOSE FILE bank[1]",
+            'VAR enabled:BOOLEAN bank:ARRAY[1] OF FILE result:INTEGER',
+            'ROUTINE pick(valid:BOOLEAN):INTEGER BEGIN IF valid THEN RETURN 1 ENDIF RETURN 3 END pick '
+            'ROUTINE slot_for(valid:BOOLEAN):INTEGER VAR data:ARRAY[2] OF INTEGER '
+            'BEGIN data[1]=1 data[2]=1 RETURN data[pick(valid)] END slot_for',
+        )
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                doc = self.folder / f'file-selector-data-array-bounds-{enabled}.run.json'
+                context = dict(variables=[dict(program='MAIN', path='ENABLED', type='BOOLEAN', value=enabled)],
+                               files={'payload': {'hex': '29000000'}})
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True, context=context,
+                )['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                result = runner.run_document(doc)['results']
+                if enabled:
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('array index 3 outside 1..2', result['error']['message'].lower())
+
     def test_linked_file_index_retains_helper_results_in_scalar_builtins(self):
         record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN unused:INTEGER ENDSTRUCTURE'
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['UNUSED', ['INTEGER']]]]
@@ -6985,6 +7072,10 @@ class SavedProjectTests(unittest.TestCase):
             ('FOR i=1 TO sample() DO n=n+1 ENDFOR RETURN 1', 'PAUSE ', 2),
             ('slots[sample()]=1 RETURN slots[1]', '', 4),
             ('slots[sample()]=1 RETURN slots[1]', 'PAUSE ', 2),
+            ('slots[1]=1 RETURN slots[sample()]', '', 4),
+            ('slots[1]=1 RETURN slots[sample()]', 'PAUSE ', 2),
+            ('RETURN sample() AND 1', '', 4),
+            ('RETURN sample() AND 1', 'PAUSE ', 2),
             ('FOR slots[sample()]=1 TO 2 DO n=n+1 ENDFOR RETURN 1', '', 4),
             ('FOR slots[sample()]=1 TO 2 DO n=n+1 ENDFOR RETURN 1', 'PAUSE ', 2),
             ('RETURN ARRAY_LEN(slots,sample())', '', 4),

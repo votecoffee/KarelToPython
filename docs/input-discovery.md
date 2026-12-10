@@ -1252,8 +1252,12 @@ synchronized pause falls between a seek and a read. Each selector runs in
 source order using current values. Checked scalar selectors can use
 `SELECT` and bounded `FOR`, `WHILE`, or `REPEAT` loops. Scalar assignments
 can target typed array cells and record fields. A bounded `FOR` can use an
-integral cell as its counter. Scalar selector routines can take ordinary
-arrays and records by reference or as private copies. They can call local
+integral cell as its counter. A helper's result can select an ordinary
+array cell for a read, an assignment, a `FOR` counter, or a reference
+argument. Discovery captures an assignment source before evaluating its
+destination and holds a selected reference while evaluating later
+arguments. Scalar selector routines can take ordinary arrays and
+records by reference or as private copies. They can call local
 or pinned linked procedures that cannot suspend and that operate on
 checked ordinary data. Discovery follows writes through reference
 parameters and keeps the writes from each branch together when the
@@ -1303,8 +1307,10 @@ references to the same cell share a value, including when the right-hand
 address depends on the left-hand operand. The same checks apply when a
 Boolean variable or cell saves the FILE state across a pause. The operand can be a declared FILE cell
 or a fixed FILE array cell selected by bounded subscripts. Each subscript
-must evaluate to an integer. Discovery supports arithmetic, integer bitwise
-operators, and checked scalar built-ins such as `ABS`, `ROUND`, `TRUNC`,
+must evaluate to an integer. Discovery follows helper results through
+arithmetic and integer bitwise expressions, with both operands of integer
+`AND` and `OR` evaluated in source order. It supports checked scalar
+built-ins such as `ABS`, `ROUND`, `TRUNC`,
 `SQRT`, and `STR_LEN`. Built-ins can consume branch-dependent helper
 results, including REAL and STRING results. Discovery evaluates arguments
 in source order, so later arguments see writes made by earlier helpers.

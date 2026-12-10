@@ -6767,7 +6767,8 @@ class _Analyzer(TeachDiscovery):
         return None
 
     def task_predicate_destination(self, blocks, depth, consumer, *, file_only=False):
-        call_argument = file_receiver = index_arithmetic = False
+        call_argument = file_receiver = index_arithmetic = ordinary_storage = False
+        argument_mode = 'value'
         while isinstance(consumer, (_TaskExpression, _TaskArguments, _TaskSelection, _TaskFile,
                                     _TaskResultSelection, _TaskArrayLength)):
             depth -= 1
@@ -6777,17 +6778,26 @@ class _Analyzer(TeachDiscovery):
             if isinstance(consumer, _TaskArguments):
                 index = len(consumer.actuals)
                 if (not isinstance(pending, _TaskArguments) or pending.call is not consumer.call
-                        or index >= len(consumer.call['passing']) or consumer.call['passing'][index] != 'value'):
+                        or index >= len(consumer.call['passing'])
+                        or consumer.call['passing'][index] != argument_mode):
                     return None
                 call_argument = True
+                argument_mode = 'value'
             elif isinstance(consumer, _TaskSelection):
                 if not isinstance(pending, _TaskSelection) or pending.node is not consumer.node:
                     return None
                 selection_target = consumer.consumer
                 if isinstance(selection_target, _TaskFile) and selection_target.key is None:
                     file_receiver = True
-                elif not (file_only and isinstance(selection_target, _TaskUsing)):
-                    return None
+                else:
+                    location = pending.location
+                    if (not file_only or location.path_slot is not None or location.retains_path_record
+                            or not task_data_storage(location.root_spec)):
+                        return None
+                    ordinary_storage = True
+                    if isinstance(selection_target, _TaskArguments) and not pending.reading:
+                        # The subscript supplies an address to the next argument frame.
+                        argument_mode = 'reference'
             elif isinstance(consumer, _TaskFile):
                 if not isinstance(pending, _TaskFile) or pending.node is not consumer.node:
                     return None
@@ -6800,8 +6810,9 @@ class _Analyzer(TeachDiscovery):
                     return None
                 kind, operator = node['kind'], node['value']
                 negate = kind == 'unary' and operator == 'NOT'
-                short_circuit = (kind == 'binary' and operator in ('AND', 'OR')
-                                 and node.get('evaluation') == 'short-circuit')
+                evaluation = node.get('evaluation')
+                logical = (kind == 'binary' and operator in ('AND', 'OR')
+                           and (evaluation == 'short-circuit' or file_only and evaluation == 'eager'))
                 arithmetic = (kind == 'binary' and (operator in ('+', '-', '*', 'DIV', 'MOD')
                                                     or file_only and operator == '/')
                               or kind == 'unary' and operator in ('+', '-'))
@@ -6809,15 +6820,16 @@ class _Analyzer(TeachDiscovery):
                               and operator in REVERSED_COMPARISONS)
                 scalar_builtin = (file_only and kind == 'call' and operator not in self.plan['routines']
                                   and SCALAR_PURE.get(operator) == len(node['args']))
-                if not (kind == 'group' or negate or short_circuit or arithmetic or comparison or scalar_builtin):
+                if not (kind == 'group' or negate or logical or arithmetic or comparison or scalar_builtin):
                     return None
                 index_arithmetic = index_arithmetic or arithmetic
             consumer = consumer.consumer
         branch = isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')
         selector_step = file_only and (
-            branch or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
-                                            _TaskAssignment, _TaskRepeatCapture)))
-        if index_arithmetic and not (file_receiver or selector_step):
+            branch or isinstance(consumer, dict) and consumer['kind'] == 'for'
+            or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
+                                     _TaskAssignment, _TaskRepeatCapture)))
+        if index_arithmetic and not (file_receiver or ordinary_storage or selector_step):
             return None
         if consumer is None and (call_argument or file_receiver):
             return depth, None
