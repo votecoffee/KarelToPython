@@ -23,6 +23,7 @@ class GuardPortProjection:
     port: str
     index: dict
     index_plan: tuple
+    index_key: tuple | None
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,29 @@ def guard_reads_call(guard, name):
         return guard.source['kind'] == 'call' and guard.source['value'] == name
     return isinstance(guard, GuardLogic) and (
         guard_reads_call(guard.left, name) or guard_reads_call(guard.right, name))
+
+
+def guard_integer_index_key(node, tick, depth):
+    """Identify read-only index expressions supported by integer range evaluation."""
+    tick()
+    if depth <= 0:
+        return None
+    kind, value = node['kind'], node['value']
+    if kind == 'group':
+        return guard_integer_index_key(node['args'][0], tick, depth - 1)
+    if kind == 'binary':
+        if node.get('evaluation') == 'short-circuit' or value not in ('+', '-', 'MOD', 'AND'):
+            return None
+    elif kind == 'unary':
+        if value not in ('+', '-'):
+            return None
+    elif kind == 'literal':
+        if type(value) is not int:
+            return None
+    elif kind not in ('name', 'predefined', 'field', 'index'):
+        return None
+    children = tuple(guard_integer_index_key(child, tick, depth - 1) for child in node['args'])
+    return (kind, value, children) if None not in children else None
 
 
 def storage_projection(node, tick, max_depth, subscript_reads, *, allow_using=False):

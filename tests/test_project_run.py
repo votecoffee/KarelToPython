@@ -6558,6 +6558,19 @@ class SavedProjectTests(unittest.TestCase):
              'IF DIN[GIN[1]+1]=TRUE THEN RETURN 1 ENDIF RETURN 2',
              {'counts': {'DIN': 2, 'GIN': 1}, 'values': {'DIN': {'1': False, '2': True}, 'GIN': {'1': 1}}},
              {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 41),
+            ('modulo', '',
+             'IF DIN[GIN[1] MOD 2+1]<>DIN[(GIN[1] MOD 2)+1] THEN RETURN 0 ENDIF '
+             'IF DIN[GIN[1] MOD 2+1] THEN RETURN 1 ENDIF RETURN 2',
+             {'counts': {'DIN': 2, 'GIN': 1}, 'values': {'DIN': {'1': False, '2': True}, 'GIN': {'1': 123456789}}},
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 41),
+            ('signed-modulo', '',
+             'IF DIN[1-(GIN[1] MOD -2)] THEN RETURN 1 ENDIF RETURN 2',
+             {'counts': {'DIN': 2, 'GIN': 1}, 'values': {'DIN': {'1': False, '2': True}, 'GIN': {'1': 123456788}}},
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 83),
+            ('mask', '',
+             'IF DIN[((GIN[1]-100) AND 1)+1] THEN RETURN 1 ENDIF RETURN 2',
+             {'counts': {'DIN': 2, 'GIN': 1}, 'values': {'DIN': {'1': False, '2': True}, 'GIN': {'1': 87}}},
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 41),
             ('group-select', '',
              'SELECT GIN[1] OF CASE(-1): RETURN 0 CASE(0): RETURN 1 ELSE: RETURN 2 ENDSELECT',
              {'counts': {'GIN': 1}, 'values': {'GIN': {'1': 4}}}, {'GIN[1]': 'required'}, 83),
@@ -6613,6 +6626,32 @@ class SavedProjectTests(unittest.TestCase):
         result = runner.run_document(self.document)['results']
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
+    def test_linked_file_index_requires_safe_arithmetic_before_port_projection(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') READ bank[slot_for()](result) CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE result:INTEGER', signature + ' FROM LIB',
+        )
+        context = dict(files={'payload': {'hex': '29000000'}},
+                       ports={'counts': {'DIN': 25, 'GIN': 2},
+                              'values': {'DIN': {'1': True, '2': True}, 'GIN': {'1': 1, '2': 1}}})
+        for name, index in (
+            ('overflow', '((GIN[1]+2) MOD 2)+1'),
+            ('divisor', 'GIN[1] MOD (GIN[2] AND 1)+1'),
+            ('address', 'GIN[1] MOD 2'),
+            ('analysis-limit', 'GIN[1] MOD 25+1'),
+        ):
+            with self.subTest(name=name):
+                library = self.module(
+                    'LIB', routines=f'{signature} BEGIN IF DIN[{index}] THEN RETURN 1 ENDIF RETURN 0 END slot_for',
+                )
+                target = self.folder / f'port-arithmetic-{name}.run.json'
+                doc = create_project_document([main, library], target, entry='MAIN', discover=True, context=context)
+                self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
 
     def test_linked_file_index_uses_named_memory_operations(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; probe:FILE; visits:INTEGER):INTEGER'

@@ -1391,10 +1391,14 @@ values, zero-based addresses, and the order of value and subscript
 evaluation for output assignments. Checked guards follow editable
 digital inputs in short-circuit order and account for nonnegative
 group values. Computed subscripts with a small proven domain can
-read or write multiple possible port cells. Each runtime access uses
-one cell, so the input template marks reads from alternative cells
-as conditional. Discovery stays partial if any reachable address
-can fall outside the configured bank.
+read or write multiple possible port cells. Range checks for integer
+`MOD` and bit masks can narrow a wide editable input before discovery
+enumerates the resulting addresses. A comparison of two identical
+read-only port subscripts uses the same address for both reads. Each
+runtime access uses one cell, so the input template marks reads from
+alternative cells as conditional. Discovery stays partial when any
+reachable calculation can fail, any address may fall outside the bank,
+or the address set exceeds the analysis limit.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

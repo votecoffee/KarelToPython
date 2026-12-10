@@ -23,8 +23,8 @@ from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_guards import (
     GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
-    comparison_paths, guard_index_names, guard_index_routine, guard_paths, guard_reads_call, guard_repeat_captures,
-    storage_projection,
+    comparison_paths, guard_index_names, guard_index_routine, guard_integer_index_key, guard_paths, guard_reads_call,
+    guard_repeat_captures, storage_projection,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
@@ -5779,7 +5779,8 @@ class _Analyzer(TeachDiscovery):
                 index_plan = subscript_reads(index, max_depth - 1)
                 if index_plan is None:
                     return False
-                projection = GuardPortProjection(name, index, index_plan)
+                index_key = guard_integer_index_key(index, self.tick, max_depth - 1)
+                projection = GuardPortProjection(name, index, index_plan, index_key)
             projections[id(node)] = projection
             return True
 
@@ -5955,10 +5956,15 @@ class _Analyzer(TeachDiscovery):
         constant = self.constant(name)
         return _Value(constant) if type(constant) in (int, float, str, bool) else None
 
-    def task_guard_scalar_paths(self, location, source, flow, required):
+    def task_guard_scalar_paths(self, location, source, flow, required, *, keep_wide_integer_bounds=False):
         if location is None or location.spec[0] not in INDEX_SCALAR_TYPES:
             raise _TaskOrderUnknown()
         fact, observed = self.task_guard_scalar_fact(location, source, flow, required)
+        if keep_wide_integer_bounds and not scalar_options(fact):
+            bounds = integer_value_bounds(fact)
+            if bounds is not None and bounds[1] - bounds[0] >= MAX_SERVICE_CASES:
+                yield fact, flow, observed
+                return
         if type(fact.constant) is float and math.isfinite(fact.constant):
             fact = replace(fact, scalar_choices=(fact.constant,))
         elif (location.spec == ['BOOLEAN'] and fact.constant is UNKNOWN and fact.complete
@@ -5974,11 +5980,18 @@ class _Analyzer(TeachDiscovery):
 
     def task_guard_projected_paths(self, projection, source, calls, projections, flow, required):
         if isinstance(projection, GuardPortProjection):
-            return [
-                (self.task_port_location(projection.port, value.constant), branch, observed)
-                for (value,), branch, observed in self.task_guard_expression_paths(
-                    (projection.index,), projection.index_plan, calls, projections, flow, required)
-            ]
+            addresses = self.task_guard_expression_paths(
+                (projection.index,), projection.index_plan, calls, projections, flow, required,
+                keep_wide_integer_bounds=projection.index_key is not None)
+            paths = (
+                (self.task_port_location(projection.port, number), branch, observed)
+                for (value,), branch, observed in addresses
+                for number, in self.bounded_task_operand_cases((value,))
+            )
+            checked = list(islice(paths, MAX_SERVICE_CASES + 1))
+            if len(checked) > MAX_SERVICE_CASES:
+                raise _TaskOrderUnknown()
+            return checked
         root, selectors = projection
         if root['kind'] == 'using_ref':
             location = self.task_using_location(root, flow)
@@ -6015,7 +6028,7 @@ class _Analyzer(TeachDiscovery):
             paths = expanded
         return paths
 
-    def task_guard_read_paths(self, key, source, calls, projections, flow, required):
+    def task_guard_read_paths(self, key, source, calls, projections, flow, required, *, keep_wide_integer_bounds=False):
         if key in projections:
             paths = self.task_guard_projected_paths(projections[key], source, calls, projections, flow, required)
         else:
@@ -6028,25 +6041,29 @@ class _Analyzer(TeachDiscovery):
                 return
             paths = ((location, flow, required),)
         for location, branch, observed in paths:
-            yield from self.task_guard_scalar_paths(location, source, branch, observed)
+            yield from self.task_guard_scalar_paths(
+                location, source, branch, observed, keep_wide_integer_bounds=keep_wide_integer_bounds)
 
-    def task_guard_binding_paths(self, reads, calls, projections, flow, required):
+    def task_guard_binding_paths(self, reads, calls, projections, flow, required, *, keep_wide_integer_bounds=False):
         paths = [({}, flow, required)]
         for key, source in reads.items():
             expanded = []
             for bindings, branch, observed in paths:
                 for value, candidate, inputs in self.task_guard_read_paths(
-                        key, source, calls, projections, branch, observed):
+                        key, source, calls, projections, branch, observed,
+                        keep_wide_integer_bounds=keep_wide_integer_bounds):
                     expanded.append((bindings | {key: value}, candidate, inputs))
                     if len(expanded) > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown()
             paths = expanded
         return paths
 
-    def task_guard_expression_paths(self, expressions, plan, calls, projections, flow, required):
+    def task_guard_expression_paths(self, expressions, plan, calls, projections, flow, required, *,
+                                    keep_wide_integer_bounds=False):
         reads, short_circuit = plan
         if not short_circuit:
-            for bindings, branch, observed in self.task_guard_binding_paths(reads, calls, projections, flow, required):
+            for bindings, branch, observed in self.task_guard_binding_paths(
+                    reads, calls, projections, flow, required, keep_wide_integer_bounds=keep_wide_integer_bounds):
                 values = tuple(self.task_guard_index_value(expr, bindings, calls) for expr in expressions)
                 yield values, branch, observed
             return
@@ -6279,8 +6296,10 @@ class _Analyzer(TeachDiscovery):
                 self.refine_task_branch_value(candidate, location, (selected,))
                 yield selected, candidate, observed
 
-    def task_guard_reference_paths(self, test, flow, required):
-        if test.projection is not None:
+    def task_guard_reference_paths(self, test, flow, required, *, captured=None):
+        if captured is not None:
+            paths = ((captured, flow, required),)
+        elif test.projection is not None:
             projection, calls, projections = test.projection
             paths = self.task_guard_projected_paths(projection, test.source, calls, projections, flow, required)
         else:
@@ -6475,8 +6494,17 @@ class _Analyzer(TeachDiscovery):
 
     def task_guard_pair_paths(self, test, flow, required):
         operator = test.source['value']
+        left_projection = test.left.projection[0] if test.left.projection is not None else None
+        right_projection = test.right.projection[0] if test.right.projection is not None else None
+        same_address = (isinstance(left_projection, GuardPortProjection)
+                        and isinstance(right_projection, GuardPortProjection)
+                        and left_projection.index_key is not None
+                        and (left_projection.port, left_projection.index_key) ==
+                            (right_projection.port, right_projection.index_key))
         for left, left_fact, branch, observed in self.task_guard_reference_paths(test.left, flow, required):
-            for right, right_fact, candidate, inputs in self.task_guard_reference_paths(test.right, branch, observed):
+            # A repeated read-only port subscript resolves to the same cell in this comparison.
+            for right, right_fact, candidate, inputs in self.task_guard_reference_paths(
+                    test.right, branch, observed, captured=left if same_address else None):
                 if candidate is not branch:
                     # Right-hand addressing may have narrowed a value already read on the left.
                     left_value, inputs = self.task_guard_scalar_fact(left, test.left.source, candidate, inputs)
