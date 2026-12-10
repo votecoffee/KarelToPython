@@ -6270,6 +6270,73 @@ class SavedProjectTests(unittest.TestCase):
                 else:
                     self.assertIn('not open', result['error']['message'].lower())
 
+    def test_linked_file_index_keeps_direct_select_cell_after_label_side_effects(self):
+        record_spec = ['STRUCTURE', 'PREF_T', [['TAG', ['STRING', 4]], ['SPARE', ['STRING', 4]]]]
+        receiver = 'bank[slot_for()]'
+        for name, declaration, selector, effect, spec, seed, discovered in (
+            ('matrix', 'VAR choices:ARRAY[2,2] OF STRING[4]', '(choices[row,1])',
+             "row=2 choices[row,1]='MARK'", ['ARRAY', [2, 2], ['STRING', 4]],
+             lambda tag: [[tag, 'OLD'], ['Z', 'OLD']], 'CHOICES[1][1]'),
+            ('record', 'TYPE pref_t=STRUCTURE tag:STRING[4] spare:STRING[4] ENDSTRUCTURE VAR choices:ARRAY[2] OF pref_t',
+             'choices[1].tag', "choices[1].spare='MARK'", ['ARRAY', 2, record_spec],
+             lambda tag: [dict(TAG=tag, SPARE='OLD'), dict(TAG='Z', SPARE='OLD')], 'CHOICES[1].TAG'),
+        ):
+            routines = (f'ROUTINE update_other:STRING[4] BEGIN visits=visits+1 {effect} '
+                        "RETURN 'A' END update_other "
+                        f'ROUTINE slot_for:INTEGER BEGIN row=1 SELECT {selector} OF '
+                        'CASE(update_other()): RETURN 1 ELSE: RETURN 2 ENDSELECT END slot_for')
+            main = self.module(
+                'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                        f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+                declaration + ' bank:ARRAY[2] OF FILE row,visits,status,position_after,result:INTEGER', routines,
+            )
+            for tag in ('A', 'Z'):
+                with self.subTest(case=name, tag=tag):
+                    doc = self.folder / f'select-cell-{name}-{tag}.run.json'
+                    variables = [dict(program='MAIN', path='CHOICES', type=spec, value=seed(tag))]
+                    report = create_project_document(
+                        [main], doc, entry='MAIN', discover=True,
+                        context=dict(variables=variables, files={'payload': {'hex': '2900000049000000'}}),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {discovered})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+                    changed = values['CHOICES'][1][0] if name == 'matrix' else values['CHOICES'][0]['SPARE']
+                    self.assertEqual(changed, 'MARK')
+
+    def test_linked_file_index_leaves_partial_after_direct_select_cell_overwrite(self):
+        receiver = 'bank[slot_for()]'
+        routines = (
+            "ROUTINE rewrite(cell:STRING[4]):STRING[4] BEGIN cell='Z' RETURN 'B' END rewrite "
+            "ROUTINE slot_for:INTEGER BEGIN SELECT choices[1] OF "
+            "CASE('A'): RETURN 1 CASE(rewrite(choices[1])): RETURN 2 ELSE: RETURN 2 ENDSELECT END slot_for"
+        )
+        main = self.module(
+            'MAIN', f"OPEN FILE {receiver}('RB','payload') READ {receiver}(result) CLOSE FILE {receiver}",
+            'VAR choices:ARRAY[2] OF STRING[4] bank:ARRAY[2] OF FILE result:INTEGER', routines,
+        )
+        for tag, status in (('A', 'failed'), ('Z', 'completed')):
+            with self.subTest(tag=tag):
+                doc = self.folder / f'select-cell-overwrite-{tag}.run.json'
+                variables = [dict(program='MAIN', path='CHOICES', type=['ARRAY', 2, ['STRING', 4]],
+                                  value=[tag, 'OLD'])]
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True,
+                    context=dict(variables=variables, files={'payload': {'hex': '29000000'}}),
+                )['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], status, result['error'])
+                if status == 'completed':
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertIn('not open', result['error']['message'].lower())
+
     def test_linked_file_index_keeps_case_label_writes_to_disjoint_array_cells(self):
         signature = 'ROUTINE slot_for(value, scratch:STRING[4]):INTEGER'
         receiver = 'bank[slot_for(labels[1],labels[2])]'

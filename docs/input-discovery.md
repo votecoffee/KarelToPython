@@ -1256,12 +1256,15 @@ integral cell as its counter. Discovery checks destination subscripts as
 well as value expressions before following the selector. A child slice
 still leaves access to another module's globals partial. A checked
 `CASE` label routine can write to other scalar cells while discovery
-keeps the captured selector associated with its source cell. Labels
-that return different values through checked branches retain each
-result and its facts through later labels and the FILE index routine's
-return. A possible write to the source ends that association, including
-a write through a reference passed to a label routine. The first matching
-case still uses the value captured before any labels run. Discovery keeps guard and case
+keeps the captured selector associated with its source cell. For an
+array element or record field, discovery retains the address used by
+the original read even if a label changes a subscript variable.
+When a label returns different values through checked branches,
+discovery keeps each result and its facts through later labels and the
+FILE index routine's return. A possible write to the source ends that
+association, including a write through a reference passed to a label
+routine. The first matching case uses the value captured before any labels
+run. Discovery keeps guard and case
 outcomes separate until the selector returns, so subsequent operations
 can recompute the same descriptor. A possible out-of-range subscript or
 a loop that exceeds the analysis budget leaves discovery partial.

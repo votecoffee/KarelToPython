@@ -6992,10 +6992,13 @@ class _Analyzer(TeachDiscovery):
             operand = args[1]
         elif kind in ('if', 'select'):
             operand = args[0]
-            if kind == 'select' and not stage_select and self.checked_entry_segment and len(self.task_roots) == 1:
-                fixed = self.task_fixed_select(node, scope)
-                if fixed is not None:
-                    consumer = fixed
+            if kind == 'select':
+                while operand['kind'] == 'group':
+                    operand = operand['args'][0]
+                if not stage_select and self.checked_entry_segment and len(self.task_roots) == 1:
+                    fixed = self.task_fixed_select(node, scope)
+                    if fixed is not None:
+                        consumer = fixed
         elif kind == 'return' and self.frames:
             operand = args[0]
             if operand is None:
@@ -8648,7 +8651,9 @@ class _Analyzer(TeachDiscovery):
 
     def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine, rules=None, retained_source=None):
         source = node['args'][0]
-        location = self.task_select_location(source, flow) if refine else retained_source
+        location = retained_source
+        if location is None and refine:
+            location = self.task_select_location(source, flow)
         operand = self.task_file_guard_operand(source, scope) if refine else None
         if retained_source is not None:
             # Guards inside a label can narrow the captured value when its
@@ -8695,7 +8700,7 @@ class _Analyzer(TeachDiscovery):
                         self.refine_task_matching_label(branch, selected_labels, path)
                 yield ((body, 0),), branch, required
 
-    def start_task_branch(self, blocks, flow, node, value):
+    def start_task_branch(self, blocks, flow, node, value, *, source_cell=None):
         if flow.stopped or flow.opaque:
             raise _TaskOrderUnknown()
         if node['kind'] == 'if':
@@ -8715,7 +8720,7 @@ class _Analyzer(TeachDiscovery):
         labels = tuple(select_case_labels(node))
         capture = None
         if checked_select and value.constant is UNKNOWN:
-            location = self.task_select_location(node['args'][0], flow)
+            location = source_cell if source_cell is not None else self.task_select_location(node['args'][0], flow)
             # Only track labels whose reachable routines use checked scalar
             # writes. Other expressions can change storage through services.
             if location is not None and all(checked_file_index_expression(self.plan, self.linked_plans, label, self.tick)
@@ -9166,7 +9171,13 @@ class _Analyzer(TeachDiscovery):
                 value = _Value(spec=loc.spec)
             else:
                 value = self.read_task_selected_value(loc, selection.node, flow, consumer, not self.checked_entry_segment)
-            self.consume_task_value(blocks, flow, consumer, value)
+            if (isinstance(consumer, dict) and consumer['kind'] == 'select' and loc.spec[0] in SCALARS
+                    and loc.path_slot is None and not loc.retains_path_record and not path_task_storage(loc.root_spec)):
+                # Keep the cell selected by the original subscripts. A label
+                # can change those subscripts before the CASE body is entered.
+                self.start_task_branch(blocks, flow, consumer, value, source_cell=loc)
+            else:
+                self.consume_task_value(blocks, flow, consumer, value)
         elif isinstance(consumer, _TaskRepeatCapture):
             self.consume_task_value(blocks, flow, consumer, loc)
         elif isinstance(consumer, _TaskUsing):
