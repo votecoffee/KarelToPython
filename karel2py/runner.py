@@ -583,6 +583,16 @@ def main(argv=None):
     prepare_project = subparsers.add_parser('prepare-project', help='Prepare inputs in an existing pinned linked run')
     prepare_project.add_argument('document', type=Path)
     prepare_project.add_argument('--context', type=Path, help='Replace input context from an explicit JSON file before preparation')
+    edit = subparsers.add_parser('set-input', help='Save one discovered input without executing the run')
+    edit.add_argument('document', type=Path)
+    edit.add_argument('kind', help='Input kind from the discovery report')
+    edit.add_argument('program', help='Input owner from the discovery report, or - for a shared input')
+    edit.add_argument('path', help='Input path from the discovery report')
+    edit.add_argument('--root', help='Saved root path for an ambiguous variable input')
+    edit.add_argument('--type', dest='scalar_type', help='KAREL scalar type for --value')
+    value = edit.add_mutually_exclusive_group(required=True)
+    value.add_argument('--value', help='Scalar value, as text for STRING or a JSON literal otherwise')
+    value.add_argument('--json', type=Path, metavar='FILE', help='JSON payload for a structured input')
     refresh = subparsers.add_parser('refresh', help='Rediscover into a new run document, retaining compatible edited inputs')
     refresh.add_argument('source', type=Path)
     refresh.add_argument('document', type=Path)
@@ -616,6 +626,23 @@ def main(argv=None):
             document, _ = prepare_project_document(args.document, context=context,
                                                    protected=(args.context,) if args.context else ())
             print(json.dumps(dict(status='prepared', program=document['target']['program'], **_template_counts(document))))
+            return 0
+        if args.command == 'set-input':
+            if (args.value is None) != (args.scalar_type is None):
+                edit.error('--type is required with --value and only applies to scalar edits')
+            if args.root is not None and args.kind != 'variable':
+                edit.error('--root only applies to variable inputs')
+            owner = None if args.program == '-' else args.program.upper()
+            path = args.path.upper() if args.kind == 'variable' else args.path
+            selected = (args.kind, owner, path)
+            if args.root is not None:
+                selected += (args.root.upper(),)
+            if args.json is not None:
+                payload = _decode(_read(args.json))
+                save_input_structure(args.document, selected, payload, expected=None, protected=(args.json,))
+            else:
+                save_input_value(args.document, selected, args.scalar_type.upper(), args.value, expected=None)
+            print(json.dumps(dict(status='saved', kind=args.kind, program=owner, path=path)))
             return 0
         if args.command in ('refresh', 'refresh-project'):
             if args.command == 'refresh-project':

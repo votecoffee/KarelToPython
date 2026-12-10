@@ -47,6 +47,32 @@ The CLI runs synchronously. The desktop runner uses the same standalone
 document service through a worker. `--version` displays the same fixed
 application version as the translator and project CLIs.
 
+## Edit discovered inputs from the CLI
+
+`set-input DOCUMENT KIND PROGRAM PATH` identifies a discovered input by the
+fields in `inputs.template.discovery.inputs`. Prepare the document with
+`--discover` first. For a scalar, pass `--type TYPE --value VALUE`. STRING
+values are plain text. Numeric and Boolean values use JSON literals such as
+`-12`, `2.5` and `true`. Use `--value=TEXT` when the value begins with a
+dash or is empty. For a supported structured input, pass `--json FILE` with
+the input's JSON value, such as an array or record.
+
+```sh
+python -m karel2py examples/discovery_inputs.kl -o .local/discovery.py
+python -m karel2py.runner create .local/discovery.py .local/discovery.run.json --discover
+python -m karel2py.runner set-input .local/discovery.run.json variable DISCOVERY_INPUTS SELECTOR --type BOOLEAN --value true
+python -m karel2py.runner set-input .local/discovery.run.json variable DISCOVERY_INPUTS SOURCE.B --root SOURCE --type INTEGER --value 42
+python -m karel2py.runner run .local/discovery.run.json
+```
+
+An array cell or record field is written into its typed storage root. Use
+`--root ROOT_PATH` when the report has more than one variable input with the
+same display path. In linked runs, use the program that owns that input, which
+may differ from the entry program. Use `-` for shared inputs whose report
+lists the program as `null`, such as a numeric register. The command checks
+the current discovery binding and source pins. It saves the input without
+execution and preserves any existing results until the next explicit run.
+
 ## Linked project runs
 
 Export checked cooperative Python from a source directory, select the exported

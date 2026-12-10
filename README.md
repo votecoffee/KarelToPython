@@ -3,7 +3,7 @@
 ![KarelToPython icon](karel2py/assets/icons/karel_to_python_icon_64x64.png)
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current build is **26.1207.190311**.
+offline inspection and execution. The current build is **26.1210.132227**.
 
 ## Table of Contents
 
@@ -88,7 +88,8 @@ python -m karel2py.runner create converted.py session.run.json --discover
 python -m karel2py.runner run session.run.json
 ```
 
-Edit `inputs.context` before running a program that requires initial values.
+Use `runner set-input` to set discovered values, including individual array
+cells and record fields. You can also edit `inputs.context` before running.
 Discovered inputs include caller-local TP registers, grouped TP program
 positions, position comments and writable TP headers. Discovery follows bounded
 choices for TP programs, handles and bank addresses, including reads across

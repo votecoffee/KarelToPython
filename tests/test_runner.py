@@ -281,6 +281,55 @@ class RunnerCliTests(_RunnerFixture):
         self.assertIn('target changed',process.stderr)
         self.assertEqual(self.document.read_bytes(),before)
 
+    def test_cli_sets_a_discovered_array_cell_and_preserves_previous_results(self):
+        self.prepare('n=slots[2]+1', 'slots:ARRAY[2] OF INTEGER n:INTEGER', context={}, discover=True)
+        edit = ('set-input', self.document, 'variable', 't', 'slots[2]', '--root', 'slots', '--type', 'integer')
+        process = self.cli(*edit, '--value', '41')
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(json.loads(process.stdout), dict(status='saved', kind='variable', program='T', path='SLOTS[2]'))
+        edited = self.saved()
+        self.assertIsNone(edited['results'])
+        self.assertEqual(edited['inputs']['context']['variables'][0]['value'], [{'uninitialized': True}, 41])
+        self.assertEqual(edited['inputs']['template']['bindings'][0]['status'], 'supplied')
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['variables']['N'], 42)
+
+        process = self.cli(*edit, '--value=-8')
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(self.saved()['results'], result)
+        before = self.document.read_bytes()
+        process = self.cli(*edit, '--value', 'bad')
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIn('INTEGER value', process.stderr)
+        self.assertEqual(self.document.read_bytes(), before)
+        self.assertEqual(runner.run_document(self.document)['results']['variables']['N'], -7)
+
+    def test_cli_sets_a_structured_input_from_json(self):
+        self.prepare('copied=values', 'values,copied:ARRAY[2] OF INTEGER', context={}, discover=True)
+        payload = self.folder / 'array.json'
+        payload.write_bytes(b'[7, 11]')
+        target = ('set-input', self.document, 'variable', 'T', 'VALUES')
+        before = self.document.read_bytes()
+        failed = self.cli(*target, '--json', payload, '--type', 'INTEGER')
+        self.assertEqual(failed.returncode, 2, failed.stderr)
+        self.assertEqual(self.document.read_bytes(), before)
+        edited = self.cli(*target, '--json', payload)
+        self.assertEqual(edited.returncode, 0, edited.stderr)
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['variables']['COPIED'], [7, 11])
+        self.assertEqual(payload.read_bytes(), b'[7, 11]')
+
+    def test_cli_sets_a_shared_register_without_a_program_owner(self):
+        self.prepare('GET_REG(1,flag,n,r,s)', 'flag:BOOLEAN n,s:INTEGER r:REAL',
+                     context={'numeric': {'count': 1, 'values': {}}}, discover=True)
+        edited = self.cli('set-input', self.document, 'numeric_register', '-', '1', '--type', 'REAL', '--value', '2.5')
+        self.assertEqual(edited.returncode, 0, edited.stderr)
+        self.assertIsNone(json.loads(edited.stdout)['program'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual((result['variables']['FLAG'], result['variables']['R']), (True, 2.5))
+
     def test_cli_version_and_context_input_protection(self):
         from karel2py import __version__
         self.assertEqual(self.cli('--version').stdout.strip(),__version__)

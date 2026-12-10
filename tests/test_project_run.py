@@ -8340,6 +8340,28 @@ class SavedProjectTests(unittest.TestCase):
         self.assertNotEqual(command.returncode, 0)
         self.assertEqual(self.document.read_bytes(), revision)
 
+    def test_cli_sets_linked_array_cells_by_storage_owner(self):
+        main = self.module('MAIN', 'n=read_pair()', routines='ROUTINE read_pair:INTEGER FROM LIB')
+        lib = self.module('LIB', declarations='VAR slots:ARRAY[2] OF INTEGER',
+                          routines='ROUTINE read_pair:INTEGER BEGIN RETURN slots[1]+slots[2] END read_pair')
+        self.create(main, lib, discover=True)
+        before = self.document.read_bytes()
+        command = ('karel2py.runner', 'set-input', self.document, 'variable')
+        wrong_owner = self.cli(*command, 'MAIN', 'SLOTS[1]', '--type', 'INTEGER', '--value', '21')
+        self.assertEqual(wrong_owner.returncode, 2, wrong_owner.stderr)
+        self.assertIn('no longer in the discovery report', wrong_owner.stderr)
+        self.assertEqual(self.document.read_bytes(), before)
+
+        for index, value in ((1, '21'), (2, '22')):
+            changed = self.cli(*command, 'LIB', f'SLOTS[{index}]', '--root', 'SLOTS',
+                               '--type', 'INTEGER', '--value', value)
+            self.assertEqual(changed.returncode, 0, changed.stderr)
+        completed = runner.run_document(self.document)
+        self.assertEqual(completed['results']['status'], 'completed', completed['results']['error'])
+        self.assertEqual(completed['results']['programs']['MAIN']['values']['N'], 43)
+        self.assertEqual(completed['inputs']['context']['variables'],
+                         [dict(program='LIB', path='SLOTS', type=['ARRAY', 2, ['INTEGER']], value=[21, 22])])
+
     def test_refresh_project_preserves_owners_limits_and_compatible_array_cells(self):
         main = self.module('MAIN', 's=n+read_n()+gone+values[1]+values[2] n=99',
                            'VAR n,s,gone:INTEGER values:ARRAY[2] OF INTEGER', 'ROUTINE read_n:INTEGER FROM LIB')
