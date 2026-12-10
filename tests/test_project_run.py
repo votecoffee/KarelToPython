@@ -6912,6 +6912,93 @@ class SavedProjectTests(unittest.TestCase):
                     values = result['programs']['CHILD']['values']
                     self.assertEqual(tuple(values[key] for key in ('FIRST', 'SECOND', 'RESULT')), expected)
 
+    def test_linked_child_keeps_file_cursors_through_branch_loop_pauses(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        positive = 'FOR i=1 TO 2 DO READ left_file(samples[i]) PAUSE ENDFOR READ left_file(result)'
+        negative = 'REPEAT i=i+1 READ right_file(samples[i]) PAUSE UNTIL i=2 READ right_file(result)'
+        for style, selection in (
+            ('if', f'IF DOUT[1] THEN {positive} ELSE {negative} ENDIF'),
+            ('select', f'SELECT TRUE OF CASE(DOUT[1]): {positive} ELSE: {negative} ENDSELECT'),
+        ):
+            child = self.module(
+                'CHILD', "OPEN FILE left_file('RB','data-a') OPEN FILE right_file('RB','data-z') "
+                         f'i=0 {selection} CLOSE FILE left_file CLOSE FILE right_file',
+                'VAR i,result:INTEGER samples:ARRAY[2] OF INTEGER left_file,right_file:FILE',
+            )
+            for choose, expected in ((True, (19, 41, 73)), (False, (23, 53, 97))):
+                with self.subTest(style=style, choose=choose):
+                    files = {'data-a': {'hex': '130000002900000049000000'},
+                             'data-z': {'hex': '170000003500000061000000'}}
+                    ports = {'counts': {'DOUT': 1}, 'values': {'DOUT': {'1': choose}}}
+                    target = self.folder / f'loop-pauses-{style}-{choose}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True,
+                                                  context=dict(ports=ports, files=files))
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling', 'task-wait', 'task-continuation',
+                                      'task-wait', 'task-continuation'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'DOUT[1]'})
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((*values['SAMPLES'], values['RESULT']), expected)
+
+    def test_linked_child_keeps_file_cursors_and_using_bindings_across_pause(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', "OPEN FILE stream('RB','data') chosen=1 "
+                     'SELECT TRUE OF CASE(DOUT[1]): USING rows[chosen] DO '
+                     'READ stream(first) chosen=2 PAUSE READ stream(second) total=first+second ENDUSING '
+                     'ELSE: chosen=2 USING rows[chosen] DO READ stream(first) chosen=1 '
+                     'PAUSE READ stream(second) total=first+second ENDUSING ENDSELECT CLOSE FILE stream',
+            'TYPE reading_t=STRUCTURE first:INTEGER second:INTEGER ENDSTRUCTURE '
+            'VAR chosen,total:INTEGER rows:ARRAY[2] OF reading_t stream:FILE',
+        )
+        for choose, index in ((True, 0), (False, 1)):
+            with self.subTest(choose=choose):
+                files = {'data': {'hex': '1300000029000000'}}
+                ports = {'counts': {'DOUT': 1}, 'values': {'DOUT': {'1': choose}}}
+                target = self.folder / f'using-pauses-{choose}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True,
+                                              context=dict(ports=ports, files=files))
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual({row['path'] for row in report['inputs']}, {'DOUT[1]'})
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual(values['TOTAL'], 60)
+                rows = values['ROWS']
+                self.assertEqual(rows[index], {'FIRST': 19, 'SECOND': 41})
+                self.assertEqual(rows[1 - index], {'FIRST': {'uninitialized': True},
+                                                  'SECOND': {'uninitialized': True}})
+
+    def test_linked_child_branch_loop_keeps_a_missed_pause_unresolved(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2]",
+        )
+        child = self.module(
+            'CHILD', "OPEN FILE stream('RB','data') "
+                     'IF DOUT[1] THEN FOR i=1 TO 2 DO READ stream(n) PAUSE ENDFOR '
+                     'ELSE REPEAT READ stream(n) PAUSE UNTIL TRUE ENDIF CLOSE FILE stream',
+            'VAR stream:FILE i,n:INTEGER',
+        )
+        context = dict(files={'data': {'hex': '1300000029000000'}},
+                       ports={'counts': {'DOUT': 1}, 'values': {'DOUT': {'1': False}}})
+        doc = self.create(main, child, discover=True, context=context)
+        codes = [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']]
+        self.assertIn('condition-source', codes)
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('Scheduler cycle budget exceeded', result['error']['message'])
+
     def test_linked_child_mixed_pauses_leave_unreachable_second_wait_partial(self):
         main = self.module(
             'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "

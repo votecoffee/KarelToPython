@@ -1417,6 +1417,9 @@ A checked memory-FILE branch can pause inside one arm and at a shared
 `PAUSE` after another arm. Discovery resumes each path from its own
 statement and keeps its descriptor and cursor. If a later requested
 pause is reachable on only some paths, the wait remains unresolved.
+Pauses inside checked loop and `USING` bodies also keep each path's
+continuation. The resumed child uses the captured loop state and record
+reference, even if the record's original selector changed before the pause.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

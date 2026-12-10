@@ -36,7 +36,7 @@ from .input_task_segments import (
     STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
     bank_input_count, bank_task_call, bind_repeat_samples, bounded_child,
     checked_file_index_expression,
-    explicit_pause, file_selector_result, file_task_procedure, file_task_storage,
+    explicit_pause, file_selector_result, file_task_procedure, file_task_storage, nested_task_pause,
     named_file_continuation_end, named_file_task_procedure,
     path_copy_task_call, path_task_storage,
     queue_task_call, queue_task_storage, staged_entry_rules,
@@ -521,7 +521,7 @@ class _TaskRoutine:
 @dataclass(frozen=True)
 class _PausedFileOutcome:
     flow: '_Flow'
-    continuation: tuple[tuple[list, int], ...] = ()
+    continuation: tuple[tuple[list, int] | _TaskLoop | _TaskUsing, ...] = ()
 
 
 @dataclass(eq=False, frozen=True)
@@ -6832,7 +6832,7 @@ class _Analyzer(TeachDiscovery):
             call = self.task_predicate_call(blocks)
         if call is not None:
             return self.run_task_predicate_returns(blocks, flow, rules, arms(), *call)
-        if guard_reads_call(guard, 'UNINIT'):
+        if guard_reads_call(guard, 'UNINIT') or self.checked_child_segment and guard_reads_port(guard):
             window = self.task_file_outcome_window(blocks)
             return self.run_task_file_outcomes(blocks, flow, rules, window, arms())
         self.run_task_branches(blocks, flow, rules, arms())
@@ -7563,6 +7563,8 @@ class _Analyzer(TeachDiscovery):
             blocks.extend(frames)
             return None
         if self.checked_child_segment:
+            if not self.frames and self.task_file_has_nested_pause(blocks, cases):
+                return self.run_task_file_continuations(blocks, flow, rules, cases)
             pauses = self.file_branch_pauses(cases)
             if all(pauses):
                 # Each prefix must reach its selected PAUSE without suspending sooner.
@@ -7598,10 +7600,24 @@ class _Analyzer(TeachDiscovery):
             return _Suspension(tuple(blocks), flow.copy(), tuple(_PausedFileOutcome(branch) for branch in outcomes))
         return None
 
+    def task_file_has_nested_pause(self, blocks, cases):
+        seen = set()
+        sources = chain(blocks, chain.from_iterable(frames for frames, _, _ in cases))
+        for frame in sources:
+            if isinstance(frame, tuple):
+                body, start = frame
+                key = id(body), start
+                if key not in seen:
+                    seen.add(key)
+                    if nested_task_pause(body, start, self.tick):
+                        return True
+        return False
+
     def run_task_file_continuations(self, blocks, flow, rules, cases):
         # The alternatives can reach different source blocks, but they must
         # agree on whether this synchronized slice pauses or finishes.
-        if self.frames or any(not isinstance(block, tuple) for block in blocks):
+        supported = (tuple, _TaskLoop, _TaskUsing)
+        if self.frames or any(not isinstance(block, supported) for block in blocks):
             raise _TaskOrderUnknown()
         suspensions = []
         self.run_task_branches(blocks, flow, rules, cases, suspensions=suspensions)
@@ -7614,7 +7630,7 @@ class _Analyzer(TeachDiscovery):
         for cursor in suspensions:
             for outcome in cursor.file_outcomes or (_PausedFileOutcome(cursor.flow),):
                 continuation = cursor.blocks + outcome.continuation
-                if any(not isinstance(block, tuple) for block in continuation):
+                if any(not isinstance(block, supported) for block in continuation):
                     raise _TaskOrderUnknown()
                 outcomes.append(_PausedFileOutcome(outcome.flow, continuation))
                 if len(outcomes) > MAX_SERVICE_CASES:

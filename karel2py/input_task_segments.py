@@ -1,6 +1,7 @@
 """Classify child statements that can be followed to a task boundary."""
 
 from dataclasses import dataclass
+from itertools import chain, islice
 
 from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, RECORD_TYPES, REGISTER_PROCEDURES
 from .extended import OUTPUT_PORTS, PREDEFINED_FILE_NAMES
@@ -337,6 +338,23 @@ def _branches(node):
     if node['kind'] in STRUCTURED_LOOPS or node['kind'] == 'using':
         return (node['body'],)
     return ()
+
+
+def nested_task_pause(body, start, tick):
+    """Check for a source PAUSE inside structured statements in this suffix."""
+    pending = [islice(body, start, None)]
+    while pending:
+        node = next(pending[-1], None)
+        if node is None:
+            pending.pop()
+            continue
+        tick()
+        if explicit_pause(node):
+            return len(pending) > 1
+        branches = _branches(node)
+        if branches:
+            pending.append(chain.from_iterable(branches))
+    return False
 
 
 def _file_index_routine_operands(scope, routine, tick):

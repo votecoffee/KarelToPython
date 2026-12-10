@@ -240,7 +240,8 @@ document and reports changed, omitted and unresolved inputs.
    and variable state through
    bounded continuations and synchronized child pauses. An arm can pause
    before rejoining while another reaches the shared `PAUSE` after the
-   join. Each path keeps its own continuation and file cursor.
+   join. Each path keeps its own continuation and file cursor, including
+   loop state and captured `USING` references in checked bodies.
    Extend tracking to more complex routine bodies, wider input domains,
    longer sequences, relationships
    among handles beyond exclusive ownership, and reads beyond byte
