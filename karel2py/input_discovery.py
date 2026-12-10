@@ -5715,11 +5715,11 @@ class _Analyzer(TeachDiscovery):
                 return number if value == '+' else -number
         return UNKNOWN
 
-    def task_guard_indices(self, indices):
+    def task_guard_indices(self, indices, *, allow_using=False):
         calls, projections = {}, {}
 
         def check_projection(node, max_depth):
-            projection = storage_projection(node, self.tick, max_depth, subscript_reads)
+            projection = storage_projection(node, self.tick, max_depth, subscript_reads, allow_using=allow_using)
             if projection is None:
                 return False
             projections[id(node)] = projection
@@ -5785,7 +5785,7 @@ class _Analyzer(TeachDiscovery):
         if kind == 'name':
             return GuardRead(source, comparison, limit)
         receiver = source
-        while receiver['kind'] != 'name':
+        while receiver['kind'] not in ('name', 'using_ref'):
             selector = receiver['kind']
             if selector not in ('field', 'index', 'group'):
                 return None
@@ -5800,7 +5800,11 @@ class _Analyzer(TeachDiscovery):
             # A flattened index can continue from an ARRAY into one of its PATH values.
             if selector == 'index' and len(indices) > len(_array_dimensions(schema)[0]):
                 return None
-        checked = self.task_guard_indices((source,))
+        alias = receiver['kind'] == 'using_ref'
+        if alias and (not task_data_storage(receiver['value'][1])
+                      or self.task_predicate_call(self.task_blocks, file_only=True) is None):
+            return None
+        checked = self.task_guard_indices((source,), allow_using=alias)
         if checked is None:
             return None
         _, calls, projections = checked
@@ -5909,7 +5913,13 @@ class _Analyzer(TeachDiscovery):
 
     def task_guard_projected_paths(self, projection, source, calls, projections, flow, required):
         root, selectors = projection
-        location = self.task_select_location(root, flow)
+        if root['kind'] == 'using_ref':
+            location = self.task_using_location(root, flow)
+            if (location.kind not in ('local', 'variable') or location.path_slot is not None
+                    or location.retains_path_record or not task_data_storage(location.root_spec)):
+                raise _TaskOrderUnknown()
+        else:
+            location = self.task_select_location(root, flow)
         if location is None or location.named_data:
             raise _TaskOrderUnknown()
         paths = [(location, flow, required)]
@@ -6744,7 +6754,7 @@ class _Analyzer(TeachDiscovery):
             if not isinstance(consumer, dict) or consumer['kind'] != 'return':
                 if file_only and not any(isinstance(frame, _TaskSelection) and frame.checked_file_receiver
                                          for frame in blocks[base:depth]):
-                    if consumer is None or isinstance(consumer, (_TaskAssignment, _TaskRepeatCapture)):
+                    if consumer is None or isinstance(consumer, (_TaskAssignment, _TaskRepeatCapture, _TaskUsing)):
                         # Keep going to the selector that uses this result.
                         continue
                     return None
@@ -6769,10 +6779,13 @@ class _Analyzer(TeachDiscovery):
                     return None
                 call_argument = True
             elif isinstance(consumer, _TaskSelection):
-                if (not isinstance(pending, _TaskSelection) or pending.node is not consumer.node
-                        or not isinstance(consumer.consumer, _TaskFile) or consumer.consumer.key is not None):
+                if not isinstance(pending, _TaskSelection) or pending.node is not consumer.node:
                     return None
-                file_receiver = True
+                selection_target = consumer.consumer
+                if isinstance(selection_target, _TaskFile) and selection_target.key is None:
+                    file_receiver = True
+                elif not (file_only and isinstance(selection_target, _TaskUsing)):
+                    return None
             elif isinstance(consumer, _TaskFile):
                 if not isinstance(pending, _TaskFile) or pending.node is not consumer.node:
                     return None
@@ -6794,11 +6807,12 @@ class _Analyzer(TeachDiscovery):
                     return None
                 index_arithmetic = index_arithmetic or arithmetic
             consumer = consumer.consumer
-        if index_arithmetic and not file_receiver:
+        using_capture = file_only and isinstance(consumer, _TaskUsing)
+        if index_arithmetic and not (file_receiver or using_capture):
             return None
         if consumer is None and (call_argument or file_receiver):
             return depth, None
-        if (isinstance(consumer, (_TaskAssignment, _TaskFixedSelect))
+        if (using_capture or isinstance(consumer, (_TaskAssignment, _TaskFixedSelect))
                 or file_only and isinstance(consumer, _TaskRepeatCapture)
                 or isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')):
             return depth, consumer

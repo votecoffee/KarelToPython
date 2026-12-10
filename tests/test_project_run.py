@@ -6178,6 +6178,83 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_captures_using_records_once(self):
+        signature = 'ROUTINE slot_for(value:STRING[4]; visits:INTEGER):INTEGER'
+        record = 'TYPE pick_t=STRUCTURE left:INTEGER right:INTEGER ENDSTRUCTURE'
+        for case, types, helpers, body in (
+            ('nested-storage', record + ' TYPE wrap_t=STRUCTURE entry:pick_t ENDSTRUCTURE', '',
+             'VAR data:wrap_t output:INTEGER BEGIN visits=visits+1 USING data DO USING entry DO '
+             "IF value='A' THEN left=1 right=0 ELSE left=0 right=2 ENDIF output=left+right "
+             'ENDUSING ENDUSING RETURN output'),
+            ('indexed-storage', record, 'ROUTINE pick(value:STRING[4]; visits:INTEGER):INTEGER '
+             "BEGIN visits=visits+1 IF value='A' THEN RETURN 0 ENDIF RETURN 1 END pick",
+             'VAR rows:ARRAY[2] OF pick_t BEGIN rows[1].left=1 rows[1].right=0 rows[2].left=0 rows[2].right=2 '
+             'USING rows[pick(value,visits)+1] DO RETURN left+right ENDUSING'),
+            ('computed-record', record, 'ROUTINE make(value:STRING[4]; visits:INTEGER):pick_t VAR item:pick_t '
+             "BEGIN visits=visits+1 IF value='A' THEN item.left=1 item.right=0 RETURN item ENDIF "
+             'item.left=0 item.right=2 RETURN item END make',
+             'VAR source:pick_t outcome:INTEGER BEGIN source.left=9 source.right=9 '
+             'USING source,make(value,visits) DO left=left+1 outcome=left+right-1 ENDUSING '
+             'RETURN outcome+source.left-9'),
+        ):
+            receiver = 'bank[slot_for(tag,visits)]'
+            main = self.module(
+                'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                        f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+                'VAR tag:STRING[4] bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+                signature + ' FROM LIB',
+            )
+            library = self.module(
+                'LIB', declarations=types, routines=f'{helpers} {signature} {body} END slot_for',
+            )
+            for tag in ('A', 'Z'):
+                with self.subTest(case=case, tag=tag):
+                    doc = self.folder / f'file-selector-using-{case}-{tag}.run.json'
+                    context = dict(variables=[dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)],
+                                   files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_discovers_the_field_read_through_using(self):
+        record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN unused:INTEGER ENDSTRUCTURE'
+        signature = 'ROUTINE slot_for(state:pick_t):INTEGER'
+        receiver = 'bank[slot_for(settings)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE {receiver}('RB','payload') READ {receiver}(result) CLOSE FILE {receiver}",
+            record + ' VAR settings:pick_t bank:ARRAY[2] OF FILE result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', declarations=record,
+            routines=signature + ' BEGIN USING state DO IF enabled THEN RETURN 1 ELSE RETURN 2 ENDIF '
+                                 'ENDUSING END slot_for',
+        )
+        spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['UNUSED', ['INTEGER']]]]
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                doc = self.folder / f'file-selector-using-input-{enabled}.run.json'
+                context = dict(variables=[
+                    dict(program='MAIN', path='SETTINGS', type=spec,
+                         value=dict(ENABLED=enabled, UNUSED={'uninitialized': True})),
+                ], files={'payload': {'hex': '29000000'}})
+                report = create_project_document(
+                    [main, library], doc, entry='MAIN', discover=True, context=context,
+                )['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('SETTINGS.ENABLED', 'required')])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
     def test_linked_file_index_keeps_procedure_writes_on_their_branch(self):
         signature = 'ROUTINE slot_for(value:STRING[4]; visits:INTEGER):INTEGER'
         record = 'TYPE pick_t=STRUCTURE left:INTEGER right:INTEGER ENDSTRUCTURE'
@@ -6779,6 +6856,11 @@ class SavedProjectTests(unittest.TestCase):
             ('slots=make_array() RETURN slots[1]', 'PAUSE ', 2),
             ('prepare(slots) RETURN slots[1]', '', 4),
             ('prepare(slots) RETURN slots[1]', 'PAUSE ', 2),
+            ('USING rows[sample()] DO RETURN selected ENDUSING', '', 4),
+            ('USING rows[sample()] DO RETURN selected ENDUSING', 'PAUSE ', 2),
+            ('USING make_pick() DO RETURN selected ENDUSING', '', 4),
+            ('USING make_pick() DO RETURN selected ENDUSING', 'PAUSE ', 2),
+            ('USING route DO RETURN selected ENDUSING', '', 2),
             ('REPEAT n=n+1 UNTIL n=EVAL(sample()) RETURN n', '', 4),
             ('REPEAT n=n+1 UNTIL n=EVAL(sample()) RETURN n', 'PAUSE ', 2),
             ('RETURN from_file(bank[1])', '', 2),
@@ -6787,13 +6869,17 @@ class SavedProjectTests(unittest.TestCase):
         ):
             with self.subTest(header=header, pause=pause):
                 code = (
-                    'PROGRAM MAIN VAR bank:ARRAY[1] OF FILE result,n:INTEGER '
+                    'PROGRAM MAIN TYPE item_t=STRUCTURE selected:INTEGER ENDSTRUCTURE '
+                    'route_t=PATH NODEDATA=item_t PATHHEADER=item_t '
+                    'VAR bank:ARRAY[1] OF FILE result,n:INTEGER '
                     f'ROUTINE sample:INTEGER BEGIN {pause}RETURN 1 END sample '
+                    f'ROUTINE make_pick:item_t VAR item:item_t BEGIN {pause}item.selected=1 RETURN item END make_pick '
                     'ROUTINE from_file(handle:FILE):INTEGER BEGIN RETURN 1 END from_file '
                     f'ROUTINE make_array:ARRAY[1] OF INTEGER VAR cell:ARRAY[1] OF INTEGER '
                     f'BEGIN {pause}cell[1]=1 RETURN cell END make_array '
                     f'ROUTINE prepare(cells:ARRAY[1] OF INTEGER) BEGIN {pause}cells[1]=1 END prepare '
-                    f'ROUTINE slot_for:INTEGER VAR i:INTEGER slots:ARRAY[1] OF INTEGER BEGIN n=0 {header} END slot_for '
+                    'ROUTINE slot_for:INTEGER VAR i:INTEGER slots:ARRAY[1] OF INTEGER '
+                    f'rows:ARRAY[1] OF item_t route:route_t BEGIN n=0 {header} END slot_for '
                     "BEGIN OPEN FILE bank[1]('RB','payload') result=0 READ bank[slot_for()](result) "
                     'CLOSE FILE bank[1] END MAIN'
                 )

@@ -48,14 +48,14 @@ def guard_reads_call(guard, name):
         guard_reads_call(guard.left, name) or guard_reads_call(guard.right, name))
 
 
-def storage_projection(node, tick, max_depth, subscript_reads):
+def storage_projection(node, tick, max_depth, subscript_reads, *, allow_using=False):
     # Keep the subscript expressions so their checks run only on reached paths.
     selectors = []
     while max_depth > 0:
         tick()
         max_depth -= 1
         kind = node['kind']
-        if kind == 'name':
+        if kind == 'name' or allow_using and kind == 'using_ref':
             return node, tuple(reversed(selectors))
         if kind == 'field':
             selectors.append(('field', node['value']))

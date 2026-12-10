@@ -330,6 +330,18 @@ def _file_index_routine_operands(owner, routine, tick):
             operands.extend((arg, False) for arg in args)
         elif kind == 'call':
             operands.append((args[0], True))
+        elif kind == 'using':
+            captures = statement.get('using_captures')
+            if not captures or len(captures) != len(args):
+                return None
+            for selector, (_, mode) in zip(args, captures, strict=True):
+                if mode == 'computed_value':
+                    continue
+                spec = scope.reference_schema(selector, staged=True)
+                if (mode != 'storage_reference' or not spec or spec[0] not in RECORD_TYPES
+                        or not task_data_storage(spec) or scope.path_storage(selector)):
+                    return None
+            operands.extend((arg, False) for arg in args)
         elif kind in ('if', 'select', 'while', 'repeat'):
             operands.append((args[0], False))
             if kind == 'select':
@@ -360,6 +372,8 @@ def checked_file_index_expression(plan, linked_plans, expression, tick):
         kind = node['kind']
         if not procedure:
             if kind in ('name', 'literal', 'real_literal', 'predefined'):
+                continue
+            if kind == 'using_ref' and task_data_storage(node['value'][1]):
                 continue
             scalar_capture = (kind == 'repeat_eval' and node.get('capture_type') in SCALARS
                               and not node.get('capture_collection') and not node.get('capture_file'))

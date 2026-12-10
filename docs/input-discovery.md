@@ -1257,7 +1257,11 @@ arrays and records by reference or as private copies. They can call local
 or pinned linked procedures that cannot suspend and that operate on
 checked ordinary data. Discovery follows writes through reference
 parameters and keeps the writes from each branch together when the
-selector computes the FILE index. Selector routines can also read
+selector computes the FILE index. A selector can use `USING` with an
+ordinary record, including a selected array element or a private record
+returned from a helper. Each record is captured once, and nested blocks
+resolve fields against the active aliases. Discovery follows checked
+conditions on fields of those records. Selector routines can also read
 elements and fields from a helper's returned value or query a returned
 array's length with `ARRAY_LEN`. Discovery keeps each returned value and
 shape with the branch that produced it, including when the caller assigns
