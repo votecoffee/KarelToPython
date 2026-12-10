@@ -1249,7 +1249,15 @@ scalar routines that cannot suspend. The first FILE argument to
 the same selectors. Discovery keeps the descriptor and cursor associated
 with each path, including when a query feeds a checked comparison or a
 synchronized pause falls between a seek and a read. Each selector runs in
-source order using current values. Checked scalar selectors can use
+source order using current values. A selector helper can itself borrow
+a FILE, a FILE bank, or a row by reference. It can query initialization,
+position, status, and available bytes on those handles. Checked memory
+FILEs also support seeks, read-ahead counts, status resets, and setting
+attributes before open from inside a selector. Later arguments preserve
+the identity of any already selected FILE cell. A position query on a
+closed descriptor leaves discovery partial.
+
+Checked scalar selectors can use
 `SELECT` and bounded `FOR`, `WHILE`, or `REPEAT` loops. Scalar assignments
 can target typed array cells and record fields. A bounded `FOR` can use an
 integral cell as its counter. A helper's result can select an ordinary

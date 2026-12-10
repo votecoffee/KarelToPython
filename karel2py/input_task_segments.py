@@ -198,6 +198,10 @@ def queue_task_storage(spec):
     return array_dimensions(spec)[1] == ['QUEUE_TYPE']
 
 
+def file_task_storage(spec):
+    return array_dimensions(spec)[1] == ['FILE']
+
+
 def path_task_storage(spec):
     _, terminal = array_dimensions(spec)
     return bool(terminal and terminal[0] == 'PATH')
@@ -441,6 +445,30 @@ def _selector_queue_call(scope, call):
     return True
 
 
+def _selector_file_reference(scope, operand):
+    return (scope.reference_schema(operand, staged=True) == ['FILE']
+            and file_task_storage(_selector_storage_schema(scope, operand)))
+
+
+def _selector_file_query(scope, call):
+    return (call['value'] in _FILE_RECEIVER_QUERIES and len(call['args']) == 1
+            and _selector_file_reference(scope, call['args'][0]))
+
+
+def _selector_file_procedure(scope, call):
+    if not file_task_procedure(scope.plan, call) or not call['args']:
+        return False
+    receiver, *operands = call['args']
+    return _selector_file_reference(scope, receiver) and all(
+        mode != 'o' or (
+            scope.reference_schema(operand, staged=True) == ['INTEGER']
+            and (storage := _selector_storage_schema(scope, operand)) is not None
+            and task_data_storage(storage)
+        )
+        for operand, (mode, _) in zip(operands, call['signature'][1:])
+    )
+
+
 def _selector_path_reference(scope, target):
     spec = scope.reference_schema(target, staged=True)
     return bool(spec and spec[0] == 'PATH' and path_task_storage(_selector_storage_schema(scope, target)))
@@ -501,10 +529,11 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         if interface is None:
             if procedure:
                 if not (_selector_queue_call(scope, node) or selector_path_edit(scope, node)
-                        or _selector_path_copy(scope, node)):
+                        or _selector_path_copy(scope, node) or _selector_file_procedure(scope, node)):
                     return False
             elif not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
-                      or _selector_uninit(scope, node) or _selector_path_query(scope, node)):
+                      or _selector_file_query(scope, node) or _selector_uninit(scope, node)
+                      or _selector_path_query(scope, node)):
                 return False
             continue
         target, routine = resolve_routine(owner, linked_plans, name, interface)
@@ -516,7 +545,7 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         formals, passing = routine['parameters'], node.get('passing', ())
         if len(formals) != len(passing) or any(
                 not (task_data_storage(spec) or queue_task_storage(spec)
-                     or mode == 'reference' and path_task_storage(spec))
+                     or mode == 'reference' and (path_task_storage(spec) or file_task_storage(spec)))
                 for (_, spec), mode in zip(formals, passing, strict=True)):
             return False
         key = target['program'], name

@@ -6084,6 +6084,106 @@ class SavedProjectTests(unittest.TestCase):
                     values = result['programs']['MAIN']['values']
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_uses_borrowed_file_services(self):
+        signature = 'ROUTINE slot_for(early:BOOLEAN; watched:ARRAY[*] OF FILE; visits:INTEGER):INTEGER'
+        pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '
+        receiver = 'bank[slot_for(early,watch[1],visits)]'
+        main = self.module(
+            'MAIN', "OPEN FILE watch[1,1]('WB','probe-a') WRITE watch[1,1](1,2) CLOSE FILE watch[1,1] "
+                    "OPEN FILE watch[1,2]('WB','probe-z') WRITE watch[1,2](3,4) CLOSE FILE watch[1,2] "
+                    "OPEN FILE watch[1,1]('RB','probe-a') OPEN FILE watch[1,2]('RB','probe-z') "
+                    "OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    f'SET_FILE_POS(watch[1,2],4,s) visits=0 SET_FILE_POS({receiver},4,s) '
+                    f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) '
+                    'CLOSE FILE bank[1] CLOSE FILE bank[2] CLOSE FILE watch[1,1] CLOSE FILE watch[1,2]',
+            'VAR early:BOOLEAN watch:ARRAY[1,3] OF FILE bank:ARRAY[2] OF FILE visits,s,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        cases = (
+            ('cursor-query', pick, '',
+             'IF IO_STATUS(watched[pick(early)])<>0 THEN RETURN 0 ENDIF '
+             'RETURN GET_FILE_POS(watched[pick(early)+0]) DIV 4+1'),
+            ('available-bytes', pick, 'VAR slot,n,s:INTEGER',
+             'slot=pick(early) BYTES_AHEAD(watched[slot],n,s) '
+             'IF s<>0 THEN RETURN 0 ENDIF IF n<>BYTES_LEFT(watched[slot]) THEN RETURN 0 ENDIF RETURN (8-n) DIV 4+1'),
+            ('initialization', pick, '',
+             'IF ARRAY_LEN(watched)<>3 THEN RETURN 0 ENDIF IF UNINIT(watched[pick(early)+1]) THEN RETURN 2 ENDIF RETURN 1'),
+            ('forwarded-capture', pick + ' ROUTINE probe_cursor(h:FILE; unused:INTEGER):INTEGER '
+             'BEGIN RETURN GET_FILE_POS(h) END probe_cursor '
+             'ROUTINE retarget(slot:INTEGER):INTEGER BEGIN slot=3 RETURN 0 END retarget',
+             'VAR slot,n:INTEGER',
+             'slot=pick(early) n=probe_cursor(watched[slot],retarget(slot)) IF slot<>3 THEN RETURN 0 ENDIF RETURN n DIV 4+1'),
+            ('cursor-services', pick + ' ROUTINE requested(slot:INTEGER):INTEGER '
+             'BEGIN IF slot=1 THEN RETURN 4 ENDIF RETURN -1 END requested',
+             'VAR slot,s:INTEGER',
+             'slot=pick(early) SET_FILE_POS(watched[slot],requested(slot),s) IF s<>0 THEN RETURN 0 ENDIF '
+             'SET_FILE_POS(watched[slot],99,s) IF s<>2 THEN RETURN 0 ENDIF '
+             'CLR_IO_STAT(watched[slot]) '
+             'IF (GET_FILE_POS(watched[slot])<>4*slot) OR (IO_STATUS(watched[slot])<>0) THEN RETURN 0 ENDIF RETURN slot'),
+        )
+        for case, helpers, locals_, body in cases:
+            library = self.module(
+                'LIB', routines=f'{helpers} {signature} {locals_} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for early, expected in ((True, 73), (False, 97)):
+                with self.subTest(case=case, early=early):
+                    doc = self.folder / f'file-selector-services-{case}-{early}.run.json'
+                    files = {'data-a': {'hex': '2900000049000000'}, 'data-z': {'hex': '5300000061000000'}}
+                    variables = [dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early)]
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=dict(files=files, variables=variables),
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], [(row['code'], row['location']['column'])
+                                                        for row in report['unresolved']])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('EARLY', 'required')])
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['VISITS'], values['POSITION_AFTER'], values['RESULT']), (3, 4, expected))
+
+    def test_linked_file_index_sets_attribute_before_open(self):
+        signature = 'ROUTINE configure(handles:ARRAY[*] OF FILE; early:BOOLEAN; slot_id:INTEGER):INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[configure(bank,early,slot)]('RB','payload') "
+                    'READ bank[slot](result) CLOSE FILE bank[slot]',
+            'VAR bank:ARRAY[2] OF FILE early:BOOLEAN slot,result:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines=signature + ' BEGIN slot_id=1 IF NOT early THEN slot_id=2 ENDIF '
+                                        'SET_FILE_ATR(handles[slot_id],ATR_REVERSE) RETURN slot_id END configure',
+        )
+        for early, slot in ((True, 1), (False, 2)):
+            with self.subTest(early=early):
+                target = self.folder / f'file-selector-attribute-{early}.run.json'
+                doc = create_project_document(
+                    [main, library], target, entry='MAIN', discover=True, context=dict(
+                        files={'payload': {'hex': '00000029'}},
+                        variables=[dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early)],
+                    ),
+                )
+                report = doc['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                 [('EARLY', 'required')])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['RESULT']), (slot, 41))
+
+    def test_linked_file_index_leaves_closed_cursor_query_partial(self):
+        signature = 'ROUTINE slot_for(probe:FILE):INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[slot_for(probe)]('RB','payload') CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE probe:FILE', signature + ' FROM LIB',
+        )
+        library = self.module('LIB', routines=signature + ' BEGIN RETURN GET_FILE_POS(probe)+1 END slot_for')
+        doc = self.create(main, library, discover=True, context={'files': {'payload': {'hex': '29000000'}}})
+        self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('not open', result['error']['message'].lower())
+
     def test_linked_file_index_preserves_structured_selector_facts(self):
         signature = 'ROUTINE slot_for(value:STRING[4]; count:INTEGER):INTEGER'
         choose_limit = "IF value='A' THEN remaining=1 ELSE remaining=2 ENDIF"
@@ -7731,7 +7831,11 @@ class SavedProjectTests(unittest.TestCase):
             ('DELETE_NODE(route,1,slots[sample()]) RETURN 1', 'PAUSE ', 2),
             ('item.selected=sample() APPEND_NODE(route,item,i) RETURN 1', '', 4),
             ('item.selected=sample() APPEND_NODE(route,item,i) RETURN 1', 'PAUSE ', 2),
-            ('IF UNINIT(bank[1]) THEN RETURN 1 ENDIF RETURN 1', '', 2),
+            ('IF UNINIT(bank[1]) THEN RETURN 1 ENDIF RETURN 1', '', 4),
+            ('RETURN (GET_FILE_POS(bank[sample()]) DIV 4)+1', '', 4),
+            ('RETURN (GET_FILE_POS(bank[sample()]) DIV 4)+1', 'PAUSE ', 2),
+            ('BYTES_AHEAD(bank[sample()],n,i) RETURN 1', '', 4),
+            ('BYTES_AHEAD(bank[sample()],n,i) RETURN 1', 'PAUSE ', 2),
             ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 2),
             ('RETURN sample() AND 1', '', 4),
             ('RETURN sample() AND 1', 'PAUSE ', 2),
@@ -7754,7 +7858,8 @@ class SavedProjectTests(unittest.TestCase):
             ('USING route DO RETURN selected ENDUSING', '', 2),
             ('REPEAT n=n+1 UNTIL n=EVAL(sample()) RETURN n', '', 4),
             ('REPEAT n=n+1 UNTIL n=EVAL(sample()) RETURN n', 'PAUSE ', 2),
-            ('RETURN from_file(bank[1])', '', 2),
+            ('RETURN from_file(bank[1])', '', 4),
+            ('RETURN from_file(bank[1])', 'PAUSE ', 2),
             ('WHILE n<1 DO n=sample() ENDWHILE RETURN 1', 'PAUSE ', 2),
             ('REPEAT n=n+1 UNTIL sample()=1 RETURN 1', 'PAUSE ', 2),
             ('IF sample()=1 THEN RETURN 1 ENDIF RETURN 1', '', 4),
@@ -7770,7 +7875,7 @@ class SavedProjectTests(unittest.TestCase):
                     f'ROUTINE sample:INTEGER BEGIN {pause}RETURN 1 END sample '
                     f'ROUTINE keep_going:BOOLEAN BEGIN {pause}RETURN FALSE END keep_going '
                     f'ROUTINE make_pick:item_t VAR item:item_t BEGIN {pause}item.selected=1 RETURN item END make_pick '
-                    'ROUTINE from_file(handle:FILE):INTEGER BEGIN RETURN 1 END from_file '
+                    f'ROUTINE from_file(handle:FILE):INTEGER BEGIN {pause}RETURN 1 END from_file '
                     f'ROUTINE make_array:ARRAY[1] OF INTEGER VAR cell:ARRAY[1] OF INTEGER '
                     f'BEGIN {pause}cell[1]=1 RETURN cell END make_array '
                     f'ROUTINE make_path:route_t VAR v:route_t BEGIN {pause}RETURN v END make_path '

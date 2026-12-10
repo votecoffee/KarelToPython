@@ -35,7 +35,8 @@ from .input_task_segments import (
     DATA_UNINIT_TYPES, FILE_TASK_QUERIES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
     bind_repeat_samples, bounded_child,
     checked_file_index_expression,
-    explicit_pause, file_selector_result, file_task_procedure, named_file_continuation_end, named_file_task_procedure,
+    explicit_pause, file_selector_result, file_task_procedure, file_task_storage,
+    named_file_continuation_end, named_file_task_procedure,
     path_copy_task_call, path_task_storage,
     queue_task_call, queue_task_storage, staged_entry_rules,
     repeat_capture_parts, resolve_routine,
@@ -6819,8 +6820,11 @@ class _Analyzer(TeachDiscovery):
                     path_selection = path_task_storage(location.spec) and isinstance(
                         selection_target, (_TaskPathQuery, _TaskArguments, _TaskArrayLength,
                                            _TaskPathEdit, _TaskPathCopy, _TaskPathAssignment, _TaskCollectionValue))
+                    file_selection = file_task_storage(location.spec) and isinstance(
+                        selection_target, (_TaskArguments, _TaskArrayLength))
                     if (not file_only or location.path_slot is not None or location.retains_path_record
-                            or not (task_data_storage(location.root_spec) or queue_selection or path_selection)):
+                            or not (task_data_storage(location.root_spec) or queue_selection
+                                    or path_selection or file_selection)):
                         return None
                     checked_storage = True
                     if isinstance(selection_target, _TaskArguments) and not pending.reading:
@@ -6834,6 +6838,9 @@ class _Analyzer(TeachDiscovery):
             elif isinstance(consumer, _TaskFile):
                 if not isinstance(pending, _TaskFile) or pending.node is not consumer.node:
                     return None
+                if file_only and consumer.consumer is None and consumer.node['kind'] == 'call':
+                    # Complete a cursor service separately for each checked operand outcome.
+                    file_receiver = True
             elif isinstance(consumer, (_TaskResultSelection, _TaskArrayLength)):
                 if not file_only or type(pending) is not type(consumer) or pending.node is not consumer.node:
                     return None
