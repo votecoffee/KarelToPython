@@ -19,6 +19,13 @@ class GuardRead:
 
 
 @dataclass(frozen=True)
+class GuardPortProjection:
+    port: str
+    index: dict
+    index_plan: tuple
+
+
+@dataclass(frozen=True)
 class GuardComparison:
     source: dict
     left: GuardRead

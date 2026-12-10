@@ -22,8 +22,8 @@ from .fileops import check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_guards import (
-    GuardComparison, GuardLogic, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS, comparison_paths,
-    guard_index_names, guard_index_routine, guard_paths, guard_reads_call, guard_repeat_captures,
+    GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
+    comparison_paths, guard_index_names, guard_index_routine, guard_paths, guard_reads_call, guard_repeat_captures,
     storage_projection,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
@@ -83,7 +83,7 @@ from .input_string_relations import (
     StringRelation, affected_string_peers, merge_string_relations, unequal_string_neighbors,
 )
 from .input_value_conversions import (
-    MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
+    INTEGER_DOMAINS, MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
     array_dimensions as _array_dimensions,
     array_prefix_addresses, array_prefix_values, convert_value_facts, detached_facts, editable_aggregate_fields,
     integer_operator_result, integer_value_bounds, materialized_value, merge_scalar_choices, operand_cases,
@@ -5765,13 +5765,21 @@ class _Analyzer(TeachDiscovery):
                 return number if value == '+' else -number
         return UNKNOWN
 
-    def task_guard_indices(self, indices, *, allow_using=False):
+    def task_guard_indices(self, indices, *, allow_using=False, port_scope=None):
         calls, projections = {}, {}
 
         def check_projection(node, max_depth):
-            projection = storage_projection(node, self.tick, max_depth, subscript_reads, allow_using=allow_using)
-            if projection is None:
-                return False
+            port = port_scope.port_operand(node) if port_scope is not None else None
+            if port is None:
+                projection = storage_projection(node, self.tick, max_depth, subscript_reads, allow_using=allow_using)
+                if projection is None:
+                    return False
+            else:
+                name, index = port
+                index_plan = subscript_reads(index, max_depth - 1)
+                if index_plan is None:
+                    return False
+                projection = GuardPortProjection(name, index, index_plan)
             projections[id(node)] = projection
             return True
 
@@ -5828,8 +5836,17 @@ class _Analyzer(TeachDiscovery):
         kind = source['kind']
         if kind not in ('name', 'field', 'index'):
             return None
-        spec = scope.reference_schema(source, staged=True)
         allowed = scalar_types or (('BOOLEAN',) if comparison is None else INTEGRAL_TYPES)
+        port = scope.port_operand(source)
+        if port is not None:
+            if PORT_TYPES[port[0]] not in allowed:
+                return None
+            checked = self.task_guard_indices((source,), port_scope=scope)
+            if checked is None:
+                return None
+            _, calls, projections = checked
+            return GuardRead(source, comparison, limit, (projections[id(source)], calls, projections))
+        spec = scope.reference_schema(source, staged=True)
         if not spec or spec[0] not in allowed:
             return None
         if kind == 'name':
@@ -5941,13 +5958,7 @@ class _Analyzer(TeachDiscovery):
     def task_guard_scalar_paths(self, location, source, flow, required):
         if location is None or location.spec[0] not in INDEX_SCALAR_TYPES:
             raise _TaskOrderUnknown()
-        observed = required.copy()
-        prior = self.required_input_observer
-        self.required_input_observer = observed
-        try:
-            fact = self.read(location, source, flow, False)
-        finally:
-            self.required_input_observer = prior
+        fact, observed = self.task_guard_scalar_fact(location, source, flow, required)
         if type(fact.constant) is float and math.isfinite(fact.constant):
             fact = replace(fact, scalar_choices=(fact.constant,))
         elif (location.spec == ['BOOLEAN'] and fact.constant is UNKNOWN and fact.complete
@@ -5962,6 +5973,12 @@ class _Analyzer(TeachDiscovery):
             yield _Value(value, spec=location.spec), branch, observed
 
     def task_guard_projected_paths(self, projection, source, calls, projections, flow, required):
+        if isinstance(projection, GuardPortProjection):
+            return [
+                (self.task_port_location(projection.port, value.constant), branch, observed)
+                for (value,), branch, observed in self.task_guard_expression_paths(
+                    (projection.index,), projection.index_plan, calls, projections, flow, required)
+            ]
         root, selectors = projection
         if root['kind'] == 'using_ref':
             location = self.task_using_location(root, flow)
@@ -6279,9 +6296,12 @@ class _Analyzer(TeachDiscovery):
         prior = self.required_input_observer
         self.required_input_observer = observed
         try:
-            return self.read(loc, source, flow, False), observed
+            fact = self.read(loc, source, flow, False)
         finally:
             self.required_input_observer = prior
+        if loc.kind == 'port':
+            fact = self.checked_task_port_value(loc, fact)
+        return fact, observed
 
     @staticmethod
     def task_guard_boolean_choices(fact):
@@ -9094,24 +9114,51 @@ class _Analyzer(TeachDiscovery):
                 return self.read_task_scalar(loc, node, flow)
         return self.expr(node, flow, not self.checked_entry_segment)
 
-    def finish_task_port_access(self, blocks, flow, access, index):
-        port, number = access.port, index.constant
+    def task_port_location(self, port, number):
         banks = getattr(self.saved_bindings, 'ports', None)
-        if type(number) is not int or banks is None or not banks.contains(port, number):
+        if banks is None or not banks.contains(port, number):
             raise _TaskOrderUnknown()
         location = _Location('port', '', port, (('index', number),), [PORT_TYPES[port]])
         self.context('ports', location.path)
+        return location
+
+    @staticmethod
+    def checked_task_port_value(location, value):
+        if location.spec == ['INTEGER']:
+            bounds = integer_value_bounds(value)
+            if bounds is None:
+                raise _TaskOrderUnknown()
+            # Group ports use nonnegative storage INTEGERs, which exclude MAXINT.
+            narrowed = max(0, bounds[0]), min(bounds[1], INTEGER_DOMAINS['INTEGER'][1] - 1)
+            if narrowed[0] > narrowed[1]:
+                raise _TaskOrderUnknown()
+            if narrowed != bounds:
+                return replace(value, integer_bounds=narrowed)
+        return value
+
+    def finish_task_port_access(self, blocks, flow, access, index):
+        port = access.port
+        locations = [self.task_port_location(port, number)
+                     for number, in self.bounded_task_operand_cases((index,))]
+        self.tick(len(locations))
+        spec = locations[0].spec
         if access.value is not None:
             value = access.value
             bounds = integer_value_bounds(value)
             if port not in OUTPUT_PORTS or not value.complete or (
-                location.spec == ['INTEGER'] and (bounds is None or bounds[0] < 0)
+                spec == ['INTEGER'] and (bounds is None or bounds[0] < 0)
             ):
                 raise _TaskOrderUnknown()
-            self.write(location, value, flow, access.node)
+            self.write_array_choices(locations, value, flow, access.node)
         blocks.pop()
         if access.consumer is not None:
-            value = self.read_task_scalar(location, access.node, flow)
+            conditional = len(locations) > 1 or not self.checked_entry_segment
+            values = [
+                self.checked_task_port_value(location, self.read_task_scalar(
+                    location, access.node, flow, conditional=conditional))
+                for location in locations
+            ]
+            value = values[0] if len(values) == 1 else _merged_value(values, spec)
             self.consume_task_value(blocks, flow, access.consumer, value)
 
     def task_data_operand(self, node, flow, scope, blocks, consumer):

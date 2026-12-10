@@ -1388,8 +1388,13 @@ uses it to select a FILE. Indirect port reads, writes, and simulation
 changes use the configured offline type-code mapping. Direct port
 accesses use the same offline bank. Discovery checks analog and group
 values, zero-based addresses, and the order of value and subscript
-evaluation for output assignments. A port address outside the
-configured bank leaves discovery partial.
+evaluation for output assignments. Checked guards follow editable
+digital inputs in short-circuit order and account for nonnegative
+group values. Computed subscripts with a small proven domain can
+read or write multiple possible port cells. Each runtime access uses
+one cell, so the input template marks reads from alternative cells
+as conditional. Discovery stays partial if any reachable address
+can fall outside the configured bank.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

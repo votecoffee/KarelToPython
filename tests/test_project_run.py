@@ -6538,6 +6538,49 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
 
+    def test_linked_file_index_branches_on_editable_direct_ports(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    'READ bank[slot_for()](result) CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR bank:ARRAY[2] OF FILE result:INTEGER', signature + ' FROM LIB',
+        )
+        files = {'data-a': {'hex': '29000000'}, 'data-z': {'hex': '53000000'}}
+        for name, storage, body, ports, inputs, expected in (
+            ('short-circuit', '',
+             'IF OPIN[0] AND (NOT OPIN[0] AND OPIN[3]) THEN RETURN 0 ENDIF '
+             'IF OPIN[0] OR OPIN[1] THEN RETURN 1 ENDIF RETURN 2',
+             {'counts': {'OPIN': 1}, 'values': {'OPIN': {'0': False, '1': False}}},
+             {'OPIN[0]': 'required', 'OPIN[1]': 'conditional'}, 83),
+            ('computed', '',
+             'IF GIN[1]>=2 THEN RETURN 2 ENDIF '
+             'IF DIN[GIN[1]+1]<>DIN[GIN[1]+1] THEN RETURN 0 ENDIF '
+             'IF DIN[GIN[1]+1]=TRUE THEN RETURN 1 ENDIF RETURN 2',
+             {'counts': {'DIN': 2, 'GIN': 1}, 'values': {'DIN': {'1': False, '2': True}, 'GIN': {'1': 1}}},
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 41),
+            ('group-select', '',
+             'SELECT GIN[1] OF CASE(-1): RETURN 0 CASE(0): RETURN 1 ELSE: RETURN 2 ENDSELECT',
+             {'counts': {'GIN': 1}, 'values': {'GIN': {'1': 4}}}, {'GIN[1]': 'required'}, 83),
+            ('bounded-transfer', 'VAR sampled:INTEGER',
+             'IF GIN[1]>=2 THEN RETURN 2 ENDIF '
+             'GOUT[GIN[1]+1]=GIN[1] sampled=GIN[GIN[1]+2] '
+             'SELECT sampled OF CASE(-1): RETURN 0 CASE(0): RETURN 1 ELSE: RETURN 2 ENDSELECT',
+             {'counts': {'GIN': 3, 'GOUT': 2}, 'values': {'GIN': {'1': 0, '2': 0, '3': 5}}},
+             {'GIN[1]': 'required', 'GIN[2]': 'conditional', 'GIN[3]': 'conditional'}, 41),
+        ):
+            with self.subTest(name=name):
+                library = self.module('LIB', routines=f'{signature} {storage} BEGIN {body} END slot_for')
+                target = self.folder / f'file-selector-port-guard-{name}.run.json'
+                doc = create_project_document(
+                    [main, library], target, entry='MAIN', discover=True, context=dict(ports=ports, files=files),
+                )
+                report = doc['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual({row['path']: row['certainty'] for row in report['inputs']}, inputs)
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_file_index_leaves_invalid_direct_port_address_partial(self):
         signature = 'ROUTINE slot_for:INTEGER'
         main = self.module(
@@ -6552,6 +6595,24 @@ class SavedProjectTests(unittest.TestCase):
         result = runner.run_document(self.document)['results']
         self.assertEqual(result['status'], 'failed')
         self.assertIn('outside its explicit bank', result['error']['message'].lower())
+
+    def test_linked_file_index_leaves_a_possible_invalid_port_address_partial(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') READ bank[slot_for()](result) CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE result:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines=signature + ' VAR sensed:BOOLEAN BEGIN IF GIN[1]>1 THEN RETURN 1 ENDIF '
+                            'sensed=DIN[GIN[1]] IF sensed THEN RETURN 1 ENDIF RETURN 0 END slot_for',
+        )
+        context = dict(files={'payload': {'hex': '29000000'}},
+                       ports={'counts': {'DIN': 1, 'GIN': 1}, 'values': {'DIN': {'1': True}, 'GIN': {'1': 1}}})
+        doc = self.create(main, library, discover=True, context=context)
+        self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
 
     def test_linked_file_index_uses_named_memory_operations(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; probe:FILE; visits:INTEGER):INTEGER'
