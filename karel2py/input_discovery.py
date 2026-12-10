@@ -6728,10 +6728,12 @@ class _Analyzer(TeachDiscovery):
             if not isinstance(invocation, _TaskRoutine):
                 continue
             result = invocation.frame['result']
-            if result is None or result[0] not in INTEGRAL_TYPES and result != ['BOOLEAN']:
+            if result is None or not (
+                    result[0] in INTEGRAL_TYPES or result == ['BOOLEAN']
+                    or file_only and result[0] in TASK_DATA_AGGREGATES and task_data_storage(result)):
                 return None
             integral = integral or result[0] in INTEGRAL_TYPES
-            destination = self.task_predicate_destination(blocks, depth, invocation.consumer)
+            destination = self.task_predicate_destination(blocks, depth, invocation.consumer, file_only=file_only)
             if destination is None:
                 return None
             base, consumer = destination
@@ -6745,9 +6747,10 @@ class _Analyzer(TeachDiscovery):
             # A forwarding RETURN can unwind to a caller beyond this routine.
         return None
 
-    def task_predicate_destination(self, blocks, depth, consumer):
+    def task_predicate_destination(self, blocks, depth, consumer, *, file_only=False):
         call_argument = file_receiver = index_arithmetic = False
-        while isinstance(consumer, (_TaskExpression, _TaskArguments, _TaskSelection, _TaskFile)):
+        while isinstance(consumer, (_TaskExpression, _TaskArguments, _TaskSelection, _TaskFile,
+                                    _TaskResultSelection, _TaskArrayLength)):
             depth -= 1
             if depth < 1:
                 return None
@@ -6765,6 +6768,9 @@ class _Analyzer(TeachDiscovery):
                 file_receiver = True
             elif isinstance(consumer, _TaskFile):
                 if not isinstance(pending, _TaskFile) or pending.node is not consumer.node:
+                    return None
+            elif isinstance(consumer, (_TaskResultSelection, _TaskArrayLength)):
+                if not file_only or type(pending) is not type(consumer) or pending.node is not consumer.node:
                     return None
             else:
                 node = consumer.node

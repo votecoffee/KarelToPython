@@ -1253,8 +1253,10 @@ source order using current values. Checked scalar selectors can use
 `SELECT` and bounded `FOR`, `WHILE`, or `REPEAT` loops. Scalar assignments
 can target typed array cells and record fields. A bounded `FOR` can use an
 integral cell as its counter. Scalar selector routines can take ordinary
-arrays and records by reference or as private copies and use `ARRAY_LEN`
-with the checked argument shape. Discovery checks destination subscripts as
+arrays and records by reference or as private copies. They can also read
+elements and fields from a helper's returned value or query a returned
+array's length with `ARRAY_LEN`. Discovery keeps each returned value and
+shape with the branch that produced it and checks destination subscripts as
 well as value expressions before following the selector. A child slice
 still leaves access to another module's globals partial. A checked
 `CASE` label routine can write to other scalar cells while discovery

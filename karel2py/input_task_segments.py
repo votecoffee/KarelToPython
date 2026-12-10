@@ -363,7 +363,7 @@ def checked_file_index_expression(plan, linked_plans, expression, tick):
                 return False
             continue
         target, routine = resolve_routine(owner, linked_plans, name, interface)
-        if routine is None or not routine['result'] or routine['result'][0] not in SCALARS:
+        if routine is None or not routine['result'] or not task_data_storage(routine['result']):
             return False
         if any(not task_data_storage(spec) for _, spec in routine['parameters']):
             return False
