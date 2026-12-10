@@ -633,8 +633,8 @@ class SavedProjectTests(unittest.TestCase):
             'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
         )
         for operation, mode, transfer, widths, data in (
-            ('read', 'RB', 'READ stream(rows[slot]::width(),tail::1)', (2, 1), {'hex': '1300290049'}),
-            ('write', 'WO', 'WRITE stream(rows[slot]::width(),CR,rows[slot,1]::3)', (4, 3), None),
+            ('read', 'RB', 'READ stream(rows[slot]::(1+width())-1,tail::1)', (2, 1), {'hex': '1300290049'}),
+            ('write', 'WO', 'WRITE stream(rows[slot]::(1+width())-1,CR,rows[slot,1]::3)', (4, 3), None),
         ):
             child = self.module(
                 'CHILD', 'slot=1 rows[1,1]=19 rows[1,2]=41 rows[2,1]=73 rows[2,2]=97 '
@@ -6557,6 +6557,78 @@ class SavedProjectTests(unittest.TestCase):
         result = runner.run_document(self.document)['results']
         self.assertEqual(result['status'], 'failed')
         self.assertIn('node index out of range', result['error']['message'].lower())
+
+    def test_linked_queue_call_resumes_inside_arithmetic_without_recapturing_operands(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', 'slot=1 bias=1 outbox[1,1]=71 outbox[1,2]=73 outbox[2,1]=83 outbox[2,2]=89 '
+                     'INIT_QUEUE(pending[1]) INIT_QUEUE(pending[2]) '
+                     'APPEND_QUEUE(19,pending[1],backing[1],id,s) APPEND_QUEUE(41,pending[1],backing[1],id,s) '
+                     'APPEND_QUEUE(97,pending[2],backing[2],id,s) '
+                     'COPY_QUEUE(pending[slot],backing[slot],0,(bias+choose_skip())-1,outbox[slot],n,s) '
+                     'IF (s=0) AND ((first AND (n=2)) OR ((NOT first) AND (n=1))) THEN result=outbox[2,1] '
+                     'ELSE result=unreachable ENDIF',
+            'VAR pending:ARRAY[2] OF QUEUE_TYPE backing,outbox:ARRAY[2,2] OF INTEGER '
+            'slot,bias,id,n,s,result,unreachable:INTEGER first:BOOLEAN',
+            'ROUTINE choose_skip:INTEGER BEGIN slot=2 bias=7 '
+            'IF first THEN PAUSE RETURN 0 ELSE PAUSE RETURN 1 ENDIF END choose_skip',
+        )
+        for first, expected in ((True, (19, 41, 2)), (False, (41, 89, 1))):
+            with self.subTest(first=first):
+                target = self.folder / f'paused-copy-{first}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual(values['OUTBOX'][0], [71, 73])
+                self.assertEqual((*values['OUTBOX'][1], values['N']), expected)
+                self.assertEqual((values['SLOT'], values['BIAS'], values['RESULT'], values['S']),
+                                 (2, 7, expected[0], 0))
+
+    def test_linked_queue_output_subscript_keeps_captured_sources_across_pause(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        for alternate in (0, 2):
+            with self.subTest(alternate=alternate):
+                child = self.module(
+                    'CHILD', 'slot=1 outbox[1]=71 outbox[2]=73 '
+                             'INIT_QUEUE(pending[1]) INIT_QUEUE(pending[2]) '
+                             'APPEND_QUEUE(19,pending[1],backing[1],id,s) APPEND_QUEUE(41,pending[2],backing[2],id,s) '
+                             'GET_QUEUE(pending[slot],backing[slot],outbox[1+target_offset()],id,s) '
+                             'GET_QUEUE(pending[2],backing[2],other,id,s)',
+                    'VAR pending:ARRAY[2] OF QUEUE_TYPE backing:ARRAY[2,1] OF INTEGER '
+                    'outbox:ARRAY[2] OF INTEGER slot,id,s,other:INTEGER right:BOOLEAN',
+                    'ROUTINE target_offset:INTEGER BEGIN slot=2 '
+                    f'IF right THEN PAUSE RETURN 1 ELSE PAUSE RETURN {alternate} ENDIF END target_offset',
+                )
+                target = self.folder / f'paused-queue-output-{alternate}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='RIGHT', type='BOOLEAN', value=False)],
+                })
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if alternate == 0:
+                    self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual([row['path'] for row in report['inputs']], ['RIGHT'])
+                else:
+                    self.assertIn('dynamic-address', codes)
+                result = runner.run_document(target)['results']
+                values = result['programs']['CHILD']['values']
+                if alternate == 0:
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual((values['OUTBOX'], values['OTHER']), ([19, 73], 41))
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertEqual((values['OUTBOX'], values['BACKING']), ([71, 73], [[19], [41]]))
 
     def test_linked_bank_call_captures_inputs_before_outputs_in_a_loop(self):
         main = self.module(

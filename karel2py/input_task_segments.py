@@ -8,7 +8,7 @@ from .extended import OUTPUT_PORTS, PREDEFINED_FILE_NAMES
 from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
 from .input_value_conversions import SCALARS, Value, array_dimensions
-from .queue_operations import QUEUE_EDIT_INPUTS
+from .queue_operations import QUEUE_SIGNATURES
 from .io_plan import contract_read_plan, contract_write_plan
 from .teach import TPE_NAMES
 
@@ -20,7 +20,6 @@ DATA_UNINIT_TYPES = frozenset(('INTEGER', 'SHORT', 'BOOLEAN', 'REAL', 'STRING', 
 TASK_DATA_AGGREGATES = frozenset(('ARRAY', 'JOINTPOS', *RECORD_TYPES))
 TASK_ROUTINE_VALUES = frozenset(SCALARS) | TASK_DATA_AGGREGATES
 PATH_TASK_EDITS = frozenset(('APPEND_NODE', 'INSERT_NODE', 'DELETE_NODE'))
-QUEUE_TASK_EDITS = frozenset(QUEUE_EDIT_INPUTS) | {'INIT_QUEUE', 'COPY_QUEUE'}
 FILE_TASK_QUERIES = frozenset(('GET_FILE_POS', 'BYTES_LEFT', 'IO_STATUS'))
 _FILE_RECEIVER_QUERIES = FILE_TASK_QUERIES | {'UNINIT'}
 FILE_TASK_PROCEDURES = frozenset(('SET_FILE_ATR', 'SET_FILE_POS', 'BYTES_AHEAD', 'CLR_IO_STAT'))
@@ -246,11 +245,20 @@ def _expression_routines(plan, expression, tick, *, procedure=False, accept_file
                     yield from _expression_routines(plan, operand, tick, accept_file_receiver=accept_file_receiver)
 
 
-def queue_task_call(plan, node):
-    if node['kind'] != 'call' or node['value'] not in QUEUE_TASK_EDITS or node['value'] in plan['routines']:
-        return False
-    signature = node.get('signature', ())
-    return len(signature) == len(node['args']) and all(spec[0] in ('i', 'r', 'o') for spec in signature)
+def _task_service_signature(call, fallback=()):
+    signature = call.get('signature', fallback)
+    if len(signature) == len(call['args']):
+        return tuple((passing, kind) for passing, kind in signature)
+    return None
+
+
+def queue_task_signature(plan, node):
+    name = node.get('value')
+    if node['kind'] == 'call' and name in QUEUE_SIGNATURES and name not in plan['routines']:
+        signature = QUEUE_SIGNATURES[name]
+        if signature == _task_service_signature(node):
+            return signature
+    return None
 
 
 def path_copy_task_call(plan, node):
@@ -272,22 +280,22 @@ def named_file_task_procedure(plan, node):
     return len(node['args']) == len(node.get('signature', ())) == NAMED_FILE_TASK_PROCEDURES.get(node['value'])
 
 
-def bank_task_input_count(plan, node):
+def bank_task_plan(plan, node):
     name = node.get('value')
     if node['kind'] == 'call' and name in BANK_TASK_CALLS and name not in plan['routines']:
-        return bank_input_count(node)
+        return bank_call_plan(node)
     return None
 
 
-def bank_input_count(call):
+def bank_call_plan(call):
     # Earlier numeric register contracts did not include a signature.
-    signature = call.get('signature', NUMERIC_REGISTER_SIGNATURES.get(call['value'], ()))
-    if len(signature) != len(call['args']):
+    signature = _task_service_signature(call, NUMERIC_REGISTER_SIGNATURES.get(call['value'], ()))
+    if not signature:
         return None
     roles = tuple(passing for passing, _ in signature)
     inputs = roles.count('i')
     if 0 < inputs < len(roles) and roles == ('i',) * inputs + ('o',) * (len(roles) - inputs):
-        return inputs
+        return signature, inputs
     return None
 
 
@@ -299,7 +307,7 @@ def _routine_calls(plan, node, tick, *, accept_file_receiver=None):
     if kind == 'call':
         call = args[0]
         file_procedure = file_task_procedure(plan, call)
-        if (file_procedure or queue_task_call(plan, call) or bank_task_input_count(plan, call) is not None
+        if (file_procedure or queue_task_signature(plan, call) or bank_task_plan(plan, call)
                 or named_file_task_procedure(plan, call) or path_copy_task_call(plan, call)):
             operands = call['args']
             if (file_procedure and operands and accept_file_receiver is not None
@@ -492,9 +500,10 @@ def _selector_queue_reference(scope, target):
 
 
 def _selector_queue_call(scope, call):
-    if not queue_task_call(scope.plan, call):
+    signature = queue_task_signature(scope.plan, call)
+    if signature is None:
         return False
-    for operand, (mode, kind) in zip(call['args'], call['signature'], strict=True):
+    for operand, (mode, kind) in zip(call['args'], signature, strict=True):
         if mode == 'i':
             continue
         if kind == 'QUEUE_TYPE' and _selector_queue_reference(scope, operand):
@@ -555,9 +564,10 @@ def _selector_named_file_procedure(scope, call):
 
 
 def _selector_bank_call(scope, call):
-    input_count = bank_task_input_count(scope.plan, call)
-    if input_count is None:
+    plan = bank_task_plan(scope.plan, call)
+    if plan is None:
         return False
+    _, input_count = plan
     for output in call['args'][input_count:]:
         spec = scope.reference_schema(output, staged=True)
         storage = _selector_storage_schema(scope, output)
@@ -736,7 +746,7 @@ def _named_file_continuation_statement(plan, node, tick, accept_file_receiver):
             call = current['args'][0]
             if (call['value'] == 'FILE_LIST' or not (
                 named_file_task_procedure(plan, call) or file_task_procedure(plan, call)
-                or queue_task_call(plan, call) or path_copy_task_call(plan, call)
+                or queue_task_signature(plan, call) or path_copy_task_call(plan, call)
             )):
                 return False
         if any(_routine_calls(plan, current, tick, accept_file_receiver=accept_file_receiver)):
@@ -770,8 +780,8 @@ def structured_child(plan, linked_plans, tick, *, predefined_files=()):
                          or node['kind'] == 'assign'
                          and task_resource_storage(_storage_schema(owner['types'], node['args'][0]))
                          or node['kind'] == 'call' and (
-                             queue_task_call(owner, node['args'][0])
-                             or bank_task_input_count(owner, node['args'][0]) is not None
+                             queue_task_signature(owner, node['args'][0])
+                             or bank_task_plan(owner, node['args'][0])
                              or file_task_procedure(owner, node['args'][0])
                              or named_file_task_procedure(owner, node['args'][0])
                              or path_copy_task_call(owner, node['args'][0]))
@@ -1053,10 +1063,10 @@ def staged_entry_rules(plan, linked_plans, tick, *, memory_files, predefined_fil
         if type(node) is not dict or 'kind' not in node:
             continue
         name = node.get('value') if node['kind'] == 'call' else None
-        if (name in QUEUE_TASK_EDITS and queue_task_call(owner, node)
+        if (queue_task_signature(owner, node)
                 or memory_files and _memory_file_operation(owner, node, predefined_files)
                 or REGISTER_SERVICES.get(name, ('ports',))[0] in bank_services
-                and bank_task_input_count(owner, node) is not None):
+                and bank_task_plan(owner, node)):
             return _SegmentRules(plan, tick, structured=True, predefined_files=predefined_files)
         pending.extend((owner, node[field]) for field in ('alternate', 'body', 'args') if node.get(field))
         if name in owner['routines']:

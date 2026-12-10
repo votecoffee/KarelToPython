@@ -122,6 +122,12 @@ bank call retains the arguments it already evaluated when an integral input
 routine pauses. The shared numeric and string banks carry their latest values
 and numeric type tags across the synchronized handoff.
 
+The compiler and runtime use one signature table for QUEUE_TYPE procedures.
+Queue and bank calls share discovery's operand capture loop. Bounded
+continuations retain already sampled values and references when an integral
+function pauses inside an expression or an ordinary service output subscript.
+The resumed call checks the selected storage before publishing its effects.
+
 For behavior-preserving moves, compare generated Python, diagnostics, source
 maps, and report content at a fixed version. Run the tests for the affected
 passes and the authored examples that exercise their interfaces. Runtime and

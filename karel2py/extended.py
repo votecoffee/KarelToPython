@@ -13,7 +13,7 @@ from .file_io import (
     FILE_READ_TIMEOUT_STATUS, FILE_TIMEOUT_ATTRIBUTE, MAX_FILE_TIMEOUT_MS, FileHandle,
     binary_format, binary_read_fields, file_piece, file_read, set_file_attribute,
 )
-from .queue_operations import QUEUE_EDIT_INPUTS, plan_queue_copy, plan_queue_edit
+from .queue_operations import QUEUE_EDIT_INPUTS, QUEUE_SIGNATURES, plan_queue_copy, plan_queue_edit
 from .teach import TPE_NAMES
 from .vision import VISION_PROCEDURES,VISION_FUNCTIONS
 from .xmlio import XML_NAMES,XML_CONSTANTS
@@ -160,13 +160,7 @@ PROCEDURES = {
     'CHECK_NAME': (S,OI), 'MOVE_FILE': (S,OI),
     'COMPARE_FILE': (S,S,arg('FILE'),B,OI,OI), 'PRINT_FILE': (S,B,OI),
     'FILE_LIST': (S,I,I,arg('STRING_ARRAY','r'),OI,OI),
-    'INIT_QUEUE': (arg('QUEUE_TYPE','r'),),
-    'APPEND_QUEUE': (I,arg('QUEUE_TYPE','r'),arg('INT_ARRAY','r'),OI,OI),
-    'INSERT_QUEUE': (I,I,arg('QUEUE_TYPE','r'),arg('INT_ARRAY','r'),OI),
-    'DELETE_QUEUE': (I,arg('QUEUE_TYPE','r'),arg('INT_ARRAY','r'),OI),
-    'MODIFY_QUEUE': (I,I,arg('QUEUE_TYPE','r'),arg('INT_ARRAY','r'),OI),
-    'GET_QUEUE': (arg('QUEUE_TYPE','r'),arg('INT_ARRAY','r'),OI,OI,OI),
-    'COPY_QUEUE': (arg('QUEUE_TYPE','r'),arg('INT_ARRAY','r'),I,I,arg('INT_ARRAY','r'),OI,OI),
+    **QUEUE_SIGNATURES,
     'SET_FILE_POS': (arg('FILE'),I,OI), 'BYTES_AHEAD': (arg('FILE'),OI,OI),
     'SET_FILE_ATR': (arg('FILE'),I,I), 'CLR_IO_STAT': (arg('FILE'),),
     'XML_ADDTAG': (arg('FILE'),S,I,B,I,OI), 'XML_REMTAG': (arg('FILE'),S,OI),
@@ -2970,7 +2964,7 @@ class ExecutionContext:
                 code=path.delete(args[1],line,check=check,reference=args[0])
             args[-1].set(code,line); return
         if name=='COPY_QUEUE': return self.copy_queue(state,args,line)
-        if 'QUEUE' in name: return self.queue(state,name,args,line)
+        if name in QUEUE_SIGNATURES: return self.queue(state,name,args,line)
         if name in ('GET_FILE_POS','BYTES_LEFT','IO_STATUS','SET_FILE_POS','BYTES_AHEAD','SET_FILE_ATR','CLR_IO_STAT'):
             handle=args[0]
             if name=='SET_FILE_ATR':

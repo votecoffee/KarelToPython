@@ -1,11 +1,23 @@
 """Plan queue content changes before the caller publishes to storage."""
 
+_QUEUE = ('r', 'QUEUE_TYPE')
+_BUFFER = ('r', 'INT_ARRAY')
+_INPUT = ('i', 'INTEGER')
+_OUTPUT = ('o', 'INTEGER')
+
+QUEUE_SIGNATURES = {
+    'INIT_QUEUE': (_QUEUE,),
+    'APPEND_QUEUE': (_INPUT, _QUEUE, _BUFFER, _OUTPUT, _OUTPUT),
+    'INSERT_QUEUE': (_INPUT, _INPUT, _QUEUE, _BUFFER, _OUTPUT),
+    'DELETE_QUEUE': (_INPUT, _QUEUE, _BUFFER, _OUTPUT),
+    'MODIFY_QUEUE': (_INPUT, _INPUT, _QUEUE, _BUFFER, _OUTPUT),
+    'GET_QUEUE': (_QUEUE, _BUFFER, _OUTPUT, _OUTPUT, _OUTPUT),
+    'COPY_QUEUE': (_QUEUE, _BUFFER, _INPUT, _INPUT, _BUFFER, _OUTPUT, _OUTPUT),
+}
 QUEUE_EDIT_INPUTS = {
-    'APPEND_QUEUE': 1,
-    'INSERT_QUEUE': 2,
-    'MODIFY_QUEUE': 2,
-    'DELETE_QUEUE': 1,
-    'GET_QUEUE': 0,
+    name: signature.index(_QUEUE)
+    for name, signature in QUEUE_SIGNATURES.items()
+    if name not in ('INIT_QUEUE', 'COPY_QUEUE')
 }
 
 
