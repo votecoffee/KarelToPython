@@ -1363,6 +1363,13 @@ for copying, assignment to a path of the same type, or a metadata query.
 A helper can also return a PATH bank. Selectors can assign the bank or
 select a cell from it for `COPY_PATH`, `PATH_LEN`, or `NODE_SIZE`.
 Out-of-range result subscripts leave discovery partial.
+
+A selector can edit typed PATH node and header fields and transfer them
+individually or as a range through a memory FILE. Ranges include forward
+and reverse order and header record zero when declared. The transfer keeps
+the selected PATH cell while its bounds run left to right. Helpers can
+take a private PATH value, edit it, and return it for a ranged WRITE.
+Invalid bounds leave discovery partial.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

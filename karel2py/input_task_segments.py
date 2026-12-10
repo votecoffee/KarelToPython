@@ -339,7 +339,7 @@ def _file_index_routine_operands(scope, routine, tick):
                     return None
                 operands.extend((arg, False) for arg in args)
                 continue
-            if not spec or not task_data_storage(spec) or scope.path_storage(target):
+            if not spec or not task_data_storage(spec):
                 return None
             if spec[0] in TASK_DATA_AGGREGATES:
                 conversion = statement.get('data_assignment_conversion')
@@ -520,16 +520,23 @@ def _selector_file_statement_operands(scope, statement, tick):
             if item['kind'] == 'read_cr':
                 continue
             destination, *formats = item['args'] if item['kind'] == 'read_item' else (item,)
-            spec = scope.reference_schema(destination, staged=True)
-            storage = _selector_storage_schema(scope, destination)
-            if not (spec and storage and (
-                task_data_storage(spec) and task_data_storage(storage)
-                or path_task_storage(spec) and path_task_storage(storage)
-                or queue_task_storage(spec) and queue_task_storage(storage)
-            )):
+            if not _selector_file_read_target(scope, destination):
                 return None
             operands.extend((destination, *formats))
     return operands
+
+
+def _selector_file_read_target(scope, target):
+    destination = _ungroup(target)
+    if destination['kind'] == 'path_io_range':
+        return _selector_path_reference(scope, destination['args'][0])
+    spec = scope.reference_schema(target, staged=True)
+    storage = _selector_storage_schema(scope, target)
+    return bool(spec and storage and (
+        task_data_storage(spec) and (task_data_storage(storage) or path_task_storage(storage))
+        or path_task_storage(spec) and path_task_storage(storage)
+        or queue_task_storage(spec) and queue_task_storage(storage)
+    ))
 
 
 def _selector_path_reference(scope, target):
@@ -537,19 +544,21 @@ def _selector_path_reference(scope, target):
     return bool(spec and spec[0] == 'PATH' and path_task_storage(_selector_storage_schema(scope, target)))
 
 
-def _selector_path_query(scope, call):
-    if call['value'] not in ('PATH_LEN', 'NODE_SIZE') or len(call['args']) != 1:
-        return False
-    spec = _selector_collection_value(scope, call['args'][0])
+def _selector_path_value(scope, operand):
+    spec = _selector_collection_value(scope, operand)
     return bool(spec and spec[0] == 'PATH')
+
+
+def _selector_path_query(scope, call):
+    return (call['value'] in ('PATH_LEN', 'NODE_SIZE') and len(call['args']) == 1
+            and _selector_path_value(scope, call['args'][0]))
 
 
 def _selector_path_copy(scope, call):
     if not path_copy_task_call(scope.plan, call):
         return False
     source, _, _, target, status, *_ = call['args']
-    spec = _selector_collection_value(scope, source)
-    return (spec and spec[0] == 'PATH' and _selector_path_reference(scope, target)
+    return (_selector_path_value(scope, source) and _selector_path_reference(scope, target)
             and scope.reference_schema(status, staged=True) == ['INTEGER'])
 
 
@@ -581,7 +590,10 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
                 continue
             scalar_capture = (kind == 'repeat_eval' and node.get('capture_type') in SCALARS
                               and not node.get('capture_collection') and not node.get('capture_file'))
-            if scalar_task_operator(node) or kind in ('index', 'field') or scalar_capture:
+            path_range = kind == 'path_io_range' and len(node['args']) == 3 and _selector_path_value(
+                scope, node['args'][0],
+            )
+            if scalar_task_operator(node) or kind in ('index', 'field') or scalar_capture or path_range:
                 pending.extend((scope, operand, False, active) for operand in node['args'])
                 continue
         if kind != 'call':
@@ -608,8 +620,7 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
             return False
         formals, passing = routine['parameters'], node.get('passing', ())
         if len(formals) != len(passing) or any(
-                not (task_data_storage(spec) or queue_task_storage(spec)
-                     or mode == 'reference' and (path_task_storage(spec) or file_task_storage(spec)))
+                not (file_selector_result(spec) or mode == 'reference' and file_task_storage(spec))
                 for (_, spec), mode in zip(formals, passing, strict=True)):
             return False
         key = target['program'], name

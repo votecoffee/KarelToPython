@@ -6820,9 +6820,11 @@ class _Analyzer(TeachDiscovery):
                     queue_selection = queue_task_storage(location.root_spec) and isinstance(
                         selection_target, (_TaskQueueUninit, _TaskQueueCall, _TaskQueueAssignment,
                                            _TaskArguments, _TaskArrayLength, _TaskCollectionValue))
-                    path_selection = path_task_storage(location.spec) and isinstance(
-                        selection_target, (_TaskPathQuery, _TaskArguments, _TaskArrayLength,
-                                           _TaskPathEdit, _TaskPathCopy, _TaskPathAssignment, _TaskCollectionValue))
+                    path_selection = path_task_storage(location.spec) and (
+                        pending.reading or isinstance(
+                            selection_target, (_TaskPathQuery, _TaskArguments, _TaskArrayLength,
+                                               _TaskPathEdit, _TaskPathCopy, _TaskPathAssignment, _TaskCollectionValue,
+                                               _TaskPathRead, _TaskRead, _TaskCollectionWrite, _TaskAssignment)))
                     file_selection = file_task_storage(location.spec) and isinstance(
                         selection_target, (_TaskArguments, _TaskArrayLength, _TaskNamedFile))
                     if (not file_only or location.path_slot is not None or location.retains_path_record
@@ -6873,7 +6875,7 @@ class _Analyzer(TeachDiscovery):
             or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
                                      _TaskAssignment, _TaskRepeatCapture, _TaskPathEdit, _TaskPathCopy,
                                      _TaskPathAssignment, _TaskPathQuery, _TaskQueueCall, _TaskQueueAssignment,
-                                     _TaskNamedFile))
+                                     _TaskNamedFile, _TaskPathRead, _TaskCollectionWrite))
             or isinstance(consumer, (_TaskRead, _TaskWrite)) and consumer.file_key is not None)
         if index_arithmetic and not (file_receiver or checked_storage or selector_step):
             return None

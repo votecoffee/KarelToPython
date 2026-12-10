@@ -6229,11 +6229,44 @@ class SavedProjectTests(unittest.TestCase):
              "APPEND_QUEUE(0,captured,output_buf,key,code) OPEN FILE probe('WB','selection') WRITE probe(sent) "
              "CLOSE FILE probe OPEN FILE probe('RB','selection') READ probe(captured) CLOSE FILE probe "
              'GET_QUEUE(captured,output_buf,chosen,key,code) IF code<>0 THEN RETURN 0 ENDIF RETURN chosen'),
+            ('reversed-path-range', 'VAR sent,captured:tagged_t code:INTEGER',
+             'sent.tag=71 APPEND_NODE(sent,code) APPEND_NODE(sent,code) '
+             'sent[1].cell=1 sent[1].marker=41 sent[2].cell=2 sent[2].marker=83 '
+             'APPEND_NODE(captured,code) APPEND_NODE(captured,code) '
+             "OPEN FILE probe('WB','selection') WRITE probe(sent[PATH_LEN(sent)..0]) CLOSE FILE probe "
+             "OPEN FILE probe('RB','selection') READ probe(captured[2..0]) CLOSE FILE probe "
+             'IF (captured.tag<>71) OR (captured[2].marker<>83) THEN RETURN 0 ENDIF RETURN captured[pick(early)].cell'),
+            ('captured-path-range', 'VAR rows,received:ARRAY[2] OF tagged_t code,slot,trace,place,read_trace:INTEGER',
+             'rows[1].tag=51 rows[2].tag=51 APPEND_NODE(rows[1],code) APPEND_NODE(rows[2],code) '
+             'rows[1,1].cell=1 rows[1,1].marker=11 rows[2,1].cell=2 rows[2,1].marker=21 '
+             'APPEND_NODE(received[1],code) slot=pick(early) trace=0 place=1 read_trace=0 '
+             "OPEN FILE probe('WB','selection') WRITE probe(rows[slot,lower_bound(slot,trace)..upper_bound(trace)]) "
+             "CLOSE FILE probe OPEN FILE probe('RB','selection') "
+             'READ probe(received[place,lower_bound(place,read_trace)..upper_bound(read_trace)]) CLOSE FILE probe '
+             'IF (trace<>12) OR (slot<>3) OR (read_trace<>12) OR (place<>3) OR (received[1].tag<>51) '
+             'THEN RETURN 0 ENDIF RETURN received[1,1].cell'),
+            ('private-path-range', 'VAR sent,captured:route_t code:INTEGER',
+             'APPEND_NODE(sent,code) APPEND_NODE(captured,code) '
+             'sent[1].cell=pick(early) sent[1].marker=11 '
+             "OPEN FILE probe('WB','selection') WRITE probe(changed((sent))[1..1]) CLOSE FILE probe "
+             "OPEN FILE probe('RB','selection') READ probe(captured[1..1]) CLOSE FILE probe "
+             'IF (sent[1].marker<>11) OR (captured[1].marker<>71) THEN RETURN 0 ENDIF RETURN captured[1].cell'),
+            ('path-field-transfer', 'VAR captured:route_t code:INTEGER',
+             'APPEND_NODE(captured,code) captured[1].marker=71 '
+             "OPEN FILE probe('WB','selection') WRITE probe(pick(early)) CLOSE FILE probe "
+             "OPEN FILE probe('RB','selection') READ probe(captured[1].cell) CLOSE FILE probe "
+             'IF captured[1].marker<>71 THEN RETURN 0 ENDIF RETURN captured[1].cell'),
         ):
             library = self.module(
                 'LIB', declarations='TYPE choice_t=STRUCTURE cell:INTEGER marker:INTEGER ENDSTRUCTURE '
-                                    'route_t=PATH NODEDATA=choice_t',
-                routines=f'{pick} {signature} {storage} BEGIN visits=visits+1 {body} END slot_for',
+                                    'header_t=STRUCTURE tag:INTEGER ENDSTRUCTURE '
+                                    'route_t=PATH NODEDATA=choice_t tagged_t=PATH NODEDATA=choice_t PATHHEADER=header_t',
+                routines=pick + ' ROUTINE lower_bound(slot,trace:INTEGER):INTEGER '
+                                'BEGIN slot=3 trace=trace*10+1 RETURN 1 END lower_bound '
+                                'ROUTINE upper_bound(trace:INTEGER):INTEGER '
+                                'BEGIN trace=trace*10+2 RETURN 0 END upper_bound '
+                                'ROUTINE changed(v:route_t):route_t BEGIN v[1].marker=71 RETURN v END changed '
+                                f'{signature} {storage} BEGIN visits=visits+1 {body} END slot_for',
             )
             for early, expected in ((True, 73), (False, 97)):
                 with self.subTest(case=case, early=early):
@@ -6293,6 +6326,24 @@ class SavedProjectTests(unittest.TestCase):
         result = runner.run_document(self.document)['results']
         self.assertEqual(result['status'], 'failed')
         self.assertIn('file does not exist', result['error']['message'].lower())
+
+    def test_linked_file_index_leaves_invalid_path_transfer_range_partial(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[slot_for()]('RB','payload') CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', declarations='TYPE node_t=STRUCTURE cell:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t',
+            routines=signature + ' VAR probe:FILE route:route_t code:INTEGER '
+                                 "BEGIN APPEND_NODE(route,code) OPEN FILE probe('WB','selection') "
+                                 'WRITE probe(route[1..2]) CLOSE FILE probe RETURN 1 END slot_for',
+        )
+        doc = self.create(main, library, discover=True, context={'files': {'payload': {'hex': '29000000'}}})
+        self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('range is outside the existing nodes', result['error']['message'].lower())
 
     def test_linked_file_index_uses_named_memory_operations(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; probe:FILE; visits:INTEGER):INTEGER'
@@ -8047,6 +8098,10 @@ class SavedProjectTests(unittest.TestCase):
             ('READ bank[1](slots[sample()]) RETURN 1', 'PAUSE ', 2),
             ('WRITE bank[1](sample()) RETURN 1', '', 4),
             ('WRITE bank[1](sample()) RETURN 1', 'PAUSE ', 2),
+            ('READ bank[1](routes[1,sample()..0]) RETURN 1', '', 4),
+            ('READ bank[1](routes[1,sample()..0]) RETURN 1', 'PAUSE ', 2),
+            ('WRITE bank[1](route[1..sample()]) RETURN 1', '', 4),
+            ('WRITE bank[1](route[1..sample()]) RETURN 1', 'PAUSE ', 2),
             ("COPY_FILE(make_name(),'copied',FALSE,FALSE,i) RETURN 1", '', 4),
             ("COPY_FILE(make_name(),'copied',FALSE,FALSE,i) RETURN 1", 'PAUSE ', 2),
             ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 2),
