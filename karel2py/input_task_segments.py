@@ -360,9 +360,7 @@ def _file_index_routine_operands(scope, routine, tick):
             for selector, (_, mode) in zip(args, captures, strict=True):
                 if mode == 'computed_value':
                     continue
-                spec = scope.reference_schema(selector, staged=True)
-                if (mode != 'storage_reference' or not spec or spec[0] not in RECORD_TYPES
-                        or not task_data_storage(spec) or scope.path_storage(selector)):
+                if mode != 'storage_reference' or not _selector_using_reference(scope, selector):
                     return None
             operands.extend((arg, False) for arg in args)
         elif kind in ('if', 'select', 'while', 'repeat'):
@@ -372,7 +370,7 @@ def _file_index_routine_operands(scope, routine, tick):
         elif kind == 'for':
             counter = args[0]
             spec = scope.reference_schema(counter, staged=True)
-            if not spec or spec[0] not in INTEGRAL_TYPES or scope.path_storage(counter):
+            if not spec or spec[0] not in INTEGRAL_TYPES:
                 return None
             operands.extend((arg, False) for arg in args[:3])
         elif kind == 'return':
@@ -424,7 +422,17 @@ def _selector_uninit(scope, call):
         return True
     spec = scope.reference_schema(target, staged=True)
     storage = _selector_storage_schema(scope, target)
-    return bool(spec and spec[0] in DATA_UNINIT_TYPES and storage and task_data_storage(storage))
+    return bool(spec and spec[0] in DATA_UNINIT_TYPES and storage
+                and (task_data_storage(storage) or path_task_storage(storage)))
+
+
+def _selector_using_reference(scope, selector):
+    spec = scope.reference_schema(selector, staged=True)
+    if spec and spec[0] == 'PATH':
+        if not _selector_path_reference(scope, selector):
+            return False
+        spec = spec[2]
+    return bool(spec and spec[0] in RECORD_TYPES and task_data_storage(spec))
 
 
 def _selector_queue_reference(scope, target):

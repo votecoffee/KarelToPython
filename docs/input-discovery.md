@@ -1370,6 +1370,15 @@ and reverse order and header record zero when declared. The transfer keeps
 the selected PATH cell while its bounds run left to right. Helpers can
 take a private PATH value, edit it, and return it for a ranged WRITE.
 Invalid bounds leave discovery partial.
+
+`USING` in a selector can bind a PATH header, a selected node, or a
+private header returned by a helper. A captured node stays bound to its
+original record if the node is deleted. Replacing a PATH with
+`COPY_PATH` likewise preserves existing header bindings. `UNINIT`
+can check scalar fields and supported record fields such as VECTORs
+without reading their values. Guarded `FOR` loops can use live integral
+PATH fields as counters and clear them on exit. Discovery stays partial
+when the required record or counter storage cannot be proved.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

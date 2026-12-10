@@ -6345,6 +6345,92 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('range is outside the existing nodes', result['error']['message'].lower())
 
+    def test_linked_file_index_uses_path_record_bindings(self):
+        signature = 'ROUTINE slot_for(early:BOOLEAN; visits:INTEGER):INTEGER'
+        pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '
+        receiver = 'bank[slot_for(early,visits)]'
+        main = self.module(
+            'MAIN', "visits=0 OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    f'SET_FILE_POS({receiver},4,s) position_after=GET_FILE_POS({receiver}) READ {receiver}(result) '
+                    'CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR early:BOOLEAN bank:ARRAY[2] OF FILE visits,s,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        types = ('TYPE node_t=STRUCTURE cell:INTEGER marker:INTEGER axes:VECTOR ENDSTRUCTURE '
+                 'header_t=STRUCTURE tag:INTEGER tally:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=node_t PATHHEADER=header_t')
+        for case, helpers, storage, body in (
+            ('header-alias', '', 'VAR rows:ARRAY[2] OF route_t',
+             'USING rows[pick(early)+0] DO IF NOT UNINIT(tag) THEN RETURN 0 ENDIF tag=pick(early) ENDUSING '
+             'RETURN rows[pick(early)].tag'),
+            ('record-uninit', '', 'VAR route:route_t code:INTEGER',
+             'APPEND_NODE(route,code) IF NOT UNINIT(route[1].axes) THEN RETURN 0 ENDIF route[1].cell=pick(early) '
+             'route[1].axes.x=1 route[1].axes.y=2 '
+             'USING route[1] DO IF NOT UNINIT(axes) THEN RETURN 0 ENDIF axes.z=3 ENDUSING '
+             'IF UNINIT(route[1].axes) THEN RETURN 0 ENDIF RETURN route[1].cell'),
+            ('detached-node', '', 'VAR route:route_t code:INTEGER',
+             'APPEND_NODE(route,code) route[1].cell=pick(early) route[1].marker=71 '
+             'USING route[1] DO DELETE_NODE(route,1,code) APPEND_NODE(route,code) route[1].cell=9 '
+             'IF UNINIT(cell) OR NOT UNINIT(axes) OR (marker<>71) THEN RETURN 0 ENDIF RETURN cell ENDUSING RETURN 0'),
+            ('replaced-header', '', 'VAR route,other:route_t code:INTEGER',
+             'route.tag=pick(early) route.tally=71 other.tag=9 other.tally=11 '
+             'USING route DO COPY_PATH(other,0,0,route,code) '
+             'IF (code<>0) OR (route.tag<>9) OR (tally<>71) THEN RETURN 0 ENDIF RETURN tag ENDUSING RETURN 0'),
+            ('private-header', 'ROUTINE build(arg:INTEGER):route_t VAR out_path:route_t '
+             'BEGIN out_path.tag=arg out_path.tally=71 RETURN out_path END build ',
+             'VAR answer:INTEGER',
+             'USING build(pick(early)) DO IF UNINIT(tag) THEN RETURN 0 ENDIF answer=tag '
+             'IF tally<>71 THEN RETURN 0 ENDIF ENDUSING RETURN answer'),
+            ('header-loop', '', 'VAR route:route_t answer:INTEGER',
+             'answer=0 USING route DO FOR tally=1 TO pick(early) DO answer=answer+1 ENDFOR '
+             'IF NOT UNINIT(tally) THEN RETURN 0 ENDIF ENDUSING RETURN answer'),
+            ('node-loop', '', 'VAR route:route_t code,answer:INTEGER',
+             'APPEND_NODE(route,code) answer=0 FOR route[1].cell=1 TO pick(early) DO '
+             'answer=answer+1 ENDFOR IF NOT UNINIT(route[1].cell) THEN RETURN 0 ENDIF RETURN answer'),
+        ):
+            library = self.module(
+                'LIB', declarations=types,
+                routines=f'{pick} {helpers} {signature} {storage} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for early, expected in ((True, 73), (False, 97)):
+                with self.subTest(case=case, early=early):
+                    target = self.folder / f'file-selector-record-{case}-{early}.run.json'
+                    files = {'data-a': {'hex': '2900000049000000'}, 'data-z': {'hex': '5300000061000000'}}
+                    variables = [] if case == 'header-alias' else [
+                        dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early),
+                    ]
+                    doc = create_project_document(
+                        [main, library], target, entry='MAIN', discover=True, context=dict(files=files, variables=variables),
+                    )
+                    report = doc['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], [row['code'] for row in report['unresolved']])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('EARLY', 'required')])
+                    if case == 'header-alias':
+                        runner.save_input_value(target, ('variable', 'MAIN', 'EARLY'), 'BOOLEAN', json.dumps(early),
+                                                expected=target.read_bytes())
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['VISITS'], values['POSITION_AFTER'], values['RESULT']), (3, 4, expected))
+
+    def test_linked_file_index_leaves_invalid_path_using_partial(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[slot_for()]('RB','payload') CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', declarations='TYPE node_t=STRUCTURE cell:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t',
+            routines=signature + ' VAR route:route_t code:INTEGER BEGIN APPEND_NODE(route,code) '
+                                 'USING route[2] DO cell=1 ENDUSING RETURN 1 END slot_for',
+        )
+        doc = self.create(main, library, discover=True, context={'files': {'payload': {'hex': '29000000'}}})
+        self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('node index out of range', result['error']['message'].lower())
+
     def test_linked_file_index_uses_named_memory_operations(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; probe:FILE; visits:INTEGER):INTEGER'
         pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '
@@ -8104,7 +8190,9 @@ class SavedProjectTests(unittest.TestCase):
             ('WRITE bank[1](route[1..sample()]) RETURN 1', 'PAUSE ', 2),
             ("COPY_FILE(make_name(),'copied',FALSE,FALSE,i) RETURN 1", '', 4),
             ("COPY_FILE(make_name(),'copied',FALSE,FALSE,i) RETURN 1", 'PAUSE ', 2),
-            ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 2),
+            ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 4),
+            ('IF UNINIT(route[sample()].selected) THEN RETURN 1 ENDIF RETURN 1', '', 4),
+            ('IF UNINIT(route[sample()].selected) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
             ('RETURN sample() AND 1', '', 4),
             ('RETURN sample() AND 1', 'PAUSE ', 2),
             ('FOR slots[sample()]=1 TO 2 DO n=n+1 ENDFOR RETURN 1', '', 4),
@@ -8123,7 +8211,9 @@ class SavedProjectTests(unittest.TestCase):
             ('USING rows[sample()] DO RETURN selected ENDUSING', 'PAUSE ', 2),
             ('USING make_pick() DO RETURN selected ENDUSING', '', 4),
             ('USING make_pick() DO RETURN selected ENDUSING', 'PAUSE ', 2),
-            ('USING route DO RETURN selected ENDUSING', '', 2),
+            ('USING route DO RETURN selected ENDUSING', '', 4),
+            ('USING route[sample()] DO RETURN selected ENDUSING', '', 4),
+            ('USING route[sample()] DO RETURN selected ENDUSING', 'PAUSE ', 2),
             ('REPEAT n=n+1 UNTIL n=EVAL(sample()) RETURN n', '', 4),
             ('REPEAT n=n+1 UNTIL n=EVAL(sample()) RETURN n', 'PAUSE ', 2),
             ('RETURN from_file(bank[1])', '', 4),

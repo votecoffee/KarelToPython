@@ -6824,7 +6824,8 @@ class _Analyzer(TeachDiscovery):
                         pending.reading or isinstance(
                             selection_target, (_TaskPathQuery, _TaskArguments, _TaskArrayLength,
                                                _TaskPathEdit, _TaskPathCopy, _TaskPathAssignment, _TaskCollectionValue,
-                                               _TaskPathRead, _TaskRead, _TaskCollectionWrite, _TaskAssignment)))
+                                               _TaskPathRead, _TaskRead, _TaskCollectionWrite, _TaskAssignment,
+                                               _TaskUsing)))
                     file_selection = file_task_storage(location.spec) and isinstance(
                         selection_target, (_TaskArguments, _TaskArrayLength, _TaskNamedFile))
                     if (not file_only or location.path_slot is not None or location.retains_path_record
@@ -9314,7 +9315,8 @@ class _Analyzer(TeachDiscovery):
             if self.leaf_uninitialized(loc, flow):
                 return True
             return False if loc.key in flow.defined else UNKNOWN
-        if (loc.path_slot is not None or loc.retains_path_record or not task_data_storage(loc.root_spec)
+        if (loc.path_slot is not None
+                or not (task_data_storage(loc.root_spec) or path_task_storage(loc.root_spec))
                 or flow.opaque or flow.task_order_unknown):
             raise _TaskOrderUnknown()
         leaves = self.leaves(loc)
@@ -10159,15 +10161,20 @@ class _Analyzer(TeachDiscovery):
         return _Value(raw, spec=spec)
 
     def check_entry_for_guard(self, node, flow, *, selected=None):
-        """Reproduce the two write checks for ordinary guarded counter roots."""
+        """Reproduce the two write checks for guarded data and PATH counter roots."""
         if 'for_guard' not in node:
             raise _TaskOrderUnknown()
         guard = node['for_guard']
         if guard is None:
             return True
         root = self.slot(guard['root'], node, flow)
-        if (root is None or root.kind not in ('variable', 'local') or root.named_data
-                or not rt.data_counter_root(tuple_spec(root.spec))):
+        if root is None or root.kind not in ('variable', 'local') or root.named_data:
+            raise _TaskOrderUnknown()
+        schema = tuple_spec(root.spec)
+        if rt.path_counter_root(schema):
+            if selected is None or not selected.retains_path_record:
+                self.checked_task_path_layout(root, node, flow)
+        elif not rt.data_counter_root(schema):
             raise _TaskOrderUnknown()
         if selected is not None and (selected.key[:3] != root.key[:3]
                                      or selected.parts[:len(root.parts)] != root.parts):
