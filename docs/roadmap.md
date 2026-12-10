@@ -229,9 +229,10 @@ document and reports changed, omitted and unresolved inputs.
    fields and array cells reached through nested lookups with bounded variable
    indexes. Short-circuit Boolean expressions only read the operands used
    by each case. Saved port conditions carry the selected Boolean and FILE
-   state through checked assignments and synchronized child pauses. A
-   Boolean port expression can also drive a constant-label `SELECT`.
-   FILE guards compare Boolean and bounded INTEGER or STRING
+   state through checked assignments and synchronized child pauses.
+   Boolean `SELECT` retains the value captured before dynamic label writes.
+   Checked read-only Boolean labels keep the chosen FILE state through
+   synchronized child pauses. FILE guards compare Boolean and bounded INTEGER or STRING
    cells, including aliases, and known REAL values. Equality with a known
    STRING narrows an editable cell and retains exclusions across pauses.
    A fractional REAL bound can constrain an integer subscript.

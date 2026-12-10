@@ -6805,6 +6805,118 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
 
+    def test_linked_file_index_tracks_dynamic_boolean_case_labels(self):
+        signature = 'ROUTINE slot_for(trace:INTEGER):INTEGER'
+        main = self.module(
+            'MAIN', "trace=0 OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    'READ bank[slot_for(trace)](result) CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR bank:ARRAY[2] OF FILE result,trace:INTEGER', signature + ' FROM LIB',
+        )
+        files = {'data-a': {'hex': '29000000'}, 'data-z': {'hex': '53000000'}}
+        for name, helpers, body, bank_reads, expected_trace in (
+            ('selector-snapshot',
+             'ROUTINE first_label(trace:INTEGER):BOOLEAN '
+             'BEGIN trace=trace*10+1 DOUT[1]=FALSE DOUT[2]=FALSE RETURN TRUE END first_label '
+             'ROUTINE last_label(trace:INTEGER):BOOLEAN BEGIN trace=trace*10+2 RETURN TRUE END last_label',
+             'SELECT (DOUT[GIN[1] MOD 2+1] AND NOT DOUT[(GIN[1] MOD 2)+1]) OR DOUT[GIN[1] MOD 2+1] OF '
+             'CASE(first_label(trace)): RETURN 1 CASE(DOUT[GIN[1] MOD 2+1]): RETURN 2 '
+             'CASE(last_label(trace)): RETURN 0 ELSE: RETURN 0 ENDSELECT',
+             {'GIN[1]': 'required', 'DOUT[1]': 'conditional', 'DOUT[2]': 'conditional'}, 12),
+            ('computed-labels',
+             'ROUTINE last_label(trace:INTEGER):BOOLEAN BEGIN trace=trace*10+2 RETURN FALSE END last_label',
+             'SELECT TRUE OF CASE((DIN[GIN[1] MOD 2+1] AND NOT DIN[(GIN[1] MOD 2)+1]) AND DIN[3]): RETURN 0 '
+             'CASE(DIN[GIN[1] MOD 2+1]): RETURN 1 CASE(last_label(trace)): RETURN 0 ELSE: RETURN 2 ENDSELECT',
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 2),
+        ):
+            library = self.module('LIB', routines=f'{helpers} {signature} BEGIN {body} END slot_for')
+            for odd, expected in ((True, 41), (False, 83)):
+                with self.subTest(name=name, odd=odd):
+                    ports = {'counts': {'GIN': 1, 'DIN': 2, 'DOUT': 2},
+                             'values': {'GIN': {'1': 123456788 + odd}, 'DIN': {'1': False, '2': True},
+                                        'DOUT': {'1': False, '2': True}}}
+                    target = self.folder / f'boolean-case-{name}-{odd}.run.json'
+                    doc = create_project_document(
+                        [main, library], target, entry='MAIN', discover=True, context=dict(ports=ports, files=files),
+                    )
+                    report = doc['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], {row['code'] for row in report['unresolved']})
+                    self.assertEqual({row['path']: row['certainty'] for row in report['inputs']}, bank_reads)
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['RESULT'], values['TRACE']), (expected, expected_trace))
+
+    def test_linked_entry_tracks_boolean_case_labels_through_memory_file_reads(self):
+        main = self.module(
+            'MAIN', "OPEN FILE left_file('RB','data-a') OPEN FILE right_file('RB','data-z') "
+                    'SELECT TRUE OF CASE(DIN[GIN[1] MOD 2+1] AND NOT DIN[(GIN[1] MOD 2)+1]): result=unreachable '
+                    'CASE(DIN[GIN[1] MOD 2+1]): READ left_file(result) ELSE: READ right_file(result) '
+                    'ENDSELECT CLOSE FILE left_file CLOSE FILE right_file',
+            'VAR left_file,right_file:FILE result,unreachable:INTEGER',
+        )
+        files = {'data-a': {'hex': '29000000'}, 'data-z': {'hex': '53000000'}}
+        for odd, expected in ((True, 41), (False, 83)):
+            with self.subTest(odd=odd):
+                ports = {'counts': {'GIN': 1, 'DIN': 2},
+                         'values': {'GIN': {'1': 123456788 + odd}, 'DIN': {'1': False, '2': True}}}
+                target = self.folder / f'entry-boolean-case-{odd}.run.json'
+                doc = create_project_document([main], target, entry='MAIN', discover=True,
+                                              context=dict(ports=ports, files=files))
+                report = doc['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], {row['code'] for row in report['unresolved']})
+                self.assertEqual({row['path']: row['certainty'] for row in report['inputs']},
+                                 {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'})
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_child_keeps_boolean_case_file_choices_across_pause(self):
+        main = self.module('MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                                   "WAIT FOR PAUSE PROGRAM[2] DOUT[1]=TRUE DOUT[2]=FALSE CONT_TASK('CHILD',s)")
+        child = self.module(
+            'CHILD', 'SELECT TRUE OF '
+                     'CASE(DOUT[GIN[1] MOD 2+1] AND NOT DOUT[(GIN[1] MOD 2)+1]): result=unreachable '
+                     "CASE(DOUT[GIN[1] MOD 2+1]): ready=TRUE OPEN FILE left_file('RB','data-a') "
+                     "ELSE: ready=FALSE OPEN FILE right_file('RB','data-z') ENDSELECT PAUSE "
+                     'IF ready THEN READ left_file(result) CLOSE FILE left_file '
+                     'ELSE READ right_file(result) CLOSE FILE right_file ENDIF',
+            'VAR ready:BOOLEAN left_file,right_file:FILE result,unreachable:INTEGER',
+        )
+        files = {'data-a': {'hex': '29000000'}, 'data-z': {'hex': '53000000'}}
+        for odd, expected in ((True, 41), (False, 83)):
+            with self.subTest(odd=odd):
+                ports = {'counts': {'GIN': 1, 'DOUT': 2},
+                         'values': {'GIN': {'1': 123456788 + odd}, 'DOUT': {'1': False, '2': True}}}
+                target = self.folder / f'child-boolean-case-{odd}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True,
+                                              context=dict(ports=ports, files=files))
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual({row['path'] for row in report['inputs']}, {'GIN[1]', 'DOUT[1]', 'DOUT[2]'})
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+    def test_linked_file_index_keeps_failing_boolean_case_labels_visible_after_match(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') READ bank[slot_for()](result) CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE result:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines=signature + ' BEGIN SELECT DIN[GIN[1] MOD 2+1] OF '
+                            'CASE(TRUE): RETURN 1 CASE(DIN[3]): RETURN 1 ELSE: RETURN 1 ENDSELECT END slot_for',
+        )
+        context = dict(files={'payload': {'hex': '29000000'}},
+                       ports={'counts': {'DIN': 2, 'GIN': 1},
+                              'values': {'DIN': {'1': True, '2': True}, 'GIN': {'1': 123456789}}})
+        doc = self.create(main, library, discover=True, context=context)
+        self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('outside its bank', result['error']['message'].lower())
+
     def test_linked_file_index_keeps_different_computed_port_guards_independent(self):
         signature = 'ROUTINE slot_for:INTEGER'
         main = self.module(

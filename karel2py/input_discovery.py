@@ -5716,10 +5716,14 @@ class _Analyzer(TeachDiscovery):
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'select':
                 call = self.task_predicate_call(blocks, file_only=True)
                 guard = self.task_guard(node['args'][0], scope)
-                if guard_reads_port(guard) or call is None and guard_reads_call(guard, 'UNINIT'):
+                port_select = guard_reads_port(guard) or (
+                    guard is not None and any(guard_reads_port(self.task_guard(label, scope))
+                                              for _, label in select_case_labels(node)))
+                if port_select or call is None and guard_reads_call(guard, 'UNINIT'):
                     fixed = self.task_fixed_select(node, scope)
-                    if fixed is not None:
-                        suspension = self.run_task_guard_select(blocks, child, rules, fixed, guard, call=call)
+                    if fixed is not None or port_select:
+                        suspension = self.run_task_guard_select(
+                            blocks, child, rules, scope, node, guard, fixed=fixed, call=call)
                         if suspension is not None:
                             return suspension
                         continue
@@ -8744,16 +8748,52 @@ class _Analyzer(TeachDiscovery):
             return select_paths(labels, bounds=bounds, tick=self.tick)
         return select_paths(labels)
 
-    def run_task_guard_select(self, blocks, flow, rules, selection, guard, *, call=None):
-        labels = [(arm, (self.checked_select_value(label, 'BOOLEAN', source),))
-                  for arm, source, label in selection.labels]
+    def task_guard_value_cases(self, guard, flow, consumer):
         paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
-        states = ((_Value(selected, spec=['BOOLEAN']), branch, required) for selected, branch, required in paths)
-        arms = self.task_select_arms(selection.node, labels, states)
+        for value, branch, required in paths:
+            yield (_TaskPredicateValue(consumer, _Value(value, spec=['BOOLEAN'])),), branch, required
+
+    def run_task_guard_select(self, blocks, flow, rules, scope, node, guard, *, fixed, call=None):
+        if fixed is None:
+            labels = ()
+            if self.checked_child_segment and call is None:
+                labels = tuple((arm, self.task_guard(label, scope)) for arm, label in select_case_labels(node))
+            if labels and all(label is not None for _, label in labels):
+                # Resolve read-only labels before planning an arm's pause continuation.
+                arms = self.task_read_only_boolean_select_arms(node, guard, labels, flow)
+            else:
+                # Capture each selector value before running labels that may write storage.
+                arms = self.task_guard_value_cases(guard, flow, node)
+        else:
+            labels = [(arm, (self.checked_select_value(label, 'BOOLEAN', source),))
+                      for arm, source, label in fixed.labels]
+            paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
+            states = ((_Value(selected, spec=['BOOLEAN']), branch, required) for selected, branch, required in paths)
+            arms = self.task_select_arms(node, labels, states)
         if call is not None:
             return self.run_task_predicate_returns(blocks, flow, rules, arms, *call)
         window = self.task_file_outcome_window(blocks)
         return self.run_task_file_outcomes(blocks, flow, rules, window, arms)
+
+    def task_read_only_boolean_select_arms(self, node, guard, labels, flow):
+        paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
+        states = [
+            (selected, (), branch, required)
+            for selected, branch, required in islice(paths, MAX_SERVICE_CASES + 1)
+        ]
+        if len(states) > MAX_SERVICE_CASES:
+            raise _TaskOrderUnknown()
+        for arm, label in labels:
+            expanded = []
+            for selected, captured, branch, required in states:
+                for value, candidate, observed in guard_paths(label, branch, required, self.task_guard_read, self.tick):
+                    expanded.append((selected, (*captured, (arm, (value,))), candidate, observed))
+                    if len(expanded) > MAX_SERVICE_CASES:
+                        raise _TaskOrderUnknown()
+            states = expanded
+        for selected, captured, branch, required in states:
+            states_at_case = ((_Value(selected, spec=['BOOLEAN']), branch, required),)
+            yield from self.task_select_arms(node, captured, states_at_case)
 
     def run_task_string_select(self, blocks, flow, rules, selection, selector):
         def arms():
@@ -9033,6 +9073,19 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             return
         _, label = selection.labels[selection.index]
+        if scope is not None and selection.category == 'BOOLEAN':
+            guard = self.task_guard(label, scope)
+            if guard_reads_port(guard):
+                cases = self.task_guard_value_cases(guard, flow, selection)
+                call = self.task_predicate_call(blocks, file_only=True)
+                if call is not None:
+                    return self.run_task_predicate_returns(blocks, flow, rules, cases, *call)
+                # A label advances the SELECT frame. Give each branch its own
+                # pending frame, then continue at the common enclosing statement.
+                blocks.pop()
+                window = self.task_file_outcome_window(blocks)
+                arms = (((selection, *steps), branch, required) for steps, branch, required in cases)
+                return self.run_task_file_outcomes(blocks, flow, rules, window, arms)
         value = self.task_operand(label, flow, scope, blocks, selection)
         if value is not None:
             self.capture_task_case(blocks, flow, selection, value)

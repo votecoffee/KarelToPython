@@ -1407,8 +1407,12 @@ the corresponding file state through a bounded sequence or synchronized
 child pause. The condition is evaluated before selecting its destination.
 On resume, the saved Boolean keeps its value and discovery treats live
 port values and simulation state as potentially changed by another task.
-Boolean `SELECT` can evaluate a checked port condition directly with
-constant labels and uses the first matching arm.
+Boolean `SELECT` can capture a checked port condition before evaluating
+dynamic `CASE` labels. Checked label routines run in source order and can
+write ports or variables. Discovery keeps the original selector for the
+first matching arm, even when later labels change port values.
+Checked read-only Boolean labels can also retain the selected FILE
+state through a synchronized child pause.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a
