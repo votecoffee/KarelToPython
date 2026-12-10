@@ -1219,8 +1219,14 @@ class _Analyzer(TeachDiscovery):
         if not self.frames:
             return loc.kind in ('variable', 'created-variable')
         current = self.frames[-1]
-        return ((loc.kind == 'local' and loc.owner == current['owner'])
-                or current['borrowed_path_edits'] or argument_edit and current['argument_path_edits'])
+        if ((loc.kind == 'local' and loc.owner == current['owner'])
+                or current['borrowed_path_edits'] or argument_edit and current['argument_path_edits']):
+            return True
+        # A checked selector can hand one of its local PATH cells to a helper.
+        return (argument_edit and loc.kind == 'local'
+                and any(ref is not None and path_task_storage(ref.spec) and self.path_contains_reference(ref, loc)
+                        for ref in current['references'])
+                and self.task_predicate_call(self.task_blocks, file_only=True) is not None)
 
     @contextmanager
     def capture_operands(self):
@@ -6795,15 +6801,17 @@ class _Analyzer(TeachDiscovery):
                     queue_selection = queue_task_storage(location.root_spec) and (
                         isinstance(selection_target, (_TaskQueueUninit, _TaskArguments, _TaskArrayLength))
                         or isinstance(selection_target, _TaskQueueCall) and selection_target.call['value'] == 'INIT_QUEUE')
+                    path_selection = path_task_storage(location.spec) and isinstance(
+                        selection_target, (_TaskPathLength, _TaskArguments, _TaskArrayLength))
                     if (not file_only or location.path_slot is not None or location.retains_path_record
-                            or not (task_data_storage(location.root_spec) or queue_selection)):
+                            or not (task_data_storage(location.root_spec) or queue_selection or path_selection)):
                         return None
                     checked_storage = True
                     if isinstance(selection_target, _TaskArguments) and not pending.reading:
                         # The subscript supplies an address to the next argument frame.
                         argument_mode = 'reference'
-                    if isinstance(selection_target, (_TaskDataUninit, _TaskQueueUninit)):
-                        # UNINIT is evaluated at selection completion and has no separate frame.
+                    if isinstance(selection_target, (_TaskDataUninit, _TaskQueueUninit, _TaskPathLength)):
+                        # These queries finish with the storage selection and have no separate frame.
                         consumer = selection_target.consumer
                         continue
             elif isinstance(consumer, _TaskFile):

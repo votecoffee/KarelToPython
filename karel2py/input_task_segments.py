@@ -391,6 +391,24 @@ def _selector_init_queue(scope, call):
             and queue_task_storage(_selector_storage_schema(scope, target)))
 
 
+def _selector_path_reference(scope, target):
+    spec = scope.reference_schema(target, staged=True)
+    return bool(spec and spec[0] == 'PATH' and path_task_storage(_selector_storage_schema(scope, target)))
+
+
+def _selector_path_len(scope, call):
+    return (call['value'] == 'PATH_LEN' and len(call['args']) == 1
+            and _selector_path_reference(scope, call['args'][0]))
+
+
+def _selector_path_edit(scope, call):
+    name, args = call['value'], call['args']
+    if name not in PATH_TASK_EDITS or len(args) != (2 if name == 'APPEND_NODE' else 3):
+        return False
+    return (scope.path_edit_call(call) and _selector_path_reference(scope, args[0])
+            and scope.reference_schema(args[-1], staged=True) == ['INTEGER'])
+
+
 def checked_file_index_expression(plan, linked_plans, expression, tick, *, routine=None):
     entry = _SegmentRules(plan, tick, structured=True, routine=routine)
     pending = [(entry, expression, False, frozenset())]
@@ -416,10 +434,10 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         pending.extend((scope, operand, False, active) for operand in node['args'])
         if interface is None:
             if procedure:
-                if not _selector_init_queue(scope, node):
+                if not (_selector_init_queue(scope, node) or _selector_path_edit(scope, node)):
                     return False
             elif not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
-                      or _selector_uninit(scope, node)):
+                      or _selector_uninit(scope, node) or _selector_path_len(scope, node)):
                 return False
             continue
         target, routine = resolve_routine(owner, linked_plans, name, interface)
@@ -430,7 +448,8 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
             return False
         formals, passing = routine['parameters'], node.get('passing', ())
         if len(formals) != len(passing) or any(
-                not (task_data_storage(spec) or mode == 'reference' and queue_task_storage(spec))
+                not (task_data_storage(spec)
+                     or mode == 'reference' and (queue_task_storage(spec) or path_task_storage(spec)))
                 for (_, spec), mode in zip(formals, passing, strict=True)):
             return False
         key = target['program'], name

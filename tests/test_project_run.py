@@ -6178,6 +6178,123 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_tracks_path_lengths_and_node_edits(self):
+        types = ('TYPE pick_t=STRUCTURE enabled:BOOLEAN ENDSTRUCTURE '
+                 'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t')
+        spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']]]]
+        signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
+        pick = ('ROUTINE pick(settings:pick_t):INTEGER BEGIN USING settings DO '
+                'IF enabled THEN RETURN 1 ENDIF RETURN 2 ENDUSING END pick')
+        receiver = 'bank[slot_for(settings,visits)]'
+        main = self.module(
+            'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                    f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+            types + ' VAR settings:pick_t bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        for case, helpers, locals_, body in (
+            ('local-length', '', 'VAR route:route_t code:INTEGER',
+             'APPEND_NODE(route,code) IF NOT settings.enabled THEN APPEND_NODE(route,code) ENDIF RETURN PATH_LEN(route)'),
+            ('selected-length', pick, 'VAR items:ARRAY[2] OF route_t code:INTEGER',
+             'APPEND_NODE(items[1],code) APPEND_NODE(items[2],code) APPEND_NODE(items[2],code) '
+             'RETURN PATH_LEN(items[pick(settings)+0])'),
+            ('insert-delete', '', 'VAR route:route_t code:INTEGER',
+             'APPEND_NODE(route,code) INSERT_NODE(route,1,code) '
+             'IF settings.enabled THEN DELETE_NODE(route,1,code) ENDIF RETURN PATH_LEN(route)'),
+            ('edit-status', '', 'VAR route:route_t code:INTEGER',
+             'APPEND_NODE(route,code) IF settings.enabled THEN INSERT_NODE(route,3,code) '
+             'IF code<>2 THEN RETURN 0 ENDIF ELSE INSERT_NODE(route,2,code) '
+             'IF code<>0 THEN RETURN 0 ENDIF ENDIF RETURN PATH_LEN(route)'),
+            ('borrowed-edit', pick + ' ROUTINE grow(v:route_t; n:INTEGER) VAR code:INTEGER '
+             'BEGIN APPEND_NODE(v,code) n=PATH_LEN(v) END grow',
+             'VAR items:ARRAY[2] OF route_t code,n:INTEGER',
+             'APPEND_NODE(items[2],code) grow(items[pick(settings)+0],n) RETURN n'),
+        ):
+            library = self.module(
+                'LIB', declarations=types,
+                routines=f'{helpers} {signature} {locals_} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for enabled in (False, True):
+                with self.subTest(case=case, enabled=enabled):
+                    doc = self.folder / f'file-selector-path-{case}-{enabled}.run.json'
+                    context = dict(variables=[
+                        dict(program='MAIN', path='SETTINGS', type=spec, value=dict(ENABLED=enabled)),
+                    ], files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('SETTINGS.ENABLED', 'required')])
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_queries_saved_path_lengths_by_reference(self):
+        types = 'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t'
+        signature = 'ROUTINE slot_for(early:BOOLEAN; routes:ARRAY[2] OF route_t):INTEGER'
+        receiver = 'bank[slot_for(early,paths)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE {receiver}('RB','payload') READ {receiver}(result) CLOSE FILE {receiver}",
+            types + ' VAR early:BOOLEAN paths:ARRAY[2] OF route_t bank:ARRAY[2] OF FILE result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', declarations=types,
+            routines='ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '
+                     + signature + ' BEGIN RETURN PATH_LEN(routes[pick(early)]) END slot_for',
+        )
+        schema = ['ARRAY', 2, ['PATH', ['STRUCTURE', 'NODE_T', [['AMOUNT', ['INTEGER']]]], None]]
+        paths = [dict(nodes=[{'AMOUNT': 11}], data=None),
+                 dict(nodes=[{'AMOUNT': 21}, {'AMOUNT': 22}], data=None)]
+        for early in (False, True):
+            with self.subTest(early=early):
+                doc = self.folder / f'file-selector-saved-paths-{early}.run.json'
+                context = dict(variables=[
+                    dict(program='MAIN', path='PATHS', type=schema, value=paths),
+                    dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early),
+                ], files={'payload': {'hex': '29000000'}})
+                report = create_project_document(
+                    [main, library], doc, entry='MAIN', discover=True, context=context,
+                )['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual({row['path'] for row in report['inputs']}, {'EARLY'})
+                self.assertIn(dict(program='MAIN', path='PATHS', type=schema), report['path_storage'])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['RESULT'], values['PATHS']), (41, paths))
+
+    def test_linked_file_index_leaves_invalid_path_length_receiver_partial(self):
+        receiver = 'bank[slot_for(early)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE bank[1]('RB','payload') READ {receiver}(result) CLOSE FILE bank[1]",
+            'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t '
+            'VAR early:BOOLEAN bank:ARRAY[1] OF FILE result:INTEGER',
+            'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 3 END pick '
+            'ROUTINE slot_for(early:BOOLEAN):INTEGER VAR items:ARRAY[2] OF route_t '
+            'BEGIN RETURN PATH_LEN(items[pick(early)])+1 END slot_for',
+        )
+        for early in (False, True):
+            with self.subTest(early=early):
+                doc = self.folder / f'file-selector-path-bounds-{early}.run.json'
+                context = dict(variables=[dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early)],
+                               files={'payload': {'hex': '29000000'}})
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True, context=context,
+                )['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                result = runner.run_document(doc)['results']
+                if early:
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('array index 3 outside 1..2', result['error']['message'].lower())
+
     def test_linked_file_index_follows_queue_init_and_uninit(self):
         record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN ENDSTRUCTURE'
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']]]]
@@ -7387,6 +7504,11 @@ class SavedProjectTests(unittest.TestCase):
             ('IF UNINIT(queues[sample()]) THEN RETURN 1 ENDIF RETURN 1', '', 4),
             ('IF UNINIT(queues[sample()]) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
             ('APPEND_QUEUE(1,queues[1],slots,n,i) RETURN 1', '', 2),
+            ('RETURN PATH_LEN(routes[sample()])+1', '', 4),
+            ('RETURN PATH_LEN(routes[sample()])+1', 'PAUSE ', 2),
+            ('APPEND_NODE(route,i) RETURN PATH_LEN(route)', '', 4),
+            ('APPEND_NODE(routes[sample()],i) RETURN PATH_LEN(route)+1', '', 2),
+            ('item.selected=1 APPEND_NODE(route,item,i) RETURN 1', '', 2),
             ('IF UNINIT(bank[1]) THEN RETURN 1 ENDIF RETURN 1', '', 2),
             ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 2),
             ('RETURN sample() AND 1', '', 4),
@@ -7432,7 +7554,7 @@ class SavedProjectTests(unittest.TestCase):
                     f'ROUTINE prepare(cells:ARRAY[1] OF INTEGER) BEGIN {pause}cells[1]=1 END prepare '
                     'ROUTINE slot_for:INTEGER VAR i:INTEGER slots:ARRAY[1] OF INTEGER '
                     'rows:ARRAY[1] OF item_t points:ARRAY[1] OF VECTOR route:route_t '
-                    'queues:ARRAY[1] OF QUEUE_TYPE '
+                    'queues:ARRAY[1] OF QUEUE_TYPE routes:ARRAY[1] OF route_t item:item_t '
                     f'BEGIN n=0 {header} END slot_for '
                     "BEGIN OPEN FILE bank[1]('RB','payload') result=0 READ bank[slot_for()](result) "
                     'CLOSE FILE bank[1] END MAIN'

@@ -1311,6 +1311,12 @@ by reference. Discovery retains the selected queue identity, tracks its
 initialization on each branch, and uses saved queue state when available.
 `ARRAY_LEN` can inspect a selected queue array row without reading the
 queues' contents.
+A selector can query `PATH_LEN` on a declared path or a path array
+cell, including storage borrowed by reference from a linked caller.
+Discovery follows unseeded `APPEND_NODE`, `INSERT_NODE`, and
+`DELETE_NODE` edits on checked storage, including a selector's local
+path cell passed to a helper. It keeps node counts separate by branch
+and preserves saved path bindings without treating node fields as inputs.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a
