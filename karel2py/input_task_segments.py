@@ -327,19 +327,25 @@ def _file_index_routine_operands(owner, routine, tick):
                 conversion = statement.get('data_assignment_conversion')
                 if statement.get('data_assignment') is not True or conversion and conversion[0] != 'receiver':
                     return None
-            operands.extend(args)
+            operands.extend((arg, False) for arg in args)
+        elif kind == 'call':
+            operands.append((args[0], True))
         elif kind in ('if', 'select', 'while', 'repeat'):
-            operands.append(args[0])
+            operands.append((args[0], False))
             if kind == 'select':
-                operands.extend(label for _, label in select_case_labels(statement))
+                operands.extend((label, False) for _, label in select_case_labels(statement))
         elif kind == 'for':
             counter = args[0]
             spec = scope.reference_schema(counter, staged=True)
             if not spec or spec[0] not in INTEGRAL_TYPES or scope.path_storage(counter):
                 return None
-            operands.extend(args[:3])
-        elif kind == 'return' and args and args[0] is not None:
-            operands.append(args[0])
+            operands.extend((arg, False) for arg in args[:3])
+        elif kind == 'return':
+            value, = args
+            if (value is None) != (routine['result'] is None):
+                return None
+            if value is not None:
+                operands.append((value, False))
         else:
             return None
         statements.extend(step for branch in _branches(statement) for step in branch)
@@ -347,29 +353,33 @@ def _file_index_routine_operands(owner, routine, tick):
 
 
 def checked_file_index_expression(plan, linked_plans, expression, tick):
-    pending = [(plan, expression, frozenset())]
+    pending = [(plan, expression, False, frozenset())]
     while pending:
         tick()
-        owner, node, active = pending.pop()
+        owner, node, procedure, active = pending.pop()
         kind = node['kind']
-        if kind in ('name', 'literal', 'real_literal', 'predefined'):
-            continue
-        scalar_capture = (kind == 'repeat_eval' and node.get('capture_type') in SCALARS
-                          and not node.get('capture_collection') and not node.get('capture_file'))
-        if scalar_task_operator(node) or kind in ('index', 'field') or scalar_capture:
-            pending.extend((owner, operand, active) for operand in node['args'])
-            continue
+        if not procedure:
+            if kind in ('name', 'literal', 'real_literal', 'predefined'):
+                continue
+            scalar_capture = (kind == 'repeat_eval' and node.get('capture_type') in SCALARS
+                              and not node.get('capture_collection') and not node.get('capture_file'))
+            if scalar_task_operator(node) or kind in ('index', 'field') or scalar_capture:
+                pending.extend((owner, operand, False, active) for operand in node['args'])
+                continue
         if kind != 'call':
             return False
         name = node['value']
         interface = owner['routines'].get(name)
-        pending.extend((owner, operand, active) for operand in node['args'])
+        pending.extend((owner, operand, False, active) for operand in node['args'])
         if interface is None:
-            if name not in CONSTANT_BUILTINS and not (name == 'ARRAY_LEN' and len(node['args']) in (1, 2)):
+            if procedure or (name not in CONSTANT_BUILTINS and not (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))):
                 return False
             continue
         target, routine = resolve_routine(owner, linked_plans, name, interface)
-        if routine is None or not routine['result'] or not task_data_storage(routine['result']):
+        if routine is None:
+            return False
+        result = routine['result']
+        if procedure != (result is None) or result is not None and not task_data_storage(result):
             return False
         if any(not task_data_storage(spec) for _, spec in routine['parameters']):
             return False
@@ -379,7 +389,7 @@ def checked_file_index_expression(plan, linked_plans, expression, tick):
         operands = _file_index_routine_operands(target, routine, tick)
         if operands is None:
             return False
-        pending.extend((target, operand, active | {key}) for operand in operands)
+        pending.extend((target, operand, is_procedure, active | {key}) for operand, is_procedure in operands)
     return True
 
 

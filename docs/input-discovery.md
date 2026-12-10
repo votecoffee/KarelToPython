@@ -1253,7 +1253,11 @@ source order using current values. Checked scalar selectors can use
 `SELECT` and bounded `FOR`, `WHILE`, or `REPEAT` loops. Scalar assignments
 can target typed array cells and record fields. A bounded `FOR` can use an
 integral cell as its counter. Scalar selector routines can take ordinary
-arrays and records by reference or as private copies. They can also read
+arrays and records by reference or as private copies. They can call local
+or pinned linked procedures that cannot suspend and that operate on
+checked ordinary data. Discovery follows writes through reference
+parameters and keeps the writes from each branch together when the
+selector computes the FILE index. Selector routines can also read
 elements and fields from a helper's returned value or query a returned
 array's length with `ARRAY_LEN`. Discovery keeps each returned value and
 shape with the branch that produced it, including when the caller assigns

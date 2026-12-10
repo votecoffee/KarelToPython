@@ -6178,6 +6178,52 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_keeps_procedure_writes_on_their_branch(self):
+        signature = 'ROUTINE slot_for(value:STRING[4]; visits:INTEGER):INTEGER'
+        record = 'TYPE pick_t=STRUCTURE left:INTEGER right:INTEGER ENDSTRUCTURE'
+        prepare_record = 'ROUTINE prepare(value:STRING[4]; visits:INTEGER; item:pick_t)'
+        receiver = 'bank[slot_for(tag,visits)]'
+        for case, types, helpers, selector in (
+            ('scalar', '', 'ROUTINE prepare(value:STRING[4]; visits,left,right:INTEGER) BEGIN visits=visits+1 '
+             "IF value='A' THEN left=1 right=0 RETURN ENDIF left=0 right=2 END prepare",
+             'VAR left,right:INTEGER BEGIN prepare(value,visits,left,right) RETURN left+right'),
+            ('nested-array', '', 'ROUTINE fill(value:STRING[4]; visits:INTEGER; row:ARRAY[2] OF INTEGER) '
+             "BEGIN visits=visits+1 SELECT value OF CASE('A'): row[1]=1 row[2]=0 "
+             'ELSE: row[1]=0 row[2]=2 ENDSELECT END fill '
+             'ROUTINE prepare(value:STRING[4]; visits:INTEGER; row:ARRAY[2] OF INTEGER) '
+             'BEGIN fill(value,visits,row) END prepare',
+             'VAR row:ARRAY[2] OF INTEGER BEGIN prepare(value,visits,row) RETURN row[1]+row[2]'),
+            ('linked-record', record, prepare_record + ' BEGIN visits=visits+1 '
+             "IF value='A' THEN item.left=1 item.right=0 ELSE item.left=0 item.right=2 ENDIF END prepare",
+             'VAR data:pick_t BEGIN prepare(value,visits,data) RETURN data.left+data.right'),
+        ):
+            local_selector = case == 'linked-record'
+            routine = f'{signature} {selector} END slot_for'
+            main = self.module(
+                'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                        f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+                f"{types if local_selector else ''} "
+                'VAR tag:STRING[4] bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+                f'{prepare_record} FROM LIB {routine}' if local_selector else f'{signature} FROM LIB',
+            )
+            library = self.module('LIB', declarations=types,
+                                  routines=helpers if local_selector else f'{helpers} {routine}')
+            for tag in ('A', 'Z'):
+                with self.subTest(case=case, tag=tag):
+                    doc = self.folder / f'file-selector-procedure-{case}-{tag}.run.json'
+                    context = dict(variables=[dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)],
+                                   files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
     def test_linked_file_index_tracks_data_copies_and_repeat_captures(self):
         signature = 'ROUTINE slot_for(value:STRING[4]; visits:INTEGER):INTEGER'
         record = 'TYPE pick_t=STRUCTURE selected:INTEGER ENDSTRUCTURE'
@@ -6731,6 +6777,8 @@ class SavedProjectTests(unittest.TestCase):
             ('RETURN make_array()[1]', 'PAUSE ', 2),
             ('slots=make_array() RETURN slots[1]', '', 4),
             ('slots=make_array() RETURN slots[1]', 'PAUSE ', 2),
+            ('prepare(slots) RETURN slots[1]', '', 4),
+            ('prepare(slots) RETURN slots[1]', 'PAUSE ', 2),
             ('REPEAT n=n+1 UNTIL n=EVAL(sample()) RETURN n', '', 4),
             ('REPEAT n=n+1 UNTIL n=EVAL(sample()) RETURN n', 'PAUSE ', 2),
             ('RETURN from_file(bank[1])', '', 2),
@@ -6744,6 +6792,7 @@ class SavedProjectTests(unittest.TestCase):
                     'ROUTINE from_file(handle:FILE):INTEGER BEGIN RETURN 1 END from_file '
                     f'ROUTINE make_array:ARRAY[1] OF INTEGER VAR cell:ARRAY[1] OF INTEGER '
                     f'BEGIN {pause}cell[1]=1 RETURN cell END make_array '
+                    f'ROUTINE prepare(cells:ARRAY[1] OF INTEGER) BEGIN {pause}cells[1]=1 END prepare '
                     f'ROUTINE slot_for:INTEGER VAR i:INTEGER slots:ARRAY[1] OF INTEGER BEGIN n=0 {header} END slot_for '
                     "BEGIN OPEN FILE bank[1]('RB','payload') result=0 READ bank[slot_for()](result) "
                     'CLOSE FILE bank[1] END MAIN'

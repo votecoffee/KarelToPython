@@ -6711,7 +6711,7 @@ class _Analyzer(TeachDiscovery):
         return None
 
     def task_predicate_call(self, blocks, *, file_only=False):
-        if not self.frames or self.frames[-1]['result'] is None:
+        if not self.frames or not file_only and self.frames[-1]['result'] is None:
             return None
         if file_only:
             for index in range(len(blocks) - 2, 0, -1):
@@ -6729,6 +6729,9 @@ class _Analyzer(TeachDiscovery):
             if not isinstance(invocation, _TaskRoutine):
                 continue
             result = invocation.frame['result']
+            if file_only and result is None and invocation.consumer is None:
+                # A procedure can write the value used later by its enclosing selector.
+                continue
             if result is None or not (
                     result[0] in INTEGRAL_TYPES or result == ['BOOLEAN']
                     or file_only and result[0] in TASK_DATA_AGGREGATES and task_data_storage(result)):
@@ -6741,8 +6744,8 @@ class _Analyzer(TeachDiscovery):
             if not isinstance(consumer, dict) or consumer['kind'] != 'return':
                 if file_only and not any(isinstance(frame, _TaskSelection) and frame.checked_file_receiver
                                          for frame in blocks[base:depth]):
-                    if isinstance(consumer, (_TaskAssignment, _TaskRepeatCapture)):
-                        # Keep going to the selector that stores or samples this result.
+                    if consumer is None or isinstance(consumer, (_TaskAssignment, _TaskRepeatCapture)):
+                        # Keep going to the selector that uses this result.
                         continue
                     return None
                 if integral and not any(isinstance(frame, _TaskFile) for frame in blocks[base:depth]):
