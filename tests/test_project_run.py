@@ -6178,6 +6178,100 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_follows_scalar_uninit_checks(self):
+        record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN unused:INTEGER ENDSTRUCTURE'
+        spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['UNUSED', ['INTEGER']]]]
+        signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
+        pick = ('ROUTINE pick(settings:pick_t; selected:INTEGER):INTEGER BEGIN USING settings DO '
+                'IF enabled THEN selected=1 ELSE selected=2 ENDIF RETURN selected ENDUSING END pick')
+        receiver = 'bank[slot_for(settings,visits)]'
+        main = self.module(
+            'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                    f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+            record + ' VAR settings:pick_t bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        for case, helpers, locals_, body in (
+            ('cleared-short', '', 'VAR cell:SHORT',
+             'cell=7 IF settings.enabled THEN cell=32767 ENDIF IF UNINIT(cell) THEN RETURN 1 ENDIF RETURN 2'),
+            ('selected-scalar', pick, 'VAR cells:ARRAY[2] OF INTEGER selected:INTEGER',
+             'cells[2]=9 IF UNINIT(cells[pick(settings,selected)+0]) THEN RETURN 1 ENDIF RETURN 2'),
+            ('guarded-read', pick, 'VAR cells:ARRAY[2] OF INTEGER selected:INTEGER',
+             'cells[2]=-3 IF UNINIT(cells[pick(settings,selected)]) OR (cells[selected]>0) '
+             'THEN RETURN 1 ENDIF RETURN 2'),
+            ('using-field', 'ROUTINE is_missing(settings:pick_t):BOOLEAN VAR state:pick_t BEGIN '
+             'IF NOT settings.enabled THEN state.unused=9 ENDIF '
+             'USING state DO RETURN UNINIT(unused) ENDUSING END is_missing', '',
+             'IF is_missing(settings) THEN RETURN 1 ENDIF RETURN 2'),
+        ):
+            library = self.module(
+                'LIB', declarations=record,
+                routines=f'{helpers} {signature} {locals_} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for enabled in (False, True):
+                with self.subTest(case=case, enabled=enabled):
+                    doc = self.folder / f'file-selector-scalar-uninit-{case}-{enabled}.run.json'
+                    context = dict(variables=[
+                        dict(program='MAIN', path='SETTINGS', type=spec,
+                             value=dict(ENABLED=enabled, UNUSED={'uninitialized': True})),
+                    ], files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('SETTINGS.ENABLED', 'required')])
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_keeps_scalar_uninit_with_invalid_address_partial(self):
+        receiver = 'bank[slot_for(enabled)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE bank[1]('RB','payload') READ {receiver}(result) CLOSE FILE bank[1]",
+            'VAR enabled:BOOLEAN bank:ARRAY[1] OF FILE result:INTEGER',
+            'ROUTINE pick(valid:BOOLEAN):INTEGER BEGIN IF valid THEN RETURN 1 ENDIF RETURN 3 END pick '
+            'ROUTINE slot_for(valid:BOOLEAN):INTEGER VAR cells:ARRAY[2] OF INTEGER BEGIN '
+            'IF UNINIT(cells[pick(valid)]) THEN RETURN 1 ELSE RETURN 1 ENDIF END slot_for',
+        )
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                doc = self.folder / f'file-selector-uninit-bounds-{enabled}.run.json'
+                context = dict(variables=[dict(program='MAIN', path='ENABLED', type='BOOLEAN', value=enabled)],
+                               files={'payload': {'hex': '29000000'}})
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True, context=context,
+                )['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                result = runner.run_document(doc)['results']
+                if enabled:
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('array index 3 outside 1..2', result['error']['message'].lower())
+
+    def test_checked_file_index_resolves_direct_uninit_in_the_containing_routine(self):
+        from karel2py.input_contract import extract
+        from karel2py.input_task_segments import named_file_continuation_end
+
+        source = (
+            'PROGRAM MAIN VAR shadow:FILE bank:ARRAY[2] OF FILE '
+            'ROUTINE choose(missing:BOOLEAN):INTEGER BEGIN IF missing THEN RETURN 1 ENDIF RETURN 2 END choose '
+            'ROUTINE transfer:INTEGER VAR shadow:SHORT result:INTEGER BEGIN '
+            "OPEN FILE bank[choose(UNINIT(shadow))]('RB','payload') "
+            'READ bank[choose(UNINIT(shadow))](result) CLOSE FILE bank[choose(UNINIT(shadow))] '
+            'RETURN result END transfer BEGIN END MAIN'
+        )
+        plan = extract(translate(source, cooperative=True).python_source)
+        routine = plan['routines']['TRANSFER']
+        self.assertEqual(named_file_continuation_end(
+            plan, {'MAIN': plan}, routine['body'], 0, tick=lambda: None, routine=routine,
+        ), 3)
+
     def test_linked_file_index_keeps_bitwise_and_computed_array_selections(self):
         record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN unused:INTEGER ENDSTRUCTURE'
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['UNUSED', ['INTEGER']]]]
@@ -7074,6 +7168,10 @@ class SavedProjectTests(unittest.TestCase):
             ('slots[sample()]=1 RETURN slots[1]', 'PAUSE ', 2),
             ('slots[1]=1 RETURN slots[sample()]', '', 4),
             ('slots[1]=1 RETURN slots[sample()]', 'PAUSE ', 2),
+            ('IF UNINIT(slots[sample()]) THEN RETURN 1 ENDIF RETURN 1', '', 4),
+            ('IF UNINIT(slots[sample()]) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
+            ('IF UNINIT(bank[1]) THEN RETURN 1 ENDIF RETURN 1', '', 2),
+            ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 2),
             ('RETURN sample() AND 1', '', 4),
             ('RETURN sample() AND 1', 'PAUSE ', 2),
             ('FOR slots[sample()]=1 TO 2 DO n=n+1 ENDFOR RETURN 1', '', 4),

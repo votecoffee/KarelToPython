@@ -1295,6 +1295,13 @@ value. Discovery keeps guard and case
 outcomes separate until the selector returns, so subsequent operations
 can recompute the same descriptor. A possible out-of-range subscript or
 a loop that exceeds the analysis budget leaves discovery partial.
+Selectors can also test `UNINIT` on ordinary scalar storage, including
+array cells chosen by a helper and scalar fields accessed through
+`USING`. Discovery checks the initialization state of the selected cell
+without reading its value. It retains that state with the path that
+selected the cell and skips subsequent reads when the Boolean test
+short-circuits. Discovery stays partial when the address or initialization
+state cannot be established.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

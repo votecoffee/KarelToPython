@@ -14,6 +14,7 @@ from .teach import TPE_NAMES
 SHARED_TEACH_CALLS = TPE_NAMES | {'GET_ATTR_PRG', 'SET_ATTR_PRG', 'LOAD_STATUS'}
 STRUCTURED_LOOPS = frozenset(('for', 'while', 'repeat'))
 SCALAR_BINARY_OPERATORS = frozenset(('+', '-', '*', '/', 'DIV', 'MOD', '=', '<>', '<', '<=', '>', '>=', 'AND', 'OR'))
+SCALAR_UNINIT_TYPES = frozenset(('INTEGER', 'SHORT', 'BOOLEAN', 'REAL', 'STRING'))
 TASK_DATA_AGGREGATES = frozenset(('ARRAY', 'JOINTPOS', *RECORD_TYPES))
 TASK_ROUTINE_VALUES = frozenset(SCALARS) | TASK_DATA_AGGREGATES
 PATH_TASK_EDITS = frozenset(('APPEND_NODE', 'INSERT_NODE', 'DELETE_NODE'))
@@ -309,11 +310,10 @@ def _branches(node):
     return ()
 
 
-def _file_index_routine_operands(owner, routine, tick):
+def _file_index_routine_operands(scope, routine, tick):
     """Collect the operands of a selector routine that cannot suspend."""
     operands = []
     statements = list(routine['body'])
-    scope = _SegmentRules(owner, tick, structured=True, routine=routine)
     while statements:
         tick()
         statement = statements.pop()
@@ -364,11 +364,30 @@ def _file_index_routine_operands(owner, routine, tick):
     return operands
 
 
-def checked_file_index_expression(plan, linked_plans, expression, tick):
-    pending = [(plan, expression, False, frozenset())]
+def _selector_scalar_uninit(scope, call):
+    if call['value'] != 'UNINIT' or len(call['args']) != 1:
+        return False
+    target, = call['args']
+    spec = scope.reference_schema(target, staged=True)
+    if not spec or spec[0] not in SCALAR_UNINIT_TYPES:
+        return False
+    root = target
+    while root['kind'] in ('field', 'index', 'group'):
+        root = root['args'][0]
+    if root['kind'] == 'using_ref':
+        storage = scope.types.get(root['value'][2], root['value'][1])
+    else:
+        storage = scope.reference_schema(root, staged=True)
+    return bool(storage and task_data_storage(storage))
+
+
+def checked_file_index_expression(plan, linked_plans, expression, tick, *, routine=None):
+    entry = _SegmentRules(plan, tick, structured=True, routine=routine)
+    pending = [(entry, expression, False, frozenset())]
     while pending:
         tick()
-        owner, node, procedure, active = pending.pop()
+        scope, node, procedure, active = pending.pop()
+        owner = scope.plan
         kind = node['kind']
         if not procedure:
             if kind in ('name', 'literal', 'real_literal', 'predefined'):
@@ -378,15 +397,16 @@ def checked_file_index_expression(plan, linked_plans, expression, tick):
             scalar_capture = (kind == 'repeat_eval' and node.get('capture_type') in SCALARS
                               and not node.get('capture_collection') and not node.get('capture_file'))
             if scalar_task_operator(node) or kind in ('index', 'field') or scalar_capture:
-                pending.extend((owner, operand, False, active) for operand in node['args'])
+                pending.extend((scope, operand, False, active) for operand in node['args'])
                 continue
         if kind != 'call':
             return False
         name = node['value']
         interface = owner['routines'].get(name)
-        pending.extend((owner, operand, False, active) for operand in node['args'])
+        pending.extend((scope, operand, False, active) for operand in node['args'])
         if interface is None:
-            if procedure or (name not in CONSTANT_BUILTINS and not (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))):
+            if procedure or not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
+                                 or _selector_scalar_uninit(scope, node)):
                 return False
             continue
         target, routine = resolve_routine(owner, linked_plans, name, interface)
@@ -400,10 +420,11 @@ def checked_file_index_expression(plan, linked_plans, expression, tick):
         key = target['program'], name
         if key in active:
             return False
-        operands = _file_index_routine_operands(target, routine, tick)
+        target_scope = entry.routine_scope(target, name)
+        operands = _file_index_routine_operands(target_scope, routine, tick)
         if operands is None:
             return False
-        pending.extend((target, operand, is_procedure, active | {key}) for operand, is_procedure in operands)
+        pending.extend((target_scope, operand, is_procedure, active | {key}) for operand, is_procedure in operands)
     return True
 
 
@@ -413,7 +434,7 @@ def named_file_continuation_end(plan, linked_plans, body, start, *, tick, routin
 
     def accept_file_receiver(operand):
         return (scope.reference_schema(operand, staged=True) == ['FILE']
-                and checked_file_index_expression(plan, linked_plans, operand, tick))
+                and checked_file_index_expression(plan, linked_plans, operand, tick, routine=routine))
 
     end = min(len(body), start + _NAMED_FILE_CONTINUATION_LIMIT)
     for index in range(start, end):

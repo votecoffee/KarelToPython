@@ -32,7 +32,8 @@ from .input_position_values import (
     checked_position_facts, merge_positions, position_register_result,
 )
 from .input_task_segments import (
-    FILE_TASK_QUERIES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, bind_repeat_samples, bounded_child,
+    FILE_TASK_QUERIES, SCALAR_UNINIT_TYPES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
+    bind_repeat_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_task_procedure, named_file_continuation_end, named_file_task_procedure,
     path_copy_task_call, path_task_storage,
@@ -6798,6 +6799,10 @@ class _Analyzer(TeachDiscovery):
                     if isinstance(selection_target, _TaskArguments) and not pending.reading:
                         # The subscript supplies an address to the next argument frame.
                         argument_mode = 'reference'
+                    if isinstance(selection_target, _TaskScalarUninit):
+                        # UNINIT is evaluated at selection completion and has no separate frame.
+                        consumer = selection_target.consumer
+                        continue
             elif isinstance(consumer, _TaskFile):
                 if not isinstance(pending, _TaskFile) or pending.node is not consumer.node:
                     return None
@@ -8792,8 +8797,7 @@ class _Analyzer(TeachDiscovery):
             location = source_cell if source_cell is not None else self.task_select_location(node['args'][0], flow)
             # Track source invalidation only for checked writes. Other expressions
             # can change storage through services.
-            if location is not None and all(checked_file_index_expression(self.plan, self.linked_plans, label, self.tick)
-                                            for _, label in labels):
+            if location is not None and all(self.checked_task_file_index_expression(label) for _, label in labels):
                 capture = object()
                 flow.select_sources[capture] = location
         blocks.append(_TaskSelect(node, value, category, labels, captured_labels=() if checked_select else None,
@@ -8895,7 +8899,7 @@ class _Analyzer(TeachDiscovery):
             if uninit_schema == ['QUEUE_TYPE']:
                 self.start_task_selection(blocks, flow, args[0], _TaskQueueUninit(consumer))
                 return None
-            if uninit_schema and uninit_schema[0] in ('INTEGER', 'SHORT', 'BOOLEAN', 'REAL', 'STRING'):
+            if uninit_schema and uninit_schema[0] in SCALAR_UNINIT_TYPES:
                 self.start_task_selection(blocks, flow, args[0], _TaskScalarUninit(consumer), reading=True)
                 return None
             if name == 'UNINIT' and len(args) == 1:
@@ -9073,6 +9077,10 @@ class _Analyzer(TeachDiscovery):
         self.task_data_schema(loc.spec, max_leaves=1024 if writing else MAX_FACTS)
         return self.read(loc, node, flow, conditional, partial=not writing)
 
+    def checked_task_file_index_expression(self, node):
+        routine = self.plan['routines'][self.frames[-1]['name']] if self.frames else None
+        return checked_file_index_expression(self.plan, self.linked_plans, node, self.tick, routine=routine)
+
     def start_task_selection(self, blocks, flow, node, consumer, *, reading=False, assignment=None):
         root, selectors = node, []
         while root['kind'] in ('field', 'index', 'group'):
@@ -9096,7 +9104,7 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         checked_file_receiver = bool(
             selectors and isinstance(consumer, _TaskFile) and consumer.key is None
-            and checked_file_index_expression(self.plan, self.linked_plans, node, self.tick)
+            and self.checked_task_file_index_expression(node)
         )
         blocks.append(_TaskSelection(node, loc, tuple(reversed(selectors)), consumer,
                                      reading=reading, assignment=assignment, checked_file_receiver=checked_file_receiver))
