@@ -6768,7 +6768,7 @@ class _Analyzer(TeachDiscovery):
         return None
 
     def task_predicate_destination(self, blocks, depth, consumer, *, file_only=False):
-        call_argument = file_receiver = index_arithmetic = ordinary_storage = False
+        call_argument = file_receiver = index_arithmetic = checked_storage = False
         argument_mode = 'value'
         while isinstance(consumer, (_TaskExpression, _TaskArguments, _TaskSelection, _TaskFile,
                                     _TaskResultSelection, _TaskArrayLength)):
@@ -6792,14 +6792,17 @@ class _Analyzer(TeachDiscovery):
                     file_receiver = True
                 else:
                     location = pending.location
+                    queue_selection = queue_task_storage(location.root_spec) and (
+                        isinstance(selection_target, (_TaskQueueUninit, _TaskArguments, _TaskArrayLength))
+                        or isinstance(selection_target, _TaskQueueCall) and selection_target.call['value'] == 'INIT_QUEUE')
                     if (not file_only or location.path_slot is not None or location.retains_path_record
-                            or not task_data_storage(location.root_spec)):
+                            or not (task_data_storage(location.root_spec) or queue_selection)):
                         return None
-                    ordinary_storage = True
+                    checked_storage = True
                     if isinstance(selection_target, _TaskArguments) and not pending.reading:
                         # The subscript supplies an address to the next argument frame.
                         argument_mode = 'reference'
-                    if isinstance(selection_target, _TaskDataUninit):
+                    if isinstance(selection_target, (_TaskDataUninit, _TaskQueueUninit)):
                         # UNINIT is evaluated at selection completion and has no separate frame.
                         consumer = selection_target.consumer
                         continue
@@ -6833,8 +6836,9 @@ class _Analyzer(TeachDiscovery):
         selector_step = file_only and (
             branch or isinstance(consumer, dict) and consumer['kind'] == 'for'
             or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
-                                     _TaskAssignment, _TaskRepeatCapture)))
-        if index_arithmetic and not (file_receiver or ordinary_storage or selector_step):
+                                     _TaskAssignment, _TaskRepeatCapture))
+            or isinstance(consumer, _TaskQueueCall) and consumer.call['value'] == 'INIT_QUEUE')
+        if index_arithmetic and not (file_receiver or checked_storage or selector_step):
             return None
         if consumer is None and (call_argument or file_receiver):
             return depth, None

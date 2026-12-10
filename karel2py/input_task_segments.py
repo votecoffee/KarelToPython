@@ -364,21 +364,31 @@ def _file_index_routine_operands(scope, routine, tick):
     return operands
 
 
-def _selector_data_uninit(scope, call):
+def _selector_storage_schema(scope, target):
+    while target['kind'] in ('field', 'index', 'group'):
+        target = target['args'][0]
+    if target['kind'] == 'using_ref':
+        return scope.types.get(target['value'][2], target['value'][1])
+    return scope.reference_schema(target, staged=True)
+
+
+def _selector_uninit(scope, call):
     if call['value'] != 'UNINIT' or len(call['args']) != 1:
         return False
     target, = call['args']
     spec = scope.reference_schema(target, staged=True)
-    if not spec or spec[0] not in DATA_UNINIT_TYPES:
+    storage = _selector_storage_schema(scope, target)
+    if spec == ['QUEUE_TYPE']:
+        return queue_task_storage(storage)
+    return bool(spec and spec[0] in DATA_UNINIT_TYPES and storage and task_data_storage(storage))
+
+
+def _selector_init_queue(scope, call):
+    if call['value'] != 'INIT_QUEUE' or len(call['args']) != 1 or not queue_task_call(scope.plan, call):
         return False
-    root = target
-    while root['kind'] in ('field', 'index', 'group'):
-        root = root['args'][0]
-    if root['kind'] == 'using_ref':
-        storage = scope.types.get(root['value'][2], root['value'][1])
-    else:
-        storage = scope.reference_schema(root, staged=True)
-    return bool(storage and task_data_storage(storage))
+    target, = call['args']
+    return (scope.reference_schema(target, staged=True) == ['QUEUE_TYPE']
+            and queue_task_storage(_selector_storage_schema(scope, target)))
 
 
 def checked_file_index_expression(plan, linked_plans, expression, tick, *, routine=None):
@@ -405,8 +415,11 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         interface = owner['routines'].get(name)
         pending.extend((scope, operand, False, active) for operand in node['args'])
         if interface is None:
-            if procedure or not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
-                                 or _selector_data_uninit(scope, node)):
+            if procedure:
+                if not _selector_init_queue(scope, node):
+                    return False
+            elif not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
+                      or _selector_uninit(scope, node)):
                 return False
             continue
         target, routine = resolve_routine(owner, linked_plans, name, interface)
@@ -415,7 +428,10 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         result = routine['result']
         if procedure != (result is None) or result is not None and not task_data_storage(result):
             return False
-        if any(not task_data_storage(spec) for _, spec in routine['parameters']):
+        formals, passing = routine['parameters'], node.get('passing', ())
+        if len(formals) != len(passing) or any(
+                not (task_data_storage(spec) or mode == 'reference' and queue_task_storage(spec))
+                for (_, spec), mode in zip(formals, passing, strict=True)):
             return False
         key = target['program'], name
         if key in active:

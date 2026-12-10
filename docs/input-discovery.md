@@ -1305,6 +1305,12 @@ the axis values are editable inputs. Discovery keeps the result with the
 path that selected the cell and
 follows Boolean short-circuiting. It stays partial when the address,
 initialization state, or validity of the record cannot be established.
+A selector can also use `INIT_QUEUE` and check `UNINIT` on a declared
+queue or a queue array cell. Helpers can borrow queues and queue arrays
+by reference. Discovery retains the selected queue identity, tracks its
+initialization on each branch, and uses saved queue state when available.
+`ARRAY_LEN` can inspect a selected queue array row without reading the
+queues' contents.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

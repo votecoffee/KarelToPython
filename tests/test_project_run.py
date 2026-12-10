@@ -6178,6 +6178,125 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_follows_queue_init_and_uninit(self):
+        record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN ENDSTRUCTURE'
+        spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']]]]
+        signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
+        pick = ('ROUTINE pick(settings:pick_t):INTEGER BEGIN USING settings DO '
+                'IF enabled THEN RETURN 1 ENDIF RETURN 2 ENDUSING END pick')
+        receiver = 'bank[slot_for(settings,visits)]'
+        main = self.module(
+            'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                    f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+            record + ' VAR settings:pick_t bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        for case, helpers, locals_, body in (
+            ('local-init', '', 'VAR work:QUEUE_TYPE',
+             'IF NOT settings.enabled THEN INIT_QUEUE(work) ENDIF '
+             'IF UNINIT(work) THEN RETURN 1 ENDIF RETURN 2'),
+            ('selected-query', pick, 'VAR items:ARRAY[2] OF QUEUE_TYPE',
+             'INIT_QUEUE(items[2]) IF UNINIT(items[pick(settings)+0]) THEN RETURN 1 ENDIF RETURN 2'),
+            ('selected-init', pick, 'VAR items:ARRAY[2] OF QUEUE_TYPE',
+             'INIT_QUEUE(items[pick(settings)+0]) IF NOT UNINIT(items[1]) THEN RETURN 1 ENDIF RETURN 2'),
+            ('borrowed-cell', pick + ' ROUTINE ensure(q:QUEUE_TYPE) BEGIN IF UNINIT(q) THEN INIT_QUEUE(q) ENDIF END ensure',
+             'VAR items:ARRAY[2] OF QUEUE_TYPE',
+             'ensure(items[pick(settings)+0]) IF NOT UNINIT(items[1]) THEN RETURN 1 ENDIF RETURN 2'),
+            ('row-length', 'ROUTINE row_for(settings:pick_t; selected:INTEGER):INTEGER BEGIN USING settings DO '
+             'IF enabled THEN selected=1 ELSE selected=2 ENDIF RETURN selected ENDUSING END row_for',
+             'VAR items:ARRAY[2,2] OF QUEUE_TYPE selected,n:INTEGER',
+             'INIT_QUEUE(items[2,1]) n=ARRAY_LEN(items[row_for(settings,selected)]) '
+             'IF (n=2) AND UNINIT(items[selected,1]) THEN RETURN 1 ENDIF RETURN 2'),
+        ):
+            library = self.module(
+                'LIB', declarations=record,
+                routines=f'{helpers} {signature} {locals_} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for enabled in (False, True):
+                with self.subTest(case=case, enabled=enabled):
+                    doc = self.folder / f'file-selector-queue-{case}-{enabled}.run.json'
+                    context = dict(variables=[
+                        dict(program='MAIN', path='SETTINGS', type=spec, value=dict(ENABLED=enabled)),
+                    ], files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('SETTINGS.ENABLED', 'required')])
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_queries_saved_queues_by_reference(self):
+        signature = 'ROUTINE slot_for(ready:BOOLEAN; items:ARRAY[2] OF QUEUE_TYPE):INTEGER'
+        receiver = 'bank[slot_for(ready,queues)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE {receiver}('RB','payload') READ {receiver}(result) CLOSE FILE {receiver}",
+            'VAR ready:BOOLEAN queues:ARRAY[2] OF QUEUE_TYPE bank:ARRAY[2] OF FILE result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines='ROUTINE pick(ready:BOOLEAN):INTEGER BEGIN IF ready THEN RETURN 1 ENDIF RETURN 2 END pick '
+                            + signature + ' BEGIN IF UNINIT(items[pick(ready)]) THEN RETURN 1 ENDIF RETURN 2 END slot_for',
+        )
+        schema = ['ARRAY', 2, ['QUEUE_TYPE']]
+        queues = [dict(initialized=False, sequence=0, entries=[]),
+                  dict(initialized=True, sequence=7, entries=[[4, 19], [7, 31]])]
+        for ready in (False, True):
+            with self.subTest(ready=ready):
+                doc = self.folder / f'file-selector-saved-queues-{ready}.run.json'
+                context = dict(variables=[
+                    dict(program='MAIN', path='QUEUES', type=schema, value=queues),
+                    dict(program='MAIN', path='READY', type='BOOLEAN', value=ready),
+                ], files={'payload': {'hex': '29000000'}})
+                report = create_project_document(
+                    [main, library], doc, entry='MAIN', discover=True, context=context,
+                )['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual({row['path'] for row in report['inputs']}, {'READY'})
+                self.assertIn(dict(program='MAIN', path='QUEUES', type=schema), report['binding_storage'])
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual(values['RESULT'], 41)
+                self.assertEqual(values['QUEUES'], [
+                    dict(initialized=queue['initialized'], entries=queue['entries']) for queue in queues
+                ])
+
+    def test_linked_file_index_leaves_invalid_queue_selection_partial(self):
+        receiver = 'bank[slot_for(enabled)]'
+        for case, operation in (
+            ('init', 'INIT_QUEUE(items[pick(valid)])'),
+            ('query', 'IF UNINIT(items[pick(valid)]) THEN RETURN 1 ENDIF'),
+        ):
+            main = self.module(
+                'MAIN', f"OPEN FILE bank[1]('RB','payload') READ {receiver}(result) CLOSE FILE bank[1]",
+                'VAR enabled:BOOLEAN bank:ARRAY[1] OF FILE result:INTEGER',
+                'ROUTINE pick(valid:BOOLEAN):INTEGER BEGIN IF valid THEN RETURN 1 ENDIF RETURN 3 END pick '
+                'ROUTINE slot_for(valid:BOOLEAN):INTEGER VAR items:ARRAY[2] OF QUEUE_TYPE '
+                f'BEGIN {operation} RETURN 1 END slot_for',
+            )
+            for enabled in (False, True):
+                with self.subTest(operation=operation, enabled=enabled):
+                    doc = self.folder / f'file-selector-queue-bounds-{case}-{enabled}.run.json'
+                    context = dict(variables=[dict(program='MAIN', path='ENABLED', type='BOOLEAN', value=enabled)],
+                                   files={'payload': {'hex': '29000000'}})
+                    report = create_project_document(
+                        [main], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertFalse(report['complete'])
+                    self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                    result = runner.run_document(doc)['results']
+                    if enabled:
+                        self.assertEqual(result['status'], 'completed', result['error'])
+                        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                    else:
+                        self.assertEqual(result['status'], 'failed')
+                        self.assertIn('array index 3 outside 1..2', result['error']['message'].lower())
+
     def test_linked_file_index_follows_record_and_joint_uninit_checks(self):
         record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN axis_value:INTEGER ENDSTRUCTURE'
         spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['AXIS_VALUE', ['INTEGER']]]]
@@ -7263,6 +7382,11 @@ class SavedProjectTests(unittest.TestCase):
             ('IF UNINIT(slots[sample()]) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
             ('IF UNINIT(points[sample()]) THEN RETURN 1 ENDIF RETURN 1', '', 4),
             ('IF UNINIT(points[sample()]) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
+            ('INIT_QUEUE(queues[sample()]) RETURN 1', '', 4),
+            ('INIT_QUEUE(queues[sample()]) RETURN 1', 'PAUSE ', 2),
+            ('IF UNINIT(queues[sample()]) THEN RETURN 1 ENDIF RETURN 1', '', 4),
+            ('IF UNINIT(queues[sample()]) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
+            ('APPEND_QUEUE(1,queues[1],slots,n,i) RETURN 1', '', 2),
             ('IF UNINIT(bank[1]) THEN RETURN 1 ENDIF RETURN 1', '', 2),
             ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 2),
             ('RETURN sample() AND 1', '', 4),
@@ -7307,7 +7431,8 @@ class SavedProjectTests(unittest.TestCase):
                     f'BEGIN {pause}cell[1]=1 RETURN cell END make_array '
                     f'ROUTINE prepare(cells:ARRAY[1] OF INTEGER) BEGIN {pause}cells[1]=1 END prepare '
                     'ROUTINE slot_for:INTEGER VAR i:INTEGER slots:ARRAY[1] OF INTEGER '
-                    f'rows:ARRAY[1] OF item_t points:ARRAY[1] OF VECTOR route:route_t '
+                    'rows:ARRAY[1] OF item_t points:ARRAY[1] OF VECTOR route:route_t '
+                    'queues:ARRAY[1] OF QUEUE_TYPE '
                     f'BEGIN n=0 {header} END slot_for '
                     "BEGIN OPEN FILE bank[1]('RB','payload') result=0 READ bank[slot_for()](result) "
                     'CLOSE FILE bank[1] END MAIN'
