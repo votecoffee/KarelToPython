@@ -129,6 +129,7 @@ class Emitter(DeclarationPasses, TypeQueries, ExpressionLowering, AssignmentLowe
         self.string_return_uses = []
         self.write_uses = []
         self.read_uses = []
+        self.read_path_destinations = {}
         self.config_field_read_uses=[]
         self.config_value_uses = []
         self.joint_conversion_uses = []

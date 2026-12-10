@@ -17,7 +17,7 @@ from .extended import (
     OUTPUT_PORTS, PORT_TYPES, PREDEFINED_FILE_NAMES, PROGRAM_ATTRIBUTES, PROGRAM_TEXT_ATTRIBUTES, PROGRAM_WRITABLE_ATTRIBUTES,
     ZERO_BASED_PORTS, ProgramAttributes, _parse_system_variable_path, path_conversion_layout, path_node_size, port_value,
 )
-from .file_io import MAX_PATH_IO_FIELDS, path_io_field_count, path_io_indexes
+from .file_io import MAX_PATH_IO_FIELDS, expand_read_breaks, path_io_field_count, path_io_indexes
 from .fileops import check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
@@ -36,13 +36,13 @@ from .input_task_segments import (
     STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
     bank_input_count, bank_task_call, bind_repeat_samples, bounded_child,
     checked_file_index_expression,
-    explicit_pause, file_selector_result, file_task_procedure, file_task_storage, nested_task_pause,
+    explicit_pause, file_selector_result, file_task_procedure, file_task_storage,
     named_file_continuation_end, named_file_task_procedure,
     path_copy_task_call, path_task_storage,
     queue_task_call, queue_task_storage, staged_entry_rules,
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
-    select_case_labels, selector_path_edit,
+    select_case_labels, selector_path_edit, source_task_pause,
     structured_child, task_data_storage, task_handoff_window, task_resource_storage,
 )
 from .input_teach_catalog import TEACH_CATALOG_SERVICES, TEACH_EDIT_SERVICES
@@ -51,6 +51,7 @@ from .input_teach_discovery import (
     TEACH_SCALAR_GETTERS, TEACH_SCALAR_SECTIONS, TEACH_SCALAR_SETTERS, TeachDiscovery, TeachFacts,
 )
 from .position_register_models import register_description
+from .read_plan import ReadPlan, contract_read_plan
 from .input_queue_copy import copy_control_count, copy_queue_cases, summarize_queue_copies
 from .queue_operations import (
     QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
@@ -448,11 +449,12 @@ class _TaskQueueUninit:
 class _TaskRead:
     node: dict
     file_key: FileKey
+    plan: ReadPlan
     index: int = 0
     leaves: tuple[_TaskReadField | _TaskQueueField, ...] = ()
     formats: tuple[object, ...] = ()
     fields: tuple[tuple[_TaskReadField | _TaskQueueField, tuple[int, ...]], ...] = ()
-    line_breaks: tuple[int, ...] = ()
+    field_offsets: tuple[int, ...] = (0,)
 
 
 @dataclass(frozen=True)
@@ -519,9 +521,9 @@ class _TaskRoutine:
 
 
 @dataclass(frozen=True)
-class _PausedFileOutcome:
+class _PausedTaskPath:
     flow: '_Flow'
-    continuation: tuple[tuple[list, int] | _TaskLoop | _TaskUsing, ...] = ()
+    continuation: tuple[tuple[list, int] | _TaskLoop | _TaskUsing | _TaskRoutine, ...] = ()
 
 
 @dataclass(eq=False, frozen=True)
@@ -532,7 +534,7 @@ class _Suspension:
                   _TaskPathRead | _TaskPathCopy | _TaskPathEdit |
                   _TaskUsing, ...]
     flow: '_Flow'
-    file_outcomes: tuple[_PausedFileOutcome, ...] = ()
+    path_outcomes: tuple[_PausedTaskPath, ...] = ()
     file_handoff_generation: int | None = None
 
 
@@ -1913,7 +1915,7 @@ class _Analyzer(TeachDiscovery):
             self.unresolved_at('write-target','Writable target is not statically resolved',node);return
         if loc.kind in ('variable', 'created-variable') and flow.paused_tasks:
             paused = flow.paused_tasks.get(loc.owner)
-            if paused is not None and paused.file_outcomes:
+            if paused is not None and paused.path_outcomes:
                 self.lose_task_order(flow)
         if self.lost_path_reference(loc, flow):
             self.unresolved_at('path-topology', 'Captured PATH write has an unresolved origin: '+loc.path, node)
@@ -5476,10 +5478,10 @@ class _Analyzer(TeachDiscovery):
         synchronized = False
         rules = None
         nested = suspension is not None and (
-            len(suspension.blocks) > 1 or any(outcome.continuation for outcome in suspension.file_outcomes))
+            len(suspension.blocks) > 1 or any(path.continuation for path in suspension.path_outcomes))
         if segment and handoff is not None:
             target = None
-            if suspension is None or not suspension.file_outcomes:
+            if suspension is None or not suspension.path_outcomes:
                 target = self.synchronized_task_segment(plan, suspension, handoff, flow)
             synchronized = target is not None and self.bounded_task_segment(plan, target) is not None
             if not synchronized and (handoff.waiter is not None
@@ -5505,7 +5507,7 @@ class _Analyzer(TeachDiscovery):
                     flow.stopped = child.stopped
                 else:
                     handoff.reached = True
-                    if cursor.file_outcomes:
+                    if cursor.path_outcomes:
                         cursor = replace(cursor, file_handoff_generation=self.task_handoff_generation)
             if cursor is not None:
                 flow.paused_tasks[name] = cursor
@@ -5538,8 +5540,8 @@ class _Analyzer(TeachDiscovery):
             self.task_blocks = blocks
             self.frames = [block.frame for block in blocks if isinstance(block, _TaskRoutine)]
             self.plan = self.task_frame_plan()
-            if suspension is not None and suspension.file_outcomes and shared is not None:
-                cursor = self.resume_task_file_outcomes(blocks, child, rules, suspension, shared)
+            if suspension is not None and suspension.path_outcomes and shared is not None:
+                cursor = self.resume_task_paths(blocks, child, rules, suspension, shared)
                 if cursor is not None:
                     return cursor, child
             cursor = self.scheduled_segment(blocks, child, rules)
@@ -5720,9 +5722,10 @@ class _Analyzer(TeachDiscovery):
                 port_select = guard_reads_port(guard) or (
                     guard is not None and any(guard_reads_port(self.task_guard(label, scope))
                                               for _, label in select_case_labels(node)))
-                if port_select or call is None and guard_reads_call(guard, 'UNINIT'):
+                if port_select or call is None and guard is not None:
                     fixed = self.task_fixed_select(node, scope)
-                    if fixed is not None or port_select:
+                    modeled_guard = self.checked_child_segment or guard_reads_call(guard, 'UNINIT')
+                    if port_select or fixed is not None and modeled_guard:
                         suspension = self.run_task_guard_select(
                             blocks, child, rules, scope, node, guard, fixed=fixed, call=call)
                         if suspension is not None:
@@ -5742,7 +5745,7 @@ class _Analyzer(TeachDiscovery):
                 arms = self.task_string_reference_select(node, scope, selector, child)
                 if arms is not None:
                     window = self.task_file_outcome_window(blocks)
-                    suspension = self.run_task_file_outcomes(blocks, child, rules, window, arms)
+                    suspension = self.run_task_outcomes(blocks, child, rules, window, arms)
                     if suspension is not None:
                         return suspension
                     continue
@@ -6782,7 +6785,7 @@ class _Analyzer(TeachDiscovery):
 
         if call is not None:
             return self.run_task_predicate_returns(blocks, flow, rules, cases(), *call)
-        return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
+        return self.run_task_outcomes(blocks, flow, rules, window, cases())
 
     @staticmethod
     def refine_task_string_exclusions(flow, key, values):
@@ -6834,7 +6837,9 @@ class _Analyzer(TeachDiscovery):
             return self.run_task_predicate_returns(blocks, flow, rules, arms(), *call)
         if guard_reads_call(guard, 'UNINIT') or self.checked_child_segment and guard_reads_port(guard):
             window = self.task_file_outcome_window(blocks)
-            return self.run_task_file_outcomes(blocks, flow, rules, window, arms())
+            return self.run_task_outcomes(blocks, flow, rules, window, arms())
+        if self.checked_child_segment and self.resumable_task_path(blocks):
+            return self.run_task_outcomes(blocks, flow, rules, None, arms())
         self.run_task_branches(blocks, flow, rules, arms())
         return None
 
@@ -7035,7 +7040,7 @@ class _Analyzer(TeachDiscovery):
         window = None
         if consumer is None or isinstance(consumer, _TaskAssignment):
             window = self.task_file_outcome_window(blocks)
-        return self.run_task_file_outcomes(blocks, flow, rules, window, cases)
+        return self.run_task_outcomes(blocks, flow, rules, window, cases)
 
     def run_task_branches(self, blocks, flow, rules, candidates, *, stop_depth=None, prefix=None, suspensions=None):
         arms = []
@@ -7061,8 +7066,12 @@ class _Analyzer(TeachDiscovery):
         try:
             for frames, branch, inputs in arms:
                 fork = [*prefix, *frames]
-                self.plan = caller_plan
-                self.frames = caller_frames.copy()
+                if suspensions is None:
+                    self.plan = caller_plan
+                    self.frames = caller_frames.copy()
+                else:
+                    self.frames = [frame.frame for frame in fork if isinstance(frame, _TaskRoutine)]
+                    self.plan = self.task_frame_plan()
                 self.task_blocks = fork
                 self.required_input_observer = inputs.copy()
                 result = self.scheduled_segment(fork, branch, rules, stop_depth=len(base))
@@ -7172,7 +7181,10 @@ class _Analyzer(TeachDiscovery):
             if alias is None:
                 raise _TaskOrderUnknown()
             flow.task_file_outputs = self.capture_task_file(flow, alias, node)
-            blocks.append(_TaskRead(node, alias) if kind == 'read' else _TaskFile(node, key=alias))
+            if kind == 'read':
+                blocks.append(_TaskRead(node, alias, contract_read_plan(node)))
+            else:
+                blocks.append(_TaskFile(node, key=alias))
             return
         if kind in ('file_open', 'file_read', 'file_write', 'file_close', 'file_cancel') and args[0] is not None:
             self.start_task_file(blocks, flow, scope, node)
@@ -7308,7 +7320,9 @@ class _Analyzer(TeachDiscovery):
                 self.run_task_file_endpoint_choices(blocks, flow, scope, pending, states)
                 return
         if kind in ('file_write', 'file_read'):
-            transfer = _TaskWrite(args[1], file_key=key) if kind == 'file_write' else _TaskRead(args[1], file_key=key)
+            operation = args[1]
+            transfer = (_TaskWrite(operation, file_key=key) if kind == 'file_write'
+                        else _TaskRead(operation, key, contract_read_plan(operation)))
             blocks.pop()
             if pending.result_cases is not None:
                 blocks.append(_TaskFileTransfer(pending.result_cases))
@@ -7480,7 +7494,7 @@ class _Analyzer(TeachDiscovery):
         if selector is not None:
             return self.run_task_predicate_returns(blocks, flow, rules, cases(), *selector)
         window = self.task_file_outcome_window(blocks)
-        return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
+        return self.run_task_outcomes(blocks, flow, rules, window, cases())
 
     def apply_task_file_list(self, blocks, rules, node, operands, status, flow, backend, outputs):
         *controls, names, count = operands
@@ -7523,7 +7537,7 @@ class _Analyzer(TeachDiscovery):
         if window is None:
             self.apply_service_cases(flow, pages, publish)
             return None
-        return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
+        return self.run_task_outcomes(blocks, flow, rules, window, cases())
 
     def task_file_outcome_window(self, blocks):
         checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
@@ -7552,7 +7566,7 @@ class _Analyzer(TeachDiscovery):
                 pauses.append(None)
         return pauses
 
-    def run_task_file_outcomes(self, blocks, flow, rules, window, cases):
+    def run_task_outcomes(self, blocks, flow, rules, window, cases):
         cases = tuple(islice(cases, MAX_SERVICE_CASES + 1))
         if not cases or len(cases) > MAX_SERVICE_CASES:
             raise _TaskOrderUnknown()
@@ -7563,14 +7577,14 @@ class _Analyzer(TeachDiscovery):
             blocks.extend(frames)
             return None
         if self.checked_child_segment:
-            if not self.frames and self.task_file_has_nested_pause(blocks, cases):
-                return self.run_task_file_continuations(blocks, flow, rules, cases)
+            if self.resumable_task_path(blocks) and self.task_paths_have_pause(blocks, cases):
+                return self.run_task_paths_to_boundary(blocks, flow, rules, cases)
             pauses = self.file_branch_pauses(cases)
             if all(pauses):
                 # Each prefix must reach its selected PAUSE without suspending sooner.
                 prefixes = ((frames, branch, required) for frames, branch, required, _ in pauses)
                 flows = self.run_task_branches(blocks, flow, rules, prefixes)
-                outcomes = tuple(_PausedFileOutcome(branch, continuation)
+                outcomes = tuple(_PausedTaskPath(branch, continuation)
                                  for branch, (_, _, _, continuation) in zip(flows, pauses, strict=True))
                 remaining = list(blocks)
                 while remaining and isinstance(remaining[-1], tuple):
@@ -7584,7 +7598,7 @@ class _Analyzer(TeachDiscovery):
             if window is not None and window[1] and any(pauses):
                 # Some arms pause inside their body. The others keep running
                 # through the enclosing block to its common PAUSE.
-                return self.run_task_file_continuations(blocks, flow, rules, cases)
+                return self.run_task_paths_to_boundary(blocks, flow, rules, cases)
         if window is None:
             self.run_task_branches(blocks, flow, rules, cases)
             return None
@@ -7597,27 +7611,34 @@ class _Analyzer(TeachDiscovery):
             blocks, flow, rules, ((continuation + frames, branch, required) for frames, branch, required in cases))
         if pause:
             self.tick()
-            return _Suspension(tuple(blocks), flow.copy(), tuple(_PausedFileOutcome(branch) for branch in outcomes))
+            return _Suspension(tuple(blocks), flow.copy(), tuple(_PausedTaskPath(branch) for branch in outcomes))
         return None
 
-    def task_file_has_nested_pause(self, blocks, cases):
+    def resumable_task_path(self, blocks):
+        # Deferred function results can hold mutable operand collectors.
+        return all(isinstance(block, (tuple, _TaskLoop, _TaskUsing))
+                   or isinstance(block, _TaskRoutine) and block.frame['result'] is None
+                   and block.consumer is None and block.return_cases is None for block in blocks)
+
+    def task_paths_have_pause(self, blocks, cases):
         seen = set()
-        sources = chain(blocks, chain.from_iterable(frames for frames, _, _ in cases))
-        for frame in sources:
-            if isinstance(frame, tuple):
+        sources = chain.from_iterable(frames for frames, _, _ in cases)
+        for frames, nested_only in ((sources, False), (blocks, True)):
+            for frame in frames:
+                if not isinstance(frame, tuple):
+                    continue
                 body, start = frame
-                key = id(body), start
+                key = id(body), start, nested_only
                 if key not in seen:
                     seen.add(key)
-                    if nested_task_pause(body, start, self.tick):
+                    if source_task_pause(body, start, self.tick, nested_only=nested_only):
                         return True
         return False
 
-    def run_task_file_continuations(self, blocks, flow, rules, cases):
+    def run_task_paths_to_boundary(self, blocks, flow, rules, cases):
         # The alternatives can reach different source blocks, but they must
         # agree on whether this synchronized slice pauses or finishes.
-        supported = (tuple, _TaskLoop, _TaskUsing)
-        if self.frames or any(not isinstance(block, supported) for block in blocks):
+        if not self.resumable_task_path(blocks):
             raise _TaskOrderUnknown()
         suspensions = []
         self.run_task_branches(blocks, flow, rules, cases, suspensions=suspensions)
@@ -7628,19 +7649,19 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         outcomes = []
         for cursor in suspensions:
-            for outcome in cursor.file_outcomes or (_PausedFileOutcome(cursor.flow),):
+            for outcome in cursor.path_outcomes or (_PausedTaskPath(cursor.flow),):
                 continuation = cursor.blocks + outcome.continuation
-                if any(not isinstance(block, supported) for block in continuation):
+                if not self.resumable_task_path(continuation):
                     raise _TaskOrderUnknown()
-                outcomes.append(_PausedFileOutcome(outcome.flow, continuation))
+                outcomes.append(_PausedTaskPath(outcome.flow, continuation))
                 if len(outcomes) > MAX_SERVICE_CASES:
                     raise _TaskOrderUnknown()
         blocks.clear()
         return _Suspension((), flow.copy(), tuple(outcomes))
 
-    def resume_task_file_outcomes(self, blocks, flow, rules, suspension, shared):
+    def resume_task_paths(self, blocks, flow, rules, suspension, shared):
         window = self.task_file_outcome_window(blocks)
-        if window is None and not any(outcome.continuation for outcome in suspension.file_outcomes):
+        if window is None and not any(outcome.continuation for outcome in suspension.path_outcomes):
             return None
         # A different slice can change the real files even when the resulting
         # abstract images compare equal to the earlier shared state.
@@ -7649,7 +7670,7 @@ class _Analyzer(TeachDiscovery):
                      and shared.task_file_outputs is suspension.flow.task_file_outputs)
 
         def cases():
-            for outcome in suspension.file_outcomes:
+            for outcome in suspension.path_outcomes:
                 branch = outcome.flow.copy()
                 self.refresh_task_shared(branch, shared, resumed=True)
                 if unchanged:
@@ -7657,8 +7678,8 @@ class _Analyzer(TeachDiscovery):
                 yield outcome.continuation, branch, set()
 
         if not blocks:
-            return self.run_task_file_continuations(blocks, flow, rules, cases())
-        return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
+            return self.run_task_paths_to_boundary(blocks, flow, rules, cases())
+        return self.run_task_outcomes(blocks, flow, rules, window, cases())
 
     def apply_task_file_comparison(self, node, operands, status, flow, backend, outputs):
         left, right, handle, ascii_flag, count = operands
@@ -7722,18 +7743,21 @@ class _Analyzer(TeachDiscovery):
 
     def next_task_read_item(self, blocks, flow, scope, read):
         self.tick()
-        items = read.node['args']
+        items = read.plan.destinations
         if read.index == len(items):
             self.finish_task_read(read, flow)
             blocks.pop()
             return
         item = items[read.index]
-        if item['kind'] == 'read_cr':
-            blocks[-1] = replace(read, index=read.index + 1, line_breaks=(*read.line_breaks, len(read.fields)))
-            return
-        target, formats = (item['args'][0], item['args'][1:]) if item['kind'] == 'read_item' else (item, ())
+        target, formats = item.target, item.formats
         if not read.leaves:
-            receiver, bounds = self.task_path_transfer_operands(scope, target, indexed=True)
+            path_destinations = read.plan.path_destinations
+            if path_destinations is None:
+                receiver, bounds = self.task_path_transfer_operands(scope, target, indexed=True)
+            elif read.index in path_destinations:
+                receiver, bounds = self.task_path_transfer_operands(scope, target, indexed=True, checked_path=True)
+            else:
+                receiver, bounds = target, ()
             if bounds:
                 pending = _TaskPathRead(target, bounds)
                 blocks.append(pending)
@@ -7751,7 +7775,9 @@ class _Analyzer(TeachDiscovery):
             fields = tuple((loc, rt.read_formats(tuple_spec(loc.spec), read.formats, line)) for loc in read.leaves)
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
-        blocks[-1] = replace(read, index=read.index + 1, leaves=(), formats=(), fields=(*read.fields, *fields))
+        captured = (*read.fields, *fields)
+        offsets = (*read.field_offsets, len(captured)) if read.plan.line_breaks else read.field_offsets
+        blocks[-1] = replace(read, index=read.index + 1, leaves=(), formats=(), fields=captured, field_offsets=offsets)
 
     def next_task_path_read(self, blocks, flow, scope, pending):
         self.tick()
@@ -7970,9 +7996,11 @@ class _Analyzer(TeachDiscovery):
         targets = [field.target if isinstance(field, _TaskReadField) else rt.Reference(rt.INTEGER, {}, 'value')
                    for field, _ in read.fields]
         formats = [controls for _, controls in read.fields]
+        self.tick(len(read.plan.line_breaks))
+        line_breaks = expand_read_breaks(read.plan.line_breaks, read.field_offsets)
         try:
             with rt._numeric_scope('pythonic'):
-                prepared = outputs.read(read.file_key, backend, targets, formats, read.line_breaks,
+                prepared = outputs.read(read.file_key, backend, targets, formats, line_breaks,
                                         read.node.get('line'), tick=self.tick)
         except (rt.KarelRuntimeError, UnicodeError):
             raise _TaskOrderUnknown() from None
@@ -8372,7 +8400,7 @@ class _Analyzer(TeachDiscovery):
         else:
             self.apply_service_cases(flow, plans, publish)
 
-    def task_path_transfer_operands(self, scope, operand, *, indexed):
+    def task_path_transfer_operands(self, scope, operand, *, indexed, checked_path=False):
         while operand['kind'] == 'group':
             operand = operand['args'][0]
         receiver, bounds = operand, ()
@@ -8380,12 +8408,16 @@ class _Analyzer(TeachDiscovery):
             receiver, *bounds = operand['args']
         elif indexed and operand['kind'] == 'index':
             root, *indices = operand['args']
-            shape, terminal = _array_dimensions(scope.reference_schema(root, staged=True))
-            if terminal and terminal[0] == 'PATH' and terminal[2] is not None and len(indices) == len(shape) + 1:
+            if not checked_path:
+                shape, terminal = _array_dimensions(scope.reference_schema(root, staged=True))
+                if not (terminal and terminal[0] == 'PATH' and terminal[2] is not None
+                        and len(indices) == len(shape) + 1):
+                    return receiver, bounds
+            if indices:
                 # A single dynamic PATH index may select the header. The emitter
                 # captures the PATH receiver before evaluating that final index.
                 bounds = (indices[-1],)
-                receiver = dict(operand, args=[root, *indices[:-1]]) if shape else root
+                receiver = dict(operand, args=[root, *indices[:-1]]) if len(indices) > 1 else root
         return receiver, tuple(bounds)
 
     def start_task_collection_write(self, blocks, flow, scope, operand, schema):
@@ -8827,7 +8859,7 @@ class _Analyzer(TeachDiscovery):
         if call is not None:
             return self.run_task_predicate_returns(blocks, flow, rules, arms, *call)
         window = self.task_file_outcome_window(blocks)
-        return self.run_task_file_outcomes(blocks, flow, rules, window, arms)
+        return self.run_task_outcomes(blocks, flow, rules, window, arms)
 
     def task_read_only_boolean_select_arms(self, node, guard, labels, flow):
         paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
@@ -8861,7 +8893,7 @@ class _Analyzer(TeachDiscovery):
                                                  location=location, refine=True)
 
         window = self.task_file_outcome_window(blocks)
-        return self.run_task_file_outcomes(blocks, flow, rules, window, arms())
+        return self.run_task_outcomes(blocks, flow, rules, window, arms())
 
     def task_string_reference_select(self, node, scope, selector, flow):
         source = node['args'][0]
@@ -9139,7 +9171,7 @@ class _Analyzer(TeachDiscovery):
                 blocks.pop()
                 window = self.task_file_outcome_window(blocks)
                 arms = (((selection, *steps), branch, required) for steps, branch, required in cases)
-                return self.run_task_file_outcomes(blocks, flow, rules, window, arms)
+                return self.run_task_outcomes(blocks, flow, rules, window, arms)
         value = self.task_operand(label, flow, scope, blocks, selection)
         if value is not None:
             self.capture_task_case(blocks, flow, selection, value)
@@ -11092,14 +11124,10 @@ class _Analyzer(TeachDiscovery):
         destinations = []
         captured_path_fields = False
         with self.capture_operands() as pending:
-            for argument in node['args']:
+            for item in contract_read_plan(node).destinations:
                 if flow.stopped and not flow.opaque:
                     return
-                if argument['kind'] == 'read_cr':
-                    continue
-                formatted = argument['kind'] == 'read_item'
-                target = argument['args'][0] if formatted else argument
-                for location in self.path_io_locations(target, flow, conditional, reading=True):
+                for location in self.path_io_locations(item.target, flow, conditional, reading=True):
                     fields = self.path_read_fields(location, flow, conditional)
                     if fields is not None:
                         destinations.extend(fields)
@@ -11108,11 +11136,10 @@ class _Analyzer(TeachDiscovery):
                     else:
                         destinations.append(location)
                         pending.append(location)
-                if formatted:
-                    for control in argument['args'][1:]:
-                        if flow.stopped and not flow.opaque:
-                            return
-                        self.expr(control, flow, conditional, argument_path_edits=captured_path_fields)
+                for control in item.formats:
+                    if flow.stopped and not flow.opaque:
+                        return
+                    self.expr(control, flow, conditional, argument_path_edits=captured_path_fields)
         if flow.stopped and not flow.opaque:
             return
         self.unresolved_at('input-stream','READ requires explicitly supplied input data',node)

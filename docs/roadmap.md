@@ -43,7 +43,14 @@ Storage references, subscript checks, and ARRAY prefix lowering have a
 dedicated generator, as do unary, binary, and relative pose operators.
 Function-call dispatch and shared schema conversions have dedicated modules.
 `file_io.py` now owns FILE descriptors, portable field formats, PATH
-record selection and finite READ execution. Continue extracting service
+record selection and finite READ execution. READ uses one plan for ordered
+destinations, format operands, and record breaks across Python lowering and
+input discovery. The compiler records its checked PATH selections in the
+input contract. Discovery runs supported branch paths to their actual
+synchronized pause, including scalar-only branches and procedure frames.
+Reuse these interfaces for WRITE and typed service calls, and extend
+path continuations to checked function results and pending operands.
+Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused
 regressions. See

@@ -561,6 +561,38 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual((values['ROW'], values['TRACE'], values['TAIL'], values['POS'], values['RESULT']),
                                  (1, 5, 73, 4, expected))
 
+    def test_linked_read_uses_same_captures_at_entry_in_loop_and_after_pause(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        read = 'READ stream(rows[slot]::width(),CR,tail)'
+        for placement in ('entry', 'loop', 'paused-format'):
+            with self.subTest(placement=placement):
+                statement = f'FOR sweep=1 TO 1 DO {read} ENDFOR' if placement == 'loop' else read
+                pause = ' PAUSE' if placement == 'paused-format' else ''
+                program = self.module(
+                    'CHILD', "slot=1 rows[2,1]=97 rows[2,2]=101 OPEN FILE stream('RO','data') "
+                             f'{statement} observed=rows[1,1]+rows[1,2]+tail '
+                             'pos=GET_FILE_POS(stream) CLOSE FILE stream',
+                    'VAR stream:FILE rows:ARRAY[2,2] OF INTEGER slot,sweep,tail,observed,pos:INTEGER',
+                    f'ROUTINE width:INTEGER BEGIN slot=2{pause} RETURN 2 END width',
+                )
+                modules = [main, program] if pause else [program]
+                target = self.folder / f'shared-read-{placement}.run.json'
+                doc = create_project_document(modules, target, entry='MAIN' if pause else 'CHILD', discover=True,
+                                              context={'files': {'data': '1941\n73\n'}})
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual(report['inputs'], [])
+                expected = ['task-scheduling', 'task-wait', 'task-continuation'] if pause else []
+                self.assertEqual([row['code'] for row in report['unresolved']], expected)
+                self.assertEqual(report['context_requirements'], [{'service': 'files', 'address': 'data'}])
+                results = runner.run_document(target)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['CHILD']['values']
+                self.assertEqual(values['ROWS'], [[19, 41], [97, 101]])
+                self.assertEqual((values['SLOT'], values['TAIL'], values['OBSERVED'], values['POS']),
+                                 (2, 73, 133, 7))
+
     def test_linked_read_into_array_stays_partial_if_any_destination_can_be_out_of_range(self):
         main = self.module(
             'MAIN', "OPEN FILE stream('WB','selector') "
@@ -6869,6 +6901,42 @@ class SavedProjectTests(unittest.TestCase):
                 result = runner.run_document(target)['results']
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
+    def test_linked_child_tracks_branch_continuations_without_file_operations(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        positive = 'n=17 PAUSE n=n+2'
+        negative = 'n=29 PAUSE n=n+4'
+        for placement, selection in (
+            ('if', f'IF choose THEN {positive} ELSE {negative} ENDIF'),
+            ('procedure', f'SELECT choose OF CASE(TRUE): {positive} ELSE: {negative} ENDSELECT'),
+        ):
+            procedure = placement == 'procedure'
+            child = self.module(
+                'CHILD', ('step ' if procedure else selection + ' ') +
+                         'IF choose THEN result=n+left ELSE result=n+right ENDIF',
+                'VAR choose:BOOLEAN n,result,left,right:INTEGER',
+                f'ROUTINE step BEGIN {selection} END step' if procedure else '',
+            )
+            for choose, expected in ((True, 60), (False, 106)):
+                with self.subTest(placement=placement, choose=choose):
+                    variables = [
+                        dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose),
+                        dict(program='CHILD', path='LEFT', type='INTEGER', value=41),
+                        dict(program='CHILD', path='RIGHT', type='INTEGER', value=73),
+                    ]
+                    target = self.folder / f'scalar-pauses-{placement}-{choose}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True,
+                                                  context={'variables': variables})
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual({row['path']: row['certainty'] for row in report['inputs']},
+                                     {'CHOOSE': 'conditional', 'LEFT': 'conditional', 'RIGHT': 'conditional'})
+                    results = runner.run_document(target)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    self.assertEqual(results['programs']['CHILD']['values']['RESULT'], expected)
 
     def test_linked_child_keeps_files_through_mixed_arm_pauses(self):
         main = self.module(

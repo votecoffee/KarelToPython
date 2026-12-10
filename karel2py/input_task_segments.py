@@ -9,6 +9,7 @@ from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
 from .input_value_conversions import SCALARS, Value, array_dimensions
 from .queue_operations import QUEUE_EDIT_INPUTS
+from .read_plan import contract_read_plan
 from .teach import TPE_NAMES
 
 
@@ -315,9 +316,8 @@ def _routine_calls(plan, node, tick, *, accept_file_receiver=None):
             for operand in item['args']:
                 yield from expression_calls(operand)
     elif kind == 'read':
-        for item in args:
-            operands = item['args'] if item['kind'] == 'read_item' else (item,)
-            for operand in operands:
+        for item in contract_read_plan(node).destinations:
+            for operand in (item.target, *item.formats):
                 yield from expression_calls(operand)
     elif kind == 'select':
         yield from expression_calls(args[0])
@@ -340,8 +340,8 @@ def _branches(node):
     return ()
 
 
-def nested_task_pause(body, start, tick):
-    """Check for a source PAUSE inside structured statements in this suffix."""
+def source_task_pause(body, start, tick, *, nested_only=False):
+    """Look for an explicit PAUSE in this suffix and its structured bodies."""
     pending = [islice(body, start, None)]
     while pending:
         node = next(pending[-1], None)
@@ -350,7 +350,7 @@ def nested_task_pause(body, start, tick):
             continue
         tick()
         if explicit_pause(node):
-            return len(pending) > 1
+            return not nested_only or len(pending) > 1
         branches = _branches(node)
         if branches:
             pending.append(chain.from_iterable(branches))
@@ -568,25 +568,27 @@ def _selector_file_statement_operands(scope, statement, tick):
         return args
     transfer, = tail
     operands = [receiver]
+    if kind == 'file_read':
+        plan = contract_read_plan(transfer)
+        for _ in plan.line_breaks:
+            tick()
+        for item in plan.destinations:
+            tick()
+            if not _selector_file_read_target(scope, item.target):
+                return None
+            operands.extend((item.target, *item.formats))
+        return operands
     for item in transfer['args']:
         tick()
-        if kind == 'file_write':
-            if item['kind'] == 'write_cr':
-                continue
-            collection = item.get('write_collection')
-            if collection is not None:
-                if not (path_task_storage(collection) or queue_task_storage(collection)):
-                    return None
-            elif item.get('write_type') not in TASK_ROUTINE_VALUES:
+        if item['kind'] == 'write_cr':
+            continue
+        collection = item.get('write_collection')
+        if collection is not None:
+            if not (path_task_storage(collection) or queue_task_storage(collection)):
                 return None
-            operands.extend(item['args'])
-        else:
-            if item['kind'] == 'read_cr':
-                continue
-            destination, *formats = item['args'] if item['kind'] == 'read_item' else (item,)
-            if not _selector_file_read_target(scope, destination):
-                return None
-            operands.extend((destination, *formats))
+        elif item.get('write_type') not in TASK_ROUTINE_VALUES:
+            return None
+        operands.extend(item['args'])
     return operands
 
 

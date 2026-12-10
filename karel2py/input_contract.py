@@ -238,6 +238,8 @@ def build(program, emitter):
                 row.update(body=encode(value.body, depth + 1), alternate=encode(value.alternate, depth + 1), has_else=value.has_else)
                 if value.kind == 'using' and getattr(value, 'using_captures', ()):
                     row['using_captures'] = encode(tuple(zip(value.using_captures, value.using_capture_kinds)), depth + 1)
+                if value.kind == 'read' and id(value) in emitter.read_path_destinations:
+                    row['read_path_destinations'] = encode(emitter.read_path_destinations[id(value)], depth + 1)
                 if value.kind == 'assign':
                     if id(value.args[0]) in emitter.staged_data_assignments:
                         row['data_assignment'] = True

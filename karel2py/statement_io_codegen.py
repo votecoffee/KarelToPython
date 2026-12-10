@@ -3,6 +3,7 @@ from typing import NamedTuple
 
 from . import extended as ex, runtime as rt
 from .compiler_language import INTEGRAL_TYPES, NARROW_TYPES
+from .read_plan import source_read_plan
 from .statement_io_analysis import check_format_options, check_read_format, check_write_format, format_literal
 from .syntax import Expr
 
@@ -238,15 +239,13 @@ class StatementIOLowering:
     def lower_read(self, stmt, file_code):
         token, line = stmt.token, stmt.token.line
         file_code, optional_file = self._bind_statement_file('READ', token, file_code)
-        references, destinations, line_breaks = [], [], []
+        plan = source_read_plan(stmt)
+        references, destinations, path_destinations = [], [], []
+        line_breaks = list(plan.line_breaks)
         read_groups=[];aggregate_input=False
-        formatted = any(item.kind == 'read_item' for item in stmt.args)
-        for item in stmt.args:
-            if item.kind == 'read_cr':
-                line_breaks.append(len(references))
-                continue
-            target = item.args[0] if item.kind == 'read_item' else item
-            format_exprs = item.args[1:] if item.kind == 'read_item' else []
+        formatted = any(item.formats for item in plan.destinations)
+        for index, item in enumerate(plan.destinations):
+            target, format_exprs = item.target, item.formats
             selection = self._path_io_selection(target)
             receiver = selection.receiver if selection else target
             root = self.check_read_target(receiver)
@@ -276,6 +275,7 @@ class StatementIOLowering:
                 destinations[-1].update(aggregate=True,scalar_order='ARRAY-row-major/QUEUE-entry-order/INTEGER-values' if rt.queue_io_type(spec) else 'ARRAY-row-major/PATH-header/nodes/declaration/row-major/joint-axis' if rt.path_array_io_type(spec) else 'PATH-header/nodes/declaration/row-major/joint-axis' if spec[0]=='PATH' else 'declaration/row-major/joint-axis',formats='uniform scalar formats' if format_exprs else 'scalar defaults',capture_before_formats=True)
                 self.features.add('whole data aggregate READ')
                 if selection:
+                    path_destinations.append(index)
                     destinations[-1].update(path_selection=selection.kind,
                                             scalar_order='selected PATH records in index order, then declaration/row-major/joint-axis')
                     self.features.add('selected PATH READ')
@@ -293,12 +293,13 @@ class StatementIOLowering:
                     line=expr.token.line, column=expr.token.column) for literal, expr in zip(literals, format_exprs)],
                     dynamic_formats=any(value is None for value in literals))
                 self.features.add(f'READ {spec[0]} formatting')
-        controls = f', line_breaks={tuple(line_breaks)!r}' if line_breaks else ''
+        self.read_path_destinations[id(stmt)] = path_destinations
+        controls = f', line_breaks={plan.line_breaks!r}' if line_breaks else ''
         reader = self._read_call(file_code, optional_file)
         if aggregate_input:
             captured=self.fresh();flat_targets=self.fresh();flat_formats=self.fresh();flat_breaks=self.fresh()
             self.line(f'{captured} = [{", ".join(read_groups)}]',token)
-            self.line(f'{flat_targets}, {flat_formats}, {flat_breaks} = _rt.flatten_read_groups({captured}, {tuple(line_breaks)!r}, {line})',token)
+            self.line(f'{flat_targets}, {flat_formats}, {flat_breaks} = _rt.flatten_read_groups({captured}, {plan.line_breaks!r}, {line})',token)
             self.line(f'{reader}{flat_targets}, {line}, line_breaks={flat_breaks}, formats={flat_formats})',token)
         elif formatted:
             captured = self.fresh()

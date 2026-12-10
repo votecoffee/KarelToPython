@@ -3944,7 +3944,7 @@ def flatten_read_groups(groups,line_breaks=(),line=None):
             target,controls=item;_validate_read_target(target,line)
             targets.append(target);formats.append(read_formats(target.spec,controls,line))
         offsets.append(len(targets))
-    breaks=tuple(offsets[position] for position in positions)
+    breaks=expand_read_breaks(positions,offsets)
     _read_line_breaks(len(targets),breaks,line)
     return targets,formats,breaks
 
@@ -5168,7 +5168,7 @@ def cooperative_file_read(state,handle,targets,line=None,*,line_breaks=(),format
 
 
 from .file_io import (
-    FILE_READ_TIMEOUT_STATUS, MAX_FILE_TIMEOUT_MS, FileHandle, file_piece, path_io_components,
+    FILE_READ_TIMEOUT_STATUS, MAX_FILE_TIMEOUT_MS, FileHandle, expand_read_breaks, file_piece, path_io_components,
     path_io_references as _path_io_references,
 )
 from .extended import (ExecutionContext, StringRegisters, PositionRegisters, PortBank, RegisterComments, CallParameters, ProgramCatalog, ProgramAttributes, PROGRAM_CONSTANTS, PeerBanks, PEER_UNAVAILABLE,

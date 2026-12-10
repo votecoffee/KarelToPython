@@ -26,7 +26,7 @@ input-discovery contract to the result.
 | Routine generation | `routine_codegen.py` | Emits routine frames, captures arguments in source order, and emits calls and checked RETURN values. |
 | Assignment | `assignment_analysis.py`, `assignment_codegen.py`, `schema_conversion.py` | Checks declared or concrete receiver schemas and emits scalar, ARRAY prefix, and collection writes. Assignments and routines share conversion selection with distinct ARRAY policies. |
 | Robot system access | `robot_system_analysis.py`, `robot_system_codegen.py` | Checks writable pose paths and source schemas. Emits system reads and captures write values before frame/tool selectors. |
-| Statement I/O | `statement_io_analysis.py`, `statement_io_codegen.py` | Checks READ and WRITE formats, stages operands and FILE bindings, and emits FILE open, close, and cancellation. |
+| Statement I/O | `read_plan.py`, `statement_io_analysis.py`, `statement_io_codegen.py` | Shares ordered READ destinations, formats, and record breaks with input discovery. Checks I/O formats and emits FILE capture, transfer, lifecycle, and cancellation calls. |
 | Statement timing | `timing_codegen.py` | Checks and emits DELAY, WAIT, and PULSE using the existing scheduler and polling calls. |
 | Built-in functions | `builtin_codegen.py` | Emits checked scalar and geometry operands, initialization queries, ARRAY lengths, and microsecond timer calls. |
 | Typed output procedures | `output_procedure_codegen.py` | Checks writable outputs and emits conversion, register, joint, and UNPOS procedures with their existing reference and capture rules. |
@@ -94,6 +94,20 @@ Generated FILE calls still use the runtime interface. `file_io.py` owns the
 FILE descriptor, binary field plans and finite READ publication. `extended.py`
 provides service bindings and dispatch, and `communications.py` owns pending
 cooperative stream operations.
+
+READ planning is independent of its enclosing block. The compiler and input
+discovery use the same ordered destination groups, and the generated input
+contract records which groups require PATH header or range capture. Contracts
+from earlier builds infer those selections from their saved AST. Concrete and
+abstract reads share the expansion of `CR` positions after aggregate captures
+and the binary field planner. They apply the prepared transfer to their own
+state only after the whole batch passes its checks.
+
+Discovery executes admitted child branches with the same statement executor
+it uses for checked entry bodies. A feasible path can carry its own next
+statement, loop state, `USING` binding, and procedure frame to a synchronized
+pause. The handoff refreshes shared state before each path continues. A
+claimed wait requires a pause on every feasible path.
 
 For behavior-preserving moves, compare generated Python, diagnostics, source
 maps, and report content at a fixed version. Run the tests for the affected

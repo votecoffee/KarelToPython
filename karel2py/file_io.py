@@ -217,6 +217,11 @@ def binary_format(kind,formats,line=None):
     return width,'<'+code
 
 
+def expand_read_breaks(positions, offsets):
+    """Map CR offsets in source destination groups to scalar field offsets."""
+    return tuple(offsets[position] for position in positions)
+
+
 def binary_read_fields(targets,formats,line=None):
     """Plan every fixed-width field before a FILE transport reads bytes."""
     if type(formats) not in (list,tuple) or len(formats)!=len(targets):
