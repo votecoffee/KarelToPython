@@ -17,6 +17,17 @@ class GuardRead:
     limit: int | float | str | None = None
     projection: tuple | None = None
 
+    @property
+    def port_address_key(self):
+        projection = self.projection[0] if self.projection is not None else None
+        if isinstance(projection, GuardPortProjection) and projection.index_key is not None:
+            return projection.port, projection.index_key
+        return None
+
+    def capture_port_address(self, addresses, location):
+        key = self.port_address_key
+        return addresses if key is None or key in addresses else addresses | {key: location}
+
 
 @dataclass(frozen=True)
 class GuardPortProjection:
@@ -341,18 +352,25 @@ def comparison_paths(bounds, operator, limit):
 
 def guard_paths(guard, flow, required, read, tick):
     """Yield each feasible path and the inputs its evaluated operands read."""
+    # Keep checked address captures inside one read-only guard. Branch code
+    # can write a subscript or its port and must evaluate the next guard anew.
+    for selected, branch, inputs, _ in _guard_paths(guard, flow, required, {}, read, tick):
+        yield selected, branch, inputs
+
+
+def _guard_paths(guard, flow, required, addresses, read, tick):
     tick()
     if isinstance(guard, (GuardRead, GuardComparison)):
-        yield from read(guard, flow, required)
+        yield from read(guard, flow, required, addresses)
     elif type(guard) is bool:
-        yield guard, flow, required
+        yield guard, flow, required, addresses
     elif guard.operator == 'NOT':
-        for selected, branch, inputs in guard_paths(guard.left, flow, required, read, tick):
-            yield not selected, branch, inputs
+        for selected, branch, inputs, captured in _guard_paths(guard.left, flow, required, addresses, read, tick):
+            yield not selected, branch, inputs, captured
     else:
         skip_rhs = guard.operator == 'OR'
-        for selected, branch, inputs in guard_paths(guard.left, flow, required, read, tick):
+        for selected, branch, inputs, captured in _guard_paths(guard.left, flow, required, addresses, read, tick):
             if selected == skip_rhs:
-                yield selected, branch, inputs
+                yield selected, branch, inputs, captured
             else:
-                yield from guard_paths(guard.right, branch, inputs, read, tick)
+                yield from _guard_paths(guard.right, branch, inputs, captured, read, tick)

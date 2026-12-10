@@ -6268,35 +6268,42 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown() from None
         return clauses[arm][2] if arm < len(clauses) else node['alternate']
 
-    def task_guard_read(self, test, flow, required):
+    def task_guard_read(self, test, flow, required, addresses):
         # Resolve storage only for operands that short-circuit evaluation reaches.
         if isinstance(test, GuardComparison):
-            yield from self.task_guard_pair_paths(test, flow, required)
+            yield from self.task_guard_pair_paths(test, flow, required, addresses)
             return
         if test.source['kind'] == 'call':
-            yield from self.task_file_guard_paths(test.source['args'][0], flow, required)
+            for selected, branch, observed in self.task_file_guard_paths(test.source['args'][0], flow, required):
+                yield selected, branch, observed, addresses
             return
-        for location, fact, branch, observed in self.task_guard_reference_paths(test, flow, required):
-            if test.comparison is not None:
-                if fact.spec[0] in INTEGRAL_TYPES:
-                    yield from self.task_guard_integer_paths(
-                        location, fact, test.comparison, test.limit, branch, observed)
-                elif fact.spec[0] == 'STRING':
-                    yield from self.task_guard_string_paths(location, fact, test.comparison, test.limit, branch, observed)
-                else:
-                    comparison = dict(kind='binary', value=test.comparison, line=test.source.get('line'))
-                    for choice in self.task_guard_finite_choices(fact):
-                        result = self.checked_task_operator(comparison, (_Value(choice), _Value(test.limit)))
-                        candidate = branch.copy()
-                        self.refine_task_branch_value(candidate, location, (choice,))
-                        yield result.constant, candidate, observed
-                continue
-            for selected in self.task_guard_boolean_choices(fact):
-                candidate = branch.copy()
-                self.refine_task_branch_value(candidate, location, (selected,))
-                yield selected, candidate, observed
+        for location, fact, branch, observed in self.task_guard_reference_paths(
+                test, flow, required, addresses=addresses):
+            captured = test.capture_port_address(addresses, location)
+            for selected, candidate, inputs in self.task_guard_scalar_test_paths(test, location, fact, branch, observed):
+                yield selected, candidate, inputs, captured
 
-    def task_guard_reference_paths(self, test, flow, required, *, captured=None):
+    def task_guard_scalar_test_paths(self, test, location, fact, flow, required):
+        if test.comparison is not None:
+            if fact.spec[0] in INTEGRAL_TYPES:
+                yield from self.task_guard_integer_paths(location, fact, test.comparison, test.limit, flow, required)
+            elif fact.spec[0] == 'STRING':
+                yield from self.task_guard_string_paths(location, fact, test.comparison, test.limit, flow, required)
+            else:
+                comparison = dict(kind='binary', value=test.comparison, line=test.source.get('line'))
+                for choice in self.task_guard_finite_choices(fact):
+                    result = self.checked_task_operator(comparison, (_Value(choice), _Value(test.limit)))
+                    candidate = flow.copy()
+                    self.refine_task_branch_value(candidate, location, (choice,))
+                    yield result.constant, candidate, required
+            return
+        for selected in self.task_guard_boolean_choices(fact):
+            candidate = flow.copy()
+            self.refine_task_branch_value(candidate, location, (selected,))
+            yield selected, candidate, required
+
+    def task_guard_reference_paths(self, test, flow, required, *, addresses=None):
+        captured = addresses.get(test.port_address_key) if addresses is not None else None
         if captured is not None:
             paths = ((captured, flow, required),)
         elif test.projection is not None:
@@ -6492,53 +6499,53 @@ class _Analyzer(TeachDiscovery):
             self.refine_task_branch_value(branch, loc, choices, interval)
             yield selected, branch, required
 
-    def task_guard_pair_paths(self, test, flow, required):
-        operator = test.source['value']
-        left_projection = test.left.projection[0] if test.left.projection is not None else None
-        right_projection = test.right.projection[0] if test.right.projection is not None else None
-        same_address = (isinstance(left_projection, GuardPortProjection)
-                        and isinstance(right_projection, GuardPortProjection)
-                        and left_projection.index_key is not None
-                        and (left_projection.port, left_projection.index_key) ==
-                            (right_projection.port, right_projection.index_key))
-        for left, left_fact, branch, observed in self.task_guard_reference_paths(test.left, flow, required):
-            # A repeated read-only port subscript resolves to the same cell in this comparison.
+    def task_guard_pair_paths(self, test, flow, required, addresses):
+        for left, left_fact, branch, observed in self.task_guard_reference_paths(
+                test.left, flow, required, addresses=addresses):
+            after_left = test.left.capture_port_address(addresses, left)
             for right, right_fact, candidate, inputs in self.task_guard_reference_paths(
-                    test.right, branch, observed, captured=left if same_address else None):
+                    test.right, branch, observed, addresses=after_left):
                 if candidate is not branch:
                     # Right-hand addressing may have narrowed a value already read on the left.
                     left_value, inputs = self.task_guard_scalar_fact(left, test.left.source, candidate, inputs)
                 else:
                     left_value = left_fact
-                left_integral = left_value.spec[0] in INTEGRAL_TYPES
-                right_integral = right_fact.spec[0] in INTEGRAL_TYPES
-                if left == right:
-                    if left_integral:
-                        if integer_value_bounds(left_value) is None:
-                            raise _TaskOrderUnknown()
-                    elif left_value.spec[0] == 'STRING':
-                        self.task_guard_string_capacity(left_value)
-                    else:
-                        self.task_guard_finite_choices(left_value)
-                    yield operator in ('=', '<=', '>='), candidate.copy(), inputs
-                elif left_integral or right_integral:
-                    yield from self.task_guard_integer_pair_paths(
-                        operator, left, left_value, right, right_fact, candidate, inputs)
-                elif left_value.spec[0] == right_fact.spec[0] == 'STRING':
-                    if operator in ('=', '<>'):
-                        yield from self.task_guard_string_pair_paths(
-                            operator, left, left_value, right, right_fact, candidate, inputs)
-                    else:
-                        yield from self.task_guard_ordered_string_pairs(
-                            operator, left, left_value, right, right_fact, candidate, inputs)
-                else:
-                    for first, second in product(self.task_guard_finite_choices(left_value),
-                                                 self.task_guard_finite_choices(right_fact)):
-                        result = self.checked_task_operator(test.source, (_Value(first), _Value(second)))
-                        case = candidate.copy()
-                        self.refine_task_branch_value(case, left, (first,))
-                        self.refine_task_branch_value(case, right, (second,))
-                        yield result.constant, case, inputs
+                captured = test.right.capture_port_address(after_left, right)
+                for selected, result, seen in self.task_guard_compare_locations(
+                        test.source, left, left_value, right, right_fact, candidate, inputs):
+                    yield selected, result, seen, captured
+
+    def task_guard_compare_locations(self, source, left, left_value, right, right_fact, flow, required):
+        operator = source['value']
+        left_integral = left_value.spec[0] in INTEGRAL_TYPES
+        right_integral = right_fact.spec[0] in INTEGRAL_TYPES
+        if left == right:
+            if left_integral:
+                if integer_value_bounds(left_value) is None:
+                    raise _TaskOrderUnknown()
+            elif left_value.spec[0] == 'STRING':
+                self.task_guard_string_capacity(left_value)
+            else:
+                self.task_guard_finite_choices(left_value)
+            yield operator in ('=', '<=', '>='), flow.copy(), required
+        elif left_integral or right_integral:
+            yield from self.task_guard_integer_pair_paths(
+                operator, left, left_value, right, right_fact, flow, required)
+        elif left_value.spec[0] == right_fact.spec[0] == 'STRING':
+            if operator in ('=', '<>'):
+                yield from self.task_guard_string_pair_paths(
+                    operator, left, left_value, right, right_fact, flow, required)
+            else:
+                yield from self.task_guard_ordered_string_pairs(
+                    operator, left, left_value, right, right_fact, flow, required)
+        else:
+            for first, second in product(self.task_guard_finite_choices(left_value),
+                                         self.task_guard_finite_choices(right_fact)):
+                result = self.checked_task_operator(source, (_Value(first), _Value(second)))
+                case = flow.copy()
+                self.refine_task_branch_value(case, left, (first,))
+                self.refine_task_branch_value(case, right, (second,))
+                yield result.constant, case, required
 
     def task_guard_ordered_string_pairs(self, operator, left, left_fact, right, right_fact, flow, required):
         if self.leaf_uninitialized(left, flow) or self.leaf_uninitialized(right, flow):

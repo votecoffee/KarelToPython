@@ -6571,6 +6571,39 @@ class SavedProjectTests(unittest.TestCase):
              'IF DIN[((GIN[1]-100) AND 1)+1] THEN RETURN 1 ENDIF RETURN 2',
              {'counts': {'DIN': 2, 'GIN': 1}, 'values': {'DIN': {'1': False, '2': True}, 'GIN': {'1': 87}}},
              {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 41),
+            ('repeated-address-and', '',
+             'IF (DIN[GIN[1] MOD 2+1] AND NOT DIN[(GIN[1] MOD 2)+1]) AND DIN[3] THEN RETURN 0 ENDIF '
+             'IF DIN[GIN[1] MOD 2+1] THEN RETURN 1 ENDIF RETURN 2',
+             {'counts': {'DIN': 2, 'GIN': 1}, 'values': {'DIN': {'1': False, '2': True}, 'GIN': {'1': 123456789}}},
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 41),
+            ('repeated-address-or', '',
+             'IF NOT (DIN[GIN[1] MOD 2+1] OR (DIN[(GIN[1] MOD 2)+1]=FALSE)) THEN RETURN 0 ENDIF '
+             'IF DIN[GIN[1] MOD 2+1] THEN RETURN 1 ENDIF RETURN 2',
+             {'counts': {'DIN': 2, 'GIN': 1}, 'values': {'DIN': {'1': False, '2': True}, 'GIN': {'1': 123456788}}},
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 83),
+            ('comparison-then-test', '',
+             'IF (DIN[GIN[1] MOD 2+1]=DIN[(GIN[1] MOD 2)+1]) AND '
+             '(DIN[GIN[1] MOD 2+1] AND NOT DIN[GIN[1] MOD 2+1]) THEN RETURN 0 ENDIF '
+             'IF DIN[GIN[1] MOD 2+1] THEN RETURN 1 ENDIF RETURN 2',
+             {'counts': {'DIN': 2, 'GIN': 1}, 'values': {'DIN': {'1': False, '2': True}, 'GIN': {'1': 123456789}}},
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 41),
+            ('capture-from-pair', '',
+             'DOUT[1]=TRUE IF (DIN[GIN[1] MOD 2+1]=DOUT[1]) AND NOT DIN[(GIN[1] MOD 2)+1] THEN RETURN 0 ENDIF '
+             'IF DIN[GIN[1] MOD 2+1] THEN RETURN 1 ENDIF RETURN 2',
+             {'counts': {'DIN': 2, 'GIN': 1, 'DOUT': 1},
+              'values': {'DIN': {'1': False, '2': True}, 'GIN': {'1': 123456789}}},
+             {'GIN[1]': 'required', 'DIN[1]': 'conditional', 'DIN[2]': 'conditional'}, 41),
+            ('integer-then-comparison', '',
+             'IF (GIN[GIN[1] MOD 2+2]<1) AND (GIN[GIN[1] MOD 2+2]<>0) THEN RETURN 0 ENDIF '
+             'IF GIN[GIN[1] MOD 2+2]=0 THEN RETURN 1 ENDIF RETURN 2',
+             {'counts': {'GIN': 3}, 'values': {'GIN': {'1': 123456788, '2': 0, '3': 3}}},
+             {'GIN[1]': 'required', 'GIN[2]': 'conditional', 'GIN[3]': 'conditional'}, 41),
+            ('reselect-after-write', 'VAR code:INTEGER',
+             'SET_PORT_SIM(10,1,TRUE,code) SET_PORT_SIM(10,2,FALSE,code) '
+             'IF DIN[GOUT[1] MOD 2+1] THEN GOUT[1]=1 ELSE GOUT[1]=1 ENDIF '
+             'IF DIN[GOUT[1] MOD 2+1] THEN RETURN 0 ENDIF RETURN 2',
+             {'counts': {'DIN': 2, 'GOUT': 1}, 'type_codes': {'10': 'DIN'}, 'values': {'GOUT': {'1': 0}}},
+             {'GOUT[1]': 'required'}, 83),
             ('group-select', '',
              'SELECT GIN[1] OF CASE(-1): RETURN 0 CASE(0): RETURN 1 ELSE: RETURN 2 ENDSELECT',
              {'counts': {'GIN': 1}, 'values': {'GIN': {'1': 4}}}, {'GIN[1]': 'required'}, 83),
@@ -6652,6 +6685,25 @@ class SavedProjectTests(unittest.TestCase):
                 result = runner.run_document(target)['results']
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+
+    def test_linked_file_index_keeps_different_computed_port_guards_independent(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','payload') READ bank[slot_for()](result) CLOSE FILE bank[1]",
+            'VAR bank:ARRAY[1] OF FILE result:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines=signature + ' BEGIN IF DIN[GIN[1] MOD 2+1] AND '
+                            'NOT DIN[(GIN[1]+1) MOD 2+1] THEN RETURN 0 ENDIF RETURN 1 END slot_for',
+        )
+        context = dict(files={'payload': {'hex': '29000000'}},
+                       ports={'counts': {'DIN': 2, 'GIN': 1},
+                              'values': {'DIN': {'1': True, '2': True}, 'GIN': {'1': 123456788}}})
+        doc = self.create(main, library, discover=True, context=context)
+        self.assertFalse(doc['inputs']['template']['discovery']['complete'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
 
     def test_linked_file_index_uses_named_memory_operations(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; probe:FILE; visits:INTEGER):INTEGER'
