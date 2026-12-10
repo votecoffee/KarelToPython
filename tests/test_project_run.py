@@ -6178,6 +6178,63 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_preserves_helper_outcomes_in_control_flow(self):
+        record = 'TYPE pick_t=STRUCTURE enabled:BOOLEAN unused:INTEGER ENDSTRUCTURE'
+        spec = ['STRUCTURE', 'PICK_T', [['ENABLED', ['BOOLEAN']], ['UNUSED', ['INTEGER']]]]
+        signature = 'ROUTINE slot_for(settings:pick_t; visits:INTEGER):INTEGER'
+        integer_helper = ('ROUTINE choose(settings:pick_t):INTEGER BEGIN USING settings DO '
+                          'IF enabled THEN RETURN 1 ELSE RETURN 2 ENDIF ENDUSING END choose')
+        receiver = 'bank[slot_for(settings,visits)]'
+        main = self.module(
+            'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                    f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+            record + ' VAR settings:pick_t bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        for case, helpers, locals_, body in (
+            ('boolean-return', 'ROUTINE is_enabled(settings:pick_t):BOOLEAN '
+             'BEGIN USING settings DO RETURN enabled ENDUSING END is_enabled', '',
+             'IF is_enabled(settings) THEN RETURN 1 ENDIF RETURN 2'),
+            ('comparison', integer_helper, '',
+             'IF (choose(settings)+1)>2 THEN RETURN 2 ENDIF RETURN 1'),
+            ('select', integer_helper, '',
+             'SELECT choose(settings) OF CASE(1): RETURN 1 ELSE: RETURN 2 ENDSELECT'),
+            ('for', integer_helper, 'VAR i,n:INTEGER',
+             'n=0 FOR i=1 TO choose(settings) DO n=n+1 ENDFOR RETURN n'),
+            ('while', 'ROUTINE keep_going(settings:pick_t; n:INTEGER):BOOLEAN BEGIN USING settings DO '
+             'IF enabled THEN RETURN n<1 ENDIF RETURN n<2 ENDUSING END keep_going', 'VAR n:INTEGER',
+             'n=0 WHILE keep_going(settings,n) DO n=n+1 ENDWHILE RETURN n'),
+            ('repeat', 'ROUTINE done(settings:pick_t; n:INTEGER):BOOLEAN BEGIN USING settings DO '
+             'IF enabled THEN RETURN n>=1 ENDIF RETURN n>=2 ENDUSING END done', 'VAR n:INTEGER',
+             'n=0 REPEAT n=n+1 UNTIL done(settings,n) RETURN n'),
+            ('short-circuit', 'ROUTINE positive(n:INTEGER):BOOLEAN BEGIN RETURN n>0 END positive', '',
+             'USING settings DO IF enabled AND positive(unused) THEN RETURN 1 ENDIF ENDUSING RETURN 2'),
+        ):
+            library = self.module(
+                'LIB', declarations=record,
+                routines=f'{helpers} {signature} {locals_} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for enabled in (False, True):
+                with self.subTest(case=case, enabled=enabled):
+                    doc = self.folder / f'file-selector-condition-{case}-{enabled}.run.json'
+                    unused = 7 if case == 'short-circuit' and enabled else {'uninitialized': True}
+                    context = dict(variables=[
+                        dict(program='MAIN', path='SETTINGS', type=spec, value=dict(ENABLED=enabled, UNUSED=unused)),
+                    ], files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    expected_inputs = {'SETTINGS.ENABLED': 'required'}
+                    if case == 'short-circuit':
+                        expected_inputs['SETTINGS.UNUSED'] = 'conditional'
+                    self.assertEqual({row['path']: row['certainty'] for row in report['inputs']}, expected_inputs)
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
     def test_linked_file_index_captures_using_records_once(self):
         signature = 'ROUTINE slot_for(value:STRING[4]; visits:INTEGER):INTEGER'
         record = 'TYPE pick_t=STRUCTURE left:INTEGER right:INTEGER ENDSTRUCTURE'
@@ -6866,6 +6923,10 @@ class SavedProjectTests(unittest.TestCase):
             ('RETURN from_file(bank[1])', '', 2),
             ('WHILE n<1 DO n=sample() ENDWHILE RETURN 1', 'PAUSE ', 2),
             ('REPEAT n=n+1 UNTIL sample()=1 RETURN 1', 'PAUSE ', 2),
+            ('IF sample()=1 THEN RETURN 1 ENDIF RETURN 1', '', 4),
+            ('IF sample()=1 THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
+            ('WHILE keep_going() DO n=n+1 ENDWHILE RETURN 1', '', 4),
+            ('WHILE keep_going() DO n=n+1 ENDWHILE RETURN 1', 'PAUSE ', 2),
         ):
             with self.subTest(header=header, pause=pause):
                 code = (
@@ -6873,6 +6934,7 @@ class SavedProjectTests(unittest.TestCase):
                     'route_t=PATH NODEDATA=item_t PATHHEADER=item_t '
                     'VAR bank:ARRAY[1] OF FILE result,n:INTEGER '
                     f'ROUTINE sample:INTEGER BEGIN {pause}RETURN 1 END sample '
+                    f'ROUTINE keep_going:BOOLEAN BEGIN {pause}RETURN FALSE END keep_going '
                     f'ROUTINE make_pick:item_t VAR item:item_t BEGIN {pause}item.selected=1 RETURN item END make_pick '
                     'ROUTINE from_file(handle:FILE):INTEGER BEGIN RETURN 1 END from_file '
                     f'ROUTINE make_array:ARRAY[1] OF INTEGER VAR cell:ARRAY[1] OF INTEGER '

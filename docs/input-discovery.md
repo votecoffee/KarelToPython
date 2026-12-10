@@ -1261,8 +1261,11 @@ selector computes the FILE index. A selector can use `USING` with an
 ordinary record, including a selected array element or a private record
 returned from a helper. Each record is captured once, and nested blocks
 resolve fields against the active aliases. Discovery follows checked
-conditions on fields of those records. Selector routines can also read
-elements and fields from a helper's returned value or query a returned
+conditions on those fields and routine results used in `IF` comparisons,
+`SELECT`, `FOR` bounds, `WHILE`, and `REPEAT`. It retains the facts and writes from each
+helper outcome through the selector's return. In a short-circuit test, a
+helper runs only on paths that reach its operand. Selector routines can
+also read elements and fields from a helper's returned value or query a returned
 array's length with `ARRAY_LEN`. Discovery keeps each returned value and
 shape with the branch that produced it, including when the caller assigns
 the result to an ordinary array or record of the matching type. A copy

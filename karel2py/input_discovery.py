@@ -5598,7 +5598,7 @@ class _Analyzer(TeachDiscovery):
                 self.next_task_queue_call(blocks, child, scope, frame)
                 continue
             if isinstance(frame, _TaskExpression):
-                suspension = self.next_task_expression(blocks, child, scope, frame)
+                suspension = self.next_task_expression(blocks, child, rules, scope, frame)
                 if suspension is not None:
                     return suspension
                 continue
@@ -5640,9 +5640,12 @@ class _Analyzer(TeachDiscovery):
                         return suspension
                     continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'return':
-                call = self.task_predicate_call(blocks) if self.frames and self.frames[-1]['result'] == ['BOOLEAN'] else None
                 operand = node['args'][0]
-                if call is not None and operand is not None and operand['kind'] != 'literal':
+                call = None
+                if (operand is not None and operand['kind'] != 'literal'
+                        and self.frames and self.frames[-1]['result'] == ['BOOLEAN']):
+                    call = self.task_predicate_call(blocks, file_only=True) or self.task_predicate_call(blocks)
+                if call is not None:
                     guard = self.task_guard(operand, scope)
                     if guard is not None:
                         paths = guard_paths(guard, child, set(), self.task_guard_read, self.tick)
@@ -6751,17 +6754,16 @@ class _Analyzer(TeachDiscovery):
             if destination is None:
                 return None
             base, consumer = destination
-            if not isinstance(consumer, dict) or consumer['kind'] != 'return':
-                if file_only and not any(isinstance(frame, _TaskSelection) and frame.checked_file_receiver
-                                         for frame in blocks[base:depth]):
-                    if consumer is None or isinstance(consumer, (_TaskAssignment, _TaskRepeatCapture, _TaskUsing)):
-                        # Keep going to the selector that uses this result.
-                        continue
-                    return None
-                if integral and not any(isinstance(frame, _TaskFile) for frame in blocks[base:depth]):
-                    return None
-                return depth, base, consumer
-            # A forwarding RETURN can unwind to a caller beyond this routine.
+            if isinstance(consumer, dict) and consumer['kind'] == 'return':
+                # A forwarding RETURN can unwind to a caller beyond this routine.
+                continue
+            if file_only and not any(isinstance(frame, _TaskSelection) and frame.checked_file_receiver
+                                     for frame in blocks[base:depth]):
+                # Keep going to the selector that uses this result.
+                continue
+            if integral and not any(isinstance(frame, _TaskFile) for frame in blocks[base:depth]):
+                return None
+            return depth, base, consumer
         return None
 
     def task_predicate_destination(self, blocks, depth, consumer, *, file_only=False):
@@ -6802,19 +6804,21 @@ class _Analyzer(TeachDiscovery):
                                  and node.get('evaluation') == 'short-circuit')
                 arithmetic = (kind == 'binary' and operator in ('+', '-', '*', 'DIV', 'MOD')
                               or kind == 'unary' and operator in ('+', '-'))
-                file_comparison = file_receiver and kind == 'binary' and operator in REVERSED_COMPARISONS
-                if kind != 'group' and not negate and not short_circuit and not arithmetic and not file_comparison:
+                comparison = ((file_only or file_receiver) and kind == 'binary'
+                              and operator in REVERSED_COMPARISONS)
+                if kind != 'group' and not negate and not short_circuit and not arithmetic and not comparison:
                     return None
                 index_arithmetic = index_arithmetic or arithmetic
             consumer = consumer.consumer
-        using_capture = file_only and isinstance(consumer, _TaskUsing)
-        if index_arithmetic and not (file_receiver or using_capture):
+        branch = isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')
+        selector_step = file_only and (branch or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader,
+                                                                      _TaskFixedSelect)))
+        if index_arithmetic and not (file_receiver or selector_step):
             return None
         if consumer is None and (call_argument or file_receiver):
             return depth, None
-        if (using_capture or isinstance(consumer, (_TaskAssignment, _TaskFixedSelect))
-                or file_only and isinstance(consumer, _TaskRepeatCapture)
-                or isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')):
+        if (selector_step or branch or isinstance(consumer, (_TaskAssignment, _TaskFixedSelect))
+                or file_only and isinstance(consumer, _TaskRepeatCapture)):
             return depth, consumer
         return None
 
@@ -9433,7 +9437,7 @@ class _Analyzer(TeachDiscovery):
         if value is not None:
             self.consume_task_value(blocks, flow, length, value)
 
-    def next_task_expression(self, blocks, flow, scope, expression):
+    def next_task_expression(self, blocks, flow, rules, scope, expression):
         self.tick()
         node, values = expression.node, expression.values
         kind, operator, operands = node['kind'], node['value'], node['args']
@@ -9456,6 +9460,9 @@ class _Analyzer(TeachDiscovery):
                 paths = guard_paths(guard, flow, set(), self.task_guard_read, self.tick)
                 cases = [((_TaskPredicateValue(expression, _Value(value, spec=['BOOLEAN'])),), branch, required)
                          for value, branch, required in islice(paths, MAX_SERVICE_CASES + 1)]
+                call = self.task_predicate_call(blocks, file_only=True)
+                if call is not None:
+                    return self.run_task_predicate_returns(blocks, flow, rules, cases, *call)
                 return self.run_task_predicate_continuation(blocks, flow, scope, base, consumer, cases)
             value = self.task_operand(operand, flow, scope, blocks, expression)
             if value is not None:
