@@ -229,6 +229,7 @@ class _TaskRepeatCapture:
     terms: tuple[dict, ...]
     predicate: dict
     samples: 'tuple[_Value | _TaskQueueValue | _Location, ...]' = ()
+    require_known_scalar: bool = False
 
 
 @dataclass(frozen=True)
@@ -6740,6 +6741,9 @@ class _Analyzer(TeachDiscovery):
             if not isinstance(consumer, dict) or consumer['kind'] != 'return':
                 if file_only and not any(isinstance(frame, _TaskSelection) and frame.checked_file_receiver
                                          for frame in blocks[base:depth]):
+                    if isinstance(consumer, (_TaskAssignment, _TaskRepeatCapture)):
+                        # Keep going to the selector that stores or samples this result.
+                        continue
                     return None
                 if integral and not any(isinstance(frame, _TaskFile) for frame in blocks[base:depth]):
                     return None
@@ -6791,8 +6795,9 @@ class _Analyzer(TeachDiscovery):
             return None
         if consumer is None and (call_argument or file_receiver):
             return depth, None
-        if isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)) or (
-                isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')):
+        if (isinstance(consumer, (_TaskAssignment, _TaskFixedSelect))
+                or file_only and isinstance(consumer, _TaskRepeatCapture)
+                or isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')):
             return depth, consumer
         return None
 
@@ -8749,8 +8754,8 @@ class _Analyzer(TeachDiscovery):
         capture = None
         if checked_select and value.constant is UNKNOWN:
             location = source_cell if source_cell is not None else self.task_select_location(node['args'][0], flow)
-            # Only track labels whose reachable routines use checked scalar
-            # writes. Other expressions can change storage through services.
+            # Track source invalidation only for checked writes. Other expressions
+            # can change storage through services.
             if location is not None and all(checked_file_index_expression(self.plan, self.linked_plans, label, self.tick)
                                             for _, label in labels):
                 capture = object()
@@ -9758,6 +9763,8 @@ class _Analyzer(TeachDiscovery):
             blocks[-1] = replace(consumer, bindings=(*consumer.bindings, loc))
         elif isinstance(consumer, _TaskRepeatCapture):
             term = consumer.terms[len(consumer.samples)]
+            if consumer.require_known_scalar and (not isinstance(value, _Value) or value.constant is UNKNOWN):
+                raise _TaskOrderUnknown()
             if isinstance(value, _Location):
                 expected = tuple_spec(term.get('capture_file', ['FILE']))
                 actual = tuple_spec(value.spec)
@@ -10036,15 +10043,16 @@ class _Analyzer(TeachDiscovery):
 
         predicate = node['args'][0]
         if kind == 'repeat' and iterations == 1 and loop.repeat_predicate is None:
-            if scope.operand(predicate):
+            terms, live = repeat_capture_parts(predicate, self.tick)
+            checked_selector = bool(terms and self.task_predicate_call(blocks, file_only=True) is not None)
+            if not checked_selector and scope.operand(predicate):
                 cached = self.sample_condition_inputs(predicate, flow, True, ('repeat_eval',))
                 loop = replace(loop, repeat_predicate=cached)
                 blocks[-1] = loop
-            else:
-                terms, live = repeat_capture_parts(predicate, self.tick)
-                if terms:
-                    blocks.append(_TaskRepeatCapture(terms, live))
-                    return
+            elif terms:
+                # Even a sample the live test skips can fail during eager capture.
+                blocks.append(_TaskRepeatCapture(terms, live, require_known_scalar=checked_selector))
+                return
         predicate = loop.repeat_predicate or predicate
         if loop.repeat_predicate is not None and not loop.staged_repeat_test:
             value = self.expr(predicate, flow, True)

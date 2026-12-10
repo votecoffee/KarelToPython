@@ -310,7 +310,7 @@ def _branches(node):
 
 
 def _file_index_routine_operands(owner, routine, tick):
-    """Accept scalar selector code with no statements that can suspend."""
+    """Collect the operands of a selector routine that cannot suspend."""
     operands = []
     statements = list(routine['body'])
     scope = _SegmentRules(owner, tick, structured=True, routine=routine)
@@ -321,8 +321,12 @@ def _file_index_routine_operands(owner, routine, tick):
         if kind == 'assign':
             target = args[0]
             spec = scope.reference_schema(target, staged=True)
-            if not spec or spec[0] not in SCALARS or scope.path_storage(target):
+            if not spec or not task_data_storage(spec) or scope.path_storage(target):
                 return None
+            if spec[0] in TASK_DATA_AGGREGATES:
+                conversion = statement.get('data_assignment_conversion')
+                if statement.get('data_assignment') is not True or conversion and conversion[0] != 'receiver':
+                    return None
             operands.extend(args)
         elif kind in ('if', 'select', 'while', 'repeat'):
             operands.append(args[0])
@@ -350,7 +354,9 @@ def checked_file_index_expression(plan, linked_plans, expression, tick):
         kind = node['kind']
         if kind in ('name', 'literal', 'real_literal', 'predefined'):
             continue
-        if scalar_task_operator(node) or kind in ('index', 'field'):
+        scalar_capture = (kind == 'repeat_eval' and node.get('capture_type') in SCALARS
+                          and not node.get('capture_collection') and not node.get('capture_file'))
+        if scalar_task_operator(node) or kind in ('index', 'field') or scalar_capture:
             pending.extend((owner, operand, active) for operand in node['args'])
             continue
         if kind != 'call':

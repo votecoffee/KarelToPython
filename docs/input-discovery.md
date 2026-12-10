@@ -1256,9 +1256,14 @@ integral cell as its counter. Scalar selector routines can take ordinary
 arrays and records by reference or as private copies. They can also read
 elements and fields from a helper's returned value or query a returned
 array's length with `ARRAY_LEN`. Discovery keeps each returned value and
-shape with the branch that produced it and checks destination subscripts as
-well as value expressions before following the selector. A child slice
-still leaves access to another module's globals partial. A checked
+shape with the branch that produced it, including when the caller assigns
+the result to an ordinary array or record of the matching type. A copy
+captures its source before evaluating destination subscripts. A checked
+`REPEAT` samples scalar `EVAL` expressions on the first test of each
+activation, including calls to helpers that cannot suspend. Discovery stays
+partial when it cannot prove a sample's value, even if the live test would
+skip that operand. A child slice still leaves access to another module's
+globals partial. A checked
 `CASE` label routine can write to other scalar cells while discovery
 keeps the captured selector associated with its source cell. For an
 array element or record field, discovery retains the address used by

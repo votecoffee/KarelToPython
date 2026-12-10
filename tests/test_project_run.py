@@ -6178,6 +6178,84 @@ class SavedProjectTests(unittest.TestCase):
                     expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
                     self.assertEqual({key: values[key] for key in expected}, expected)
 
+    def test_linked_file_index_tracks_data_copies_and_repeat_captures(self):
+        signature = 'ROUTINE slot_for(value:STRING[4]; visits:INTEGER):INTEGER'
+        record = 'TYPE pick_t=STRUCTURE selected:INTEGER ENDSTRUCTURE'
+        for case, types, helpers, locals_, body in (
+            ('array-copy', '', '', 'row,snapshot:ARRAY[2] OF INTEGER',
+             "visits=visits+1 IF value='A' THEN row[1]=1 ELSE row[1]=2 ENDIF "
+             'row[2]=9 snapshot=row row[1]=3 RETURN snapshot[1]'),
+            ('record-copy', record, '', 'data,snapshot:pick_t',
+             "visits=visits+1 IF value='A' THEN data.selected=1 ELSE data.selected=2 ENDIF "
+             'snapshot=data data.selected=3 RETURN snapshot.selected'),
+            ('array-result-copy', '', 'ROUTINE from_tag(value:STRING[4]; visits:INTEGER):ARRAY[2] OF INTEGER '
+             "VAR row:ARRAY[2] OF INTEGER BEGIN visits=visits+1 row[2]=9 IF value='A' THEN "
+             'row[1]=1 RETURN row ENDIF row[1]=2 RETURN row END from_tag', 'snapshot:ARRAY[2] OF INTEGER',
+             'snapshot=from_tag(value,visits) RETURN snapshot[1]'),
+            ('record-result-copy', record, 'ROUTINE from_tag(value:STRING[4]; visits:INTEGER):pick_t '
+             "VAR data:pick_t BEGIN visits=visits+1 IF value='A' THEN data.selected=1 RETURN data "
+             'ENDIF data.selected=2 RETURN data END from_tag', 'snapshot:pick_t',
+             'snapshot=from_tag(value,visits) RETURN snapshot.selected'),
+            ('row-copy', '', 'ROUTINE row_for(row:ARRAY[2] OF INTEGER):INTEGER '
+             'BEGIN row[1]=3 RETURN 1 END row_for', 'row:ARRAY[2] OF INTEGER snapshot:ARRAY[2,2] OF INTEGER',
+             "visits=visits+1 IF value='A' THEN row[1]=1 ELSE row[1]=2 ENDIF "
+             'row[2]=9 snapshot[row_for(row)]=row RETURN snapshot[1,1]'),
+            ('repeat-capture', '', 'ROUTINE sample(value:STRING[4]; n:INTEGER; visits:INTEGER):INTEGER '
+             "BEGIN visits=visits+1 IF value='A' THEN RETURN n ENDIF RETURN n+1 END sample", 'n:INTEGER',
+             'n=0 REPEAT n=n+1 UNTIL n>=EVAL(sample(value,n,visits)) RETURN n'),
+        ):
+            receiver = 'bank[slot_for(tag,visits)]'
+            main = self.module(
+                'MAIN', f"visits=0 OPEN FILE {receiver}('RB','payload') SET_FILE_POS({receiver},4,status) "
+                        f'position_after=GET_FILE_POS({receiver}) READ {receiver}(result) CLOSE FILE {receiver}',
+                'VAR tag:STRING[4] bank:ARRAY[2] OF FILE visits,status,position_after,result:INTEGER',
+                signature + ' FROM LIB',
+            )
+            library = self.module(
+                'LIB', declarations=types, routines=f'{helpers} {signature} VAR {locals_} BEGIN {body} END slot_for',
+            )
+            for tag in ('A', 'Z'):
+                with self.subTest(case=case, tag=tag):
+                    doc = self.folder / f'file-selector-copy-{case}-{tag}.run.json'
+                    context = dict(variables=[dict(program='MAIN', path='TAG', type=['STRING', 4], value=tag)],
+                                   files={'payload': {'hex': '2900000049000000'}})
+                    report = create_project_document(
+                        [main, library], doc, entry='MAIN', discover=True, context=context,
+                    )['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'TAG'})
+                    result = runner.run_document(doc)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    expected = dict(VISITS=5, STATUS=0, POSITION_AFTER=4, RESULT=73)
+                    self.assertEqual({key: values[key] for key in expected}, expected)
+
+    def test_linked_file_index_keeps_eager_repeat_capture_error_partial(self):
+        selector = 'bank[slot_for(divisor)]'
+        main = self.module(
+            'MAIN', f"OPEN FILE bank[1]('RB','payload') READ {selector}(result) CLOSE FILE bank[1]",
+            'VAR divisor,result:INTEGER bank:ARRAY[1] OF FILE',
+            'ROUTINE slot_for(n:INTEGER):INTEGER VAR done:BOOLEAN BEGIN '
+            'REPEAT done=TRUE UNTIL done OR (EVAL(8 DIV n)=4) RETURN 1 END slot_for',
+        )
+        for divisor, expected in ((2, 'completed'), (0, 'failed')):
+            with self.subTest(divisor=divisor):
+                context = dict(variables=[dict(program='MAIN', path='DIVISOR', type='INTEGER', value=divisor)],
+                               files={'payload': {'hex': '29000000'}})
+                doc = self.folder / f'file-selector-capture-divisor-{divisor}.run.json'
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True, context=context,
+                )['inputs']['template']['discovery']
+                self.assertFalse(report['complete'])
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], expected, result['error'])
+                if expected == 'completed':
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], 41)
+                else:
+                    self.assertIn('divis', result['error']['message'].lower())
+                    self.assertIn('zero', result['error']['message'].lower())
+
     def test_linked_file_index_leaves_result_subscript_partial_for_short_shape(self):
         receiver = 'bank[make_sized(tag)[2]]'
         routine = ('ROUTINE make_sized(value:STRING[4]):ARRAY OF INTEGER '
@@ -6651,6 +6729,10 @@ class SavedProjectTests(unittest.TestCase):
             ('RETURN ARRAY_LEN(slots,sample())', 'PAUSE ', 2),
             ('RETURN make_array()[1]', '', 4),
             ('RETURN make_array()[1]', 'PAUSE ', 2),
+            ('slots=make_array() RETURN slots[1]', '', 4),
+            ('slots=make_array() RETURN slots[1]', 'PAUSE ', 2),
+            ('REPEAT n=n+1 UNTIL n=EVAL(sample()) RETURN n', '', 4),
+            ('REPEAT n=n+1 UNTIL n=EVAL(sample()) RETURN n', 'PAUSE ', 2),
             ('RETURN from_file(bank[1])', '', 2),
             ('WHILE n<1 DO n=sample() ENDWHILE RETURN 1', 'PAUSE ', 2),
             ('REPEAT n=n+1 UNTIL sample()=1 RETURN 1', 'PAUSE ', 2),
