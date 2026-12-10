@@ -1379,6 +1379,13 @@ can check scalar fields and supported record fields such as VECTORs
 without reading their values. Guarded `FOR` loops can use live integral
 PATH fields as counters and clear them on exit. Discovery stays partial
 when the required record or counter storage cannot be proved.
+
+Selectors can use numeric and string register procedures with configured
+offline banks. Discovery tracks the numeric type selected by a source
+write, string truncation, and range failures that update only the status.
+An initial string register remains editable when a checked comparison
+uses it to select a FILE. Indirect port reads, writes, and simulation
+changes use the configured offline type-code mapping.
 If the caller stores the result, discovery can also carry it and its STRING
 facts through a short sequence of checked statements or a synchronized
 pause. The assignment resolves its target after the routine returns, and a

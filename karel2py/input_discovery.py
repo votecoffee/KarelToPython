@@ -32,8 +32,9 @@ from .input_position_values import (
     checked_position_facts, merge_positions, position_register_result,
 )
 from .input_task_segments import (
-    DATA_UNINIT_TYPES, FILE_TASK_QUERIES, STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
-    bind_repeat_samples, bounded_child,
+    BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, REGISTER_SERVICES,
+    STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
+    bank_input_count, bank_task_call, bind_repeat_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_selector_result, file_task_procedure, file_task_storage,
     named_file_continuation_end, named_file_task_procedure,
@@ -104,11 +105,6 @@ MAX_INPUTS = 2048
 MAX_CALL_DEPTH = 32
 MAX_FACTS = 32767
 MAX_BYTES = 16 * 1024 * 1024
-REGISTER_SERVICES = {
-    'GET_REG': ('numeric', 'NUMERIC'), 'SET_INT_REG': ('numeric', 'INTEGER'), 'SET_REAL_REG': ('numeric', 'REAL'),
-    'GET_STR_REG': ('strings', 'STRING'), 'SET_STR_REG': ('strings', 'STRING'),
-}
-INDIRECT_PORT_SERVICES = {'GET_PORT_VAL', 'SET_PORT_VAL', 'GET_PORT_SIM', 'SET_PORT_SIM', 'CLR_PORT_SIM'}
 SCALAR_PURE = {name: len(BUILTIN_SIGNATURES[name][0]) for name in CONSTANT_BUILTINS}
 PURE = set(SCALAR_PURE) | {'ATAN','LOG','LEN','VEC','POS','FRAME','INV',
         'MIRROR','DOT','CROSS','MAG','UNIT','NORMAL','APPROACH','ORIENT'}
@@ -288,6 +284,12 @@ class _TaskCallResults:
 
 @dataclass(frozen=True)
 class _TaskQueueCall:
+    call: dict
+    actuals: tuple[_Location | _Value, ...] = ()
+
+
+@dataclass(frozen=True)
+class _TaskBankCall:
     call: dict
     actuals: tuple[_Location | _Value, ...] = ()
 
@@ -477,7 +479,8 @@ class _TaskCollectionWrite:
 
 _TaskValueConsumer = (dict | _TaskSelect | _TaskFixedSelect | _TaskForHeader | _TaskLoop | _TaskExpression |
                       _TaskArguments | _TaskCallResults | _TaskAssignment | _TaskSelection | _TaskResultSelection |
-                      _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | _TaskQueueCall | _TaskCollectionWrite |
+                      _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | _TaskQueueCall | _TaskBankCall |
+                      _TaskCollectionWrite |
                       _TaskFile | _TaskNamedFile | _TaskRead | _TaskPathRead | _TaskPathCopy | _TaskPathEdit |
                       _TaskPathAssignment | _TaskPathQuery |
                       _TaskQueueAssignment | _TaskQueueUninit | _TaskDataUninit | _TaskUsing)
@@ -515,7 +518,7 @@ class _PausedFileOutcome:
 class _Suspension:
     blocks: tuple[tuple[list, int] | _TaskLoop | _TaskRoutine | _TaskSelect |
                   _TaskForHeader | _TaskExpression | _TaskArguments | _TaskSelection | _TaskWrite |
-                  _TaskQueueCall | _TaskCollectionWrite | _TaskFile | _TaskNamedFile | _TaskRead |
+                  _TaskQueueCall | _TaskBankCall | _TaskCollectionWrite | _TaskFile | _TaskNamedFile | _TaskRead |
                   _TaskPathRead | _TaskPathCopy | _TaskPathEdit |
                   _TaskUsing, ...]
     flow: '_Flow'
@@ -4471,13 +4474,16 @@ class _Analyzer(TeachDiscovery):
         return _Value()
 
     def bank_call(self, node, flow, conditional):
-        operation = node['value']
-        register = operation in REGISTER_SERVICES
-        input_count = (1 if register else 2) + int(operation.startswith('SET_'))
+        input_count = bank_input_count(node['value'])
         operands = self.service_operands(node, input_count, flow, conditional)
         if operands is None:
             return _Value(complete=False)
         inputs, outputs = operands
+        return self.apply_bank_call(node, inputs, outputs, flow, conditional)
+
+    def apply_bank_call(self, node, inputs, outputs, flow, conditional):
+        operation = node['value']
+        register = operation in REGISTER_SERVICES
         if all(loc is not None for loc in outputs) and not flow.opaque and self.service_outputs_overlap(outputs):
             return self.reject_service_overlap(node, flow)
         if not all(loc is not None and self.ordinary_variable_output(loc, node) for loc in outputs):
@@ -5248,7 +5254,7 @@ class _Analyzer(TeachDiscovery):
             return self.rename_variable(node, flow, conditional)
         if name in ('VAR_INFO', 'VAR_LIST', 'PROG_LIST', 'LOAD_STATUS', 'GET_ATTR_PRG', 'SET_ATTR_PRG'):
             return self.inspection_call(node, flow, conditional)
-        if name in REGISTER_SERVICES or name in INDIRECT_PORT_SERVICES:
+        if name in BANK_TASK_CALLS:
             return self.bank_call(node, flow, conditional)
         if name in POSITION_SERVICES:
             return self.position_register_call(node, flow, conditional)
@@ -5619,6 +5625,9 @@ class _Analyzer(TeachDiscovery):
                 continue
             if isinstance(frame, _TaskQueueCall):
                 self.next_task_queue_call(blocks, child, scope, frame)
+                continue
+            if isinstance(frame, _TaskBankCall):
+                self.next_task_bank_call(blocks, child, scope, frame)
                 continue
             if isinstance(frame, _TaskExpression):
                 suspension = self.next_task_expression(blocks, child, rules, scope, frame)
@@ -6876,7 +6885,7 @@ class _Analyzer(TeachDiscovery):
             or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
                                      _TaskAssignment, _TaskRepeatCapture, _TaskPathEdit, _TaskPathCopy,
                                      _TaskPathAssignment, _TaskPathQuery, _TaskQueueCall, _TaskQueueAssignment,
-                                     _TaskNamedFile, _TaskPathRead, _TaskCollectionWrite))
+                                     _TaskNamedFile, _TaskPathRead, _TaskCollectionWrite, _TaskBankCall))
             or isinstance(consumer, (_TaskRead, _TaskWrite)) and consumer.file_key is not None)
         if index_arithmetic and not (file_receiver or checked_storage or selector_step):
             return None
@@ -7047,6 +7056,10 @@ class _Analyzer(TeachDiscovery):
                 return
             if queue_task_call(self.plan, builtin):
                 blocks.append(_TaskQueueCall(builtin))
+                return
+            if (bank_task_call(self.plan, builtin)
+                    and any(isinstance(frame, _TaskSelection) and frame.checked_file_receiver for frame in blocks)):
+                blocks.append(_TaskBankCall(builtin))
                 return
             if file_task_procedure(self.plan, builtin):
                 self.start_task_file(blocks, flow, scope, builtin)
@@ -7960,6 +7973,25 @@ class _Analyzer(TeachDiscovery):
             schema = scope.reference_schema(operand, staged=True)
             if not schema or schema[0] not in ('QUEUE_TYPE', 'ARRAY', 'INTEGER'):
                 raise _TaskOrderUnknown()
+            self.start_task_selection(blocks, flow, operand, pending)
+
+    def next_task_bank_call(self, blocks, flow, scope, pending):
+        self.tick()
+        call, actuals = pending.call, pending.actuals
+        index = len(actuals)
+        count = bank_input_count(call['value'])
+        if index == len(call['args']):
+            blocks.pop()
+            self.apply_bank_call(call, actuals[:count], actuals[count:], flow, False)
+            if flow.opaque or flow.stopped:
+                raise _TaskOrderUnknown()
+            return
+        operand = call['args'][index]
+        if index < count:
+            value = self.task_operand(operand, flow, scope, blocks, pending)
+            if value is not None:
+                self.consume_task_value(blocks, flow, pending, value)
+        else:
             self.start_task_selection(blocks, flow, operand, pending)
 
     def task_queue_array_capacity(self, loc):
@@ -9373,7 +9405,7 @@ class _Analyzer(TeachDiscovery):
         elif isinstance(consumer, _TaskUsing):
             loc = self.capture_task_using_reference(loc, selection.node, flow)
             blocks[-1] = replace(consumer, bindings=(*consumer.bindings, loc))
-        elif isinstance(consumer, (_TaskArguments, _TaskQueueCall)):
+        elif isinstance(consumer, (_TaskArguments, _TaskQueueCall, _TaskBankCall)):
             if isinstance(consumer, _TaskArguments):
                 if path_task_storage(loc.root_spec):
                     if path_task_storage(loc.spec):
@@ -10034,7 +10066,7 @@ class _Analyzer(TeachDiscovery):
             queue = self.checked_task_queue_value(['QUEUE_TYPE'], value)
             uninitialized = queue.cells[0][1] is None
             self.consume_task_value(blocks, flow, consumer.consumer, _Value(uninitialized, spec=['BOOLEAN']))
-        elif isinstance(consumer, _TaskQueueCall):
+        elif isinstance(consumer, (_TaskQueueCall, _TaskBankCall)):
             blocks[-1] = replace(consumer, actuals=(*consumer.actuals, value))
         elif isinstance(consumer, _TaskArguments):
             self.capture_task_argument(blocks, consumer, value)

@@ -6431,6 +6431,95 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('node index out of range', result['error']['message'].lower())
 
+    def test_linked_file_index_uses_offline_register_and_port_banks(self):
+        signature = 'ROUTINE slot_for(early:BOOLEAN; visits:INTEGER):INTEGER'
+        pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '
+        receiver = 'bank[slot_for(early,visits)]'
+        main = self.module(
+            'MAIN', "visits=0 OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    f'SET_FILE_POS({receiver},4,s) position_after=GET_FILE_POS({receiver}) READ {receiver}(result) '
+                    'CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR early:BOOLEAN bank:ARRAY[2] OF FILE visits,s,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        for case, storage, body, context in (
+            ('numeric-type-switch', 'VAR real_kind:BOOLEAN value:REAL slot,code:INTEGER ints:ARRAY[2] OF INTEGER',
+             'slot=pick(early) value=9.5 SET_INT_REG(pick(early),slot,code) IF code<>0 THEN RETURN 0 ENDIF '
+             'GET_REG(slot,real_kind,ints[pick(early)],value,code) '
+             'IF (code<>0) OR real_kind OR (value<>9.5) THEN RETURN 0 ENDIF '
+             'SET_REAL_REG(slot,ints[slot]+0.5,code) IF code<>0 THEN RETURN 0 ENDIF '
+             'GET_REG(slot,real_kind,ints[slot],value,code) '
+             'IF (code<>0) OR NOT real_kind OR (ints[slot]<>slot) THEN RETURN 0 ENDIF RETURN TRUNC(value)',
+             {'numeric': {'count': 2, 'values': {}}}),
+            ('numeric-range-failure', 'VAR real_kind:BOOLEAN value:REAL chosen,code:INTEGER',
+             'chosen=pick(early) value=7.5 real_kind=TRUE SET_INT_REG(3,9,code) IF code<>2 THEN RETURN 0 ENDIF '
+             'GET_REG(3,real_kind,chosen,value,code) '
+             'IF (code<>2) OR NOT real_kind OR (value<>7.5) THEN RETURN 0 ENDIF RETURN chosen',
+             {'numeric': {'count': 2, 'values': {}}}),
+            ('string-truncation', 'VAR slot,code:INTEGER short_text:STRING[1] long_text:STRING[8]',
+             "slot=pick(early) IF early THEN long_text='Alpha' ELSE long_text='Zulu' ENDIF "
+             'SET_STR_REG(slot,long_text,code) IF code<>0 THEN RETURN 0 ENDIF '
+             'GET_STR_REG(pick(early),short_text,code) IF code<>0 THEN RETURN 0 ENDIF '
+             "IF short_text='A' THEN RETURN 1 ENDIF IF short_text='Z' THEN RETURN 2 ENDIF RETURN 0",
+             {'strings': {'count': 2, 'capacity': 3, 'values': {}}}),
+            ('port-simulation', 'VAR active,bit_value:BOOLEAN slot,code:INTEGER',
+             'slot=pick(early) SET_PORT_SIM(10,pick(early),early,code) IF code<>0 THEN RETURN 0 ENDIF '
+             'GET_PORT_SIM(10,slot,active,code) IF (code<>0) OR NOT active THEN RETURN 0 ENDIF '
+             'GET_PORT_VAL(10,slot,bit_value,code) IF code<>0 THEN RETURN 0 ENDIF '
+             'CLR_PORT_SIM(10,slot,code) IF code<>0 THEN RETURN 0 ENDIF '
+             'SET_PORT_VAL(10,slot,TRUE,code) IF code<>4 THEN RETURN 0 ENDIF '
+             'IF bit_value THEN RETURN 1 ENDIF RETURN 2',
+             {'ports': {'counts': {'DIN': 2}, 'type_codes': {'10': 'DIN'}}}),
+        ):
+            library = self.module(
+                'LIB', routines=f'{pick} {signature} {storage} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for early, expected in ((True, 73), (False, 97)):
+                with self.subTest(case=case, early=early):
+                    target = self.folder / f'file-selector-bank-{case}-{early}.run.json'
+                    files = {'data-a': {'hex': '2900000049000000'}, 'data-z': {'hex': '5300000061000000'}}
+                    variables = [dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early)]
+                    doc = create_project_document(
+                        [main, library], target, entry='MAIN', discover=True,
+                        context=dict(context, files=files, variables=variables),
+                    )
+                    report = doc['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], [row['code'] for row in report['unresolved']])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('EARLY', 'required')])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['VISITS'], values['POSITION_AFTER'], values['RESULT']), (3, 4, expected))
+
+    def test_linked_file_index_keeps_saved_string_register_editable(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    'READ bank[slot_for()](result) CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR bank:ARRAY[2] OF FILE result:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', routines=signature + ' VAR message:STRING[4] code:INTEGER '
+                            "BEGIN GET_STR_REG(1,message,code) IF code<>0 THEN RETURN 0 ENDIF "
+                            "IF message='A' THEN RETURN 1 ENDIF RETURN 2 END slot_for",
+        )
+        files = {'data-a': {'hex': '29000000'}, 'data-z': {'hex': '53000000'}}
+        for message, expected in (('A', 41), ('Z', 83)):
+            with self.subTest(message=message):
+                target = self.folder / f'file-selector-register-input-{message}.run.json'
+                doc = create_project_document(
+                    [main, library], target, entry='MAIN', discover=True,
+                    context=dict(files=files, strings={'count': 1, 'values': {'1': message}}),
+                )
+                report = doc['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], [row['code'] for row in report['unresolved']])
+                self.assertEqual([(row['kind'], row['path'], row['certainty']) for row in report['inputs']],
+                                 [('string_register', '1', 'required')])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_file_index_uses_named_memory_operations(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; probe:FILE; visits:INTEGER):INTEGER'
         pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '
@@ -8190,6 +8279,10 @@ class SavedProjectTests(unittest.TestCase):
             ('WRITE bank[1](route[1..sample()]) RETURN 1', 'PAUSE ', 2),
             ("COPY_FILE(make_name(),'copied',FALSE,FALSE,i) RETURN 1", '', 4),
             ("COPY_FILE(make_name(),'copied',FALSE,FALSE,i) RETURN 1", 'PAUSE ', 2),
+            ('SET_INT_REG(sample(),1,i) RETURN 1', '', 4),
+            ('SET_INT_REG(sample(),1,i) RETURN 1', 'PAUSE ', 2),
+            ('GET_STR_REG(sample(),label_text,i) RETURN 1', '', 4),
+            ('GET_STR_REG(sample(),label_text,i) RETURN 1', 'PAUSE ', 2),
             ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 4),
             ('IF UNINIT(route[sample()].selected) THEN RETURN 1 ENDIF RETURN 1', '', 4),
             ('IF UNINIT(route[sample()].selected) THEN RETURN 1 ENDIF RETURN 1', 'PAUSE ', 2),
@@ -8243,7 +8336,7 @@ class SavedProjectTests(unittest.TestCase):
                     f'ROUTINE make_routes:ARRAY[1] OF route_t VAR v:ARRAY[1] OF route_t '
                     f'BEGIN {pause}RETURN v END make_routes '
                     f'ROUTINE prepare(cells:ARRAY[1] OF INTEGER) BEGIN {pause}cells[1]=1 END prepare '
-                    'ROUTINE slot_for:INTEGER VAR i:INTEGER slots,copied:ARRAY[1] OF INTEGER '
+                    'ROUTINE slot_for:INTEGER VAR i:INTEGER label_text:STRING[8] slots,copied:ARRAY[1] OF INTEGER '
                     'rows:ARRAY[1] OF item_t points:ARRAY[1] OF VECTOR route:route_t '
                     'queues:ARRAY[1] OF QUEUE_TYPE routes:ARRAY[1] OF route_t item:item_t '
                     f'BEGIN n=0 {header} END slot_for '

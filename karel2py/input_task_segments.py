@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, RECORD_TYPES
+from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, RECORD_TYPES, REGISTER_PROCEDURES
 from .extended import PREDEFINED_FILE_NAMES
 from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
@@ -22,6 +22,13 @@ QUEUE_TASK_EDITS = frozenset(QUEUE_EDIT_INPUTS) | {'INIT_QUEUE', 'COPY_QUEUE'}
 FILE_TASK_QUERIES = frozenset(('GET_FILE_POS', 'BYTES_LEFT', 'IO_STATUS'))
 _FILE_RECEIVER_QUERIES = FILE_TASK_QUERIES | {'UNINIT'}
 FILE_TASK_PROCEDURES = frozenset(('SET_FILE_ATR', 'SET_FILE_POS', 'BYTES_AHEAD', 'CLR_IO_STAT'))
+REGISTER_SERVICES = {
+    'GET_REG': ('numeric', 'NUMERIC'), 'SET_INT_REG': ('numeric', 'INTEGER'), 'SET_REAL_REG': ('numeric', 'REAL'),
+    'GET_STR_REG': ('strings', 'STRING'), 'SET_STR_REG': ('strings', 'STRING'),
+}
+BANK_TASK_CALLS = REGISTER_SERVICES.keys() | {
+    'GET_PORT_VAL', 'SET_PORT_VAL', 'GET_PORT_SIM', 'SET_PORT_SIM', 'CLR_PORT_SIM',
+}
 NAMED_FILE_TASK_PROCEDURES = {'CHECK_NAME': 2, 'COPY_FILE': 5, 'DELETE_FILE': 3, 'RENAME_FILE': 4,
                               'FILE_LIST': 6, 'MOVE_FILE': 2, 'PRINT_FILE': 3, 'COMPARE_FILE': 6}
 _NAMED_FILE_CONTINUATION_LIMIT = 8
@@ -260,6 +267,20 @@ def named_file_task_procedure(plan, node):
     if node['kind'] != 'call' or node['value'] in plan['routines']:
         return False
     return len(node['args']) == len(node.get('signature', ())) == NAMED_FILE_TASK_PROCEDURES.get(node['value'])
+
+
+def bank_task_call(plan, node):
+    if node['kind'] != 'call' or node['value'] not in BANK_TASK_CALLS or node['value'] in plan['routines']:
+        return False
+    if node['value'] in REGISTER_PROCEDURES:
+        # Numeric-register calls use dedicated compiler lowering and carry no generic signature.
+        return len(node['args']) == (5 if node['value'] == 'GET_REG' else 3)
+    signature = node.get('signature', ())
+    return len(signature) == len(node['args']) and all(mode in ('i', 'o') for mode, _ in signature)
+
+
+def bank_input_count(operation):
+    return (1 if operation in REGISTER_SERVICES else 2) + int(operation.startswith('SET_'))
 
 
 def _routine_calls(plan, node, tick, *, accept_file_receiver=None):
@@ -503,6 +524,17 @@ def _selector_named_file_procedure(scope, call):
     return True
 
 
+def _selector_bank_call(scope, call):
+    if not bank_task_call(scope.plan, call):
+        return False
+    for output in call['args'][bank_input_count(call['value']):]:
+        spec = scope.reference_schema(output, staged=True)
+        storage = _selector_storage_schema(scope, output)
+        if not (spec and spec[0] in SCALARS and storage and task_data_storage(storage)):
+            return False
+    return True
+
+
 def _selector_file_statement_operands(scope, statement, tick):
     kind, args = statement['kind'], statement['args']
     receiver, *tail = args
@@ -613,7 +645,7 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
             if procedure:
                 if not (_selector_queue_call(scope, node) or selector_path_edit(scope, node)
                         or _selector_path_copy(scope, node) or _selector_file_procedure(scope, node)
-                        or _selector_named_file_procedure(scope, node)):
+                        or _selector_named_file_procedure(scope, node) or _selector_bank_call(scope, node)):
                     return False
             elif not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
                       or _selector_file_query(scope, node) or _selector_uninit(scope, node)
