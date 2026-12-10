@@ -40,7 +40,7 @@ from .input_task_segments import (
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
     select_case_labels,
-    structured_child, task_handoff_window, task_resource_storage,
+    structured_child, task_data_storage, task_handoff_window, task_resource_storage,
 )
 from .input_teach_catalog import TEACH_CATALOG_SERVICES, TEACH_EDIT_SERVICES
 from .input_teach_discovery import (
@@ -7611,7 +7611,7 @@ class _Analyzer(TeachDiscovery):
         leaves = []
         line = blocks[-1].node.get('line')
         for loc in records:
-            if (loc is None or not self.task_read_data_storage(loc.spec)
+            if (loc is None or not task_data_storage(loc.spec)
                     or self.variable_path_storage(loc, flow, False) is not True):
                 raise _TaskOrderUnknown()
             self.retain_selected_path_storage(loc, flow, False)
@@ -7636,7 +7636,7 @@ class _Analyzer(TeachDiscovery):
 
     def capture_task_read_choices(self, blocks, cells, flow):
         loc, *alternatives = cells
-        if not self.task_read_data_storage(loc.root_spec):
+        if not task_data_storage(loc.root_spec):
             raise _TaskOrderUnknown()
         # All candidates share a layout, so decode one instance of its fields.
         self.capture_task_read_leaves(blocks, (loc,), flow)
@@ -7673,14 +7673,6 @@ class _Analyzer(TeachDiscovery):
         if spec[0] in SCALARS:
             return [target]
         return [field for field, _ in rt.capture_aggregate_read_target(target, (), line)]
-
-    def task_read_data_storage(self, spec):
-        kind = spec[0]
-        if kind == 'ARRAY':
-            return self.task_read_data_storage(spec[2])
-        if kind == 'STRUCTURE':
-            return all(self.task_read_data_storage(field) for _, field in spec[2])
-        return kind in SCALARS or kind in ('JOINTPOS', *rt.DATA_RECORD_TYPES)
 
     def finish_task_read(self, read, flow):
         outputs = flow.task_file_outputs
@@ -9275,7 +9267,7 @@ class _Analyzer(TeachDiscovery):
                 return
             if root and root[0] == 'PATH':
                 records = self.path_transfer_records(loc, selection.node, flow, False) if terminal[0] == 'PATH' else [loc]
-            elif self.task_read_data_storage(loc.root_spec):
+            elif task_data_storage(loc.root_spec):
                 records = [loc]
             else:
                 raise _TaskOrderUnknown()
@@ -9555,7 +9547,7 @@ class _Analyzer(TeachDiscovery):
         if argument:
             if task_resource_storage(receiver_spec):
                 self.checked_task_resource_schema(receiver_spec)
-            elif not self.task_read_data_storage(receiver_spec):
+            elif not task_data_storage(receiver_spec):
                 raise _TaskOrderUnknown()
             spec = self.plan['routines'][pending.call['value']]['result']
         else:
@@ -9572,7 +9564,7 @@ class _Analyzer(TeachDiscovery):
             blocks[-1] = captured(cells[0], pending.consumer)
             return
         if pending.consumer is not None and (not spec or not (
-                self.task_read_data_storage(spec) or path_task_storage(spec) or queue_task_storage(spec))):
+                task_data_storage(spec) or path_task_storage(spec) or queue_task_storage(spec))):
             raise _TaskOrderUnknown()
         results = _TaskCallResults() if pending.consumer is not None else None
         blocks.pop()

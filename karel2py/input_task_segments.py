@@ -178,6 +178,16 @@ def bind_repeat_samples(node, samples, tick):
     return node
 
 
+def task_data_storage(spec):
+    """Check whether a task type contains only ordinary data."""
+    kind = spec[0]
+    if kind == 'ARRAY':
+        return task_data_storage(spec[2])
+    if kind == 'STRUCTURE':
+        return all(task_data_storage(field) for _, field in spec[2])
+    return kind in TASK_ROUTINE_VALUES
+
+
 def task_resource_storage(spec):
     _, terminal = array_dimensions(spec)
     return bool(terminal and terminal[0] in ('FILE', 'QUEUE_TYPE', 'PATH'))
@@ -349,13 +359,13 @@ def checked_file_index_expression(plan, linked_plans, expression, tick):
         interface = owner['routines'].get(name)
         pending.extend((owner, operand, active) for operand in node['args'])
         if interface is None:
-            if name not in CONSTANT_BUILTINS:
+            if name not in CONSTANT_BUILTINS and not (name == 'ARRAY_LEN' and len(node['args']) in (1, 2)):
                 return False
             continue
         target, routine = resolve_routine(owner, linked_plans, name, interface)
         if routine is None or not routine['result'] or routine['result'][0] not in SCALARS:
             return False
-        if any(spec[0] not in SCALARS for _, spec in routine['parameters']):
+        if any(not task_data_storage(spec) for _, spec in routine['parameters']):
             return False
         key = target['program'], name
         if key in active:
