@@ -7,7 +7,7 @@ from .compiler_language import (
     BUILTIN_PROCEDURES,
     CONFIG_TEXT_PROCEDURES,
     MULTI_OUTPUT_PROCEDURES,
-    REGISTER_PROCEDURES,
+    NUMERIC_REGISTER_SIGNATURES,
     TIME_TEXT_PROCEDURES,
 )
 from .retained_aliases import RetainedAliasAnalysis
@@ -129,13 +129,13 @@ class RoutineEffectAnalysis(RetainedAliasAnalysis):
         if self.mode == 'pythonic' and name not in self.routines:
             if name in CONFIG_TEXT_PROCEDURES | TIME_TEXT_PROCEDURES:
                 outputs.extend(call.args[1:3] if name == 'CNV_STR_CONF' else call.args[1:])
-            if name in REGISTER_PROCEDURES:
+            if name in NUMERIC_REGISTER_SIGNATURES:
                 if name == 'GET_REG':
                     routine.may_read_registers = True
-                    outputs.extend(call.args[1:])
                 else:
                     routine.may_write_registers = True
-                    outputs.extend(call.args[2:])
+                outputs.extend(operand for operand, (passing, _) in zip(call.args, NUMERIC_REGISTER_SIGNATURES[name])
+                               if passing == 'o')
         if name in BUILTIN_PROCEDURES and call.args:
             outputs.append(call.args[-1])
         for output in outputs:

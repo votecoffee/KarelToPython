@@ -6558,6 +6558,67 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('node index out of range', result['error']['message'].lower())
 
+    def test_linked_bank_call_captures_inputs_before_outputs_in_a_loop(self):
+        main = self.module(
+            'MAIN', 'slot=1 statuses[1]=55 FOR i=1 TO 1 DO '
+                    'SET_PORT_VAL(20,slot,setting(),statuses[slot]) GET_PORT_VAL(20,1,got,s) ENDFOR '
+                    'IF got AND (statuses[2]=0) THEN result=7 ELSE result=unreachable ENDIF',
+            'VAR slot,i,s,result,unreachable:INTEGER statuses:ARRAY[2] OF INTEGER got:BOOLEAN',
+            'ROUTINE setting:BOOLEAN BEGIN slot=2 RETURN TRUE END setting',
+        )
+        doc = self.create(main, discover=True, context={
+            'ports': {'counts': {'DOUT': 2}, 'type_codes': {'20': 'DOUT'},
+                      'values': {'DOUT': {'1': False, '2': False}}},
+        })
+        report = doc['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual(report['inputs'], [])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        values = outcome['programs']['MAIN']['values']
+        self.assertEqual((values['SLOT'], values['STATUSES'], values['GOT'], values['RESULT']), (2, [55, 0], True, 7))
+
+    def test_linked_registers_share_updates_across_a_paused_bank_argument(self):
+        main = self.module(
+            'MAIN', "SET_INT_REG(1,11,s) SET_INT_REG(2,22,s) SET_STR_REG(1,'start',s) "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    'GET_REG(1,real_kind,n,r,s) GET_STR_REG(1,text,s) '
+                    "SET_INT_REG(1,13,s) SET_REAL_REG(2,23.5,s) SET_STR_REG(1,'final',s) CONT_TASK('CHILD',s)",
+            'VAR n,s:INTEGER r:REAL real_kind:BOOLEAN text:STRING[8]',
+        )
+        child = self.module(
+            'CHILD', 'after=97 r=9.5 GET_REG(1,real_kind,before,r,s) GET_STR_REG(1,began,s) '
+                     "SET_INT_REG(1,before+1,s) SET_STR_REG(1,'parked',s) "
+                     'GET_REG(slot_for(),real_kind,after,r,s) GET_STR_REG(1,ended,s) '
+                     'IF wide AND NOT real_kind AND (after=13) THEN result=after '
+                     'ELSE IF (NOT wide) AND real_kind AND (r=23.5) AND (after=97) THEN result=TRUNC(r) '
+                     'ELSE result=unreachable ENDIF ENDIF',
+            'VAR wide,real_kind:BOOLEAN before,after,s,result,unreachable:INTEGER '
+            'began,ended:STRING[8] r:REAL',
+            'ROUTINE slot_for:INTEGER BEGIN IF wide THEN PAUSE RETURN 1 ELSE PAUSE RETURN 2 ENDIF END slot_for',
+        )
+        for wide, expected in ((True, 13), (False, 23)):
+            with self.subTest(wide=wide):
+                target = self.folder / f'bank-argument-{wide}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'numeric': {'count': 2, 'values': {}},
+                    'strings': {'count': 1, 'capacity': 8, 'values': {}},
+                    'variables': [dict(program='CHILD', path='WIDE', type='BOOLEAN', value=wide)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([(row['program'], row['path']) for row in report['inputs']], [('CHILD', 'WIDE')])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                values = outcome['programs']['MAIN']['values']
+                self.assertEqual((values['N'], values['TEXT']), (12, 'parked'))
+                values = outcome['programs']['CHILD']['values']
+                self.assertEqual((values['BEFORE'], values['BEGAN'], values['ENDED'], values['RESULT']),
+                                 (11, 'start', 'final', expected))
+                self.assertEqual((values['AFTER'], values['R'], values['REAL_KIND']),
+                                 (13, 9.5, False) if wide else (97, 23.5, True))
+
     def test_linked_file_index_uses_offline_register_and_port_banks(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; visits:INTEGER):INTEGER'
         pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '

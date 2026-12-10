@@ -35,7 +35,7 @@ input-discovery contract to the result.
 | Motion | `motion_analysis.py`, `motion_codegen.py` | Checks motion operand types and PATH selectors. Captures settings, operands, and local callbacks for the offline runtime. |
 | Task control | `task_codegen.py` | Lowers local and addressed task transitions, ABORT, and event/semaphore signals with the existing scheduler checkpoints. |
 | Conditions and timers | `handler_analysis.py`, `handler_codegen.py` | Validates handler actions and timer storage, checks asynchronous FOR counter writes, and emits EVAL and USING captures for condition and motion callbacks. |
-| Service generation | `service_codegen.py` | Lowers storage references, bounded ARRAY operands, and captured values in source order. Checks each typed operand against its service signature. |
+| Service generation | `service_codegen.py` | Lowers storage references, bounded ARRAY operands, and captured values in source order. Records checked signatures in the input contract for discovery. |
 | Reports | `call_reporting.py`, `report_base.py`, `report_services.py`, `report_language.py`, `report_interfaces.py`, `reporting.py` | Call reporting records argument binding and conversions as the call is lowered. Report builders collect this evidence and describe the policies applied to the translation. |
 
 Relative geometry checks still use scoped frame rules. For routine arguments,
@@ -112,6 +112,15 @@ pause. A direct integral result can return to a captured WRITE value or
 format, or to a READ format with ordinary captured references. The handoff
 refreshes shared state before each path continues. A claimed wait requires
 a pause on every feasible path.
+
+Numeric-register lowering, callback counter checks, routine effect analysis,
+and discovery use one signature table for argument roles and types. The input
+contract preserves the checked signatures for numeric registers and generic
+services, including string registers and indirect ports. Discovery uses the
+same order in entry bodies, loops, and synchronized child slices. A pending
+bank call retains the arguments it already evaluated when an integral input
+routine pauses. The shared numeric and string banks carry their latest values
+and numeric type tags across the synchronized handoff.
 
 For behavior-preserving moves, compare generated Python, diagnostics, source
 maps, and report content at a fixed version. Run the tests for the affected

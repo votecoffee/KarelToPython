@@ -34,7 +34,7 @@ from .input_position_values import (
 from .input_task_segments import (
     BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, REGISTER_SERVICES,
     STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
-    bank_input_count, bank_task_call, bind_repeat_samples, bounded_child,
+    bank_input_count, bank_task_input_count, bind_repeat_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_selector_result, file_task_procedure, file_task_storage,
     named_file_continuation_end, named_file_task_procedure,
@@ -292,6 +292,7 @@ class _TaskQueueCall:
 @dataclass(frozen=True)
 class _TaskBankCall:
     call: dict
+    input_count: int
     actuals: tuple[_Location | _Value, ...] = ()
 
 
@@ -524,7 +525,8 @@ class _TaskRoutine:
 @dataclass(frozen=True)
 class _PausedTaskPath:
     flow: '_Flow'
-    continuation: tuple[tuple[list, int] | _TaskLoop | _TaskUsing | _TaskRoutine | _TaskRead | _TaskWrite, ...] = ()
+    continuation: tuple[tuple[list, int] | _TaskLoop | _TaskUsing | _TaskRoutine |
+                        _TaskRead | _TaskWrite | _TaskBankCall, ...] = ()
 
 
 @dataclass(eq=False, frozen=True)
@@ -4492,7 +4494,11 @@ class _Analyzer(TeachDiscovery):
         return _Value()
 
     def bank_call(self, node, flow, conditional):
-        input_count = bank_input_count(node['value'])
+        input_count = bank_input_count(node)
+        if input_count is None:
+            self.unresolved_at('service-call', 'Bank operand roles are unavailable', node)
+            self.opaque(flow)
+            return _Value(complete=False)
         operands = self.service_operands(node, input_count, flow, conditional)
         if operands is None:
             return _Value(complete=False)
@@ -5507,6 +5513,7 @@ class _Analyzer(TeachDiscovery):
                 flow.teach = child.teach
                 flow.program_attributes = child.program_attributes
                 flow.task_file_outputs = child.task_file_outputs
+                self.copy_task_registers(child, flow)
                 if cursor is None:
                     self.tick(len(flow.teach.handles or ()))
                     flow.teach.release_owner(name)
@@ -5562,11 +5569,29 @@ class _Analyzer(TeachDiscovery):
         child.program_attributes = shared.program_attributes.copy()
         child.requested_tasks = shared.requested_tasks.copy()
         child.task_file_outputs = shared.task_file_outputs
+        self.copy_task_registers(shared, child)
         if resumed:
             # Another task can change a live port during the pause. Booleans
             # already stored in the child's variables keep their own values.
             self.invalidate_bank_constants('port', child)
             child.port_simulation = {None: UNKNOWN}
+
+    def copy_task_registers(self, source, destination):
+        """Refresh shared bank facts while preserving task-local variables."""
+        if not any(getattr(self.saved_bindings, bank, None) is not None for bank in ('numeric', 'strings')):
+            return
+        registers = ('numeric_register', 'string_register')
+        for field in ('defined', 'assigned', 'maybe', 'uninitialized'):
+            old, current = getattr(destination, field), getattr(source, field)
+            self.tick(len(old) + len(current))
+            setattr(destination, field, {key for key in old if key[0] not in registers}
+                    | {key for key in current if key[0] in registers})
+        for field in ('constants', 'scalar_choices', 'integer_bounds', 'string_exclusions', 'string_ranges'):
+            old, current = getattr(destination, field), getattr(source, field)
+            self.tick(len(old) + len(current))
+            setattr(destination, field, {key: value for key, value in old.items() if key[0] not in registers}
+                    | {key: value for key, value in current.items() if key[0] in registers})
+        destination.numeric_kinds = source.numeric_kinds.copy()
 
     def discover_staged_entry(self, flow, rules):
         """Attempt a synchronous entry with checked collection operations."""
@@ -7162,9 +7187,9 @@ class _Analyzer(TeachDiscovery):
             if queue_task_call(self.plan, builtin):
                 blocks.append(_TaskQueueCall(builtin))
                 return
-            if (bank_task_call(self.plan, builtin)
-                    and any(isinstance(frame, _TaskSelection) and frame.checked_file_receiver for frame in blocks)):
-                blocks.append(_TaskBankCall(builtin))
+            bank_inputs = bank_task_input_count(self.plan, builtin)
+            if bank_inputs is not None:
+                blocks.append(_TaskBankCall(builtin, bank_inputs))
                 return
             if file_task_procedure(self.plan, builtin):
                 self.start_task_file(blocks, flow, scope, builtin)
@@ -7622,7 +7647,7 @@ class _Analyzer(TeachDiscovery):
 
     def resumable_task_path(self, blocks):
         for block in blocks:
-            if isinstance(block, (tuple, _TaskLoop, _TaskUsing, _TaskWrite)):
+            if isinstance(block, (tuple, _TaskLoop, _TaskUsing, _TaskWrite, _TaskBankCall)):
                 continue
             if isinstance(block, _TaskRead):
                 # Composite validators can share mutable publication state.
@@ -7634,7 +7659,7 @@ class _Analyzer(TeachDiscovery):
                 result, consumer = block.frame['result'], block.consumer
                 if result is None and consumer is None:
                     continue
-                if result and result[0] in INTEGRAL_TYPES and isinstance(consumer, (_TaskRead, _TaskWrite)):
+                if result and result[0] in INTEGRAL_TYPES and isinstance(consumer, (_TaskRead, _TaskWrite, _TaskBankCall)):
                     continue
             return False
         return True
@@ -8160,7 +8185,7 @@ class _Analyzer(TeachDiscovery):
         self.tick()
         call, actuals = pending.call, pending.actuals
         index = len(actuals)
-        count = bank_input_count(call['value'])
+        count = pending.input_count
         if index == len(call['args']):
             blocks.pop()
             self.apply_bank_call(call, actuals[:count], actuals[count:], flow, False)
@@ -11431,7 +11456,9 @@ def _analyze_plan(plan, target, *, linked_plans, track_handlers, track_tasks, sa
         try:
             rules = staged_entry_rules(plan, linked_plans, analyzer.tick,
                                        memory_files=getattr(saved_bindings, 'memory_files', None) is not None,
-                                       predefined_files=getattr(saved_bindings, 'predefined_files', ()))
+                                       predefined_files=getattr(saved_bindings, 'predefined_files', ()),
+                                       bank_services={bank for bank in ('numeric', 'strings', 'ports')
+                                                      if getattr(saved_bindings, bank, None) is not None})
         except _Limit:
             rules = None
         if rules is not None:

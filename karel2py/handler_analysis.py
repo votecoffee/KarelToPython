@@ -7,7 +7,7 @@ from .compiler_language import (
     CONFIG_TEXT_PROCEDURES,
     INTEGRAL_TYPES,
     MULTI_OUTPUT_PROCEDURES,
-    REGISTER_PROCEDURES,
+    NUMERIC_REGISTER_SIGNATURES,
     TIME_TEXT_PROCEDURES,
 )
 from .syntax import Expr, Statement
@@ -87,11 +87,11 @@ class HandlerAnalysis:
             outputs = call.args[1:3]
         elif call.value in MULTI_OUTPUT_PROCEDURES | CONFIG_TEXT_PROCEDURES | TIME_TEXT_PROCEDURES:
             outputs = call.args[1:]
-        elif call.value in REGISTER_PROCEDURES:
-            outputs = call.args[1:] if call.value == 'GET_REG' else call.args[2:]
         if any(self.protection_root(value) == name for value in outputs):
             return True
-        signature = ex.signature_for(call.value, len(call.args))
+        signature = NUMERIC_REGISTER_SIGNATURES.get(call.value)
+        if signature is None:
+            signature = ex.signature_for(call.value, len(call.args))
         return any(mode in ('o', 'r', 'm') and self.protection_root(value) == name
                    for value, (mode, _) in zip(call.args, signature))
 

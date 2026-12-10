@@ -81,6 +81,7 @@ class ServiceCallLowering:
     def service_call(self, expr):
         name = expr.value
         checked = check_service_signature(name, len(expr.args), expr.token, mode=self.mode, error=self.error)
+        self.service_signatures[id(expr)] = checked.parameters
         self.check_for_call(expr.token)
         if ex.variable_write_call(name, expr.args) and self.named_active_counters():
             self.error('E_FOR_COUNTER', name + ' cannot indirectly write an active FOR counter', expr.token)

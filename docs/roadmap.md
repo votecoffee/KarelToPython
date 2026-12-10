@@ -51,8 +51,11 @@ synchronized pause, including scalar-only branches and procedure frames.
 WRITE now shares its ordered values, formats, and record breaks with
 discovery. Both transfers use the compiler's checked PATH capture choice.
 Pending READ and WRITE operands carry direct integral function results
-through branch pauses. Extend shared planning to typed service calls
-and path continuations to function results nested in other operands.
+through branch pauses. Typed register and indirect port calls now share
+their checked input and output roles with discovery. Synchronized child
+slices exchange numeric and string register state with the parent.
+Extend checked service plans to other families and path continuations
+to function results nested in other operands.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused

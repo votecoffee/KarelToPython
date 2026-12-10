@@ -64,7 +64,12 @@ JOINT_PROCEDURES = {'CNV_REL_JPOS', 'CNV_JPOS_REL'}
 CONFIG_TEXT_PROCEDURES = {'CNV_CONF_STR', 'CNV_STR_CONF'}
 TIME_TEXT_PROCEDURES = {'CNV_STR_TIME', 'CNV_TIME_STR'}
 TIMER_FUNCTIONS = {'GET_USEC_TIM', 'GET_USEC_SUB'}
-REGISTER_PROCEDURES = {'GET_REG','SET_INT_REG','SET_REAL_REG'}
+NUMERIC_REGISTER_SIGNATURES = {
+    'GET_REG': (('i', 'INTEGER'), ('o', 'BOOLEAN'), ('o', 'INTEGER'), ('o', 'REAL'), ('o', 'INTEGER')),
+    'SET_INT_REG': (('i', 'INTEGER'), ('i', 'INTEGER'), ('o', 'INTEGER')),
+    'SET_REAL_REG': (('i', 'INTEGER'), ('i', 'REAL'), ('o', 'INTEGER')),
+}
+REGISTER_PROCEDURES = set(NUMERIC_REGISTER_SIGNATURES)
 MULTI_OUTPUT_PROCEDURES = JOINT_PROCEDURES | {'UNPOS'}
 # Constructors, frame helpers and pose queries are Pythonic fallbacks. Preserve internal routines and
 # ordinary declarations with these names.

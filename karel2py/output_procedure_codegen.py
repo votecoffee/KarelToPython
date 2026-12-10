@@ -1,6 +1,6 @@
 """Emit conversion, register, and pose procedures with checked output references."""
 from . import runtime as rt
-from .compiler_language import BUILTIN_PROCEDURES, CONVERSION_OUTPUT_TYPES
+from .compiler_language import BUILTIN_PROCEDURES, CONVERSION_OUTPUT_TYPES, NUMERIC_REGISTER_SIGNATURES
 
 
 class OutputProcedureLowering:
@@ -67,15 +67,16 @@ class OutputProcedureLowering:
         return f'_rt.config_text_conversion({expr.value!r}, {source}, {", ".join(outputs)}, line={expr.token.line}{options})'
 
     def numeric_register(self, expr):
-        reading = expr.value == 'GET_REG'
-        if len(expr.args) != (5 if reading else 3):
-            self.error('E_ARGUMENTS', f'{expr.value} requires {5 if reading else 3} arguments',expr.token)
+        signature = NUMERIC_REGISTER_SIGNATURES[expr.value]
+        if len(expr.args) != len(signature):
+            self.error('E_ARGUMENTS', f'{expr.value} requires {len(signature)} arguments',expr.token)
+        self.service_signatures[id(expr)] = signature
         self.check_for_call(expr.token)
-        codes = [self.require_type(expr.args[0],'INTEGER')]
-        if not reading: codes.append(self.require_type(expr.args[1],'INTEGER' if expr.value == 'SET_INT_REG' else 'REAL'))
-        targets = expr.args[1:] if reading else expr.args[2:]
-        specs = ('BOOLEAN','INTEGER','REAL','INTEGER') if reading else ('INTEGER',)
-        for target, required in zip(targets,specs):
+        codes = []
+        for target, (passing, required) in zip(expr.args, signature, strict=True):
+            if passing == 'i':
+                codes.append(self.require_type(target, required))
+                continue
             base = target
             while base.kind in ('field','index'): base = base.args[0]
             if target.kind not in ('name','field','index') or base.kind not in ('name','using_ref') or base.value in self.visible_constants():
@@ -87,10 +88,13 @@ class OutputProcedureLowering:
             if spec != (required,): self.error('E_TYPE',f'{expr.value} output requires exact {required} storage',target.token)
             codes.append(code)
         self.features.add(expr.value)
+        reading = expr.value == 'GET_REG'
         self.register_uses.append(dict(procedure=expr.value,body=self.current_routine.name if self.current_routine else self.program.name,
                                        line=expr.token.line,column=expr.token.column,operation='read' if reading else 'write',
                                        argument_order=['register_no','real_flag','int_value','real_value','status'] if reading else ['register_no','value','status'],
-                                       arguments_evaluated_once=True,output_parameters=[2,3,4,5] if reading else [3]))
+                                       arguments_evaluated_once=True,
+                                       output_parameters=[index for index, (passing, _) in enumerate(signature, 1)
+                                                          if passing == 'o']))
         return f'self._state.numeric_register({expr.value!r}, {", ".join(codes)}, line={expr.token.line})'
 
     def time_text_conversion(self, expr):
