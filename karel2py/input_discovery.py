@@ -244,6 +244,12 @@ class _TaskSelect:
 
 
 @dataclass(frozen=True)
+class _SelectSnapshot:
+    owner: str
+    value: bool | int | float | str
+
+
+@dataclass(frozen=True)
 class _TaskFixedSelect:
     node: dict
     scope: object
@@ -586,8 +592,8 @@ class _Flow:
     # Directed keys record <=, strengthened to < when the value is True.
     string_orders: dict = field(default_factory=dict)
     string_order_widths: dict = field(default_factory=dict)
-    # A capture remains live until label evaluation writes to its source cell.
-    select_sources: dict[object, _Location] = field(default_factory=dict)
+    # After a label writes to the source, retain only a proven old value.
+    select_sources: dict[object, _Location | _SelectSnapshot] = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -801,8 +807,8 @@ def _merge(flows):
                  TeachFacts.merge([flow.teach for flow in live], _merged_value), choices, queues, files, bounds,
                  _merge_string_exclusions(live, constants, choices), relations,
                  _merge_string_ranges(live, constants, choices), orders, widths,
-                 {capture: location for capture, location in first.select_sources.items()
-                  if all(capture in flow.select_sources for flow in live[1:])})
+                 {capture: source for capture, source in first.select_sources.items()
+                  if all(flow.select_sources.get(capture) == source for flow in live[1:])})
 
 
 def _path_record_identity(part):
@@ -1905,10 +1911,15 @@ class _Analyzer(TeachDiscovery):
         stored=self.stored(loc,value,leaves,node)
         if flow.string_relations or flow.string_orders or flow.select_sources:
             written = {leaf.key for leaf in leaves}
+            for capture, source in tuple(flow.select_sources.items()):
+                if isinstance(source, _Location) and source.key in written:
+                    previous = flow.constants.get(source.key, UNKNOWN)
+                    if type(previous) in (bool, int, float, str):
+                        flow.select_sources[capture] = _SelectSnapshot(source.owner, previous)
+                    else:
+                        del flow.select_sources[capture]
             if flow.string_relations or flow.string_orders:
                 self.detach_string_facts(flow, written)
-            flow.select_sources = {capture: source for capture, source in flow.select_sources.items()
-                                   if source.key not in written}
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
@@ -8753,7 +8764,12 @@ class _Analyzer(TeachDiscovery):
             if selection.captured_labels is not None:
                 refine = self.task_select_labels_are_read_only(selection.labels, scope)
                 retained = flow.select_sources.pop(selection.source_capture, None)
-                return self.run_task_select_paths(blocks, flow, scope, node, selection.selected,
+                selected = selection.selected
+                if isinstance(retained, _SelectSnapshot):
+                    selected = replace(selected, constant=retained.value, scalar_choices=(), integer_bounds=None)
+                    retained = None
+                    refine = False
+                return self.run_task_select_paths(blocks, flow, scope, node, selected,
                                                   selection.captured_labels, refine=refine, rules=rules,
                                                   retained_source=retained)
             elif selection.match is not None:

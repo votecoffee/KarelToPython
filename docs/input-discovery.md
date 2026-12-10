@@ -1263,8 +1263,10 @@ When a label returns different values through checked branches,
 discovery keeps each result and its facts through later labels and the
 FILE index routine's return. A possible write to the source ends that
 association, including a write through a reference passed to a label
-routine. The first matching case uses the value captured before any labels
-run. Discovery keeps guard and case
+routine. When a branch proves the value before the write, discovery
+retains it for first-match selection even if a later label overwrites
+the same cell again. Reads in the case body use the current value.
+Discovery keeps guard and case
 outcomes separate until the selector returns, so subsequent operations
 can recompute the same descriptor. A possible out-of-range subscript or
 a loop that exceeds the analysis budget leaves discovery partial.

@@ -6308,6 +6308,46 @@ class SavedProjectTests(unittest.TestCase):
                     changed = values['CHOICES'][1][0] if name == 'matrix' else values['CHOICES'][0]['SPARE']
                     self.assertEqual(changed, 'MARK')
 
+    def test_linked_file_index_keeps_proven_select_value_after_two_label_writes(self):
+        for selector, declaration, path, spec, initial, expected_cell, first, other, changed, final, later in (
+            ('tags[1]', 'tags:ARRAY[2] OF STRING[4]', 'TAGS', ['ARRAY', 2, ['STRING', 4]],
+             ['A', 'Q'], ['Y', 'Q'], "'A'", "'B'", "'Z'", "'Y'", "'C'"),
+            ('tag', 'tag:INTEGER', 'TAG', ['INTEGER'], 1, 8, '1', '2', '9', '8', '3'),
+        ):
+            kind = 'STRING[4]' if path == 'TAGS' else 'INTEGER'
+            routines = (
+                f'ROUTINE change_label(cell:{kind}; special:BOOLEAN):{kind} BEGIN '
+                f'IF cell={first} THEN special=TRUE cell={changed} RETURN {first} ENDIF '
+                f'special=FALSE RETURN {other} END change_label '
+                f'ROUTINE later_label(cell:{kind}):{kind} BEGIN cell={final} RETURN {later} END later_label '
+                'ROUTINE slot_for(picked:INTEGER):INTEGER VAR special:BOOLEAN BEGIN '
+                f'SELECT {selector} OF CASE(change_label({selector},special)): '
+                'IF special THEN picked=1 ELSE picked=2 ENDIF '
+                f'CASE(later_label({selector})): picked=2 '
+                'ELSE: IF special THEN picked=3 ELSE picked=2 ENDIF ENDSELECT RETURN picked END slot_for'
+            )
+            source = (
+                "OPEN FILE bank[slot_for(slot)]('RB','payload') SET_FILE_POS(bank[slot],4,status) "
+                'READ bank[slot](result) CLOSE FILE bank[slot] '
+                f'IF slot=1 THEN IF {selector}={final} THEN result=result+1 ELSE result=bad ENDIF ENDIF'
+            )
+            with self.subTest(path=path):
+                main = self.module('MAIN', source, 'VAR ' + declaration
+                                   + ' bank:ARRAY[2] OF FILE slot,status,result,bad:INTEGER', routines)
+                doc = self.folder / f'original-selector-{path}.run.json'
+                variables = [dict(program='MAIN', path=path, type=spec, value=initial)]
+                report = create_project_document(
+                    [main], doc, entry='MAIN', discover=True,
+                    context=dict(variables=variables, files={'payload': {'hex': '2900000049000000'}}),
+                )['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual({row['path'] for row in report['inputs']}, {'TAGS[1]' if path == 'TAGS' else path})
+                result = runner.run_document(doc)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['STATUS'], values['RESULT'], values[path]),
+                                 (1, 0, 74, expected_cell))
+
     def test_linked_file_index_leaves_partial_after_direct_select_cell_overwrite(self):
         receiver = 'bank[slot_for()]'
         routines = (
