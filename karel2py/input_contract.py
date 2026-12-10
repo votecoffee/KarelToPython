@@ -186,10 +186,13 @@ def build(program, emitter):
                 row['value'] = encode(value.value, depth + 1)
                 if value.kind == 'using_ref':
                     used_records.add(value.value[1][0])
-                if value.kind == 'write_item' and id(value) in emitter.write_item_types:
-                    row['write_type'] = emitter.write_item_types[id(value)]
-                    if id(value) in emitter.write_collection_types:
-                        row['write_collection'] = encode(emitter.write_collection_types[id(value)], depth + 1)
+                if value.kind == 'write_item' and id(value) in emitter.write_captures:
+                    capture = emitter.write_captures[id(value)]
+                    row['write_type'] = capture.data_type
+                    if capture.collection is not None:
+                        row['write_collection'] = encode(capture.collection, depth + 1)
+                    if capture.path_selected is not None:
+                        row['write_path_selected'] = capture.path_selected
                 if value.kind == 'repeat_eval' and id(value) in emitter.repeat_capture_types:
                     capture_type, collection, file_reference = emitter.repeat_capture_types[id(value)]
                     row['capture_type'] = capture_type

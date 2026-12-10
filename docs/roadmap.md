@@ -48,8 +48,11 @@ destinations, format operands, and record breaks across Python lowering and
 input discovery. The compiler records its checked PATH selections in the
 input contract. Discovery runs supported branch paths to their actual
 synchronized pause, including scalar-only branches and procedure frames.
-Reuse these interfaces for WRITE and typed service calls, and extend
-path continuations to checked function results and pending operands.
+WRITE now shares its ordered values, formats, and record breaks with
+discovery. Both transfers use the compiler's checked PATH capture choice.
+Pending READ and WRITE operands carry direct integral function results
+through branch pauses. Extend shared planning to typed service calls
+and path continuations to function results nested in other operands.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused

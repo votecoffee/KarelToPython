@@ -3,7 +3,7 @@ from typing import NamedTuple
 
 from . import extended as ex, runtime as rt
 from .compiler_language import INTEGRAL_TYPES, NARROW_TYPES
-from .read_plan import source_read_plan
+from .io_plan import WriteCapture, source_read_plan, source_write_plan
 from .statement_io_analysis import check_format_options, check_read_format, check_write_format, format_literal
 from .syntax import Expr
 
@@ -127,24 +127,24 @@ class StatementIOLowering:
         file_code, optional_file = self._bind_statement_file('WRITE', token, file_code)
         pieces, items = [], []
         write_groups=[];aggregate_output=False
-        for item in stmt.args:
-            if item.kind == 'write_cr':
+        for planned in source_write_plan(stmt):
+            item = planned.source
+            if planned.line_break:
                 pieces.append(repr('\n'));write_groups.append('['+repr('\n')+']')
                 items.append(dict(data_type='CR', line=item.token.line, column=item.token.column,
                                   format_specifiers=[]))
                 continue
-            selection = self._path_io_selection(item.args[0])
-            operand = selection.receiver if selection else item.args[0]
+            operand, *format_exprs = planned.operands
+            selection = self._path_io_selection(operand)
+            operand = selection.receiver if selection else operand
             value, spec = self.expression(operand, collection_io=True)
             data_type = spec[0]
-            self.write_item_types[id(item)] = data_type
-            if data_type == 'PATH' or rt.path_array_io_type(spec) or rt.queue_io_type(spec):
-                self.write_collection_types[id(item)] = spec
+            collection = spec if data_type == 'PATH' or rt.path_array_io_type(spec) or rt.queue_io_type(spec) else None
+            self.write_captures[id(item)] = WriteCapture(data_type, collection, bool(selection) if collection else None)
             aggregate=data_type not in ('STRING','BOOLEAN','INTEGER','REAL',*NARROW_TYPES)
             if aggregate and (self.mode!='pythonic' or not rt.aggregate_write_type(spec)):
                 self.error('E_TYPE',f'WRITE requires scalar or resource-free aggregate data, found {data_type}',item.token)
             aggregate_output=aggregate_output or aggregate
-            format_exprs = item.args[1:]
             format_options = selection.formats if selection else (
                 rt.aggregate_format_kinds(spec) if aggregate else {data_type},
             )

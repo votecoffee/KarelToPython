@@ -593,6 +593,101 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual((values['SLOT'], values['TAIL'], values['OBSERVED'], values['POS']),
                                  (2, 73, 133, 7))
 
+    def test_linked_write_uses_same_captures_at_entry_in_loop_and_after_pause(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        write = 'WRITE stream(rows[slot]::width(),CR,rows[slot,1]::3)'
+        for placement in ('entry', 'loop', 'paused-format'):
+            with self.subTest(placement=placement):
+                statement = write if placement == 'entry' else f'FOR sweep=1 TO 1 DO {write} ENDFOR'
+                pause = ' PAUSE' if placement == 'paused-format' else ''
+                program = self.module(
+                    'CHILD', 'slot=1 rows[1,1]=19 rows[1,2]=41 rows[2,1]=73 '
+                             f"OPEN FILE stream('WO','data') {statement} "
+                             "pos=GET_FILE_POS(stream) CLOSE FILE stream OPEN FILE stream('RO','data') "
+                             'READ stream(first::3,second::3,CR,tail::3) CLOSE FILE stream '
+                             'IF (first=19) AND (second=41) AND (tail=73) THEN result=first+second+tail '
+                             'ELSE result=unreachable ENDIF',
+                    'VAR stream:FILE rows:ARRAY[2,2] OF INTEGER '
+                    'slot,sweep,first,second,tail,result,pos,unreachable:INTEGER',
+                    f'ROUTINE width:INTEGER BEGIN slot=2 rows[1,1]=101{pause} RETURN 3 END width',
+                )
+                target = self.folder / f'shared-write-{placement}.run.json'
+                doc = create_project_document([main, program] if pause else [program], target,
+                                              entry='MAIN' if pause else 'CHILD', discover=True,
+                                              context={'files': {}})
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual(report['inputs'], [])
+                expected = ['task-scheduling', 'task-wait', 'task-continuation'] if pause else []
+                self.assertEqual([row['code'] for row in report['unresolved']], expected)
+                results = runner.run_document(target)['results']
+                self.assertEqual(results['status'], 'completed', results['error'])
+                values = results['programs']['CHILD']['values']
+                self.assertEqual((values['FIRST'], values['SECOND'], values['TAIL'], values['RESULT'], values['POS']),
+                                 (19, 41, 73, 133, 10))
+                self.assertEqual(results['context']['files']['data'], {'hex': b' 19 41\n 73'.hex()})
+
+    def test_linked_pending_io_keeps_captures_through_format_branch_pauses(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        for operation, mode, transfer, widths, data in (
+            ('read', 'RB', 'READ stream(rows[slot]::width(),tail::1)', (2, 1), {'hex': '1300290049'}),
+            ('write', 'WO', 'WRITE stream(rows[slot]::width(),CR,rows[slot,1]::3)', (4, 3), None),
+        ):
+            child = self.module(
+                'CHILD', 'slot=1 rows[1,1]=19 rows[1,2]=41 rows[2,1]=73 rows[2,2]=97 '
+                         f"OPEN FILE stream('{mode}','data') {transfer} "
+                         'pos=GET_FILE_POS(stream) CLOSE FILE stream',
+                'VAR stream:FILE rows:ARRAY[2,2] OF INTEGER slot,pos,tail:INTEGER wide:BOOLEAN',
+                'ROUTINE width:INTEGER BEGIN '
+                f'IF wide THEN slot=2 PAUSE RETURN {widths[0]} '
+                f'ELSE slot=2 rows[1,1]=101 PAUSE RETURN {widths[1]} ENDIF END width',
+            )
+            for wide in (True, False):
+                with self.subTest(operation=operation, wide=wide):
+                    context = {'files': {'data': data} if data else {},
+                               'variables': [dict(program='CHILD', path='WIDE', type='BOOLEAN', value=wide)]}
+                    target = self.folder / f'{operation}-format-branch-{wide}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual([row['path'] for row in report['inputs']], ['WIDE'])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual(values['SLOT'], 2)
+                    if operation == 'read':
+                        self.assertEqual(values['ROWS'], [[19, 41 if wide else 0], [73, 97]])
+                        self.assertEqual((values['TAIL'], values['POS']), (73, 5) if wide else (41, 3))
+                    else:
+                        expected = b'  19  41\n 73' if wide else b' 19 41\n 73'
+                        self.assertEqual(result['context']['files']['data'], {'hex': expected.hex()})
+                        self.assertEqual(values['POS'], len(expected))
+
+    def test_linked_pending_io_keeps_a_failed_format_branch_unpublished(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', "reached=0 OPEN FILE stream('WO','data') WRITE stream('prefix',17::width(),later())",
+            'VAR stream:FILE good:BOOLEAN reached:INTEGER',
+            'ROUTINE width:INTEGER BEGIN IF good THEN PAUSE RETURN 3 ELSE PAUSE RETURN 255 ENDIF END width '
+            'ROUTINE later:INTEGER BEGIN reached=1 RETURN 42 END later',
+        )
+        doc = self.create(main, child, discover=True, context={
+            'files': {}, 'variables': [dict(program='CHILD', path='GOOD', type='BOOLEAN', value=False)],
+        })
+        report = doc['inputs']['template']['discovery']
+        self.assertIn('file-transport', [row['code'] for row in report['unresolved']])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'failed')
+        self.assertIn('WRITE width', outcome['error']['message'])
+        self.assertEqual(outcome['programs']['CHILD']['values']['REACHED'], 0)
+        self.assertEqual(outcome['context']['files']['data'], {'hex': ''})
+
     def test_linked_read_into_array_stays_partial_if_any_destination_can_be_out_of_range(self):
         main = self.module(
             'MAIN', "OPEN FILE stream('WB','selector') "

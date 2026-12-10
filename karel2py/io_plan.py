@@ -1,4 +1,4 @@
-"""Source-order READ captures, shared by Python lowering and discovery."""
+"""Source-order READ and WRITE captures shared by Python lowering and discovery."""
 
 from dataclasses import dataclass
 from operator import attrgetter, itemgetter
@@ -39,3 +39,35 @@ def source_read_plan(statement):
 def contract_read_plan(statement):
     paths = statement.get('read_path_destinations')
     return _plan(statement['args'], itemgetter('kind', 'args'), None if paths is None else tuple(paths))
+
+
+@dataclass(frozen=True)
+class WriteCapture:
+    data_type: str | None = None
+    collection: list | tuple | None = None
+    # Absent in older input contracts.
+    path_selected: bool | None = None
+
+
+@dataclass(frozen=True)
+class WriteItem:
+    source: object
+    operands: tuple
+    capture: WriteCapture = WriteCapture()
+
+    @property
+    def line_break(self):
+        return not self.operands
+
+
+def source_write_plan(statement):
+    return tuple(WriteItem(item, tuple(item.args)) for item in statement.args)
+
+
+def contract_write_item(item):
+    capture = WriteCapture(item.get('write_type'), item.get('write_collection'), item.get('write_path_selected'))
+    return WriteItem(item, tuple(item['args']), capture)
+
+
+def contract_write_plan(statement):
+    return tuple(contract_write_item(item) for item in statement['args'])

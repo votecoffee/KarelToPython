@@ -9,7 +9,7 @@ from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
 from .input_value_conversions import SCALARS, Value, array_dimensions
 from .queue_operations import QUEUE_EDIT_INPUTS
-from .read_plan import contract_read_plan
+from .io_plan import contract_read_plan, contract_write_plan
 from .teach import TPE_NAMES
 
 
@@ -151,7 +151,8 @@ def select_case_labels(node):
 
 def aggregate_task_write(node):
     return node['kind'] == 'write_items' and any(
-        item.get('write_type') in TASK_DATA_AGGREGATES or 'write_collection' in item for item in node['args'])
+        item.capture.data_type in TASK_DATA_AGGREGATES or item.capture.collection is not None
+        for item in contract_write_plan(node))
 
 
 def repeat_capture_parts(predicate, tick):
@@ -312,8 +313,8 @@ def _routine_calls(plan, node, tick, *, accept_file_receiver=None):
             for operand in args[1:]:
                 yield from expression_calls(operand)
     elif kind == 'write_items':
-        for item in args:
-            for operand in item['args']:
+        for item in contract_write_plan(node):
+            for operand in item.operands:
                 yield from expression_calls(operand)
     elif kind == 'read':
         for item in contract_read_plan(node).destinations:
@@ -578,17 +579,17 @@ def _selector_file_statement_operands(scope, statement, tick):
                 return None
             operands.extend((item.target, *item.formats))
         return operands
-    for item in transfer['args']:
+    for item in contract_write_plan(transfer):
         tick()
-        if item['kind'] == 'write_cr':
+        if item.line_break:
             continue
-        collection = item.get('write_collection')
+        collection = item.capture.collection
         if collection is not None:
             if not (path_task_storage(collection) or queue_task_storage(collection)):
                 return None
-        elif item.get('write_type') not in TASK_ROUTINE_VALUES:
+        elif item.capture.data_type not in TASK_ROUTINE_VALUES:
             return None
-        operands.extend(item['args'])
+        operands.extend(item.operands)
     return operands
 
 

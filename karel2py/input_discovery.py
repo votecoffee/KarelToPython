@@ -51,7 +51,7 @@ from .input_teach_discovery import (
     TEACH_SCALAR_GETTERS, TEACH_SCALAR_SECTIONS, TEACH_SCALAR_SETTERS, TeachDiscovery, TeachFacts,
 )
 from .position_register_models import register_description
-from .read_plan import ReadPlan, contract_read_plan
+from .io_plan import ReadPlan, WriteItem, contract_read_plan, contract_write_item, contract_write_plan
 from .input_queue_copy import copy_control_count, copy_queue_cases, summarize_queue_copies
 from .queue_operations import (
     QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
@@ -389,6 +389,7 @@ class _TaskNamedFile:
 @dataclass(frozen=True)
 class _TaskWrite:
     node: dict
+    items: tuple[WriteItem, ...]
     file_key: FileKey | None = None
     index: int = 0
     values: tuple[_Value, ...] = ()
@@ -523,7 +524,7 @@ class _TaskRoutine:
 @dataclass(frozen=True)
 class _PausedTaskPath:
     flow: '_Flow'
-    continuation: tuple[tuple[list, int] | _TaskLoop | _TaskUsing | _TaskRoutine, ...] = ()
+    continuation: tuple[tuple[list, int] | _TaskLoop | _TaskUsing | _TaskRoutine | _TaskRead | _TaskWrite, ...] = ()
 
 
 @dataclass(eq=False, frozen=True)
@@ -2274,9 +2275,14 @@ class _Analyzer(TeachDiscovery):
                 self.expr(item, flow, conditional)
             self.unresolved_at('condition-source', 'Runtime condition state requires review: '+kind, node)
             return _Value(spec=['BOOLEAN'])
-        if kind in ('write_item','read_item','eval'):
-            values = [self.expr(item, flow, conditional, path_io=kind == 'write_item' and index == 0)
-                      for index, item in enumerate(args)]
+        if kind == 'write_item':
+            value, *formats = contract_write_item(node).operands
+            result = self.expr(value, flow, conditional, path_io=True)
+            for control in formats:
+                self.expr(control, flow, conditional)
+            return result
+        if kind in ('read_item','eval'):
+            values = [self.expr(item, flow, conditional) for item in args]
             return values[0] if values else _Value()
         if kind=='write_cr':return _Value()
         self.unresolved_at('expression','Expression form requires further analysis: '+str(kind),node)
@@ -7321,7 +7327,7 @@ class _Analyzer(TeachDiscovery):
                 return
         if kind in ('file_write', 'file_read'):
             operation = args[1]
-            transfer = (_TaskWrite(operation, file_key=key) if kind == 'file_write'
+            transfer = (_TaskWrite(operation, contract_write_plan(operation), file_key=key) if kind == 'file_write'
                         else _TaskRead(operation, key, contract_read_plan(operation)))
             blocks.pop()
             if pending.result_cases is not None:
@@ -7615,10 +7621,23 @@ class _Analyzer(TeachDiscovery):
         return None
 
     def resumable_task_path(self, blocks):
-        # Deferred function results can hold mutable operand collectors.
-        return all(isinstance(block, (tuple, _TaskLoop, _TaskUsing))
-                   or isinstance(block, _TaskRoutine) and block.frame['result'] is None
-                   and block.consumer is None and block.return_cases is None for block in blocks)
+        for block in blocks:
+            if isinstance(block, (tuple, _TaskLoop, _TaskUsing, _TaskWrite)):
+                continue
+            if isinstance(block, _TaskRead):
+                # Composite validators can share mutable publication state.
+                self.tick(len(block.leaves) + len(block.fields))
+                fields = chain(block.leaves, (field for field, _ in block.fields))
+                if all(isinstance(field, _TaskReadField) and type(field.target) is rt.Reference for field in fields):
+                    continue
+            if isinstance(block, _TaskRoutine) and block.return_cases is None:
+                result, consumer = block.frame['result'], block.consumer
+                if result is None and consumer is None:
+                    continue
+                if result and result[0] in INTEGRAL_TYPES and isinstance(consumer, (_TaskRead, _TaskWrite)):
+                    continue
+            return False
+        return True
 
     def task_paths_have_pause(self, blocks, cases):
         seen = set()
@@ -7739,7 +7758,7 @@ class _Analyzer(TeachDiscovery):
             flow.task_file_outputs = self.capture_task_file(flow, alias, node)
         else:
             alias = None
-        blocks.append(_TaskWrite(node, file_key=alias))
+        blocks.append(_TaskWrite(node, contract_write_plan(node), file_key=alias))
 
     def next_task_read_item(self, blocks, flow, scope, read):
         self.tick()
@@ -7752,12 +7771,8 @@ class _Analyzer(TeachDiscovery):
         target, formats = item.target, item.formats
         if not read.leaves:
             path_destinations = read.plan.path_destinations
-            if path_destinations is None:
-                receiver, bounds = self.task_path_transfer_operands(scope, target, indexed=True)
-            elif read.index in path_destinations:
-                receiver, bounds = self.task_path_transfer_operands(scope, target, indexed=True, checked_path=True)
-            else:
-                receiver, bounds = target, ()
+            selected = None if path_destinations is None else read.index in path_destinations
+            receiver, bounds = self.task_path_transfer_operands(scope, target, path_selected=selected)
             if bounds:
                 pending = _TaskPathRead(target, bounds)
                 blocks.append(pending)
@@ -8069,7 +8084,7 @@ class _Analyzer(TeachDiscovery):
             output = outputs.descriptor(write.file_key)
             if output is None:
                 raise _TaskOrderUnknown()
-        items = write.node['args']
+        items = write.items
         if write.index == len(items):
             if not 1 <= write.rendered_pieces <= 1024:
                 raise _TaskOrderUnknown()
@@ -8090,18 +8105,17 @@ class _Analyzer(TeachDiscovery):
             return
 
         item = items[write.index]
-        if item['kind'] == 'write_cr':
+        if item.line_break:
             pieces = ('\n',)
         else:
-            kind = item.get('write_type')
-            collection = item.get('write_collection')
+            kind, collection = item.capture.data_type, item.capture.collection
             aggregate = kind in TASK_DATA_AGGREGATES or collection is not None
             if not aggregate and kind not in ('INTEGER', 'REAL', 'BYTE', 'SHORT', 'BOOLEAN', 'STRING'):
                 raise _TaskOrderUnknown()
-            operands = item['args']
+            operands = item.operands
             if aggregate and write.aggregate is None:
                 if collection is not None:
-                    self.start_task_collection_write(blocks, flow, scope, operands[0], collection)
+                    self.start_task_collection_write(blocks, flow, scope, item)
                 else:
                     value = self.task_data_operand(operands[0], flow, scope, blocks, write)
                     if value is not None:
@@ -8400,15 +8414,17 @@ class _Analyzer(TeachDiscovery):
         else:
             self.apply_service_cases(flow, plans, publish)
 
-    def task_path_transfer_operands(self, scope, operand, *, indexed, checked_path=False):
+    def task_path_transfer_operands(self, scope, operand, *, path_selected, legacy_indexed=True):
+        if path_selected is False:
+            return operand, ()
         while operand['kind'] == 'group':
             operand = operand['args'][0]
         receiver, bounds = operand, ()
         if operand['kind'] == 'path_io_range':
             receiver, *bounds = operand['args']
-        elif indexed and operand['kind'] == 'index':
+        elif (path_selected or legacy_indexed) and operand['kind'] == 'index':
             root, *indices = operand['args']
-            if not checked_path:
+            if path_selected is None:
                 shape, terminal = _array_dimensions(scope.reference_schema(root, staged=True))
                 if not (terminal and terminal[0] == 'PATH' and terminal[2] is not None
                         and len(indices) == len(shape) + 1):
@@ -8420,8 +8436,11 @@ class _Analyzer(TeachDiscovery):
                 receiver = dict(operand, args=[root, *indices[:-1]]) if len(indices) > 1 else root
         return receiver, tuple(bounds)
 
-    def start_task_collection_write(self, blocks, flow, scope, operand, schema):
-        receiver, bounds = self.task_path_transfer_operands(scope, operand, indexed=schema[0] == 'PATH')
+    def start_task_collection_write(self, blocks, flow, scope, item):
+        operand = item.operands[0]
+        schema = item.capture.collection
+        receiver, bounds = self.task_path_transfer_operands(
+            scope, operand, path_selected=item.capture.path_selected, legacy_indexed=schema[0] == 'PATH')
         pending = _TaskCollectionWrite(operand, schema, bounds)
         blocks.append(pending)
         if self.selects_routine_result(receiver):
@@ -8732,20 +8751,20 @@ class _Analyzer(TeachDiscovery):
         raise _TaskOrderUnknown()
 
     def capture_task_write_aggregate(self, blocks, write, value):
-        item = write.node['args'][write.index]
+        item = write.items[write.index]
         spec = self.task_data_schema(value.spec, max_leaves=1024)
-        if spec[0] != item['write_type']:
+        if spec[0] != item.capture.data_type:
             raise _TaskOrderUnknown()
         try:
             with rt._numeric_scope('pythonic'):
-                fields = self.capture_task_write_fields(value, spec, item.get('line'),
+                fields = self.capture_task_write_fields(value, spec, item.source.get('line'),
                                                         allow_editable=write.file_key is not None)
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
         blocks[-1] = replace(write, aggregate=self.task_write_capture(spec, fields))
 
     def render_task_write_item(self, item, write, output):
-        line = item.get('line')
+        line = item.source.get('line')
         try:
             with rt._numeric_scope('pythonic'):
                 if write.aggregate is not None:
@@ -8761,7 +8780,7 @@ class _Analyzer(TeachDiscovery):
                 value, *controls = write.values
                 if value.uninitialized or any(slot.constant is UNKNOWN or slot.uninitialized for slot in controls):
                     raise _TaskOrderUnknown()
-                kind = item['write_type']
+                kind = item.capture.data_type
                 formats = [slot.constant for slot in controls]
                 if value.constant is UNKNOWN:
                     if value.complete and output is not None and output.binary:
@@ -10224,7 +10243,7 @@ class _Analyzer(TeachDiscovery):
         if isinstance(consumer, _TaskCallResults):
             consumer.values.append(value)
         elif isinstance(consumer, _TaskWrite):
-            kind = consumer.node['args'][consumer.index].get('write_type')
+            kind = consumer.items[consumer.index].capture.data_type
             if kind in TASK_DATA_AGGREGATES and consumer.aggregate is None:
                 self.capture_task_write_aggregate(blocks, consumer, value)
             else:
