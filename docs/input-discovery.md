@@ -1254,8 +1254,11 @@ a FILE, a FILE bank, or a row by reference. It can query initialization,
 position, status, and available bytes on those handles. Checked memory
 FILEs also support seeks, read-ahead counts, status resets, and setting
 attributes before open from inside a selector. Later arguments preserve
-the identity of any already selected FILE cell. A position query on a
-closed descriptor leaves discovery partial.
+the identity of any already selected FILE cell. Nested FILE operations
+retain their branch-specific outputs through the outer selector. For
+example, a guard can compare a `BYTES_AHEAD` result with a later
+`BYTES_LEFT` query through the same recomputed subscript. A position
+query on a closed descriptor leaves discovery partial.
 
 Checked scalar selectors can use
 `SELECT` and bounded `FOR`, `WHILE`, or `REPEAT` loops. Scalar assignments

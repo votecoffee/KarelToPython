@@ -6750,6 +6750,10 @@ class _Analyzer(TeachDiscovery):
         if not self.frames or not file_only and self.frames[-1]['result'] is None:
             return None
         if file_only:
+            receiver = next((index for index, frame in enumerate(blocks)
+                             if isinstance(frame, _TaskSelection) and frame.checked_file_receiver), None)
+            if receiver is None:
+                return None
             for index in range(len(blocks) - 2, 0, -1):
                 selection = blocks[index]
                 if isinstance(selection, _TaskSelect) and selection.captured_labels is not None:
@@ -6780,9 +6784,8 @@ class _Analyzer(TeachDiscovery):
             if isinstance(consumer, dict) and consumer['kind'] == 'return':
                 # A forwarding RETURN can unwind to a caller beyond this routine.
                 continue
-            if file_only and not any(isinstance(frame, _TaskSelection) and frame.checked_file_receiver
-                                     for frame in blocks[base:depth]):
-                # Keep going to the selector that uses this result.
+            if file_only and not base <= receiver < depth:
+                # An inner FILE query or service can change facts used by the outer selector.
                 continue
             if integral and not any(isinstance(frame, _TaskFile) for frame in blocks[base:depth]):
                 return None

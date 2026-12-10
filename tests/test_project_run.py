@@ -6106,6 +6106,9 @@ class SavedProjectTests(unittest.TestCase):
             ('available-bytes', pick, 'VAR slot,n,s:INTEGER',
              'slot=pick(early) BYTES_AHEAD(watched[slot],n,s) '
              'IF s<>0 THEN RETURN 0 ENDIF IF n<>BYTES_LEFT(watched[slot]) THEN RETURN 0 ENDIF RETURN (8-n) DIV 4+1'),
+            ('recomputed-bytes', pick, 'VAR n,s:INTEGER',
+             'BYTES_AHEAD(watched[pick(early)],n,s) '
+             'IF (s<>0) OR (n<>BYTES_LEFT(watched[pick(early)])) THEN RETURN 0 ENDIF RETURN (8-n) DIV 4+1'),
             ('initialization', pick, '',
              'IF ARRAY_LEN(watched)<>3 THEN RETURN 0 ENDIF IF UNINIT(watched[pick(early)+1]) THEN RETURN 2 ENDIF RETURN 1'),
             ('forwarded-capture', pick + ' ROUTINE probe_cursor(h:FILE; unused:INTEGER):INTEGER '
@@ -6129,7 +6132,9 @@ class SavedProjectTests(unittest.TestCase):
                 with self.subTest(case=case, early=early):
                     doc = self.folder / f'file-selector-services-{case}-{early}.run.json'
                     files = {'data-a': {'hex': '2900000049000000'}, 'data-z': {'hex': '5300000061000000'}}
-                    variables = [dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early)]
+                    variables = [] if case == 'recomputed-bytes' else [
+                        dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early),
+                    ]
                     report = create_project_document(
                         [main, library], doc, entry='MAIN', discover=True, context=dict(files=files, variables=variables),
                     )['inputs']['template']['discovery']
@@ -6137,6 +6142,9 @@ class SavedProjectTests(unittest.TestCase):
                                                         for row in report['unresolved']])
                     self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
                                      [('EARLY', 'required')])
+                    if case == 'recomputed-bytes':
+                        runner.save_input_value(doc, ('variable', 'MAIN', 'EARLY'), 'BOOLEAN', json.dumps(early),
+                                                expected=doc.read_bytes())
                     result = runner.run_document(doc)['results']
                     self.assertEqual(result['status'], 'completed', result['error'])
                     values = result['programs']['MAIN']['values']
