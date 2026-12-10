@@ -6294,6 +6294,101 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('file does not exist', result['error']['message'].lower())
 
+    def test_linked_file_index_uses_named_memory_operations(self):
+        signature = 'ROUTINE slot_for(early:BOOLEAN; probe:FILE; visits:INTEGER):INTEGER'
+        pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '
+        receiver = 'bank[slot_for(early,probe,visits)]'
+        main = self.module(
+            'MAIN', "visits=0 OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    f'SET_FILE_POS({receiver},4,s) position_after=GET_FILE_POS({receiver}) READ {receiver}(result) '
+                    'CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR early:BOOLEAN probe:FILE bank:ARRAY[2] OF FILE visits,s,position_after,result:INTEGER',
+            signature + ' FROM LIB',
+        )
+        for case, helpers, storage, body in (
+            ('copy-rename-delete', '', 'VAR code,chosen:INTEGER',
+             "CHECK_NAME('source.bin',code) IF code<>2 THEN RETURN 0 ENDIF "
+             "OPEN FILE probe('WB','source.bin') WRITE probe(pick(early)) CLOSE FILE probe "
+             "COPY_FILE('source.bin','stage.bin',FALSE,FALSE,code) IF code<>0 THEN RETURN 0 ENDIF "
+             "RENAME_FILE('stage.bin','view.bin',FALSE,code) IF code<>0 THEN RETURN 0 ENDIF "
+             "OPEN FILE probe('RB','view.bin') READ probe(chosen) CLOSE FILE probe "
+             "DELETE_FILE('view.bin',FALSE,code) IF code<>0 THEN RETURN 0 ENDIF RETURN chosen"),
+            ('list-page', "ROUTINE get_name(early:BOOLEAN):STRING[18] BEGIN "
+             "IF early THEN RETURN 'sel-first.bin' ENDIF RETURN 'sel-second.bin' END get_name ",
+             'VAR chosen,code,n:INTEGER names:ARRAY[2] OF STRING[18] scratch_name:STRING[18]',
+             "scratch_name=get_name(early) OPEN FILE probe('WB',scratch_name) WRITE probe(pick(early)) CLOSE FILE probe "
+             "names[2]='unchanged' FILE_LIST('sel-*.bin',0,0,names,n,code) "
+             "IF (code<>0) OR (n<>1) OR (names[2]<>'unchanged') THEN RETURN 0 ENDIF "
+             "OPEN FILE probe('RB',names[1]) READ probe(chosen) CLOSE FILE probe "
+             "DELETE_FILE(scratch_name,FALSE,code) IF code<>0 THEN RETURN 0 ENDIF RETURN chosen"),
+            ('move-print', '', 'VAR code,chosen:INTEGER',
+             "OPEN FILE probe('WO','RD:jobs/choice.txt') WRITE probe(pick(early)::2,CR) CLOSE FILE probe "
+             "MOVE_FILE('RD:jobs/choice.txt',code) IF code<>0 THEN RETURN 0 ENDIF "
+             "PRINT_FILE('FR:jobs/choice.txt',FALSE,code) IF code<>0 THEN RETURN 0 ENDIF "
+             "OPEN FILE probe('RO','FR:jobs/choice.txt') READ probe(chosen::2,CR) CLOSE FILE probe "
+             "DELETE_FILE('FR:jobs/choice.txt',FALSE,code) IF code<>0 THEN RETURN 0 ENDIF RETURN chosen"),
+            ('compare-report', '', 'VAR count,code:INTEGER',
+             "OPEN FILE probe('WB','left.bin') WRITE probe(1::2) CLOSE FILE probe "
+             "OPEN FILE probe('WB','right.bin') WRITE probe(pick(early)::2) CLOSE FILE probe "
+             "OPEN FILE probe('WB','report.bin') COMPARE_FILE('left.bin','right.bin',probe,FALSE,count,code) "
+             'IF (code<>0) OR (GET_FILE_POS(probe)=0) THEN RETURN 0 ENDIF CLOSE FILE probe RETURN count+1'),
+        ):
+            library = self.module(
+                'LIB', routines=f'{pick} {helpers} {signature} {storage} BEGIN visits=visits+1 {body} END slot_for',
+            )
+            for early, expected in ((True, 73), (False, 97)):
+                with self.subTest(case=case, early=early):
+                    target = self.folder / f'file-selector-named-{case}-{early}.run.json'
+                    files = {'data-a': {'hex': '2900000049000000'}, 'data-z': {'hex': '5300000061000000'}}
+                    variables = [dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early)]
+                    doc = create_project_document(
+                        [main, library], target, entry='MAIN', discover=True, context=dict(files=files, variables=variables),
+                    )
+                    report = doc['inputs']['template']['discovery']
+                    self.assertTrue(report['complete'], [row['code'] for row in report['unresolved']])
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('EARLY', 'required')])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['VISITS'], values['POSITION_AFTER'], values['RESULT']), (3, 4, expected))
+
+    def test_linked_file_index_keeps_named_outcomes_with_their_files(self):
+        signature = 'ROUTINE slot_for:INTEGER'
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    "IF early THEN OPEN FILE seed('WB','preferred.bin') WRITE seed(1) CLOSE FILE seed ENDIF "
+                    'mark=separator() READ bank[slot_for()](result) CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR early:BOOLEAN seed:FILE bank:ARRAY[2] OF FILE mark,result:INTEGER',
+            'ROUTINE separator:INTEGER BEGIN RETURN 0 END separator ' + signature + ' FROM LIB',
+        )
+        for case, storage, body in (
+            ('optional-copy', 'VAR code,chosen:INTEGER probe:FILE',
+             "COPY_FILE('preferred.bin','selected.bin',FALSE,FALSE,code) "
+             "IF code=0 THEN OPEN FILE probe('RB','selected.bin') READ probe(chosen) CLOSE FILE probe RETURN chosen ENDIF "
+             'RETURN 2'),
+            ('optional-list', 'VAR names:ARRAY[2] OF STRING[24] n,code,chosen:INTEGER probe:FILE',
+             "FILE_LIST('preferred*.bin',0,0,names,n,code) IF code<>0 THEN RETURN 0 ENDIF "
+             "IF n=1 THEN OPEN FILE probe('RB',names[1]) READ probe(chosen) CLOSE FILE probe RETURN chosen ENDIF "
+             'RETURN 2'),
+        ):
+            library = self.module('LIB', routines=f'{signature} {storage} BEGIN {body} END slot_for')
+            target = self.folder / f'file-selector-named-{case}.run.json'
+            doc = create_project_document(
+                [main, library], target, entry='MAIN', discover=True,
+                context={'files': {'data-a': {'hex': '29000000'}, 'data-z': {'hex': '53000000'}}},
+            )
+            report = doc['inputs']['template']['discovery']
+            self.assertTrue(report['complete'], [row['code'] for row in report['unresolved']])
+            self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('EARLY', 'required')])
+            for early, expected in ((True, 41), (False, 83)):
+                with self.subTest(case=case, early=early):
+                    runner.save_input_value(target, ('variable', 'MAIN', 'EARLY'), 'BOOLEAN', json.dumps(early),
+                                            expected=target.read_bytes())
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['RESULT'], expected)
+
     def test_linked_file_index_preserves_structured_selector_facts(self):
         signature = 'ROUTINE slot_for(value:STRING[4]; count:INTEGER):INTEGER'
         choose_limit = "IF value='A' THEN remaining=1 ELSE remaining=2 ENDIF"
@@ -7952,6 +8047,8 @@ class SavedProjectTests(unittest.TestCase):
             ('READ bank[1](slots[sample()]) RETURN 1', 'PAUSE ', 2),
             ('WRITE bank[1](sample()) RETURN 1', '', 4),
             ('WRITE bank[1](sample()) RETURN 1', 'PAUSE ', 2),
+            ("COPY_FILE(make_name(),'copied',FALSE,FALSE,i) RETURN 1", '', 4),
+            ("COPY_FILE(make_name(),'copied',FALSE,FALSE,i) RETURN 1", 'PAUSE ', 2),
             ('USING route DO IF UNINIT(selected) THEN RETURN 1 ENDIF ENDUSING RETURN 1', '', 2),
             ('RETURN sample() AND 1', '', 4),
             ('RETURN sample() AND 1', 'PAUSE ', 2),
@@ -7995,6 +8092,7 @@ class SavedProjectTests(unittest.TestCase):
                     f'ROUTINE make_array:ARRAY[1] OF INTEGER VAR cell:ARRAY[1] OF INTEGER '
                     f'BEGIN {pause}cell[1]=1 RETURN cell END make_array '
                     f'ROUTINE make_path:route_t VAR v:route_t BEGIN {pause}RETURN v END make_path '
+                    f"ROUTINE make_name:STRING[8] BEGIN {pause}RETURN 'payload' END make_name "
                     f'ROUTINE make_queues:ARRAY[1] OF QUEUE_TYPE VAR v:ARRAY[1] OF QUEUE_TYPE '
                     f'BEGIN {pause}RETURN v END make_queues '
                     f'ROUTINE make_routes:ARRAY[1] OF route_t VAR v:ARRAY[1] OF route_t '

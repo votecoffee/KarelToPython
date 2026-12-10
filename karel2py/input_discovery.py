@@ -5598,7 +5598,7 @@ class _Analyzer(TeachDiscovery):
                 self.collect_task_predicate_value(frame.result_cases, None, None, child)
                 continue
             if isinstance(frame, _TaskNamedFile):
-                result = self.next_task_named_file(blocks, child, scope, frame)
+                result = self.next_task_named_file(blocks, child, rules, scope, frame)
                 if result is not None:
                     return result
                 continue
@@ -6824,7 +6824,7 @@ class _Analyzer(TeachDiscovery):
                         selection_target, (_TaskPathQuery, _TaskArguments, _TaskArrayLength,
                                            _TaskPathEdit, _TaskPathCopy, _TaskPathAssignment, _TaskCollectionValue))
                     file_selection = file_task_storage(location.spec) and isinstance(
-                        selection_target, (_TaskArguments, _TaskArrayLength))
+                        selection_target, (_TaskArguments, _TaskArrayLength, _TaskNamedFile))
                     if (not file_only or location.path_slot is not None or location.retains_path_record
                             or not (task_data_storage(location.root_spec) or queue_selection
                                     or path_selection or file_selection)):
@@ -6872,7 +6872,8 @@ class _Analyzer(TeachDiscovery):
             branch or isinstance(consumer, dict) and consumer['kind'] == 'for'
             or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
                                      _TaskAssignment, _TaskRepeatCapture, _TaskPathEdit, _TaskPathCopy,
-                                     _TaskPathAssignment, _TaskPathQuery, _TaskQueueCall, _TaskQueueAssignment))
+                                     _TaskPathAssignment, _TaskPathQuery, _TaskQueueCall, _TaskQueueAssignment,
+                                     _TaskNamedFile))
             or isinstance(consumer, (_TaskRead, _TaskWrite)) and consumer.file_key is not None)
         if index_arithmetic and not (file_receiver or checked_storage or selector_step):
             return None
@@ -7279,7 +7280,7 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             self.consume_task_value(blocks, flow, pending.consumer, _merged_value(results.values, ['INTEGER']))
 
-    def next_task_named_file(self, blocks, flow, scope, pending):
+    def next_task_named_file(self, blocks, flow, rules, scope, pending):
         self.tick()
         node, values = pending.node, pending.values
         args = node['args']
@@ -7314,12 +7315,12 @@ class _Analyzer(TeachDiscovery):
                 backend = getattr(self.saved_bindings, 'memory_files', None)
                 if node['value'] == 'FILE_LIST':
                     blocks.pop()
-                    return self.apply_task_file_list(blocks, scope, node, operands, status, flow, backend, outputs)
+                    return self.apply_task_file_list(blocks, rules, node, operands, status, flow, backend, outputs)
                 elif node['value'] == 'COMPARE_FILE':
                     code = self.apply_task_file_comparison(node, operands, status, flow, backend, outputs)
                 else:
                     blocks.pop()
-                    return self.apply_task_file_management(blocks, scope, node, operands, status, flow, backend, outputs)
+                    return self.apply_task_file_management(blocks, rules, node, operands, status, flow, backend, outputs)
         except (rt.KarelRuntimeError, ValueError):
             raise _TaskOrderUnknown() from None
         self.write(status, code if isinstance(code, _Value) else _Value(code, spec=['INTEGER']), flow, node)
@@ -7339,7 +7340,7 @@ class _Analyzer(TeachDiscovery):
             alternatives.append(choices)
         return product(*alternatives)
 
-    def apply_task_file_management(self, blocks, scope, node, operands, status, flow, backend, outputs):
+    def apply_task_file_management(self, blocks, rules, node, operands, status, flow, backend, outputs):
         outcomes = []
         for operands_case in self.bounded_task_operand_cases(operands):
             self.tick(len(outputs.handles) + len(outputs.sizes))
@@ -7366,10 +7367,13 @@ class _Analyzer(TeachDiscovery):
                 publish(outcome, branch)
                 yield (), branch, set()
 
+        selector = self.task_predicate_call(blocks, file_only=True)
+        if selector is not None:
+            return self.run_task_predicate_returns(blocks, flow, rules, cases(), *selector)
         window = self.task_file_outcome_window(blocks)
-        return self.run_task_file_outcomes(blocks, flow, scope, window, cases())
+        return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
 
-    def apply_task_file_list(self, blocks, scope, node, operands, status, flow, backend, outputs):
+    def apply_task_file_list(self, blocks, rules, node, operands, status, flow, backend, outputs):
         *controls, names, count = operands
         if count.key == status.key:
             raise _TaskOrderUnknown()
@@ -7396,11 +7400,6 @@ class _Analyzer(TeachDiscovery):
         if len(pages) == 1:
             publish(next(iter(pages)), flow)
             return None
-        window = self.task_file_outcome_window(blocks)
-        if window is None:
-            self.apply_service_cases(flow, pages, publish)
-            return None
-
         def cases():
             for page, presence in pages.items():
                 branch = flow.copy()
@@ -7408,7 +7407,14 @@ class _Analyzer(TeachDiscovery):
                 publish(page, branch)
                 yield (), branch, set()
 
-        return self.run_task_file_outcomes(blocks, flow, scope, window, cases())
+        selector = self.task_predicate_call(blocks, file_only=True)
+        if selector is not None:
+            return self.run_task_predicate_returns(blocks, flow, rules, cases(), *selector)
+        window = self.task_file_outcome_window(blocks)
+        if window is None:
+            self.apply_service_cases(flow, pages, publish)
+            return None
+        return self.run_task_file_outcomes(blocks, flow, rules, window, cases())
 
     def task_file_outcome_window(self, blocks):
         checked_entry = self.checked_entry_segment and len(self.task_roots) == 1

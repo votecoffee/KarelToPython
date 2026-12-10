@@ -1268,6 +1268,13 @@ transfers. A read through a borrowed handle advances the caller's
 cursor. A helper that reaches an unavailable endpoint or can suspend
 during a transfer leaves discovery partial.
 
+Selector helpers can also use the checked named-file services, including
+copy, rename, delete, move, listing, and comparison. When a file can be
+present or absent, discovery keeps each result code, listing page, and
+file update with its branch through the outer FILE operation. A helper
+can open the copied file after a successful copy, or choose a fallback
+when the source is absent. Existing memory-file and case budgets apply.
+
 Checked scalar selectors can use
 `SELECT` and bounded `FOR`, `WHILE`, or `REPEAT` loops. Scalar assignments
 can target typed array cells and record fields. A bounded `FOR` can use an

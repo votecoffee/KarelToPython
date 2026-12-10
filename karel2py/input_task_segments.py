@@ -474,6 +474,27 @@ def _selector_file_procedure(scope, call):
     )
 
 
+def _selector_named_file_procedure(scope, call):
+    if not named_file_task_procedure(scope.plan, call):
+        return False
+    for operand, (mode, kind) in zip(call['args'], call['signature'], strict=True):
+        if kind == 'FILE':
+            if not _selector_file_reference(scope, operand):
+                return False
+        elif mode in ('r', 'o'):
+            storage = _selector_storage_schema(scope, operand)
+            if not storage or not task_data_storage(storage):
+                return False
+            spec = scope.reference_schema(operand, staged=True)
+            if kind == 'STRING_ARRAY':
+                shape, member = array_dimensions(spec)
+                if len(shape) != 1 or not member or member[0] != 'STRING':
+                    return False
+            elif spec != ['INTEGER']:
+                return False
+    return True
+
+
 def _selector_file_statement_operands(scope, statement, tick):
     kind, args = statement['kind'], statement['args']
     receiver, *tail = args
@@ -571,7 +592,8 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         if interface is None:
             if procedure:
                 if not (_selector_queue_call(scope, node) or selector_path_edit(scope, node)
-                        or _selector_path_copy(scope, node) or _selector_file_procedure(scope, node)):
+                        or _selector_path_copy(scope, node) or _selector_file_procedure(scope, node)
+                        or _selector_named_file_procedure(scope, node)):
                     return False
             elif not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
                       or _selector_file_query(scope, node) or _selector_uninit(scope, node)
