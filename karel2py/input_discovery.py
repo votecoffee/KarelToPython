@@ -39,7 +39,7 @@ from .input_task_segments import (
     BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, NAMED_VARIABLE_CALLS, REGISTER_SERVICES,
     STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
     TaskHandoffBranchWait, TaskHandoffCaseLabel, TaskHandoffForExit, TaskHandoffLoopTest,
-    TaskHandoffReturn, TaskHandoffUsingExit, TaskPauseCapture,
+    TaskHandoffReturn, TaskHandoffUsingExit, TaskPauseCapture, TaskUsingFrame,
     bank_call_plan, bank_task_plan, bind_condition_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_selector_result, file_task_signature, file_task_storage,
@@ -222,14 +222,6 @@ class _TaskLoop:
     values: range | None = None
     repeat_predicate: dict | None = None
     staged_repeat_test: bool = False
-
-
-@dataclass(frozen=True)
-class _TaskUsing:
-    node: dict
-    owner: str
-    bindings: tuple[_Location, ...] = ()
-    entered: bool = False
 
 
 @dataclass(frozen=True)
@@ -566,7 +558,7 @@ _TaskValueConsumer = (dict | _TaskSelect | _TaskFixedSelect | _TaskForHeader | _
                       _TaskCollectionWrite |
                       _TaskFile | _TaskRead | _TaskPathRead | _TaskPathService |
                       _TaskPathAssignment | _TaskPathQuery |
-                      _TaskQueueAssignment | _TaskQueueUninit | _TaskDataUninit | _TaskUsing)
+                      _TaskQueueAssignment | _TaskQueueUninit | _TaskDataUninit | TaskUsingFrame)
 
 
 @dataclass(frozen=True)
@@ -598,7 +590,7 @@ class _TaskRoutine:
 @dataclass(frozen=True)
 class _PausedTaskPath:
     flow: '_Flow'
-    continuation: tuple[tuple[list, int] | _TaskLoop | _TaskUsing | _TaskRoutine | _TaskExpression | _TaskSelection |
+    continuation: tuple[tuple[list, int] | _TaskLoop | TaskUsingFrame | _TaskRoutine | _TaskExpression | _TaskSelection |
                         _TaskRead | _TaskWrite | _TaskServiceCall | _TaskFile | _TaskPathService, ...] = ()
 
 
@@ -608,7 +600,7 @@ class _Suspension:
                   _TaskForHeader | _TaskExpression | _TaskArguments | _TaskSelection | _TaskWrite |
                   _TaskServiceCall | _TaskPortAccess | _TaskCollectionWrite | _TaskFile | _TaskRead |
                   _TaskPathRead | _TaskPathService |
-                  _TaskUsing, ...]
+                  TaskUsingFrame, ...]
     flow: '_Flow'
     path_outcomes: tuple[_PausedTaskPath, ...] = ()
     # Set when a synchronized handoff proves that the caller reached this pause.
@@ -1393,7 +1385,7 @@ class _Analyzer(TeachDiscovery):
                 yield ref
         for frame in self.task_blocks:
             self.tick()
-            if isinstance(frame, _TaskUsing):
+            if isinstance(frame, TaskUsingFrame):
                 captures = frame.bindings
             elif isinstance(frame, _TaskArguments):
                 captures = frame.actuals
@@ -5727,17 +5719,22 @@ class _Analyzer(TeachDiscovery):
         else:
             return cases, None, None
         target = task_pause_wait_target(branch_wait.waiter)
-        numbers = self.task_handoff_selector_numbers(target, cases, private_reads=True)
+        active = self.task_blocks
+        self.task_blocks = (*active, *branch_wait.continuation)
+        try:
+            numbers = self.task_handoff_selector_numbers(target, cases, private_reads=True)
+        finally:
+            self.task_blocks = active
         return cases, numbers, branch_wait
 
     def task_handoff_preparation_window(self, steps, cases, check_waits):
         if not check_waits:
             return self.task_handoff_preparation_cases(steps, cases), None
         for step in steps:
-            if isinstance(step, dict) and step['kind'] in ('if', 'select'):
+            if isinstance(step, dict) and step['kind'] in ('if', 'select', 'using'):
                 self.tick()
-                arms = self.task_handoff_branch_arms(step, cases)
-                cases, branch_wait = self.task_handoff_branch_cases(step, arms, check_waits=True)
+                outcomes = self.task_handoff_nested_wait_paths(step, cases, depth=0)
+                cases, branch_wait = self.task_handoff_wait_cases(step, outcomes)
                 if branch_wait is not None:
                     return cases, branch_wait
             else:
@@ -5765,7 +5762,7 @@ class _Analyzer(TeachDiscovery):
     def task_handoff_cleanup(self, steps, flows):
         for step in steps:
             if isinstance(step, TaskHandoffUsingExit):
-                using = self.task_handoff_pop_scope(lambda frame: isinstance(frame, _TaskUsing)
+                using = self.task_handoff_pop_scope(lambda frame: isinstance(frame, TaskUsingFrame)
                                                     and frame.owner == step.owner)
                 for branch in flows:
                     self.tick()
@@ -5885,6 +5882,9 @@ class _Analyzer(TeachDiscovery):
                 paths = self.task_handoff_assignment_paths(step, cases)
             elif step['kind'] in ('if', 'select'):
                 paths = self.task_handoff_branch_paths(step, cases, depth)
+            elif step['kind'] == 'using':
+                paths = ((branch, observed) for branch, observed, _ in
+                         self.task_handoff_using_paths(step, cases, depth=depth, check_waits=False))
             elif step['kind'] == 'for':
                 paths = self.task_handoff_for_paths(step, cases, depth)
             elif step['kind'] in ('while', 'repeat'):
@@ -5969,9 +5969,12 @@ class _Analyzer(TeachDiscovery):
             cases = (outcome for body, branch, observed in arms
                      for outcome in self.task_handoff_preparation_cases(body, [(branch, observed)], depth=1))
             return self.task_handoff_bounded_paths(cases), None
-        outcomes = self.task_handoff_bounded_paths(
-            outcome for body, branch, observed in arms
-            for outcome in self.task_handoff_arm_wait_paths(body, [(branch, observed)], depth=1))
+        outcomes = (outcome for body, branch, observed in arms
+                    for outcome in self.task_handoff_arm_wait_paths(body, [(branch, observed)], depth=1))
+        return self.task_handoff_wait_cases(origin, outcomes)
+
+    def task_handoff_wait_cases(self, origin, paths):
+        outcomes = self.task_handoff_bounded_paths(paths)
         continuation = outcomes[0][2]
         wait = TaskHandoffBranchWait(origin, continuation) if continuation else None
         for _, _, position in outcomes[1:]:
@@ -5991,9 +5994,8 @@ class _Analyzer(TeachDiscovery):
                 for branch, observed in cases:
                     yield branch, observed, ((body, position),)
                 return
-            if step['kind'] in ('if', 'select'):
-                outcomes = (outcome for arm, branch, observed in self.task_handoff_branch_arms(step, cases)
-                            for outcome in self.task_handoff_arm_wait_paths(arm, [(branch, observed)], depth=depth + 1))
+            if step['kind'] in ('if', 'select', 'using'):
+                outcomes = self.task_handoff_nested_wait_paths(step, cases, depth=depth)
                 resumed = []
                 for branch, observed, continuation in self.task_handoff_bounded_paths(outcomes):
                     if continuation:
@@ -6007,6 +6009,96 @@ class _Analyzer(TeachDiscovery):
                 cases = self.task_handoff_preparation_cases((step,), cases, depth=depth)
         for branch, observed in cases:
             yield branch, observed, ()
+
+    def task_handoff_nested_wait_paths(self, step, cases, *, depth):
+        if step['kind'] == 'using':
+            yield from self.task_handoff_using_paths(step, cases, depth=depth, check_waits=True)
+        else:
+            for body, branch, observed in self.task_handoff_branch_arms(step, cases):
+                yield from self.task_handoff_arm_wait_paths(body, [(branch, observed)], depth=depth + 1)
+
+    def task_handoff_using_paths(self, step, cases, *, depth, check_waits):
+        frame = self.new_task_using_frame(step)
+        active = self.task_blocks
+        for using, branch, observed in self.task_handoff_using_bindings(frame, cases):
+            self.task_blocks = (*active, using)
+            try:
+                if check_waits:
+                    outcomes = self.task_handoff_bounded_paths(
+                        self.task_handoff_arm_wait_paths(step['body'], [(branch, observed)], depth=depth + 1))
+                else:
+                    outcomes = [(candidate, inputs, ()) for candidate, inputs in self.task_handoff_preparation_cases(
+                        step['body'], [(branch, observed)], depth=depth + 1)]
+            finally:
+                self.task_blocks = active
+            for candidate, inputs, continuation in outcomes:
+                if continuation:
+                    yield candidate, inputs, (using, *continuation)
+                else:
+                    self.close_task_using(candidate, using)
+                    yield candidate, inputs, ()
+
+    def task_handoff_using_bindings(self, frame, cases):
+        node = frame.node
+        if any(mode != 'storage_reference' for _, mode in node['using_captures']):
+            raise _TaskOrderUnknown()
+        bindings = [(frame, flow, required) for flow, required in cases]
+        for selector in node['args']:
+            paths = (path for using, flow, required in bindings
+                     for path in self.task_handoff_using_reference_paths(selector, using, flow, required))
+            bindings = self.task_handoff_bounded_paths(paths)
+        return [(replace(using, entered=True), branch, observed) for using, branch, observed in bindings]
+
+    def task_handoff_using_reference_paths(self, node, using, flow, required):
+        root = node
+        selectors = []
+        while root['kind'] in ('field', 'index', 'group'):
+            self.tick()
+            if root['kind'] == 'index':
+                selectors.append(root['args'][1:])
+            root = root['args'][0]
+        if root['kind'] not in ('name', 'using_ref'):
+            raise _TaskOrderUnknown()
+        expressions = tuple(chain.from_iterable(reversed(selectors)))
+        if expressions:
+            checked = self.task_handoff_guard_indices(expressions)
+            paths = self.task_handoff_expression_paths(expressions, checked, [(flow, required)])
+        else:
+            paths = (((), flow, required),)
+        for values, branch, observed in paths:
+            candidate = branch.copy()
+            captured = self.task_handoff_using_reference(node, using, candidate, values)
+            yield captured, candidate, observed
+
+    def task_handoff_using_reference(self, node, using, flow, values):
+        # Subscripts are already checked and cannot mutate storage. Use the same
+        # reference selection and PATH rules as ordinary staged USING entry.
+        samples = iter(values)
+        blocks = [using]
+        self.start_task_selection(blocks, flow, node, using)
+        while len(blocks) > 1:
+            selection = blocks[-1]
+            if selection.selectors and selection.selectors[0]['kind'] == 'index':
+                count = len(selection.selectors[0]['args']) - 1
+                indices = tuple(islice(samples, count))
+                if len(indices) != count:
+                    raise _TaskOrderUnknown()
+                selection = replace(selection, indices=indices)
+                blocks[-1] = selection
+            self.next_task_selection(blocks, flow, None, selection)
+        captured, = blocks
+        loc = captured.bindings[-1]
+        if loc.path_slot is not None:
+            raise _TaskOrderUnknown()
+        if path_task_storage(loc.root_spec):
+            self.task_private_path_using_binding(loc, node, flow)
+        else:
+            shared = self.shared_named_storage()
+            if (not task_data_storage(loc.root_spec) or
+                    any((*loc.key[:3], loc.parts[:depth]) in shared.aggregates
+                        for depth in range(len(loc.parts) + 1))):
+                raise _TaskOrderUnknown()
+        return captured
 
     def task_handoff_branch_paths(self, step, cases, depth):
         for body, candidate, observed in self.task_handoff_branch_arms(step, cases):
@@ -6638,7 +6730,7 @@ class _Analyzer(TeachDiscovery):
                 returning = None
                 cleanup.clear()
                 continue
-            if isinstance(frame, _TaskUsing) and frame.entered:
+            if isinstance(frame, TaskUsingFrame) and frame.entered:
                 if any(not (task_data_storage(loc.root_spec)
                             or path_task_storage(loc.root_spec) and task_data_storage(loc.spec))
                        for loc in frame.bindings):
@@ -6887,7 +6979,7 @@ class _Analyzer(TeachDiscovery):
             if isinstance(frame, _TaskLoop):
                 self.next_task_iteration(blocks, child, scope, frame)
                 continue
-            if isinstance(frame, _TaskUsing):
+            if isinstance(frame, TaskUsingFrame):
                 self.next_task_using(blocks, child, scope, frame)
                 continue
             body, index = frame
@@ -8176,7 +8268,7 @@ class _Analyzer(TeachDiscovery):
                             selection_target, (_TaskPathQuery, _TaskArguments, _TaskArrayLength,
                                                _TaskPathService, _TaskPathAssignment, _TaskCollectionValue,
                                                _TaskPathRead, _TaskRead, _TaskCollectionWrite, _TaskAssignment,
-                                               _TaskUsing)))
+                                               TaskUsingFrame)))
                     file_selection = file_task_storage(location.spec) and isinstance(
                         selection_target, (_TaskArguments, _TaskArrayLength, _TaskServiceCall))
                     if (not file_only or location.path_slot is not None or location.retains_path_record
@@ -8226,7 +8318,7 @@ class _Analyzer(TeachDiscovery):
         branch = isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')
         selector_step = file_only and (
             branch or isinstance(consumer, dict) and consumer['kind'] == 'for'
-            or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
+            or isinstance(consumer, (TaskUsingFrame, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
                                      _TaskAssignment, _TaskRepeatCapture, _TaskPathService,
                                      _TaskPathAssignment, _TaskPathQuery, _TaskServiceCall, _TaskQueueAssignment,
                                      _TaskPathRead, _TaskCollectionWrite, _TaskPortAccess))
@@ -8608,11 +8700,7 @@ class _Analyzer(TeachDiscovery):
             self.start_task_file(blocks, flow, scope, node)
             return
         if kind == 'using':
-            captures = node.get('using_captures')
-            if not captures or len(captures) != len(args):
-                raise _TaskOrderUnknown()
-            self.serial += 1
-            blocks.append(_TaskUsing(node, '@USING:' + str(self.serial)))
+            blocks.append(self.new_task_using_frame(node))
             return
         if kind in STRUCTURED_LOOPS and scope.loop(node):
             if kind == 'for':
@@ -9012,7 +9100,7 @@ class _Analyzer(TeachDiscovery):
 
     def resumable_task_path(self, blocks):
         for block in blocks:
-            if isinstance(block, (tuple, _TaskLoop, _TaskUsing, _TaskWrite, _TaskServiceCall, _TaskPathService)):
+            if isinstance(block, (tuple, _TaskLoop, TaskUsingFrame, _TaskWrite, _TaskServiceCall, _TaskPathService)):
                 continue
             if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection, _TaskFile))
                     and self.resumable_task_operand(block)):
@@ -9298,12 +9386,19 @@ class _Analyzer(TeachDiscovery):
         blocks.pop()
         self.capture_task_read_leaves(blocks, records, flow)
 
+    def new_task_using_frame(self, node):
+        captures = node.get('using_captures')
+        if not captures or len(captures) != len(node['args']):
+            raise _TaskOrderUnknown()
+        self.serial += 1
+        return TaskUsingFrame(node, '@USING:' + str(self.serial))
+
     def task_using_scopes(self):
         for frame in reversed(self.task_blocks):
             self.tick()
             if isinstance(frame, _TaskRoutine):
                 break
-            if isinstance(frame, _TaskUsing) and frame.entered:
+            if isinstance(frame, TaskUsingFrame) and frame.entered:
                 yield frame
 
     def task_using_location(self, node, flow, *, capture_node=False):
@@ -11067,7 +11162,7 @@ class _Analyzer(TeachDiscovery):
             if root['kind'] != 'group':
                 selectors.append(root)
             root = root['args'][0]
-        forwarding = isinstance(consumer, (_TaskArguments, _TaskUsing)) and not reading and not selectors
+        forwarding = isinstance(consumer, (_TaskArguments, TaskUsingFrame)) and not reading and not selectors
         loc = self.locate(root, flow, True, capture_node=forwarding)
         if (loc is None or loc.kind not in ('variable', 'local', 'predefined-file') or loc.named_data
                 or flow.stopped or flow.opaque):
@@ -11084,7 +11179,7 @@ class _Analyzer(TeachDiscovery):
                 and not isinstance(consumer, (_TaskArguments, _TaskCollectionWrite, _TaskRead, _TaskPathRead,
                                               _TaskPathQuery, _TaskPathAssignment, _TaskPathService,
                                               _TaskCollectionValue,
-                                              _TaskUsing))):
+                                              TaskUsingFrame))):
             raise _TaskOrderUnknown()
         checked_file_receiver = bool(
             selectors and isinstance(consumer, _TaskFile) and consumer.key is None
@@ -11249,7 +11344,7 @@ class _Analyzer(TeachDiscovery):
 
     def finish_task_selection(self, blocks, flow, selection):
         loc, consumer = selection.location, selection.consumer
-        passing_slot = (isinstance(consumer, (_TaskArguments, _TaskUsing))
+        passing_slot = (isinstance(consumer, (_TaskArguments, TaskUsingFrame))
                         and not selection.reading and loc.path_slot is not None)
         if not passing_slot and self.variable_path_storage(loc, flow, False) is not True:
             raise _TaskOrderUnknown()
@@ -11272,7 +11367,7 @@ class _Analyzer(TeachDiscovery):
                 self.consume_task_value(blocks, flow, consumer, value)
         elif isinstance(consumer, _TaskRepeatCapture):
             self.consume_task_value(blocks, flow, consumer, loc)
-        elif isinstance(consumer, _TaskUsing):
+        elif isinstance(consumer, TaskUsingFrame):
             loc = self.capture_task_using_reference(loc, selection.node, flow)
             blocks[-1] = replace(consumer, bindings=(*consumer.bindings, loc))
         elif isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_FILE_SIGNATURES:
@@ -11797,7 +11892,7 @@ class _Analyzer(TeachDiscovery):
             frame = blocks.pop()
             if isinstance(frame, _TaskLoop) and frame.counter is not None:
                 self.clear_task_counter(frame.counter, frame.node, flow)
-            elif isinstance(frame, _TaskUsing):
+            elif isinstance(frame, TaskUsingFrame):
                 self.close_task_using(flow, frame)
         blocks[-1] = replace(blocks[-1], result=value)
 
@@ -11830,7 +11925,7 @@ class _Analyzer(TeachDiscovery):
                 self.capture_task_write_aggregate(blocks, consumer, value)
             else:
                 blocks[-1] = replace(consumer, values=(*consumer.values, value))
-        elif isinstance(consumer, _TaskUsing):
+        elif isinstance(consumer, TaskUsingFrame):
             if not isinstance(value, _Value):
                 raise _TaskOrderUnknown()
             if value.spec and value.spec[0] == 'PATH':

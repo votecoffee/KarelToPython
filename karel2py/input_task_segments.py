@@ -2,6 +2,10 @@
 
 from dataclasses import dataclass
 from itertools import chain, islice
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .input_discovery import _Location
 
 from . import runtime as rt
 from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, NUMERIC_REGISTER_SIGNATURES, RECORD_TYPES
@@ -97,9 +101,17 @@ class TaskHandoffReturn:
 
 
 @dataclass(frozen=True)
+class TaskUsingFrame:
+    node: dict
+    owner: str
+    bindings: 'tuple[_Location, ...]' = ()
+    entered: bool = False
+
+
+@dataclass(frozen=True)
 class TaskHandoffBranchWait:
     origin: dict | TaskHandoffReturn
-    continuation: tuple[tuple[list, int], ...]
+    continuation: tuple[tuple[list, int] | TaskUsingFrame, ...]
     number: int | None = None
 
     @property
@@ -110,9 +122,19 @@ class TaskHandoffBranchWait:
     def same_site(self, other):
         return (other is not None and self.origin is other.origin
                 and len(self.continuation) == len(other.continuation)
-                and all(body is other_body and position == other_position
-                        for (body, position), (other_body, other_position)
-                        in zip(self.continuation, other.continuation)))
+                and all(self.same_frame(frame, other_frame)
+                        for frame, other_frame in zip(self.continuation, other.continuation)))
+
+    @staticmethod
+    def same_frame(frame, other):
+        if isinstance(frame, TaskUsingFrame):
+            # A projected USING owns no temporary storage. Compare its captured references.
+            return isinstance(other, TaskUsingFrame) and frame.node is other.node and frame.bindings == other.bindings
+        if isinstance(other, TaskUsingFrame):
+            return False
+        body, position = frame
+        other_body, other_position = other
+        return body is other_body and position == other_position
 
 
 @dataclass
@@ -159,7 +181,7 @@ def _has_branch_pause_wait(node, tick):
     while pending:
         node = pending.pop()
         tick()
-        if node['kind'] in ('if', 'select'):
+        if node['kind'] in ('if', 'select', 'using'):
             pending.extend(child for body in _branches(node) for child in body)
         elif task_pause_wait_target(node) is not None:
             return True
@@ -193,13 +215,14 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
             if (step.get('geometry_assignment') or step.get('path_assignment_type')
                     or step['args'][0]['kind'] not in ('name', 'field', 'index', 'group')):
                 return branch_window
-        elif kind is not None and kind not in ('if', 'select') and kind not in STRUCTURED_LOOPS:
+        elif (kind is not None and kind not in ('if', 'select') and kind not in STRUCTURED_LOOPS
+              and not (allow_branch_waits and kind == 'using')):
             return branch_window
         preparation.append(step)
         depths.append(depth)
         if allow_branch_waits:
             returns_value = isinstance(step, TaskHandoffReturn)
-            branch = step.branch if returns_value else step if kind in ('if', 'select') else None
+            branch = step.branch if returns_value else step if kind in ('if', 'select', 'using') else None
             if branch is not None and _has_branch_pause_wait(branch, tick):
                 # A returned selector moves the wait to the caller's routine scope.
                 wait_depth = depth - returns_value

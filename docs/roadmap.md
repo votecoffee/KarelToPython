@@ -144,12 +144,13 @@ selector can be proved read-only. Explicit returns can unwind loops and
 clear private FOR counters before a caller waits. A wait can also follow
 the final known FOR iteration or a checked WHILE or REPEAT exit test.
 REPEAT retains its earlier EVAL samples when checking that exit.
-USING scopes over ordinary records and live private PATH headers and
-nodes can close before the wait. An early return keeps enclosing USING
-bindings active. A checked scalar selector can still use a captured
-private node whose position shifts. Detached records, shared or unresolved
-PATH topology, resource-bearing bindings, possible additional iterations,
-shared accesses while the child runs, and unchecked result consumers still
+Discovery can enter or leave a USING scope over a borrowed record before
+a pause wait, including nested scopes and live private PATH headers or
+nodes. A wait inside the scope retains the captured references for the
+rest of the block. Early returns restore the enclosing bindings.
+Computed captures during a new scope entry, detached records, shared or
+unresolved PATH topology, resource-bearing bindings, possible additional
+iterations, shared accesses while the child runs, and unchecked result consumers still
 block that proof. A terminal resume can also complete through nested
 procedure returns.
 At a statement boundary,
