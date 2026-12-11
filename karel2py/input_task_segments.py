@@ -84,7 +84,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick):
     for step in following:
         tick()
         if step['kind'] == 'wait':
-            selector = task_scalar_operand(task_pause_wait_target(step))
+            selector = task_pause_wait_target(step)
             return TaskHandoff(request, step, tuple(assignments), selector) if selector is not None else None
         if step['kind'] != 'assign' or step.get('geometry_assignment') or step.get('path_assignment_type'):
             return None

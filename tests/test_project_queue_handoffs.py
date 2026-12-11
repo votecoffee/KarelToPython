@@ -643,6 +643,69 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['TARGET'], 1)
 
+    def test_initial_pause_wait_accepts_a_stable_computed_task_number(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','targets[1]',1,s) SET_VAR(e,'MAIN','published',21,s) "
+                     "PAUSE SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        routine = 'ROUTINE get_target(slot_arg:INTEGER):INTEGER BEGIN RETURN slot_arg+1 END get_target'
+        library = self.module('LIB', '', routines=routine)
+        cases = (
+            ('assignment', '', 'slot=1 ', 'slot+1', ''),
+            ('private-array-cell', 'targets[2]=2 ', 'slot=2 ', 'targets[slot]', ''),
+            ('routine', 'slot=1 ', '', 'get_target(slot)', routine),
+            ('linked', 'slot=1 ', '', 'get_target(slot)', 'ROUTINE get_target(slot_arg:INTEGER):INTEGER FROM LIB'),
+            ('finite-index', 'bank[2,1]=2 bank[2,2]=2 IF choose THEN slot=1 ELSE slot=2 ENDIF ',
+             '', 'bank[2,slot]', ''),
+        )
+        for label, setup, preparation, expression, routines in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', f"{setup}RUN_TASK('CHILD',0,FALSE,FALSE,0,s) {preparation} "
+                            f"WAIT FOR PAUSE PROGRAM[{expression}] before=published "
+                            f"CONTINUE PROGRAM[{expression}] WAIT FOR PAUSE PROGRAM[{expression}] after=published "
+                            "IF (before<>21) OR (after<>42) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'VAR targets:ARRAY[2] OF INTEGER bank:ARRAY[2,2] OF INTEGER '
+                    'published,slot,s,before,after,bad,unused:INTEGER choose:BOOLEAN',
+                    routines,
+                )
+                target = self.folder / f'initial-computed-{label}.run.json'
+                modules = [main, child, library] if label == 'linked' else [main, child]
+                doc = create_project_document(modules, target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'] if label == 'finite-index' else [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['BEFORE'], values['AFTER']), (21, 42))
+
+    def test_initial_computed_wait_rejects_mutable_or_ambiguous_targets(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','targets[1]',1,s) SET_VAR(e,'MAIN','index_no',2,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        cases = (
+            ('mutable-cell', 'targets[1]=2 ', 'targets[1]'),
+            ('mutable-index', 'bank[1]=2 bank[2]=3 index_no=1 ', 'bank[index_no]'),
+            ('request-status', 's=2 ', 'ABS(s)'),
+            ('different-targets', 'bank[1]=2 bank[2]=3 IF choose THEN slot=1 ELSE slot=2 ENDIF ', 'bank[slot]'),
+        )
+        for label, setup, expression in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', f"{setup}RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[{expression}]",
+                    'VAR targets,bank:ARRAY[2] OF INTEGER index_no,slot,s:INTEGER choose:BOOLEAN',
+                )
+                target = self.folder / f'unproved-initial-computed-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
     def test_repeat_wait_preserves_the_observed_pause_in_the_fallback_scan(self):
         main = self.module(
             'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "

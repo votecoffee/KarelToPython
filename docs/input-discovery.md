@@ -99,9 +99,11 @@ same synchronized in-body pause without advancing the continuation or its
 FILE cursor. A later numbered wait can use finite scalar choices or a checked
 expression, including arithmetic, array lookups, and read-only local or
 linked routines, when every possible target is parked at entry or at a
-synchronized pause. An initial wait still requires review if a running child
-can change the task selector between samples. The wait can follow a child
-pause inside a statically chosen `IF` or `SELECT` branch.
+synchronized pause. For an initial computed wait, discovery accounts for the
+request's status write and intervening scalar assignments. Every result must
+identify the requested task. Reads of cells or array indices that can change
+while the child runs still require review. The wait can follow a child pause
+inside a statically chosen `IF` or `SELECT` branch.
 A continuation resumes within
 the same arm without reevaluating its condition or selector and rejoins the
 surrounding body when that arm ends. The wait can also follow pauses in

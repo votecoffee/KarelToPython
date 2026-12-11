@@ -114,8 +114,9 @@ launched in a routine that has returned. Repeated waits retain a synchronized
 in-body pause and its continuation, including after a handoff to another
 child. Bounded arithmetic, array lookups, and read-only routines can select
 a task for a later wait when every result identifies a proven current pause.
-An initial wait with a selector that the running child can change still
-requires review.
+An initial computed wait uses the caller's status and assignment effects
+before the wait, and requires one stable result matching the requested task.
+Shared selector reads by a wait for a running child still require review.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.

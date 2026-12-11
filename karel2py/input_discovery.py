@@ -5612,9 +5612,15 @@ class _Analyzer(TeachDiscovery):
         value = self.constant(value)
         return value is not UNKNOWN, value
 
-    def task_handoff_number(self, handoff, flow, status):
-        # The task request captures its inputs before it writes the status.
+    def task_handoff_number(self, handoff, flow, status, *, parked_entry):
+        selector = task_scalar_operand(handoff.selector)
+        if selector is None and not self.checked_entry_segment:
+            return UNKNOWN
+        # Preview the status write and straight-line assignments on a copy.
+        projected = flow.copy() if selector is None else None
         assigned = {status.key: UNKNOWN} if status is not None else {}
+        if projected is not None and status is not None:
+            self.write(status, _Value(), projected, handoff.request)
         for target, source in handoff.assignments:
             self.tick()
             output = self.task_handoff_slot(target)
@@ -5628,7 +5634,13 @@ class _Analyzer(TeachDiscovery):
                 except rt.KarelRuntimeError:
                     return UNKNOWN
             assigned[output.key] = UNKNOWN if value is rt.UNINITIALIZED else value
-        safe, number = self.task_handoff_value(handoff.selector, flow, assigned)
+            if projected is not None:
+                fact = assigned[output.key]
+                self.write(output, _Value(fact, complete=fact is not UNKNOWN, spec=output.spec), projected, target)
+        if projected is not None:
+            numbers = self.computed_task_numbers(handoff.selector, projected, private_reads=not parked_entry)
+            return next(iter(numbers)) if len(numbers) == 1 else UNKNOWN
+        safe, number = self.task_handoff_value(selector, flow, assigned)
         return number if safe else UNKNOWN
 
     def observe_current_task_wait(self, node, flow):
@@ -5639,12 +5651,9 @@ class _Analyzer(TeachDiscovery):
         if target is None:
             return False
         numbers = self.simple_pause_wait_numbers(target, flow)
-        if numbers:
-            if not all(self.task_has_current_pause(number, flow) for number in numbers):
-                return False
-        elif self.checked_entry_segment:
-            self.check_computed_pause_wait(target, flow)
-        else:
+        if not numbers and self.checked_entry_segment:
+            numbers = self.computed_task_numbers(target, flow)
+        if not numbers or not all(self.task_has_current_pause(number, flow) for number in numbers):
             return False
         self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', node)
         return True
@@ -5668,22 +5677,25 @@ class _Analyzer(TeachDiscovery):
         cursor = flow.paused_tasks.get(self.task_numbers[number - 1], UNKNOWN)
         return cursor is None or isinstance(cursor, _Suspension) and cursor.handoff_generation is not None
 
-    def check_computed_pause_wait(self, target, flow):
+    def computed_task_numbers(self, target, flow, *, private_reads=False):
         checked = self.task_guard_indices((target,))
         if checked is None:
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
         common = None
-        paths = self.task_guard_expression_paths((target,), plan, calls, projections, flow.copy(), set())
+        numbers = set()
+        paths = self.task_guard_expression_paths((target,), plan, calls, projections, flow.copy(), set(),
+                                                 private_reads=private_reads)
         for (value,), branch, observed in paths:
             if (branch.stopped or branch.opaque or branch.task_order_unknown
-                    or not value.complete or value.uninitialized
-                    or not self.task_has_current_pause(value.constant, branch)):
+                    or not value.complete or value.uninitialized or type(value.constant) is not int):
                 raise _TaskOrderUnknown()
+            numbers.add(value.constant)
             common = observed if common is None else common & observed
         if common is None:
             raise _TaskOrderUnknown()
         self.require_task_branch_inputs(common)
+        return numbers
 
     def matching_task_handoff(self, node, name, flow, status, *, parked_entry=False):
         handoff = self.task_handoff
@@ -5703,11 +5715,12 @@ class _Analyzer(TeachDiscovery):
         if handoff.waiter is None:
             return handoff
         # The running child can change shared storage between wait samples.
-        if shared.active and not parked_entry and handoff.selector['kind'] == 'name':
-            selector = self.task_handoff_slot(handoff.selector)
-            if selector is not None and shared.shares_cell(selector.key):
+        selector = task_scalar_operand(handoff.selector)
+        if shared.active and not parked_entry and selector is not None and selector['kind'] == 'name':
+            location = self.task_handoff_slot(selector)
+            if location is not None and shared.shares_cell(location.key):
                 return None
-        number = self.task_handoff_number(handoff, flow, status)
+        number = self.task_handoff_number(handoff, flow, status, parked_entry=parked_entry)
         if type(number) is int and 1 <= number <= len(self.task_numbers) and self.task_numbers[number - 1] == name:
             return handoff
         return None
@@ -6515,11 +6528,11 @@ class _Analyzer(TeachDiscovery):
                 self.refine_task_branch_value(branch, location, (value,))
             yield _Value(value, spec=location.spec), branch, observed
 
-    def task_guard_projected_paths(self, projection, source, calls, projections, flow, required):
+    def task_guard_projected_paths(self, projection, source, calls, projections, flow, required, *, private_reads=False):
         if isinstance(projection, GuardPortProjection):
             addresses = self.task_guard_expression_paths(
                 (projection.index,), projection.index_plan, calls, projections, flow, required,
-                keep_wide_integer_bounds=projection.index_key is not None)
+                keep_wide_integer_bounds=projection.index_key is not None, private_reads=private_reads)
             paths = (
                 (self.task_port_location(projection.port, number), branch, observed)
                 for (value,), branch, observed in addresses
@@ -6550,7 +6563,7 @@ class _Analyzer(TeachDiscovery):
                 elif kind == 'index' and parent.spec[0] == 'ARRAY':
                     index, plan = operand
                     for (selected,), candidate, inputs in self.task_guard_expression_paths(
-                            (index,), plan, calls, projections, branch, observed):
+                            (index,), plan, calls, projections, branch, observed, private_reads=private_reads):
                         value = selected.constant
                         if type(value) is not int:
                             raise _TaskOrderUnknown()
@@ -6565,9 +6578,11 @@ class _Analyzer(TeachDiscovery):
             paths = expanded
         return paths
 
-    def task_guard_read_paths(self, key, source, calls, projections, flow, required, *, keep_wide_integer_bounds=False):
+    def task_guard_read_paths(self, key, source, calls, projections, flow, required, *,
+                              keep_wide_integer_bounds=False, private_reads=False):
         if key in projections:
-            paths = self.task_guard_projected_paths(projections[key], source, calls, projections, flow, required)
+            paths = self.task_guard_projected_paths(projections[key], source, calls, projections,
+                                                    flow, required, private_reads=private_reads)
         else:
             location = self.task_select_location(source, flow)
             if location is None:
@@ -6578,17 +6593,20 @@ class _Analyzer(TeachDiscovery):
                 return
             paths = ((location, flow, required),)
         for location, branch, observed in paths:
+            if private_reads and self.shared_named_storage().shares_cell(location.key):
+                raise _TaskOrderUnknown()
             yield from self.task_guard_scalar_paths(
                 location, source, branch, observed, keep_wide_integer_bounds=keep_wide_integer_bounds)
 
-    def task_guard_binding_paths(self, reads, calls, projections, flow, required, *, keep_wide_integer_bounds=False):
+    def task_guard_binding_paths(self, reads, calls, projections, flow, required, *,
+                                 keep_wide_integer_bounds=False, private_reads=False):
         paths = [({}, flow, required)]
         for key, source in reads.items():
             expanded = []
             for bindings, branch, observed in paths:
                 for value, candidate, inputs in self.task_guard_read_paths(
                         key, source, calls, projections, branch, observed,
-                        keep_wide_integer_bounds=keep_wide_integer_bounds):
+                        keep_wide_integer_bounds=keep_wide_integer_bounds, private_reads=private_reads):
                     expanded.append((bindings | {key: value}, candidate, inputs))
                     if len(expanded) > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown()
@@ -6596,11 +6614,12 @@ class _Analyzer(TeachDiscovery):
         return paths
 
     def task_guard_expression_paths(self, expressions, plan, calls, projections, flow, required, *,
-                                    keep_wide_integer_bounds=False):
+                                    keep_wide_integer_bounds=False, private_reads=False):
         reads, short_circuit = plan
         if not short_circuit:
             for bindings, branch, observed in self.task_guard_binding_paths(
-                    reads, calls, projections, flow, required, keep_wide_integer_bounds=keep_wide_integer_bounds):
+                    reads, calls, projections, flow, required,
+                    keep_wide_integer_bounds=keep_wide_integer_bounds, private_reads=private_reads):
                 values = tuple(self.task_guard_index_value(expr, bindings, calls) for expr in expressions)
                 yield values, branch, observed
             return
@@ -6618,7 +6637,7 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown() from None
                 next_paths = []
                 for value, candidate, inputs in self.task_guard_read_paths(
-                        missing.key, missing.source, calls, projections, branch, observed):
+                        missing.key, missing.source, calls, projections, branch, observed, private_reads=private_reads):
                     next_paths.append((bindings | {missing.key: value}, candidate, inputs))
                     if completed + len(pending) + len(next_paths) > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown() from None
