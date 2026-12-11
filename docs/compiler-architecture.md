@@ -118,9 +118,10 @@ and discovery use one signature table for argument roles and types. The input
 contract preserves the checked signatures for numeric registers and generic
 services, including string registers and indirect ports. Discovery uses the
 same order in entry bodies, loops, and synchronized child slices. A pending
-bank call retains the arguments it already evaluated when an integral input
-routine pauses. The shared numeric and string banks carry their latest values
-and numeric type tags across the synchronized handoff.
+bank call retains the arguments it already evaluated when an input routine
+pauses. The signature admits checked STRING, REAL, and BOOLEAN inputs
+alongside integral ones. The shared numeric and string banks carry their
+latest values and numeric type tags across the synchronized handoff.
 
 The compiler and runtime use one signature table for QUEUE_TYPE procedures.
 Queue and bank calls share discovery's operand capture loop. Bounded
@@ -139,7 +140,10 @@ the selected descriptor while later inputs or writable outputs pause.
 Discovery checks cursor operations against the descriptor after argument
 capture. The compiler records the supplied operands of `SET_FILE_ATR`
 and discovery also accepts earlier contracts that include its defaulted
-value slot. Runtime and discovery share that default.
+value slot. Runtime and discovery share that default. The compiler and
+discovery also share the OPEN FILE operand order. A branch pause in a FILE
+array index retains the pending selection. A later pause in the access mode
+or filename keeps the selected handle and any arguments already evaluated.
 
 For behavior-preserving moves, compare generated Python, diagnostics, source
 maps, and report content at a fixed version. Run the tests for the affected

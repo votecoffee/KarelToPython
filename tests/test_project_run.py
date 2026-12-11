@@ -6691,6 +6691,49 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual((values['AFTER'], values['R'], values['REAL_KIND']),
                                  (13, 9.5, False) if wide else (97, 23.5, True))
 
+    def test_linked_typed_bank_values_resume_across_branch_pauses(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', 'slot=1 statuses[1]=55 '
+                     'SET_STR_REG(slot,word(),statuses[slot]) '
+                     'SET_REAL_REG(1,10.0+delta(),s) '
+                     'SET_PORT_VAL(20,1,NOT inverted(),s) '
+                     'GET_STR_REG(1,text,s) GET_REG(1,real_kind,integer_value,real_value,s) '
+                     'GET_PORT_VAL(20,1,enabled,s) '
+                     'IF (statuses[2]=0) AND real_kind AND (s=0) THEN result=7 ELSE result=unreachable ENDIF',
+            'VAR slot,s,result,unreachable,integer_value:INTEGER statuses:ARRAY[2] OF INTEGER '
+            'choose,real_kind,enabled:BOOLEAN real_value:REAL text:STRING[8]',
+            "ROUTINE word:STRING[8] BEGIN slot=2 IF choose THEN PAUSE RETURN 'alpha' "
+            "ELSE PAUSE RETURN 'beta' ENDIF END word "
+            'ROUTINE delta:REAL BEGIN IF choose THEN PAUSE RETURN 2.5 ELSE PAUSE RETURN 3.5 ENDIF END delta '
+            'ROUTINE inverted:BOOLEAN BEGIN IF choose THEN PAUSE RETURN FALSE '
+            'ELSE PAUSE RETURN TRUE ENDIF END inverted',
+        )
+        for choose, expected in ((True, ('alpha', 12.5, True)), (False, ('beta', 13.5, False))):
+            with self.subTest(choose=choose):
+                target = self.folder / f'paused-typed-banks-{choose}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'numeric': {'count': 1, 'values': {}},
+                    'strings': {'count': 2, 'capacity': 8, 'values': {'2': 'keep'}},
+                    'ports': {'counts': {'DOUT': 1}, 'type_codes': {'20': 'DOUT'},
+                              'values': {'DOUT': {'1': False}}},
+                    'variables': [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                values = outcome['programs']['CHILD']['values']
+                self.assertEqual((values['STATUSES'], values['REAL_KIND'], values['RESULT']), ([55, 0], True, 7))
+                self.assertEqual((values['TEXT'], values['REAL_VALUE'], values['ENABLED']), expected)
+                self.assertEqual(outcome['context']['strings']['values']['2'], 'keep')
+
     def test_linked_file_index_uses_offline_register_and_port_banks(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; visits:INTEGER):INTEGER'
         pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '
@@ -10041,6 +10084,74 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['context']['files'], {
                     'text': {'hex': (b'X' + ending).hex()}, 'binary': {'hex': '0102'},
                 })
+
+    def test_linked_open_file_keeps_handle_and_mode_through_two_branch_pauses(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', 'slot=1 OPEN FILE streams[slot](access_mode(),file_name()) '
+                     'WRITE streams[1](7) CLOSE FILE streams[1] '
+                     'IF UNINIT(streams[2]) THEN result=slot ELSE result=unused ENDIF',
+            'VAR streams:ARRAY[2] OF FILE slot,result,unused:INTEGER truncate,first:BOOLEAN',
+            "ROUTINE access_mode:STRING[2] BEGIN slot=2 IF truncate THEN PAUSE RETURN 'WB' "
+            "ELSE PAUSE RETURN 'AB' ENDIF END access_mode "
+            "ROUTINE file_name:STRING[8] BEGIN IF first THEN PAUSE RETURN 'one' "
+            "ELSE PAUSE RETURN 'two' ENDIF END file_name",
+        )
+        for truncate, first in ((True, True), (False, False)):
+            with self.subTest(truncate=truncate, first=first):
+                target = self.folder / f'paused-open-{truncate}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'files': {'one': {'hex': '01000000'}, 'two': {'hex': '02000000'}},
+                    'variables': [
+                        dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first),
+                        dict(program='CHILD', path='TRUNCATE', type='BOOLEAN', value=truncate),
+                    ],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation',
+                                  'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['FIRST', 'TRUNCATE'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                self.assertEqual(outcome['programs']['CHILD']['values']['RESULT'], 2)
+                self.assertEqual(outcome['context']['files'], {
+                    'one': {'hex': '07000000' if truncate else '01000000'},
+                    'two': {'hex': '02000000' if truncate else '0200000007000000'},
+                })
+
+    def test_linked_open_file_resumes_its_receiver_index_before_access_arguments(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', "slot=1 OPEN FILE streams[choose_stream()](access_mode(),'record') "
+                     'WRITE streams[selected](19) CLOSE FILE streams[selected] '
+                     'IF UNINIT(streams[slot]) THEN result=selected ELSE result=unused ENDIF',
+            'VAR streams:ARRAY[2] OF FILE first:BOOLEAN slot,selected,result,unused:INTEGER',
+            'ROUTINE choose_stream:INTEGER BEGIN IF first THEN selected=1 PAUSE RETURN selected '
+            'ELSE selected=2 PAUSE RETURN selected ENDIF END choose_stream '
+            "ROUTINE access_mode:STRING[2] BEGIN slot=3-selected PAUSE RETURN 'WB' END access_mode",
+        )
+        for first, selected in ((True, 1), (False, 2)):
+            with self.subTest(first=first):
+                target = self.folder / f'paused-open-receiver-{first}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'files': {}, 'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation',
+                                  'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                self.assertEqual(outcome['programs']['CHILD']['values']['RESULT'], selected)
+                self.assertEqual(outcome['context']['files'], {'record': {'hex': '13000000'}})
 
     def test_linked_wildcard_copy_keeps_sampled_source_through_paused_destination(self):
         main = self.module(

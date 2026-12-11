@@ -17,7 +17,10 @@ from .extended import (
     OUTPUT_PORTS, PORT_TYPES, PREDEFINED_FILE_NAMES, PROGRAM_ATTRIBUTES, PROGRAM_TEXT_ATTRIBUTES, PROGRAM_WRITABLE_ATTRIBUTES,
     ZERO_BASED_PORTS, ProgramAttributes, _parse_system_variable_path, path_conversion_layout, path_node_size, port_value,
 )
-from .file_io import DEFAULT_FILE_ATTRIBUTE_VALUE, MAX_PATH_IO_FIELDS, expand_read_breaks, path_io_field_count, path_io_indexes
+from .file_io import (
+    DEFAULT_FILE_ATTRIBUTE_VALUE, MAX_PATH_IO_FIELDS, OPEN_FILE_SIGNATURE,
+    expand_read_breaks, path_io_field_count, path_io_indexes,
+)
 from .fileops import NAMED_FILE_SIGNATURES, check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
@@ -6850,6 +6853,11 @@ class _Analyzer(TeachDiscovery):
         if call is None and self.frames and self.task_if_has_return(node):
             call = self.task_predicate_call(blocks)
         if call is not None:
+            if (self.checked_child_segment and self.resumable_task_path(blocks)
+                    and any(source_task_pause(body, 0, self.tick) for body in (node['body'], node['alternate']))):
+                # Return collection runs each arm to completion. A pausing
+                # arm must carry its operands and branch facts to the handoff.
+                return self.run_task_outcomes(blocks, flow, rules, None, arms())
             return self.run_task_predicate_returns(blocks, flow, rules, arms(), *call)
         if guard_reads_call(guard, 'UNINIT') or self.checked_child_segment and guard_reads_port(guard):
             window = self.task_file_outcome_window(blocks)
@@ -7290,6 +7298,10 @@ class _Analyzer(TeachDiscovery):
         return captured
 
     def start_task_file(self, blocks, flow, scope, node, consumer=None, *, signature=None):
+        if node['kind'] == 'file_open':
+            signature = OPEN_FILE_SIGNATURE
+        if signature is not None and len(signature) != len(node['args']):
+            raise _TaskOrderUnknown()
         selector = node['args'][0]
         while selector['kind'] == 'group':
             selector = selector['args'][0]
@@ -7327,10 +7339,9 @@ class _Analyzer(TeachDiscovery):
         self.tick()
         node, key = pending.node, pending.key
         kind, args = node['kind'], node['args']
-        service = pending.signature is not None
         index = len(pending.values) + 1
-        if (kind == 'file_open' or service) and index < len(args):
-            passing = pending.signature[index][0] if service else 'i'
+        if pending.signature is not None and index < len(pending.signature):
+            passing, _ = pending.signature[index]
             self.capture_task_service_operand(blocks, flow, scope, pending, args[index], passing)
             return
 
@@ -7359,11 +7370,11 @@ class _Analyzer(TeachDiscovery):
         if outputs is None:
             raise _TaskOrderUnknown()
         blocks.pop()
-        if service:
-            self.apply_task_file_procedure(flow, pending, outputs)
-            self.finish_task_file(blocks, flow, pending)
-            return
         if kind == 'call':
+            if pending.signature is not None:
+                self.apply_task_file_procedure(flow, pending, outputs)
+                self.finish_task_file(blocks, flow, pending)
+                return
             if node['value'] == 'UNINIT':
                 result = outputs.uninit(key)
             else:
@@ -7636,11 +7647,12 @@ class _Analyzer(TeachDiscovery):
             if consumer.result_cases is not None:
                 return False
             consumer = consumer.consumer
-        if result_kind in ('STRING', 'BOOLEAN'):
-            return isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_FILE_SIGNATURES
-        if result_kind is not None and result_kind not in INTEGRAL_TYPES:
+        scalar_input = result_kind in ('STRING', 'BOOLEAN', 'REAL')
+        if result_kind is not None and not (scalar_input or result_kind in INTEGRAL_TYPES):
             return False
         if isinstance(consumer, _TaskSelection):
+            if scalar_input:
+                return False
             location = consumer.location
             if (not isinstance(consumer.consumer, (_TaskServiceCall, _TaskFile)) or consumer.reading
                     or consumer.assignment is not None or location.path_slot is not None
@@ -7648,8 +7660,22 @@ class _Analyzer(TeachDiscovery):
                 return False
             consumer = consumer.consumer
         if isinstance(consumer, _TaskFile):
-            return consumer.signature is not None and consumer.key is not None and consumer.result_cases is None
-        return isinstance(consumer, (_TaskRead, _TaskWrite, _TaskServiceCall))
+            if consumer.signature is None or consumer.result_cases is not None:
+                return False
+            signature = consumer.signature
+            index = 0 if consumer.key is None else len(consumer.values) + 1
+        elif isinstance(consumer, _TaskServiceCall):
+            signature, index = consumer.signature, len(consumer.actuals)
+        else:
+            return not scalar_input and isinstance(consumer, (_TaskRead, _TaskWrite))
+        if not scalar_input:
+            return True
+        # The suspended result can feed a scalar expression before reaching
+        # the argument. The checked signature specifies the final operand.
+        if index >= len(signature):
+            return False
+        passing, kind = signature[index]
+        return passing == 'i' and (kind in SCALARS or kind == 'PORT_VALUE')
 
     def task_paths_have_pause(self, blocks, cases):
         seen = set()

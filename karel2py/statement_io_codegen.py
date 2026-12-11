@@ -3,6 +3,7 @@ from typing import NamedTuple
 
 from . import extended as ex, runtime as rt
 from .compiler_language import INTEGRAL_TYPES, NARROW_TYPES
+from .file_io import OPEN_FILE_SIGNATURE
 from .io_plan import WriteCapture, source_read_plan, source_write_plan
 from .statement_io_analysis import check_format_options, check_read_format, check_write_format, format_literal
 from .syntax import Expr
@@ -45,8 +46,10 @@ class StatementIOLowering:
         file_value = self.require_type(selector, 'FILE')
         self.features.add('memory files')
         if opening:
-            mode = self.require_type(stmt.args[1], 'STRING')
-            name = self.require_type(stmt.args[2], 'STRING')
+            mode, name = (
+                self.require_type(operand, kind)
+                for operand, (_, kind) in zip(stmt.args[1:], OPEN_FILE_SIGNATURE[1:], strict=True)
+            )
             self.line(f'self._state.file_open({file_value},{mode},{name},{token.line})', token)
         else:
             self.line(f'self._state.file_close({file_value},{token.line})', token)
