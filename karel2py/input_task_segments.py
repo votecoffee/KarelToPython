@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from itertools import chain, islice
 
 from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, NUMERIC_REGISTER_SIGNATURES, RECORD_TYPES
+from .dynamic import NAMED_GLOBAL_ROOT, named_path_step
 from .extended import OUTPUT_PORTS, PREDEFINED_FILE_NAMES, signature_for
 from .file_io import FILE_HANDLE_SIGNATURES
 from .fileops import NAMED_FILE_SIGNATURES
@@ -287,31 +288,84 @@ def variable_task_signature(plan, node):
     return None
 
 
+def _task_named_text(operand, constants, tick):
+    operand = _ungroup(operand)
+    tick()
+    kind, value = operand['kind'], operand['value']
+    if kind == 'name':
+        value = constants.get(value)
+    if kind in ('literal', 'name'):
+        return value if type(value) is str and value.isascii() and len(value) <= 254 else None
+    if kind == 'binary' and value == '+':
+        left, right = (_task_named_text(arg, constants, tick) for arg in operand['args'])
+        if left is not None and right is not None and len(left) + len(right) <= 254:
+            return left + right
+    return None
+
+
+def _task_named_scalar_parts(spec, rest, tick):
+    """Walk ordinary fixed arrays and user records to a scalar storage leaf."""
+    parts = []
+    while rest and spec:
+        tick()
+        step = named_path_step(rest)
+        if step is None:
+            return None
+        kind, selector, consumed = step
+        rest = rest[consumed:]
+        if kind == 'field' and spec[0] == 'STRUCTURE':
+            spec = dict(spec[2]).get(selector)
+            parts.append(('field', selector))
+        elif kind == 'indexes' and spec[0] == 'ARRAY':
+            dimensions, element = array_dimensions(spec)
+            if len(selector) != len(dimensions) or any(
+                    type(size) is not int or not 1 <= index <= size
+                    for index, size in zip(selector, dimensions, strict=True)):
+                return None
+            spec = element
+            parts.extend(('index', index) for index in selector)
+        else:
+            return None
+    return tuple(parts) if spec and spec[0] in SCALARS else None
+
+
 def task_named_scalar_addresses(linked_plans, tick):
-    """Resolve literal named-transfer operands to owned global scalar slots."""
+    """Resolve constant names to owned global scalar cells."""
     imported = {name: {local for local, _, _ in plan.get('imports', ())}
                 for name, plan in linked_plans.items()}
-    pending = [(plan, body) for plan in linked_plans.values() if plan.get('status') == 'available'
-               for body in (plan['body'], *(routine['body'] for routine in plan['routines'].values()))]
+    pending = []
+    for plan in linked_plans.values():
+        if plan.get('status') != 'available':
+            continue
+        global_variables = plan['types'].keys()
+        constants = plan['constants']
+        visible = {name: value for name, value in constants.items() if name not in global_variables}
+        pending.append((plan, visible, plan['body']))
+        for routine in plan['routines'].values():
+            variables = global_variables | routine['types'].keys() | {name for name, _ in routine['parameters']}
+            local = {name: value for name, value in (constants | routine['constants']).items() if name not in variables}
+            pending.append((plan, local, routine['body']))
     addresses = set()
     while pending:
-        plan, node = pending.pop()
+        plan, constants, node = pending.pop()
         tick()
         if type(node) is list:
-            pending.extend((plan, item) for item in node)
+            pending.extend((plan, constants, item) for item in node)
             continue
         if type(node) is not dict or 'kind' not in node:
             continue
         if variable_task_signature(plan, node):
-            owner, name = (_ungroup(operand) for operand in node['args'][1:3])
-            if all(arg['kind'] == 'literal' and type(arg['value']) is str and arg['value'].isascii()
-                   for arg in (owner, name)):
-                program, root = owner['value'].upper() or plan['program'], name['value'].upper()
-                target = linked_plans.get(program, {})
-                spec = target.get('types', {}).get(root)
-                if spec and spec[0] in SCALARS and root not in imported[program]:
-                    addresses.add((program, root))
-        pending.extend((plan, node[field]) for field in ('args', 'body', 'alternate') if node.get(field))
+            owner, name = (_task_named_text(operand, constants, tick) for operand in node['args'][1:3])
+            if owner is not None and name is not None:
+                program, name = owner.upper() or plan['program'], name.upper()
+                root = NAMED_GLOBAL_ROOT.match(name)
+                if root is not None and program in imported and root[0] not in imported[program]:
+                    target = linked_plans[program]
+                    spec = target.get('types', {}).get(root[0]) if target.get('status') == 'available' else None
+                    parts = _task_named_scalar_parts(spec, name[root.end():], tick)
+                    if parts is not None:
+                        addresses.add((program, root[0], parts))
+        pending.extend((plan, constants, node[field]) for field in ('args', 'body', 'alternate') if node.get(field))
     return frozenset(addresses)
 
 

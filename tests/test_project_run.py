@@ -6818,6 +6818,102 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(outcome['programs']['MAIN']['values']['RESULT'], 99)
         self.assertIn(outcome['programs']['CHILD']['values']['OBSERVED'], (4, 99))
 
+    def test_linked_named_aggregate_members_exchange_by_canonical_storage_address(self):
+        main = self.module(
+            'MAIN', "board[1,2].score=11 board[1,2].spare=86 board[2,1].score=93 "
+                    "SET_VAR(seed_entry,'CHILD','parcel.counter',4,s) "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "first=board[1,2].score GET_VAR(report_entry,'CHILD','parcel.counter',reported,s) "
+                    "SET_VAR(change_entry,'CHILD','parcel.counter',19,s) "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "second=board[1,2].score GET_VAR(end_entry,'MAIN','board[1][2].score',received,s) "
+                    "IF (seed_entry=1) AND (report_entry=1) AND (change_entry=1) AND (end_entry=2) "
+                    "AND (first=12) AND (reported=11) AND (second=20) AND (received=20) "
+                    "AND (board[1,2].spare=86) AND (board[2,1].score=93) "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE score:INTEGER spare:INTEGER ENDSTRUCTURE VAR board:ARRAY[2,2] OF row_t '
+            'seed_entry,s,first,report_entry,reported,change_entry,second,end_entry,received,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "prior=parcel.counter parcel.other=73 "
+                     "GET_VAR(read_entry,'MAIN','board[1][2].score',parcel.counter,s) "
+                     "GET_VAR(rejected_entry,'MAIN','board[1][99].score',prior,rejected) "
+                     "IF (prior=4) AND (rejected=1) THEN "
+                     "SET_VAR(write_entry,'MAIN','board[1,2].score',parcel.counter+1,s) ENDIF PAUSE "
+                     "IF parcel.other=73 THEN SET_VAR(write_entry,'MAIN','board[1,2].score',parcel.counter+1,s) "
+                     "ENDIF PAUSE",
+            'TYPE row_t=STRUCTURE counter:INTEGER other:INTEGER ENDSTRUCTURE '
+            'VAR parcel:row_t prior,read_entry,write_entry,s,rejected_entry,rejected:INTEGER',
+        )
+        doc = self.create(main, child, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+        self.assertEqual(report['inputs'], [])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        values = outcome['programs']['MAIN']['values']
+        self.assertEqual((values['FIRST'], values['REPORTED'], values['SECOND'], values['OK']), (12, 11, 20, True))
+        self.assertEqual(values['BOARD'][0][1], {'SCORE': 20, 'SPARE': 86})
+        self.assertEqual(values['BOARD'][1][0]['SCORE'], 93)
+        values = outcome['programs']['CHILD']['values']
+        self.assertEqual((values['READ_ENTRY'], values['WRITE_ENTRY'], values['REJECTED_ENTRY'], values['REJECTED']),
+                         (2, 3, MISSING, 1))
+        self.assertEqual(values['PARCEL'], {'COUNTER': 19, 'OTHER': 73})
+
+    def test_linked_named_aggregate_member_accepts_a_folded_name_across_a_status_pause(self):
+        main = self.module(
+            'MAIN', "parcel.message='ready' parcel.tag='keep' "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "before=parcel.message parcel.message='new' CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "after=parcel.message IF (before='ready') AND (after='queued') AND (parcel.tag='keep') "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE message:STRING[8] tag:STRING[8] ENDSTRUCTURE '
+            'VAR parcel:row_t before,after:STRING[8] ok:BOOLEAN s,bad,unused:INTEGER',
+        )
+        child = self.module(
+            'CHILD', "status[1]=91 status[2]=93 payload='queued' "
+                     "SET_VAR(e,('MA'+'IN'),('parcel.'+field_name),payload,status[slot()]) PAUSE",
+            "CONST field_name='message' VAR early:BOOLEAN payload:STRING[8] e:INTEGER status:ARRAY[2] OF INTEGER",
+            "ROUTINE slot:INTEGER BEGIN IF early THEN PAUSE payload='alpha' RETURN 1 "
+            "ELSE PAUSE payload='beta' RETURN 2 ENDIF END slot",
+        )
+        for early, statuses in ((True, [0, 93]), (False, [91, 0])):
+            with self.subTest(early=early):
+                target = self.folder / f'folded-named-member-{early}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual([row['path'] for row in report['inputs']], ['EARLY'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                values = outcome['programs']['MAIN']['values']
+                self.assertEqual((values['BEFORE'], values['AFTER'], values['OK']), ('ready', 'queued', True))
+                self.assertEqual(values['PARCEL'], {'MESSAGE': 'queued', 'TAG': 'keep'})
+                self.assertEqual(outcome['programs']['CHILD']['values']['STATUS'], statuses)
+
+    def test_linked_named_member_handoff_keeps_untracked_sibling_writes_unresolved(self):
+        row = 'TYPE row_t=STRUCTURE counter:INTEGER other:INTEGER ENDSTRUCTURE '
+        main = self.module(
+            'MAIN', "seed.counter=11 seed.other=73 SET_VAR(e,'CHILD','parcel',seed,s) "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+            row + 'VAR seed:row_t e,s:INTEGER',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'','parcel.counter',observed,s) neighbor=parcel.other PAUSE",
+            row + 'VAR parcel:row_t e,observed,s,neighbor:INTEGER',
+        )
+        doc = self.create(main, child, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        values = outcome['programs']['CHILD']['values']
+        self.assertEqual((values['OBSERVED'], values['NEIGHBOR']), (11, 73))
+
     def test_linked_file_index_uses_offline_register_and_port_banks(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; visits:INTEGER):INTEGER'
         pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '

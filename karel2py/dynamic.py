@@ -12,10 +12,24 @@ VARIABLE_SELECTOR=rf'(?:\[({IDENTIFIER})\] *)?({IDENTIFIER})({VARIABLE_SUFFIX})'
 REAL_LITERAL=r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?'
 MAX_LEAVES=32767
 UNKNOWN_CREATION_TYPE = object()
+NAMED_GLOBAL_ROOT = re.compile(r'[A-Z_][A-Z_0-9]*')
+_NAMED_FIELD = re.compile(r'\.([A-Z_][A-Z_0-9]*)')
+_NAMED_INDEXES = re.compile(r'(?:\[[0-9]+(?:,[0-9]+)*\])+')
 ARRAY_DIMENSION_TEXT = r'(?:[0-9]{1,5}|\*)'
 ARRAY_TYPE_LAYER = re.compile(
     rf'ARRAY(?: +| *\[ *({ARRAY_DIMENSION_TEXT}(?: *, *{ARRAY_DIMENSION_TEXT}){{0,2}}) *\] *)OF +(.+)'
 )
+
+
+def named_path_step(rest):
+    """Take one field or adjacent index groups from an uppercase named path."""
+    field = _NAMED_FIELD.match(rest)
+    if field:
+        return 'field', field[1], field.end()
+    indexes = _NAMED_INDEXES.match(rest)
+    if indexes:
+        return 'indexes', tuple(int(item) for item in re.findall(r'[0-9]+', indexes[0])), indexes.end()
+    return None
 
 
 def file_storage_cost(spec):

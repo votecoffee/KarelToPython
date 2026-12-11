@@ -65,9 +65,10 @@ can also resume from branch pauses. COPY_PATH and node edits use one
 checked capture path for PATH operands, bounds, seeds, status references,
 and conversion flags. GET_VAR and SET_VAR use checked operand capture in
 synchronous entry flow and linked FILE selector routines. Synchronized
-child slices exchange declared scalar slots addressed by literal program
-and variable names, along with the variable-entry cache. Extend this
-tracking to selected aggregate members and computed names.
+child slices exchange declared scalar slots and selected fixed-array and
+record members, along with the variable-entry cache. Address discovery
+accepts literal strings, declared string constants, and their concatenations.
+Extend this tracking to bounded runtime names and whole-aggregate transfers.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused
