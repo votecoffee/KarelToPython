@@ -311,11 +311,14 @@ class _SharedNamedStorage:
     def active(self):
         return bool(self.cells or self.whole_paths or self.queues)
 
-    def whole_path_member(self, key):
+    def whole_path_key(self, key):
         if key is None:
-            return False
+            return None
         depth = self.whole_depths.get(key[:3])
-        return depth is not None and (*key[:3], key[3][:depth]) in self.whole_paths
+        return (*key[:3], key[3][:depth]) if depth is not None else None
+
+    def whole_path_member(self, key):
+        return self.whole_path_key(key) in self.whole_paths
 
     def shares_cell(self, key):
         return key in self.cells or key in self.queues or self.whole_path_member(key)
@@ -567,7 +570,7 @@ class _Suspension:
                   _TaskUsing, ...]
     flow: '_Flow'
     path_outcomes: tuple[_PausedTaskPath, ...] = ()
-    file_handoff_generation: int | None = None
+    handoff_generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -5690,7 +5693,7 @@ class _Analyzer(TeachDiscovery):
                 else:
                     handoff.reached = True
                     if cursor.path_outcomes:
-                        cursor = replace(cursor, file_handoff_generation=self.task_handoff_generation)
+                        cursor = replace(cursor, handoff_generation=self.task_handoff_generation)
             if cursor is not None:
                 flow.paused_tasks[name] = cursor
             return True
@@ -5745,7 +5748,7 @@ class _Analyzer(TeachDiscovery):
             if any(not isinstance(frame, tuple) for frame in captures):
                 raise _TaskOrderUnknown()
 
-    def refresh_task_shared(self, child, shared, *, resumed):
+    def refresh_task_shared(self, child, shared, *, resumed, retained_paths=frozenset()):
         child.teach = shared.teach.copy()
         child.program_attributes = shared.program_attributes.copy()
         child.requested_tasks = shared.requested_tasks.copy()
@@ -5764,7 +5767,7 @@ class _Analyzer(TeachDiscovery):
                     key is not None and key[:2] == ('variable', owner) and not named.shares_cell(key)
                     for key in changed)):
                 raise _TaskOrderUnknown()
-            self.copy_task_named_storage(shared, child)
+            self.copy_task_named_storage(shared, child, retained_paths=retained_paths)
         if resumed:
             # Another task can change a live port during the pause. Booleans
             # already stored in the child's variables keep their own values.
@@ -5789,7 +5792,7 @@ class _Analyzer(TeachDiscovery):
                                                            depths, queues)
         return self.task_named_storage
 
-    def copy_task_named_storage(self, source, destination):
+    def copy_task_named_storage(self, source, destination, *, retained_paths=frozenset()):
         shared = self.shared_named_storage()
         if not shared.active:
             return
@@ -5802,6 +5805,11 @@ class _Analyzer(TeachDiscovery):
         for key in containers:
             if source.record_storage.get(key, True) is not True or destination.record_storage.get(key, True) is not True:
                 raise _TaskOrderUnknown()
+        if retained_paths:
+            self.tick(len(shared.cells))
+            shared = replace(shared, whole_paths=shared.whole_paths - retained_paths,
+                             cells=frozenset(key for key in shared.cells
+                                             if shared.whole_path_key(key) not in retained_paths))
         if shared.whole_paths:
             self.copy_task_whole_paths(source, destination, shared)
         self.tick(len(shared.queues))
@@ -8172,15 +8180,22 @@ class _Analyzer(TeachDiscovery):
             return None
         # A different slice can change the real files even when the resulting
         # abstract images compare equal to the earlier shared state.
-        unchanged = (suspension.file_handoff_generation == self.task_handoff_generation
-                     and shared.task_file_outputs is not None
-                     and shared.task_file_outputs is suspension.flow.task_file_outputs)
+        same_handoff = suspension.handoff_generation == self.task_handoff_generation
+        unchanged_files = (same_handoff and shared.task_file_outputs is not None
+                           and shared.task_file_outputs is suspension.flow.task_file_outputs)
+        unchanged_paths = frozenset(
+            key for key, lengths in suspension.flow.path_length_options.items()
+            if same_handoff and shared.path_length_options.get(key) is lengths
+        )
 
         def cases():
             for outcome in suspension.path_outcomes:
                 branch = outcome.flow.copy()
-                self.refresh_task_shared(branch, shared, resumed=True)
-                if unchanged:
+                # The caller still has the exact length summary published by
+                # this suspension. Each branch can use its own record identities.
+                retained_paths = frozenset(key for key in unchanged_paths if branch.path_orders.get(key) is not None)
+                self.refresh_task_shared(branch, shared, resumed=True, retained_paths=retained_paths)
+                if unchanged_files:
                     branch.task_file_outputs = outcome.flow.task_file_outputs
                 yield outcome.continuation, branch, set()
 

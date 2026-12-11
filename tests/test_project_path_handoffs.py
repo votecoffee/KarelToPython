@@ -154,3 +154,50 @@ class SavedProjectPathHandoffTests(project_run_support.ProjectRunFixture):
                     values = outcome['programs']['MAIN']['values']
                     self.assertEqual((values['BEFORE'], values['FIRST_COUNT'], values['COUNT']), (0, count, count))
                     self.assertTrue(values['OK'])
+
+    def test_resumed_child_uses_its_branch_path_records_until_shared_storage_changes(self):
+        types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=node_t bank_t=ARRAY[2] OF route_t ')
+        for receiver, schema, edit in (
+            ('received', 'route_t', ''), ('received[2]', 'bank_t', ''),
+            ('received[2]', 'bank_t', "SET_VAR(e,'CHILD','received[2,1].amount',77,s) "),
+        ):
+            main = self.module(
+                'MAIN', "bias=1 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                        "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        "GET_VAR(e,'CHILD','first_count',n,s) bias=9 "
+                        f"{edit}CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        "GET_VAR(e,'CHILD','last',sample,s) "
+                        "IF (n=2) OR (sample=12) OR (sample=41) THEN bad=unused ENDIF "
+                        "CONT_TASK('CHILD',s)",
+                'VAR bias,e,s,n,sample,bad,unused:INTEGER',
+            )
+            child = self.module(
+                'CHILD', "seed.amount=11 APPEND_NODE(origin,seed,s) "
+                         f"SET_VAR(e,'CHILD','{receiver}',build(),s) first_count=PATH_LEN({receiver}) PAUSE "
+                         f"GET_VAR(e,'MAIN','bias',delta,s) count=PATH_LEN({receiver}) "
+                         f"last={receiver}[count].amount+delta PAUSE",
+                types + f'VAR origin:route_t received:{schema} seed:node_t first:BOOLEAN '
+                        'e,s,first_count,count,last,delta:INTEGER',
+                'ROUTINE build:route_t BEGIN IF first THEN PAUSE ELSE PAUSE '
+                'seed.amount=21 APPEND_NODE(origin,seed,s) seed.amount=40 APPEND_NODE(origin,seed,s) '
+                'ENDIF RETURN origin END build',
+            )
+            for first, count in ((True, 1), (False, 3)):
+                with self.subTest(receiver=receiver, edited=bool(edit), first=first):
+                    target = self.folder / f'path-record-{schema}-{bool(edit)}-{first}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    codes = [row['code'] for row in report['unresolved']]
+                    if edit:
+                        self.assertIn('path-topology', codes)
+                    else:
+                        self.assertEqual(codes, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+                        self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                    outcome = runner.run_document(target)['results']
+                    self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                    values = outcome['programs']['MAIN']['values']
+                    last = (77 if edit else 11) if first else 40
+                    self.assertEqual((values['N'], values['SAMPLE']), (count, last + 9))
