@@ -11868,6 +11868,126 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(values['COPY_STATUS'], 12311)
         self.assertEqual(values['COPIED']['nodes'], [{'AMOUNT': MISSING, 'READY': True}])
 
+    def test_linked_named_path_banks_copy_all_cells_across_pauses(self):
+        types = ('TYPE row_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t ')
+        main = self.module(
+            'MAIN', "source[1,1].amount=23 source[2,1].amount=37 source[2,2].amount=47 "
+                    "replacement[2,1].amount=61 "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','wrong_status',rejected,s) "
+                    "IF (s=0) AND (rejected=3) AND (PATH_LEN(published[2])=2) AND (published[2,2].amount=47) "
+                    "THEN first_ready=TRUE ELSE bad=unused ENDIF "
+                    "SET_VAR(e,'CHILD','copied',replacement,s) "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','observed',after,s) "
+                    "IF (s=0) AND (after=61) THEN second_ready=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            types+'VAR source,replacement,published:ARRAY[2] OF route_t e,s,rejected,after,bad,unused:INTEGER '
+                  'first_ready,second_ready:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','source',copied,s) SET_VAR(e,'MAIN','published',copied,s) "
+                     "GET_VAR(e,'MAIN','source',wrong,wrong_status) PAUSE observed=copied[2,1].amount PAUSE",
+            types+'VAR copied:ARRAY[2] OF route_t wrong:ARRAY[1] OF route_t e,s,wrong_status,observed:INTEGER',
+        )
+        path = ['PATH', ['STRUCTURE', 'ROW_T', [['AMOUNT', ['INTEGER']]]], None]
+        seed = {'variables': [
+            dict(program='MAIN', path='SOURCE', type=['ARRAY', 2, path], value=[
+                dict(nodes=[{'AMOUNT': MISSING}], data=None),
+                dict(nodes=[{'AMOUNT': MISSING}, {'AMOUNT': MISSING}], data=None),
+            ]),
+            dict(program='MAIN', path='REPLACEMENT', type=['ARRAY', 2, path], value=[
+                dict(nodes=[], data=None), dict(nodes=[{'AMOUNT': MISSING}], data=None),
+            ]),
+        ]}
+        doc = self.create(main, child, context=seed, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation', 'task-wait', 'task-continuation'])
+        self.assertFalse(report['inputs'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        parent = result['programs']['MAIN']['values']
+        self.assertTrue(parent['FIRST_READY'] and parent['SECOND_READY'])
+        self.assertEqual(parent['PUBLISHED'], [
+            dict(nodes=[{'AMOUNT': 23}], data=None),
+            dict(nodes=[{'AMOUNT': 37}, {'AMOUNT': 47}], data=None),
+        ])
+        values = result['programs']['CHILD']['values']
+        self.assertEqual(values['WRONG'], [dict(nodes=[], data=None)])
+        self.assertEqual(values['COPIED'], [dict(nodes=[], data=None), dict(nodes=[{'AMOUNT': 61}], data=None)])
+
+    def test_linked_named_path_array_prefix_copies_only_the_selected_row(self):
+        types = ('TYPE row_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t ')
+        main = self.module(
+            'MAIN', "grid[2,1,1].amount=23 grid[2,2,1].amount=37 grid[2,2,2].amount=47 "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "IF (PATH_LEN(grid[1,2])=2) AND (grid[1,2,2].amount=47) "
+                    "AND (grid[2,1,1].amount=23) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            types+'VAR grid:ARRAY[2,2] OF route_t s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','grid[2]',scratch[1],s) "
+                     "SET_VAR(e,'MAIN','grid[1]',scratch[1],s) PAUSE",
+            types+'VAR scratch:ARRAY[2,2] OF route_t e,s:INTEGER',
+        )
+        path = ['PATH', ['STRUCTURE', 'ROW_T', [['AMOUNT', ['INTEGER']]]], None]
+        seed = dict(program='MAIN', path='GRID', type=['ARRAY', [2, 2], path], value=[
+            [dict(nodes=[{'AMOUNT': 9}], data=None), dict(nodes=[], data=None)],
+            [dict(nodes=[{'AMOUNT': MISSING}], data=None),
+             dict(nodes=[{'AMOUNT': MISSING}, {'AMOUNT': MISSING}], data=None)],
+        ])
+        doc = self.create(main, child, context={'variables': [seed]}, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertFalse(report['inputs'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertTrue(values['OK'])
+        row = [dict(nodes=[{'AMOUNT': 23}], data=None), dict(nodes=[{'AMOUNT': 37}, {'AMOUNT': 47}], data=None)]
+        self.assertEqual(values['GRID'], [row, row])
+        self.assertEqual(result['programs']['CHILD']['values']['SCRATCH'],
+                         [row, [dict(nodes=[], data=None), dict(nodes=[], data=None)]])
+
+    def test_linked_named_path_bank_handoff_converts_numeric_record_fields(self):
+        types = ('TYPE real_n=STRUCTURE amount:REAL ENDSTRUCTURE '
+                 'int_n=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'real_path=PATH NODEDATA=real_n int_path=PATH NODEDATA=int_n ')
+        main = self.module(
+            'MAIN', "source[1,1].amount=2.75 source[2,1].amount=7.9 source[2,2].amount=12.2 "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','copied',received,s) "
+                    "IF (s=0) AND (PATH_LEN(received[2])=2) AND (received[2,2].amount=12) "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            types+'VAR source:ARRAY[2] OF real_path received:ARRAY[2] OF int_path '
+                  'e,s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','source',copied,s) PAUSE",
+            types+'VAR copied:ARRAY[2] OF int_path e,s:INTEGER',
+        )
+        path = ['PATH', ['STRUCTURE', 'REAL_N', [['AMOUNT', ['REAL']]]], None]
+        seed = dict(program='MAIN', path='SOURCE', type=['ARRAY', 2, path], value=[
+            dict(nodes=[{'AMOUNT': MISSING}], data=None),
+            dict(nodes=[{'AMOUNT': MISSING}, {'AMOUNT': MISSING}], data=None),
+        ])
+        doc = self.create(main, child, context={'variables': [seed]}, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertFalse(report['inputs'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertTrue(values['OK'])
+        self.assertEqual(values['RECEIVED'], [
+            dict(nodes=[{'AMOUNT': 2}], data=None),
+            dict(nodes=[{'AMOUNT': 7}, {'AMOUNT': 12}], data=None),
+        ])
+
     def test_linked_named_path_fields_keep_their_bank_cell_and_status(self):
         types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
                  'head_t=STRUCTURE total:INTEGER ENDSTRUCTURE '

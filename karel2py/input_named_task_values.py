@@ -13,7 +13,7 @@ from .input_value_conversions import (
     bounded_operator_choices, bounded_text_builtin_choices,
     merge_scalar_choices, ordinary_scalar_addresses,
 )
-from .storage import tuple_spec
+from .storage import collection_array_cost, tuple_spec
 
 
 @dataclass(frozen=True)
@@ -283,6 +283,21 @@ def _task_named_data_selection(spec, rest, tick):
     return (tuple(parts), spec, path_cell) if spec else None
 
 
+def _path_array_offsets(spec, tick, limit):
+    try:
+        units = collection_array_cost(spec)
+    except ValueError:
+        return None
+    if units > limit:
+        return None
+    dimensions = rt.array_dimensions(spec)
+    offsets = []
+    for indexes in product(*(range(1, size + 1) for size in dimensions)):
+        tick()
+        offsets.append(tuple(('index', index) for index in indexes))
+    return offsets
+
+
 def task_named_storage_addresses(linked_plans, tick, *, limit):
     """Return shared scalars, aggregate views, PATH records and whole PATH cells."""
     imported = {name: {local for local, _, _ in plan.get('imports', ())}
@@ -309,7 +324,8 @@ def task_named_storage_addresses(linked_plans, tick, *, limit):
                 selections[program, root[0], parts] = selected, path_cell
 
     cells = {key for key, (spec, _) in selections.items() if spec[0] in SCALARS}
-    if len(cells) > limit:
+    whole_paths = {key for key, (spec, _) in selections.items() if spec[0] == 'PATH'}
+    if len(cells) + len(whole_paths) > limit:
         return frozenset(), frozenset(), frozenset(), frozenset()
     paths = {(*key[:2], path_cell) for key, (spec, path_cell) in selections.items()
              if spec[0] in SCALARS and path_cell is not None}
@@ -317,14 +333,21 @@ def task_named_storage_addresses(linked_plans, tick, *, limit):
     for (program, root, parts), (spec, path_cell) in selections.items():
         if spec[0] not in ('ARRAY', 'STRUCTURE'):
             continue
+        if spec[0] == 'ARRAY' and rt.array_leaf_spec(spec)[0] == 'PATH':
+            offsets = _path_array_offsets(spec, tick, limit)
+            if offsets is not None:
+                members = {(program, root, parts + offset) for offset in offsets}
+                if len(cells) + len(whole_paths) + len(members - whole_paths) <= limit:
+                    whole_paths.update(members)
+                    aggregates.add((program, root, parts))
+            continue
         footprint = ordinary_scalar_addresses(spec, limit=limit, tick=tick)
         if footprint is None:
             continue
         members = {(program, root, parts + address) for address in footprint}
-        if len(cells) + len(members - cells) <= limit:
+        if len(cells) + len(whole_paths) + len(members - cells) <= limit:
             cells.update(members)
             aggregates.add((program, root, parts))
             if path_cell is not None:
                 paths.add((program, root, path_cell))
-    whole_paths = {key for key, (spec, _) in selections.items() if spec[0] == 'PATH'}
     return frozenset(cells), frozenset(aggregates), frozenset(paths), frozenset(whole_paths)

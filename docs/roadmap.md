@@ -77,10 +77,10 @@ addresses from checked integer calculations, including return values
 from linked routines. Synchronized transfers also share named PATH headers
 and nodes, including records in fixed PATH arrays, when saved storage and
 record positions are proven. Whole named PATH copies carry their layouts
-and record facts across synchronized pauses, including copies into a single
-fixed PATH array cell and copies with uninitialized fields. Replacing a
-layout during a suspended record borrow leaves resume unresolved.
-Extend handoff tracking to whole PATH arrays, model-backed conversions,
+and record facts across synchronized pauses. This includes fixed PATH
+arrays and bounded prefixes, numeric field conversions, and copies with
+uninitialized fields. Replacing a layout during a suspended record borrow
+leaves resume unresolved. Extend handoff tracking to model-backed conversions
 and additional resource-backed aggregates.
 Continue extracting service
 families from `runtime.py` and

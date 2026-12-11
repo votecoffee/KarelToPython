@@ -3279,6 +3279,11 @@ class _Analyzer(TeachDiscovery):
             return path_conversion_layout(target, source, model=True)
         return rt.path_array_conversion_layout(target, source)
 
+    @staticmethod
+    def has_path_snapshot(value):
+        return (value.path_records is not None
+                or bool(value.facts and all(cell.path_records is not None for cell in value.facts.values())))
+
     def variable_path_source_known(self, source, node, flow, conditional):
         """Validate the source topology without adding unused payload inputs."""
         if source.spec[0] == 'PATH':
@@ -3757,8 +3762,7 @@ class _Analyzer(TeachDiscovery):
             if (source_path or target_path) and (
                     source_path and target_path or variable_transfer_policy(ordinary, ordinary) is not None):
                 layout = self.variable_path_layout(target_spec, source_spec) if source_path and target_path else None
-                if synchronized_transfer and layout is not None and (
-                        source_spec[0] != 'PATH' or target_spec[0] != 'PATH' or 'kinematic' in layout):
+                if synchronized_transfer and layout is not None and 'kinematic' in layout:
                     raise _TaskOrderUnknown()
                 if getting and layout is None:
                     captured = (self.variable_path_source_known(named, node, flow, conditional) if source_path
@@ -3766,9 +3770,7 @@ class _Analyzer(TeachDiscovery):
                 else:
                     if getting:
                         value = self.read(named, node, flow, conditional, partial=True)
-                    captured = not source_path or value.path_records is not None or (
-                        value.facts and all(cell.path_records is not None for cell in value.facts.values())
-                    )
+                    captured = not source_path or self.has_path_snapshot(value)
                 if overlap is False and captured:
                     if layout is None:
                         self.write(status, _Value(3, spec=['INTEGER']), flow, node)
@@ -10035,14 +10037,14 @@ class _Analyzer(TeachDiscovery):
             self.consume_task_value(blocks, flow, consumer, loc.key if kind == 'FILE' else loc)
         elif isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_VARIABLE_CALLS:
             passing, kind = consumer.signature[len(consumer.actuals)]
-            whole_path = (kind == 'VARIABLE' and loc.spec[0] == 'PATH' and path_task_storage(loc.root_spec)
+            whole_path = (kind == 'VARIABLE' and path_task_storage(loc.spec) and path_task_storage(loc.root_spec)
                           and loc.path_slot is None and not loc.retains_path_record)
             if (not (whole_path or task_data_storage(loc.root_spec) and task_data_storage(loc.spec))
                     or not self.ordinary_variable_output(loc, selection.node, alias=passing == 'o')
                     or kind == 'INTEGER' and loc.spec != ['INTEGER']):
                 raise _TaskOrderUnknown()
             actual = self.capture_variable_storage(loc, selection.node, flow, False) if passing == 'i' else loc
-            if whole_path and passing == 'i' and actual.value.path_records is None:
+            if whole_path and passing == 'i' and not self.has_path_snapshot(actual.value):
                 raise _TaskOrderUnknown()
             blocks[-1] = replace(consumer, actuals=(*consumer.actuals, actual))
         elif isinstance(consumer, (_TaskArguments, _TaskServiceCall)):
