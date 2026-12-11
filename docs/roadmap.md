@@ -98,12 +98,14 @@ and SET_VAR. This includes bounded banks and array prefixes. Copies retain
 initialization, status and a bound on entry count. If only some branches
 initialize a cell, UNINIT keeps both outcomes and a copy can return
 either 0 or 12311. A cell known to be uninitialized makes its containing
-copy return 12311. A resumed child can
-recover the exact branch entries of a detached queue or its copy when
-the copy still traces to that pause. This also works across other
-synchronized task handoffs. Replacing the copied cell makes the child
-use the replacement. Entry operations such as GET_QUEUE still require
-proven entries. At a statement boundary,
+copy return 12311. Checked child segments preserve these queue snapshots
+through direct assignments, private routine parameters, routine results, and
+selected result cells. A resumed child recovers its branch's entries from a
+copy that still traces to the pause, including across a synchronized handoff
+through another child. Replacing the copy makes the child use the replacement.
+Entry operations such as GET_QUEUE and queue WRITE still require proven
+entries. Extend the staged assignment and call path to caller statements
+between handoffs. At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.
 When replacements contain different node counts, PATH_LEN retains the

@@ -19,6 +19,16 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
         self.assertEqual(joined, queue)
         self.assertIsNot(joined, queue)
 
+    def test_queue_output_requires_a_proven_entry_layout(self):
+        analyzer = input_discovery._Analyzer({'program': 'MAIN'})
+        key = ('variable', 'MAIN', 'PUBLISHED', ())
+        origin = input_discovery._QueueBranchOrigin(key)
+        snapshot = input_discovery._JoinedQueue(2, origin, generation=1, may_be_uninitialized=True)
+        fields = []
+        with self.assertRaises(input_discovery._TaskOrderUnknown):
+            analyzer.collect_task_queue_fields([snapshot], fields, allow_editable=True)
+        self.assertEqual(fields, [])
+
     def test_linked_named_queue_from_a_selected_routine_result(self):
         main = self.module(
             'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
@@ -268,7 +278,11 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                         self.assertEqual(values['PUBLISHED'][1]['entries'], [[1, 77]])
 
     def test_queue_initialization_and_copy_status_can_vary_by_branch(self):
-        for row, seed_sibling in ((False, False), (True, True), (True, False)):
+        for row, seed_sibling, route in (
+            (False, False, 'named'), (True, True, 'named'), (True, False, 'named'),
+            (False, False, 'direct'), (True, True, 'direct'),
+            (False, False, 'routine'), (True, True, 'routine'),
+        ):
             types = 'TYPE grid_t=ARRAY[2,2] OF QUEUE_TYPE ' if row else ''
             schema = 'grid_t' if row else 'QUEUE_TYPE'
             mirror_type = 'ARRAY[2] OF QUEUE_TYPE' if row else 'QUEUE_TYPE'
@@ -281,12 +295,37 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             status_check = ("IF g<>12311 THEN bad=unused ENDIF IF t<>12311 THEN bad=unused ENDIF "
                             if row and not seed_sibling else
                             "IF g=3 THEN bad=unused ENDIF IF t=3 THEN bad=unused ENDIF ")
+            modules = []
+            if route == 'named':
+                copy = f"GET_VAR(e,'','{source}',mirror,g) SET_VAR(e,'','{destination}',mirror,t) "
+            else:
+                copy = ("RUN_TASK('WORKER',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[3] "
+                        "GET_VAR(e,'WORKER','g',g,s) GET_VAR(e,'WORKER','t',t,s) ")
+                routines = ''
+                assignment = 'mirror=original '
+                queried = 'mirror[1]' if row else 'mirror'
+                if route == 'routine':
+                    if row:
+                        routines = ('ROUTINE echo(value:QUEUE_TYPE):grid_t VAR grid:grid_t '
+                                    'BEGIN grid[1,1]=value RETURN grid END echo')
+                        queried = 'echo((original[1]))[1,1]'
+                        assignment += f'mirror[1]={queried} '
+                    else:
+                        routines = 'ROUTINE echo(value:QUEUE_TYPE):QUEUE_TYPE BEGIN RETURN value END echo'
+                        assignment = 'mirror=echo((original)) '
+                modules.append(self.module(
+                    'WORKER', f"GET_VAR(e,'MAIN','{source}',original,g) {assignment}checked=UNINIT({queried}) "
+                              "IF checked THEN marker=empty_marker ELSE marker=ready_marker ENDIF "
+                              f"SET_VAR(e,'MAIN','{destination}',mirror,t) PAUSE",
+                    types + f'VAR original,mirror:{mirror_type} checked:BOOLEAN '
+                            'e,g,t,marker,empty_marker,ready_marker:INTEGER',
+                    routines,
+                ))
             main = self.module(
                 'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
                         "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
                         f"IF UNINIT({cell}) THEN seen=empty_value ELSE seen=ready_value ENDIF "
-                        f"GET_VAR(e,'','{source}',mirror,g) SET_VAR(e,'','{destination}',mirror,t) "
-                        f"{status_check}"
+                        f"{copy}{status_check}"
                         "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
                         "GET_VAR(e,'CHILD','observed',sample,s) GET_VAR(e,'CHILD','copied_status',received,s) "
                         "CONT_TASK('CHILD',s)",
@@ -306,22 +345,34 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 'backing,read_buffer,spare_buffer:ARRAY[1] OF INTEGER e,s,key,observed,copied_status,original_status,bad,unused:INTEGER',
             )
             for first in (False, True):
-                with self.subTest(row=row, seed_sibling=seed_sibling, first=first):
-                    target = self.folder / f'queue-initialization-{row}-{seed_sibling}-{first}.run.json'
-                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                with self.subTest(row=row, seed_sibling=seed_sibling, route=route, first=first):
+                    target = self.folder / f'queue-initialization-{row}-{seed_sibling}-{route}-{first}.run.json'
+                    doc = create_project_document([main, child, *modules], target, entry='MAIN', discover=True, context={
                         'variables': [
                             dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first),
                             dict(program='MAIN', path='EMPTY_VALUE', type='INTEGER', value=10),
                             dict(program='MAIN', path='READY_VALUE', type='INTEGER', value=20),
+                            *([dict(program='WORKER', path='EMPTY_MARKER', type='INTEGER', value=30),
+                               dict(program='WORKER', path='READY_MARKER', type='INTEGER', value=40)] if modules else []),
                         ],
                     })
                     report = doc['inputs']['template']['discovery']
-                    self.assertEqual([item['code'] for item in report['unresolved']],
-                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
-                    self.assertEqual({item['path'] for item in report['inputs']},
-                                     {'FIRST', 'EMPTY_VALUE', 'READY_VALUE'})
+                    codes = [item['code'] for item in report['unresolved']]
+                    if route == 'named':
+                        self.assertEqual(codes, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+                    else:
+                        self.assertEqual(set(codes), {'task-scheduling', 'task-wait', 'task-continuation'})
+                        self.assertEqual((codes.count('task-scheduling'), codes.count('task-wait')), (2, 4))
+                    expected_inputs = {'FIRST', 'EMPTY_VALUE', 'READY_VALUE'}
+                    if modules:
+                        expected_inputs.update(('EMPTY_MARKER', 'READY_MARKER'))
+                    self.assertEqual({item['path'] for item in report['inputs']}, expected_inputs)
                     outcome = runner.run_document(target)['results']
-                    self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                    self.assertEqual(outcome['status'], 'completed' if route == 'named' else 'paused', outcome['error'])
+                    if modules:
+                        worker = outcome['programs']['WORKER']['values']
+                        self.assertIs(worker['CHECKED'], not first)
+                        self.assertEqual(worker['MARKER'], 40 if first else 30)
                     values = outcome['programs']['MAIN']['values']
                     code = 0 if first else 12311
                     copy_code = 12311 if row and not seed_sibling else code

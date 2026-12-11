@@ -464,6 +464,14 @@ def _detached_task_queue(queue):
     return isinstance(queue, _TaskQueue) and queue.buffer is None
 
 
+def _queue_uninit_value(queue):
+    if isinstance(queue, _JoinedQueue) and queue.may_be_uninitialized:
+        return _Value(spec=['BOOLEAN'], scalar_choices=(False, True))
+    if isinstance(queue, (_TaskQueue, _JoinedQueue)) or queue is None:
+        return _Value(queue is None, spec=['BOOLEAN'])
+    return _Value(spec=['BOOLEAN'])
+
+
 def _task_queue_entry_bound(queue):
     if isinstance(queue, _JoinedQueue):
         return queue.max_entries
@@ -501,7 +509,6 @@ class _TaskReadField:
 @dataclass(frozen=True)
 class _TaskQueueValue:
     spec: list
-    # Only named transfers may capture a joined cell.
     cells: tuple[tuple[tuple, _TaskQueue | _JoinedQueue | None], ...]
 
 
@@ -9205,14 +9212,9 @@ class _Analyzer(TeachDiscovery):
 
     def task_queue_uninit_value(self, loc, flow, *, load_storage=False):
         queue = flow.task_queues.get(loc.key, UNKNOWN)
-        if isinstance(queue, _JoinedQueue) and queue.may_be_uninitialized:
-            return _Value(spec=['BOOLEAN'], scalar_choices=(False, True))
-        if isinstance(queue, (_TaskQueue, _JoinedQueue)) or queue is None:
-            return _Value(queue is None, spec=['BOOLEAN'])
-        if load_storage:
-            uninitialized = self.task_queue_state(loc, flow, allow_uninitialized=True) is None
-            return _Value(uninitialized, spec=['BOOLEAN'])
-        return _Value(spec=['BOOLEAN'])
+        if queue is UNKNOWN and load_storage:
+            queue = self.task_queue_state(loc, flow, allow_uninitialized=True)
+        return _queue_uninit_value(queue)
 
     def task_queue_cells(self, loc, node, flow, *, allow_uninitialized=False, allow_joined=False):
         self.tick()
@@ -9236,7 +9238,7 @@ class _Analyzer(TeachDiscovery):
 
     def collect_task_queue_fields(self, queues, fields, *, allow_editable):
         for queue in queues:
-            if (queue is None or len(fields) + len(queue.entries) > 1024
+            if (not isinstance(queue, _TaskQueue) or len(fields) + len(queue.entries) > 1024
                     or not allow_editable and any(value is UNKNOWN for _, value in queue.entries)):
                 raise _TaskOrderUnknown()
             fields.extend((('INTEGER',), value) for _, value in queue.entries)
@@ -9258,7 +9260,7 @@ class _Analyzer(TeachDiscovery):
                 collection_array_cost(tuple_spec(owner.spec))
             except ValueError:
                 raise _TaskOrderUnknown() from None
-        captured = self.capture_task_queue_value(owner, node, flow, allow_joined=True)
+        captured = self.capture_task_queue_value(owner, node, flow)
         if owner is loc:
             return captured
         # Validate the whole bank, then rebase only the selected queue cells.
@@ -9270,12 +9272,12 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return _TaskQueueValue(loc.spec, cells)
 
-    def capture_task_queue_value(self, loc, node, flow, *, allow_joined=False):
+    def capture_task_queue_value(self, loc, node, flow):
         source = tuple_spec(loc.spec)
         if not queue_task_storage(loc.spec):
             raise _TaskOrderUnknown()
         cells, units = [], 0
-        for cell, queue in self.task_queue_cells(loc, node, flow, allow_uninitialized=True, allow_joined=allow_joined):
+        for cell, queue in self.task_queue_cells(loc, node, flow, allow_uninitialized=True, allow_joined=True):
             if isinstance(queue, _TaskQueue) and queue.buffer is not None:
                 queue = replace(queue, buffer=None)
             cells.append((cell.parts[len(loc.parts):], queue))
@@ -11040,8 +11042,7 @@ class _Analyzer(TeachDiscovery):
             self.start_task_selection(blocks, flow, consumer.node['args'][0], consumer, assignment=snapshot)
         elif isinstance(consumer, _TaskQueueUninit):
             queue = self.checked_task_queue_value(['QUEUE_TYPE'], value)
-            uninitialized = queue.cells[0][1] is None
-            self.consume_task_value(blocks, flow, consumer.consumer, _Value(uninitialized, spec=['BOOLEAN']))
+            self.consume_task_value(blocks, flow, consumer.consumer, _queue_uninit_value(queue.cells[0][1]))
         elif isinstance(consumer, _TaskServiceCall):
             if consumer.captures_variable_source:
                 value = self.variable_expression_source(value, consumer.call['args'][len(consumer.actuals)])
