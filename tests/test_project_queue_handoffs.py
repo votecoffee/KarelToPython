@@ -163,28 +163,39 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             ('published[2]', 'bank_t', 'bank'),
             ('published[2,1]', 'grid_t', 'row'),
             ('published[2]', 'bank_t', 'consume_copy'),
+            ('published[2,1]', 'grid_t', 'consume_row'),
+            ('published[2]', 'bank_t', 'after_other_task'),
         ):
-            copying = action in ('copy', 'bank', 'row', 'consume_copy')
-            mirror_type = {'bank': 'bank_t', 'row': 'ARRAY[2] OF QUEUE_TYPE'}.get(action, 'QUEUE_TYPE')
-            duplicate_type = schema if action in ('bank', 'row') else 'QUEUE_TYPE'
+            row_copy = action in ('row', 'consume_row')
+            bank_copy = action == 'bank'
+            copying = action not in ('', 'replace')
+            mirror_type = 'ARRAY[2] OF QUEUE_TYPE' if row_copy else 'bank_t' if bank_copy else 'QUEUE_TYPE'
+            duplicate_type = schema if row_copy or bank_copy else 'QUEUE_TYPE'
             if action == 'replace':
                 parent_action = f"SET_VAR(e,'','{receiver}',replacement,s) changed=TRUE "
             elif copying:
-                source = {'bank': 'published', 'row': 'published[2]'}.get(action, receiver)
-                destination = 'duplicate[1]' if action == 'row' else 'duplicate'
+                source = 'published[2]' if row_copy else 'published' if bank_copy else receiver
+                destination = 'duplicate[1]' if row_copy else 'duplicate'
                 code = 0 if mirror_type == 'QUEUE_TYPE' else 12311
                 parent_action = (f"GET_VAR(e,'','{source}',mirror,g) SET_VAR(e,'','{destination}',mirror,t) "
                                  f"IF (g<>{code}) OR (t<>{code}) THEN bad=unused ENDIF ")
+                if action == 'consume_row':
+                    parent_action += f"SET_VAR(e,'','{receiver}',replacement,s) IF s<>0 THEN bad=unused ENDIF "
             else:
                 parent_action = ''
-            child_source = 'duplicate' if action == 'consume_copy' else receiver
+            child_source = {'consume_copy': 'duplicate', 'consume_row': 'duplicate[1,1]',
+                            'after_other_task': 'duplicate'}.get(action, receiver)
+            intervening_task = action == 'after_other_task'
+            if intervening_task:
+                parent_action += "RUN_TASK('OTHER',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[3] "
+            cleanup = " CONT_TASK('OTHER',s)" if intervening_task else ''
             main = self.module(
                 'MAIN', "changed=FALSE RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
                         "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
                         f"ready=NOT UNINIT({receiver}) IF NOT ready THEN bad=unused ENDIF {parent_action}"
                         "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
                         "GET_VAR(e,'CHILD','observed',sample,s) GET_VAR(e,'CHILD','entry_id',key,s) "
-                        "CONT_TASK('CHILD',s)",
+                        f"CONT_TASK('CHILD',s){cleanup}",
                 types + f'VAR published:{schema} mirror:{mirror_type} duplicate:{duplicate_type} '
                         'replacement:QUEUE_TYPE changed,ready:BOOLEAN e,s,g,t,sample,key,bad,unused:INTEGER',
             )
@@ -204,15 +215,18 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 'APPEND_QUEUE(expected,origin,origin_buffer,expected_id,s) '
                 'IF expected=21 THEN APPEND_QUEUE(31,origin,origin_buffer,entry_id,s) ENDIF RETURN origin END build',
             )
+            modules = [main, child]
+            if intervening_task:
+                modules.append(self.module('OTHER', 'PAUSE'))
             for first, entries in ((True, [[1, 11]]), (False, [[2, 21], [3, 31]])):
                 with self.subTest(receiver=receiver, action=action, first=first):
                     target = self.folder / f'queue-layout-{schema}-{action}-{first}.run.json'
-                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    doc = create_project_document(modules, target, entry='MAIN', discover=True, context={
                         'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
                     })
                     report = doc['inputs']['template']['discovery']
                     codes = [row['code'] for row in report['unresolved']]
-                    if action == 'consume_copy':
+                    if intervening_task:
                         self.assertIn('queue-topology', codes)
                     else:
                         self.assertEqual(codes, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
@@ -223,14 +237,16 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     self.assertTrue(values['READY'])
                     first_entry = [1, 77] if action == 'replace' else entries[0]
                     self.assertEqual([values['KEY'], values['SAMPLE']], first_entry)
+                    if action == 'consume_row':
+                        self.assertEqual(values['PUBLISHED'][1][0]['entries'], [[1, 77]])
                     if copying:
                         self.assertEqual((values['G'], values['T']), (code, code))
                         mirror, duplicate = values['MIRROR'], values['DUPLICATE']
-                        if action == 'row':
+                        if row_copy:
                             self.assertFalse(duplicate[1][0]['initialized'])
                             duplicate = duplicate[0]
-                        if action in ('bank', 'row'):
-                            copied_index = 1 if action == 'bank' else 0
+                        if bank_copy or row_copy:
+                            copied_index = 1 if bank_copy else 0
                             self.assertFalse(mirror[1 - copied_index]['initialized'])
                             self.assertFalse(duplicate[1 - copied_index]['initialized'])
                             mirror, duplicate = mirror[copied_index], duplicate[copied_index]

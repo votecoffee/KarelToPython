@@ -446,10 +446,17 @@ class _TaskQueue:
 
 
 @dataclass(frozen=True, eq=False)
+class _QueueBranchOrigin:
+    key: tuple
+
+
+@dataclass(frozen=True, eq=False)
 class _JoinedQueue:
     """An initialized detached queue whose branches disagree on entry layout."""
 
     max_entries: int
+    origin: _QueueBranchOrigin
+    generation: int
 
 
 def _detached_task_queue(queue):
@@ -7620,7 +7627,9 @@ class _Analyzer(TeachDiscovery):
             if current is UNKNOWN and key in shared:
                 states = [facts.get(key, initial) for facts in queues]
                 if all(isinstance(state, _JoinedQueue) or _detached_task_queue(state) for state in states):
-                    current = _JoinedQueue(max(_task_queue_entry_bound(state) for state in states))
+                    self.serial += 1
+                    current = _JoinedQueue(max(_task_queue_entry_bound(state) for state in states),
+                                           _QueueBranchOrigin(key), self.serial)
             elif replaced and isinstance(current, _TaskQueue):
                 # Matching detached contents can survive a join. A live READ
                 # captured before the replacements must see a different identity.
@@ -8240,17 +8249,20 @@ class _Analyzer(TeachDiscovery):
             if same_handoff and shared.joined_paths.get(key) is joined
             and not self.task_shared_path_changed(key, suspension.flow, shared)
         )
-        unchanged_queues = frozenset()
+        unchanged_queues = set()
+        copied_queues = {}
         if same_handoff:
             keys = self.shared_named_storage().queues
             self.tick(len(keys))
-            # Detached queues have no backing array that can change their data
-            # independently. The same object proves the caller kept this state.
-            unchanged_queues = frozenset(
-                key for key in keys
-                if (isinstance(queue := suspension.flow.task_queues.get(key), _JoinedQueue)
-                    or _detached_task_queue(queue)) and shared.task_queues.get(key) is queue
-            )
+            paused_queues = suspension.flow.task_queues
+            for key in keys:
+                queue = shared.task_queues.get(key)
+                if queue is paused_queues.get(key) and (isinstance(queue, _JoinedQueue) or _detached_task_queue(queue)):
+                    unchanged_queues.add(key)
+                elif isinstance(queue, _JoinedQueue):
+                    original = paused_queues.get(queue.origin.key)
+                    if isinstance(original, _JoinedQueue) and original.origin is queue.origin:
+                        copied_queues[key] = queue
 
         def cases():
             for outcome in suspension.path_outcomes:
@@ -8264,6 +8276,13 @@ class _Analyzer(TeachDiscovery):
                 )
                 self.refresh_task_shared(branch, shared, resumed=True,
                                          retained_paths=retained_paths, retained_queues=retained_queues)
+                self.tick(len(copied_queues))
+                for key, copied in copied_queues.items():
+                    # Recover the paused source, even if the caller has since
+                    # replaced it. The copy has its own live entry identity.
+                    original = outcome.flow.task_queues.get(copied.origin.key)
+                    if _detached_task_queue(original):
+                        branch.task_queues[key] = _TaskQueue(copied.generation, original.entries, original.sequence)
                 if unchanged_files:
                     branch.task_file_outputs = outcome.flow.task_file_outputs
                 yield outcome.continuation, branch, set()
@@ -9259,7 +9278,7 @@ class _Analyzer(TeachDiscovery):
             # Replacement changes the entry-list identity, including for an
             # equal or uninitialized value. The old buffer stays separate.
             if isinstance(queue, _JoinedQueue):
-                flow.task_queues[key] = replace(queue)
+                flow.task_queues[key] = replace(queue, generation=self.serial)
             else:
                 flow.task_queues[key] = None if queue is None else _TaskQueue(self.serial, queue.entries, queue.sequence)
 
