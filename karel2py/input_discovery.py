@@ -445,14 +445,21 @@ class _TaskQueue:
     buffer: tuple | None = None
 
 
+@dataclass(frozen=True, eq=False)
 class _JoinedQueue:
     """An initialized detached queue whose branches disagree on entry layout."""
 
-    __slots__ = ()
+    max_entries: int
 
 
 def _detached_task_queue(queue):
     return isinstance(queue, _TaskQueue) and queue.buffer is None
+
+
+def _task_queue_entry_bound(queue):
+    if isinstance(queue, _JoinedQueue):
+        return queue.max_entries
+    return len(queue.entries) if queue is not None else 0
 
 
 @dataclass(frozen=True)
@@ -486,7 +493,8 @@ class _TaskReadField:
 @dataclass(frozen=True)
 class _TaskQueueValue:
     spec: list
-    cells: tuple[tuple[tuple, _TaskQueue | None], ...]
+    # Only named transfers may capture a joined cell.
+    cells: tuple[tuple[tuple, _TaskQueue | _JoinedQueue | None], ...]
 
 
 @dataclass(frozen=True)
@@ -3380,10 +3388,7 @@ class _Analyzer(TeachDiscovery):
             if tuple_spec(target.spec) != tuple_spec(captured.spec):
                 self.write(status, _Value(3, spec=['INTEGER']), flow, node)
                 return True
-            # A joined scalar queue proves detached storage. Its old entry
-            # layout is irrelevant to a whole replacement.
-            if target.spec != ['QUEUE_TYPE'] or not isinstance(flow.task_queues.get(target.key), _JoinedQueue):
-                self.capture_named_queue(target, node, flow)
+            self.capture_named_queue(target, node, flow)
         except _TaskOrderUnknown:
             return False
         self.publish_task_queue_value(target, captured, flow)
@@ -7612,9 +7617,10 @@ class _Analyzer(TeachDiscovery):
                 if current is UNKNOWN:
                     break
                 replaced |= detached
-            if current is UNKNOWN and key in shared and all(_detached_task_queue(facts.get(key, initial))
-                                                            for facts in queues):
-                current = _JoinedQueue()
+            if current is UNKNOWN and key in shared:
+                states = [facts.get(key, initial) for facts in queues]
+                if all(isinstance(state, _JoinedQueue) or _detached_task_queue(state) for state in states):
+                    current = _JoinedQueue(max(_task_queue_entry_bound(state) for state in states))
             elif replaced and isinstance(current, _TaskQueue):
                 # Matching detached contents can survive a join. A live READ
                 # captured before the replacements must see a different identity.
@@ -9169,7 +9175,7 @@ class _Analyzer(TeachDiscovery):
             return _Value(uninitialized, spec=['BOOLEAN'])
         return _Value(spec=['BOOLEAN'])
 
-    def task_queue_cells(self, loc, node, flow, *, allow_uninitialized=False):
+    def task_queue_cells(self, loc, node, flow, *, allow_uninitialized=False, allow_joined=False):
         self.tick()
         if loc is None:
             raise _TaskOrderUnknown()
@@ -9179,13 +9185,14 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             for index in range(1, size + 1):
                 yield from self.task_queue_cells(self.child(loc, 'index', index, node), node, flow,
-                                                 allow_uninitialized=allow_uninitialized)
+                                                 allow_uninitialized=allow_uninitialized, allow_joined=allow_joined)
         else:
             if loc.spec != ['QUEUE_TYPE']:
                 raise _TaskOrderUnknown()
-            queue = self.task_queue_state(loc, flow, allow_uninitialized=allow_uninitialized)
-            if queue is not None:
-                self.tick(len(queue.entries))
+            queue = flow.task_queues.get(loc.key)
+            if not allow_joined or not isinstance(queue, _JoinedQueue):
+                queue = self.task_queue_state(loc, flow, allow_uninitialized=allow_uninitialized)
+            self.tick(_task_queue_entry_bound(queue))
             yield loc, queue
 
     def collect_task_queue_fields(self, queues, fields, *, allow_editable):
@@ -9212,7 +9219,7 @@ class _Analyzer(TeachDiscovery):
                 collection_array_cost(tuple_spec(owner.spec))
             except ValueError:
                 raise _TaskOrderUnknown() from None
-        captured = self.capture_task_queue_value(owner, node, flow)
+        captured = self.capture_task_queue_value(owner, node, flow, allow_joined=True)
         if owner is loc:
             return captured
         # Validate the whole bank, then rebase only the selected queue cells.
@@ -9224,18 +9231,16 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return _TaskQueueValue(loc.spec, cells)
 
-    def capture_task_queue_value(self, loc, node, flow):
+    def capture_task_queue_value(self, loc, node, flow, *, allow_joined=False):
         source = tuple_spec(loc.spec)
         if not queue_task_storage(loc.spec):
             raise _TaskOrderUnknown()
         cells, units = [], 0
-        for cell, queue in self.task_queue_cells(loc, node, flow, allow_uninitialized=True):
-            if queue is not None and queue.buffer is not None:
+        for cell, queue in self.task_queue_cells(loc, node, flow, allow_uninitialized=True, allow_joined=allow_joined):
+            if isinstance(queue, _TaskQueue) and queue.buffer is not None:
                 queue = replace(queue, buffer=None)
             cells.append((cell.parts[len(loc.parts):], queue))
-            units += 1
-            if queue is not None:
-                units += 2 * len(queue.entries)
+            units += 1 + 2 * _task_queue_entry_bound(queue)
             if source[0] == 'ARRAY' and units > MAX_FACTS:
                 raise _TaskOrderUnknown()
         return _TaskQueueValue(loc.spec, tuple(cells))
@@ -9253,7 +9258,10 @@ class _Analyzer(TeachDiscovery):
             key = (*loc.key[:3], loc.parts + parts)
             # Replacement changes the entry-list identity, including for an
             # equal or uninitialized value. The old buffer stays separate.
-            flow.task_queues[key] = None if queue is None else _TaskQueue(self.serial, queue.entries, queue.sequence)
+            if isinstance(queue, _JoinedQueue):
+                flow.task_queues[key] = replace(queue)
+            else:
+                flow.task_queues[key] = None if queue is None else _TaskQueue(self.serial, queue.entries, queue.sequence)
 
     def capture_task_path_value(self, loc, node, flow):
         source = tuple_spec(loc.spec)

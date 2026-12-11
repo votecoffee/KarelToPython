@@ -93,11 +93,13 @@ IDs after the branches join. A child resuming from the same handoff can
 recover its branch's queue payloads while the caller still holds the same
 queue snapshot. Replacing a queue or an array cell makes the child use the
 new value for that cell. When initialized detached queues have different
-entry layouts, the caller can still use UNINIT or replace the whole queue
-cell. A resumed child can recover the branch's entry layout. Copies of
-the caller's joined queue require proven entries. At a statement boundary,
-whole PATH replacements with the same header identity and node count can be joined
-by node position. Reads retain the node facts common to the branches.
+entry layouts, the caller can use UNINIT or copy the queue through GET_VAR
+and SET_VAR. This includes bounded banks and array prefixes. Copies retain
+initialization, status and a bound on entry count. Entry operations such
+as GET_QUEUE still require proven entries. A resumed child can recover
+its branch's entry layout for an untouched queue. At a statement boundary,
+whole PATH replacements with the same header identity and node count can
+be joined by node position. Reads retain the node facts common to the branches.
 When replacements contain different node counts, PATH_LEN retains the
 possible lengths across synchronized handoffs. Integer comparisons can
 rule out branches outside those choices. A child resuming from the same

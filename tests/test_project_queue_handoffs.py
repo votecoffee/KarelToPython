@@ -153,20 +153,31 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     if replacement_target == 'published[1]':
                         self.assertEqual(values['PUBLISHED'][0]['entries'], [[1, 77]])
 
-    def test_divergent_queue_layouts_keep_initialization_and_resume_the_original_entries(self):
-        types = 'TYPE bank_t=ARRAY[2] OF QUEUE_TYPE '
+    def test_divergent_queue_layouts_allow_named_copies_and_resume_the_original_entries(self):
+        types = 'TYPE bank_t=ARRAY[2] OF QUEUE_TYPE grid_t=ARRAY[2,2] OF QUEUE_TYPE '
         for receiver, schema, action in (
             ('published', 'QUEUE_TYPE', ''),
             ('published[2]', 'bank_t', ''),
             ('published[2]', 'bank_t', 'replace'),
             ('published[2]', 'bank_t', 'copy'),
+            ('published[2]', 'bank_t', 'bank'),
+            ('published[2,1]', 'grid_t', 'row'),
+            ('published[2]', 'bank_t', 'consume_copy'),
         ):
+            copying = action in ('copy', 'bank', 'row', 'consume_copy')
+            mirror_type = {'bank': 'bank_t', 'row': 'ARRAY[2] OF QUEUE_TYPE'}.get(action, 'QUEUE_TYPE')
+            duplicate_type = schema if action in ('bank', 'row') else 'QUEUE_TYPE'
             if action == 'replace':
                 parent_action = f"SET_VAR(e,'','{receiver}',replacement,s) changed=TRUE "
-            elif action == 'copy':
-                parent_action = f"GET_VAR(e,'','{receiver}',mirror,s) "
+            elif copying:
+                source = {'bank': 'published', 'row': 'published[2]'}.get(action, receiver)
+                destination = 'duplicate[1]' if action == 'row' else 'duplicate'
+                code = 0 if mirror_type == 'QUEUE_TYPE' else 12311
+                parent_action = (f"GET_VAR(e,'','{source}',mirror,g) SET_VAR(e,'','{destination}',mirror,t) "
+                                 f"IF (g<>{code}) OR (t<>{code}) THEN bad=unused ENDIF ")
             else:
                 parent_action = ''
+            child_source = 'duplicate' if action == 'consume_copy' else receiver
             main = self.module(
                 'MAIN', "changed=FALSE RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
                         "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
@@ -174,14 +185,14 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                         "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
                         "GET_VAR(e,'CHILD','observed',sample,s) GET_VAR(e,'CHILD','entry_id',key,s) "
                         "CONT_TASK('CHILD',s)",
-                types + f'VAR published:{schema} mirror,replacement:QUEUE_TYPE changed,ready:BOOLEAN '
-                        'e,s,sample,key,bad,unused:INTEGER',
+                types + f'VAR published:{schema} mirror:{mirror_type} duplicate:{duplicate_type} '
+                        'replacement:QUEUE_TYPE changed,ready:BOOLEAN e,s,g,t,sample,key,bad,unused:INTEGER',
             )
             child = self.module(
                 'CHILD', "INIT_QUEUE(spare) APPEND_QUEUE(77,spare,spare_buffer,entry_id,s) "
                          "SET_VAR(e,'MAIN','replacement',spare,s) INIT_QUEUE(origin) "
                          f"SET_VAR(e,'MAIN','{receiver}',build(),s) PAUSE "
-                         f"GET_VAR(e,'MAIN','{receiver}',copied,s) GET_QUEUE(copied,read_buffer,observed,entry_id,s) "
+                         f"GET_VAR(e,'MAIN','{child_source}',copied,s) GET_QUEUE(copied,read_buffer,observed,entry_id,s) "
                          "GET_VAR(e,'MAIN','changed',edited,s) IF edited THEN expected=77 expected_id=1 ENDIF "
                          "IF (observed<>expected) OR (entry_id<>expected_id) THEN bad=unused ENDIF PAUSE",
                 'VAR origin,spare,copied:QUEUE_TYPE first,edited:BOOLEAN '
@@ -201,7 +212,7 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     })
                     report = doc['inputs']['template']['discovery']
                     codes = [row['code'] for row in report['unresolved']]
-                    if action == 'copy':
+                    if action == 'consume_copy':
                         self.assertIn('queue-topology', codes)
                     else:
                         self.assertEqual(codes, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
@@ -212,5 +223,16 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     self.assertTrue(values['READY'])
                     first_entry = [1, 77] if action == 'replace' else entries[0]
                     self.assertEqual([values['KEY'], values['SAMPLE']], first_entry)
-                    if action == 'copy':
-                        self.assertEqual(values['MIRROR']['entries'], entries)
+                    if copying:
+                        self.assertEqual((values['G'], values['T']), (code, code))
+                        mirror, duplicate = values['MIRROR'], values['DUPLICATE']
+                        if action == 'row':
+                            self.assertFalse(duplicate[1][0]['initialized'])
+                            duplicate = duplicate[0]
+                        if action in ('bank', 'row'):
+                            copied_index = 1 if action == 'bank' else 0
+                            self.assertFalse(mirror[1 - copied_index]['initialized'])
+                            self.assertFalse(duplicate[1 - copied_index]['initialized'])
+                            mirror, duplicate = mirror[copied_index], duplicate[copied_index]
+                        self.assertEqual(mirror['entries'], entries)
+                        self.assertEqual(duplicate['entries'], entries)
