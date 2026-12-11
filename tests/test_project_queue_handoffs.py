@@ -1788,6 +1788,155 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 if linked:
                     self.assertEqual(values['BEFORE'], 21)
 
+    def test_task_handoff_reaches_pause_wait_inside_returned_branch(self):
+        cases = (
+            ('if-then', False, 'IF request_number(slot)=2 THEN wanted=slot {wait} first=published '
+                               'ELSE first=unused ENDIF', False),
+            ('if-else', False, 'IF (request_number(slot)=1) AND (unused=0) THEN first=unused '
+                               'ELSE wanted=slot {wait} first=published ENDIF', True),
+            ('select-nested', True, 'SELECT request_number(slot) OF CASE(3): '
+                                    'IF slot=2 THEN wanted=slot+1 {wait} first=published '
+                                    'ELSE first=unused ENDIF CASE(1): first=unused ENDSELECT', True),
+            ('later-label', True, 'SELECT slot OF CASE(1,7): wanted=slot+1 {wait} first=published '
+                                  'CASE((request_number(slot)+1)-1): first=unused '
+                                  'CASE(slot+7): first=unused ENDSELECT', False),
+        )
+        for label, linked, control, common in cases:
+            with self.subTest(label=label):
+                number = 3 if linked else 2
+                request = "CONT_TASK('CHILD',status)" if linked else "RUN_TASK('CHILD',0,FALSE,FALSE,0,status)"
+                routine = ('ROUTINE request_number(edit:INTEGER):INTEGER VAR status:INTEGER BEGIN '
+                           f'{request} edit=edit+1 RETURN {number} END request_number')
+                before = ''
+                child_prefix = ''
+                if linked:
+                    library = self.module('LIB', declarations='VAR n:INTEGER', routines=routine)
+                    routine = 'ROUTINE request_number(edit:INTEGER):INTEGER FROM LIB'
+                    before = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[3] prior=published "
+                    child_prefix = "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                tail = ''
+                child_tail = ''
+                if common:
+                    child_tail = " SET_VAR(e,'MAIN','published',73,s) PAUSE"
+                    tail = (f"CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[{number}] "
+                            'last=published IF last<>73 THEN bad=unused ENDIF ')
+                branch = control.format(wait='WAIT FOR PAUSE PROGRAM[EVAL(wanted)]')
+                main = self.module(
+                    'MAIN', f'slot=1 {before}{branch} IF first<>42 THEN bad=unused ENDIF '
+                            f"{tail}CONT_TASK('CHILD',s)",
+                    'VAR slot,wanted,prior,first,last,published,bad,unused,s:INTEGER', routine,
+                )
+                child = self.module(
+                    'CHILD', child_prefix + "SET_VAR(e,'MAIN','published',42,s) PAUSE" + child_tail,
+                    'VAR e,s:INTEGER',
+                )
+                modules = [main, library, child] if linked else [main, child]
+                target = self.folder / f'in-arm-pause-wait-{label}.run.json'
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                pauses = 1 + int(linked) + int(common)
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['WANTED'], values['FIRST']), (2, number, 42))
+                if linked:
+                    self.assertEqual(values['PRIOR'], 21)
+                if common:
+                    self.assertEqual(values['LAST'], 73)
+
+    def test_task_handoff_accepts_branch_paths_rejoining_at_the_same_inner_wait(self):
+        main = self.module(
+            'MAIN', 'IF request_number()=2 THEN IF choose THEN wanted=1 offset=1 ELSE wanted=3 offset=-1 ENDIF '
+                    'WAIT FOR PAUSE PROGRAM[EVAL(wanted+offset)] observed=published ENDIF '
+                    "IF observed<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR choose:BOOLEAN wanted,offset,observed,published,bad,unused,s:INTEGER',
+            "ROUTINE request_number:INTEGER BEGIN RUN_TASK('CHILD',0,FALSE,FALSE,0,s) RETURN 2 END request_number",
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                target = self.folder / f'rejoined-in-arm-wait-{choose}.run.json'
+                context = {'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['WANTED'], values['OBSERVED']), (1 if choose else 3, 42))
+
+    def test_task_handoff_visits_selected_branch_wait_before_the_common_wait(self):
+        main = self.module(
+            'MAIN', 'IF request_number()=2 THEN WAIT FOR PAUSE PROGRAM[2] observed=published ENDIF '
+                    "WAIT FOR PAUSE PROGRAM[2] IF observed<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR observed,published,bad,unused,s:INTEGER',
+            "ROUTINE request_number:INTEGER BEGIN RUN_TASK('CHILD',0,FALSE,FALSE,0,s) RETURN 2 END request_number",
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        gaps = report['unresolved']
+        self.assertEqual([row['code'] for row in gaps],
+                         ['task-scheduling', 'task-wait', 'task-wait', 'task-continuation'])
+        inner, outer = [row['location']['column'] for row in gaps if row['code'] == 'task-wait']
+        self.assertLess(inner, outer)
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['OBSERVED'], 42)
+
+    def test_task_handoff_only_uses_a_reachable_and_checked_branch_wait(self):
+        cases = (
+            ('unselected', 'IF request_number()=1 THEN WAIT FOR PAUSE PROGRAM[2] ENDIF'),
+            ('wrong-task', 'IF request_number()=2 THEN WAIT FOR PAUSE PROGRAM[1] ENDIF'),
+            ('mismatched-arms', 'IF request_number()=2 THEN IF choose THEN WAIT FOR PAUSE PROGRAM[2] '
+                                'ELSE WAIT FOR PAUSE PROGRAM[2] ENDIF ENDIF'),
+            ('missing-arm', 'IF request_number()=2 THEN IF choose THEN WAIT FOR PAUSE PROGRAM[2] ENDIF ENDIF'),
+            ('other-wait', 'IF request_number()=2 THEN WAIT FOR DIN[1]+ WAIT FOR PAUSE PROGRAM[2] ENDIF'),
+            ('shared-write', 'IF request_number()=2 THEN published=9 WAIT FOR PAUSE PROGRAM[2] ENDIF'),
+            ('shared-selector', 'IF request_number()=2 THEN WAIT FOR PAUSE PROGRAM[published] ENDIF'),
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',2,s) PAUSE", 'VAR e,s:INTEGER')
+        for label, control in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', f'published=2 {control} IF published<>2 THEN bad=unused ENDIF',
+                    'VAR choose:BOOLEAN published,bad,unused,s:INTEGER',
+                    "ROUTINE request_number:INTEGER BEGIN RUN_TASK('CHILD',0,FALSE,FALSE,0,s) RETURN 2 END request_number",
+                )
+                target = self.folder / f'unproved-in-arm-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                gaps = [row['code'] for row in report['unresolved']]
+                if label == 'unselected':
+                    self.assertIn('statement', gaps)
+                    self.assertNotIn('task-wait', gaps)
+                else:
+                    self.assertIn('condition-source', gaps)
+
+    def test_task_handoff_skips_an_unselected_branch_wait_before_the_common_wait(self):
+        main = self.module(
+            'MAIN', 'IF request_number()=1 THEN WAIT FOR PAUSE PROGRAM[1] ELSE wanted=2 ENDIF '
+                    "WAIT FOR PAUSE PROGRAM[wanted] IF published<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR wanted,published,bad,unused,s:INTEGER',
+            "ROUTINE request_number:INTEGER BEGIN RUN_TASK('CHILD',0,FALSE,FALSE,0,s) RETURN 2 END request_number",
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['WANTED'], values['PUBLISHED']), (2, 42))
+
     def test_task_handoff_keeps_shared_branch_preparation_and_later_case_labels_unresolved(self):
         cases = (
             ('shared-branch', 'IF request_number()=2 THEN published=2 ENDIF'),

@@ -82,6 +82,38 @@ class TaskHandoffReturn:
     expressions: tuple[tuple[dict, tuple[Value, ...]], ...] = ()
     cleanup: tuple[TaskHandoffForExit | TaskHandoffUsingExit, ...] = ()
 
+    @property
+    def branch(self):
+        consumer = self.destination
+        if isinstance(consumer, TaskHandoffCaseLabel):
+            return consumer.node
+        if isinstance(consumer, dict) and consumer['kind'] in ('if', 'select'):
+            return consumer
+        return None
+
+    @property
+    def consumed_frames(self):
+        return len(self.expressions) + isinstance(self.destination, TaskHandoffCaseLabel)
+
+
+@dataclass(frozen=True)
+class TaskHandoffBranchWait:
+    result: TaskHandoffReturn
+    continuation: tuple[tuple[list, int], ...]
+    number: int | None = None
+
+    @property
+    def waiter(self):
+        body, position = self.continuation[-1]
+        return body[position - 1]
+
+    def same_site(self, other):
+        return (other is not None and self.result is other.result
+                and len(self.continuation) == len(other.continuation)
+                and all(body is other_body and position == other_position
+                        for (body, position), (other_body, other_position)
+                        in zip(self.continuation, other.continuation)))
+
 
 @dataclass
 class TaskHandoff:
@@ -93,6 +125,8 @@ class TaskHandoff:
     # Scope depth at each preparation statement and at the final wait.
     binding_depths: tuple[int, ...] = ()
     parked_at_entry: bool = False
+    check_branch_waits: bool = False
+    branch_wait: TaskHandoffBranchWait | None = None
 
     @property
     def computed_preparation(self):
@@ -120,7 +154,19 @@ def task_pause_wait_target(node):
     return condition['args'][0] if condition['kind'] == 'wait_pause' else None
 
 
-def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=0):
+def _has_branch_pause_wait(node, tick):
+    pending = [node]
+    while pending:
+        node = pending.pop()
+        tick()
+        if node['kind'] in ('if', 'select'):
+            pending.extend(child for body in _branches(node) for child in body)
+        elif task_pause_wait_target(node) is not None:
+            return True
+    return False
+
+
+def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=0, allow_branch_waits=False):
     """Find an enclosing pause wait after candidate caller preparation."""
     args = node['args']
     if node['kind'] == 'call' and args[0]['kind'] == 'call' and args[0]['value'] in ('RUN_TASK', 'CONT_TASK'):
@@ -131,6 +177,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
         return None
 
     preparation, depths = [], []
+    branch_window = None
     for step, depth in following:
         tick()
         synthetic = (TaskHandoffReturn, TaskHandoffForExit, TaskHandoffLoopTest, TaskHandoffUsingExit)
@@ -138,18 +185,24 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
         if kind == 'wait':
             selector = task_pause_wait_target(step)
             if selector is None:
-                return None
+                return branch_window
             scoped = (*depths, depth) if depth != binding_depth else ()
-            return TaskHandoff(request, step, tuple(preparation), selector, binding_depths=scoped)
+            return TaskHandoff(request, step, tuple(preparation), selector, binding_depths=scoped,
+                               check_branch_waits=branch_window is not None)
         if kind == 'assign':
             if (step.get('geometry_assignment') or step.get('path_assignment_type')
                     or step['args'][0]['kind'] not in ('name', 'field', 'index', 'group')):
-                return None
+                return branch_window
         elif kind is not None and kind not in ('if', 'select') and kind not in STRUCTURED_LOOPS:
-            return None
+            return branch_window
         preparation.append(step)
         depths.append(depth)
-    return TaskHandoff(request) if terminal_entry and not preparation else None
+        if (allow_branch_waits and isinstance(step, TaskHandoffReturn) and step.branch is not None
+                and _has_branch_pause_wait(step.branch, tick)):
+            # A wait in the selected arm runs one routine frame after this return.
+            branch_window = TaskHandoff(request, preparation=tuple(preparation),
+                                        binding_depths=(*depths, depth - 1), check_branch_waits=True)
+    return branch_window or (TaskHandoff(request) if terminal_entry and not preparation else None)
 
 
 def explicit_pause(node):
