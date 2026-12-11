@@ -113,6 +113,8 @@ DATA_RECORD_TYPES = ('XYZWPR', 'CONFIG', 'VECTOR', 'POSITION', 'XYZWPREXT', *ASS
 POSITIONAL_VALUE_TYPES = tuple(name for name in DATA_RECORD_TYPES if name != 'VECTOR') + ('JOINTPOS',)
 POSITION_READ_ONLY_FIELDS = ('NORMAL', 'ORIENT', 'APPROACH')
 POSITION_AXIS_FUNCTIONS = {'APPROACH': 2, 'ORIENT': 1}
+POS_COMPONENT_LIMITS = (('X', 10000000), ('Y', 10000000), ('Z', 10000000),
+                        ('W', 180), ('P', 180), ('R', 180))
 RECORD_TYPES = ('STRUCTURE', *DATA_RECORD_TYPES)
 DATA_RECORD_FIELDS = {
     'COMMON_ASSOC': tuple((name,INTEGER) for name in ('SEGTERMTYPE','SEGDECELTOL','SEGRELACCEL','SEGTIMESHFT')),
@@ -3203,7 +3205,7 @@ def builtin(name, arguments, line=None):
         if len(arguments) not in (7,10):
             raise KarelRuntimeError('POS requires seven arguments and optionally three external axes',line)
         components = [real(value, line) for value in arguments[:6]]
-        for field, value, limit in zip(('X','Y','Z','W','P','R'), components, (10000000,)*3 + (180,)*3):
+        for (field, limit), value in zip(POS_COMPONENT_LIMITS, components, strict=True):
             if not -limit <= value <= limit:
                 raise KarelRuntimeError(f'POS {field} must be in {-limit}..{limit}', line)
         config = positional_value(('CONFIG',), arguments[6], line)

@@ -2,7 +2,10 @@
 
 from . import runtime as rt
 from .extended import mirror
-from .input_value_conversions import UNKNOWN, Value, detached_facts, materialized_value
+from .input_value_conversions import (
+    MAX_SCALAR_CHOICES, UNKNOWN, Value, convert_value_facts, detached_facts, integer_value_bounds,
+    materialized_value, scalar_options,
+)
 from .kinematics import SerialRobotModel
 from .storage import tuple_spec
 
@@ -28,11 +31,66 @@ def constructor_schema(name, arity):
     return ['XYZWPREXT' if name == 'MIRROR' or arity == 10 else 'XYZWPR']
 
 
-def construct_pose(name, arguments, line):
-    values = [materialized_value(value) for value in arguments]
-    if any(value is UNKNOWN for value in values):
+def _constructor_component(fact, limit, line):
+    if not fact.complete or fact.uninitialized:
         return None
+    choices = (fact.constant,) if fact.constant is not UNKNOWN else scalar_options(fact)
+    if not choices:
+        bounds = integer_value_bounds(fact)
+        if bounds is None:
+            return Value(spec=['REAL']) if limit is None and fact.spec == ['REAL'] else None
+        low, high = bounds
+        if limit is not None and not -limit <= low <= high <= limit:
+            return None
+        if high - low >= MAX_SCALAR_CHOICES:
+            return Value(spec=['REAL'])
+        choices = range(low, high + 1)
+    values = tuple(rt.real(choice, line) for choice in choices)
+    if limit is not None and any(not -limit <= value <= limit for value in values):
+        return None
+    if len(values) == 1:
+        return Value(values[0], spec=['REAL'])
+    return Value(spec=['REAL'], scalar_choices=values)
+
+
+def _construct_editable_pose(name, arguments, line, *, tick):
+    schema = constructor_schema(name, len(arguments))
+    expected = tuple_spec(schema)
+    if name == 'VEC' and len(arguments) == 3:
+        limits = tuple((field, None) for field, _ in rt.record_fields(expected))
+        operands = arguments
+        facts = {}
+    elif name == 'POS' and len(arguments) in (7, 10):
+        config = arguments[6]
+        if config.spec != ['CONFIG'] or not config.complete or config.facts is None:
+            return None
+        converted, unproven = convert_value_facts(['CONFIG'], config, tick=tick, require_safe=True)
+        if unproven or any(not fact.complete or fact.uninitialized for fact in converted.facts.values()):
+            return None
+        facts = {(('field', 'CONFIG_DATA'), *path): fact for path, fact in converted.facts.items()}
+        operands = (*arguments[:6], *arguments[7:])
+        limits = rt.POS_COMPONENT_LIMITS
+        if len(arguments) == 10:
+            limits += tuple((field, None) for field, _ in rt.record_fields(expected)[7:])
+    else:
+        return None
+
+    for (field, limit), operand in zip(limits, operands, strict=True):
+        tick()
+        component = _constructor_component(operand, limit, line)
+        if component is None:
+            return None
+        facts[(('field', field),)] = component
+    return Value(spec=schema, facts=facts)
+
+
+def construct_pose(name, arguments, line, *, tick):
+    values = [materialized_value(value) for value in arguments]
     with rt._numeric_scope('pythonic'):
+        if any(value is UNKNOWN for value in values):
+            if name in ('POS', 'VEC'):
+                return _construct_editable_pose(name, arguments, line, tick=tick)
+            return None
         if name == 'MIRROR':
             result = mirror(*values, line=line)
         elif name == ':':

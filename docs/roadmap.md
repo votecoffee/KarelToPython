@@ -151,7 +151,8 @@ Discovery can enter or leave a USING scope over a borrowed record or
 private computed copy before a pause wait. Borrowed captures include live
 private PATH headers and nodes. Computed captures include checked record
 builders, VEC and POS values, and headers or selected nodes from private
-PATH results. Builders can edit their own PATH storage and convert
+PATH results. Editable constructor inputs can carry proven component ranges,
+CONFIG turns, and external axes. Builders can edit their own PATH storage and convert
 compatible layouts without a robot model. Unchanged fields can remain
 editable. Changed fields can use known values, finite choices, bounded
 integer ranges, and initialized STRING data with a different capacity.

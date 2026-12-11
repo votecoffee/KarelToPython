@@ -5501,7 +5501,7 @@ class _Analyzer(TeachDiscovery):
                     self.context('external_tolerance', None)
                 return compare_pose_facts(inputs, getattr(self.saved_bindings, 'pose_tolerance', None),
                                           getattr(self.saved_bindings, 'external_tolerance', None), line)
-            return construct_pose(name, inputs, line) or result
+            return construct_pose(name, inputs, line, tick=self.tick) or result
         except RobotFactsUnavailable as error:
             self.unresolved_at('geometry', str(error), node)
             return result

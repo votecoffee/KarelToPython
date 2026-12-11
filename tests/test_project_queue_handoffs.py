@@ -3001,6 +3001,93 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 values = result['programs']['MAIN']['values']
                 self.assertEqual((values['SEEN'], values['SAVED']), (42, 5))
 
+    def test_pause_wait_captures_editable_vec_constructor_components(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('editable', 'sample=supplied', 'point.y=2.0', -1.75, ['SUPPLIED']),
+            ('finite', 'IF choose THEN sample=1.0 ELSE sample=2.0 ENDIF',
+             '(point.x=1.0) OR (point.x=2.0)', 2.0, ['CHOOSE']),
+        )
+        for label, init, guard, saved, inputs in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {guard} THEN task=tally ELSE task=unused ENDIF '
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published kept=point.x ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE row_t=STRUCTURE point:VECTOR tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+                    'VAR choose:BOOLEAN supplied,kept:REAL task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:route_t VAR sample:REAL seed:row_t out:route_t st:INTEGER BEGIN '
+                    f'{init} seed.point=VEC(sample,2,3) seed.tally=2 '
+                    'APPEND_NODE(out,seed,st) RETURN out END build',
+                )
+                target = self.folder / f'vec-operands-{label}.run.json'
+                context = {'variables': [
+                    dict(program='MAIN', path='SUPPLIED', type='REAL', value=-1.75),
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False),
+                ]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], inputs)
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['KEPT']), (42, saved))
+
+    def test_pause_wait_checks_editable_pos_constructor_operands(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('standard', '(supplied AND 255)', '(supplied AND 7)', '(supplied AND 7)-8', False, True),
+            ('external-axes', '(supplied AND 255)', '(supplied AND 7)', '(supplied AND 7)-8', True, True),
+            ('unproved-translation', 'supplied', '(supplied AND 7)', '(supplied AND 7)-8', False, False),
+            ('unproved-angle', '(supplied AND 255)', '(supplied AND 255)', '(supplied AND 7)-8', True, False),
+            ('unproved-config', '(supplied AND 255)', '(supplied AND 7)', 'supplied', True, False),
+        )
+        for label, x, yaw, turn, extended, safe in cases:
+            with self.subTest(label=label):
+                schema = 'XYZWPREXT' if extended else 'XYZWPR'
+                axes = ',external,0,0' if extended else ''
+                save_axis = 'kept_axis=point.ext1 ' if extended else ''
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            'USING build()[1] DO IF (point.y=2.0) AND (point.config_data.cfg_turn_no1<0) '
+                            'THEN task=tally ELSE task=unused ENDIF WAIT FOR PAUSE PROGRAM[task] '
+                            f'seen=published kept_x=point.x kept_yaw=point.r {save_axis}'
+                            'kept_flip=point.config_data.cfg_flip ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    f'TYPE row_t=STRUCTURE point:{schema} tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+                    'VAR cfg:CONFIG toggle,kept_flip:BOOLEAN external,kept_x,kept_yaw,kept_axis:REAL '
+                    'supplied,task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:route_t VAR pose_cfg:CONFIG seed:row_t out:route_t st:INTEGER BEGIN '
+                    f'pose_cfg=cfg pose_cfg.cfg_turn_no1={turn} pose_cfg.cfg_flip=toggle '
+                    f'seed.point=POS({x},2,3,0,0,{yaw},pose_cfg{axes}) seed.tally=2 '
+                    'APPEND_NODE(out,seed,st) RETURN out END build',
+                )
+                target = self.folder / f'pos-operands-{label}.run.json'
+                context = {'variables': [
+                    dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=5),
+                    dict(program='MAIN', path='EXTERNAL', type='REAL', value=-640.5),
+                    dict(program='MAIN', path='TOGGLE', type='BOOLEAN', value=True),
+                ]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                expected_inputs = ['EXTERNAL', 'SUPPLIED', 'TOGGLE'] if extended else ['SUPPLIED', 'TOGGLE']
+                self.assertEqual([row['path'] for row in report['inputs']], expected_inputs)
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['KEPT_X'], values['KEPT_YAW'], values['KEPT_FLIP']),
+                                 (42, 5.0, 5.0, True))
+                if extended:
+                    self.assertEqual(values['KEPT_AXIS'], -640.5)
+
     def test_pause_wait_converts_only_in_range_config_word_fields(self):
         child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
         cases = (
