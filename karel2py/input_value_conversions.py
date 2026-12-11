@@ -503,6 +503,51 @@ def array_prefix_values(value, count, *, tick):
             yield Value(complete=all(fact.complete for fact in members.values()), spec=element, facts=members)
 
 
+def _project_cartesian_facts(expected, actual, path, fact_at, output):
+    """Convert initialized pose data with known orientation and CONFIG."""
+    def location(spec):
+        prefix = path + ((('field', 'LOCATION'),) if spec == ('POSITION',) else ())
+        return tuple(prefix + (('field', axis),) for axis in ('X', 'Y', 'Z'))
+
+    addresses = location(actual)
+    external_axes = (
+        tuple(path + (('field', axis),) for axis in ('EXT1', 'EXT2', 'EXT3'))
+        if actual == ('XYZWPREXT',) else ()
+    )
+    independent = {
+        address: fact_at(address, rt.REAL) for address in (*addresses, *external_axes)
+    }
+
+    def for_validation(address, schema):
+        fact = independent.get(address)
+        if fact is None:
+            return fact_at(address, schema)
+        # Initialized REAL data is finite. These fields do not affect rotation
+        # or CONFIG, and the runtime conversion drops the source external axes.
+        return Value(0., spec=['REAL']) if fact.constant is UNKNOWN else fact
+
+    known = _materialize(actual, path, for_validation)
+    if known is UNKNOWN:
+        return False
+    _const_facts(expected, path, rt.convert_position(expected, known), output)
+    for origin, target in zip(addresses, location(expected)):
+        if independent[origin].constant is UNKNOWN:
+            output[target] = independent[origin]
+    return True
+
+
+def _proven_config_word(expected, actual, leaves):
+    if expected == ('CONFIG',):
+        bounds = integer_value_bounds(leaves[0])
+        return bounds is not None and 0 <= bounds[0] <= bounds[1] <= 65535
+    if expected != ('INTEGER',):
+        return False
+    # The three signed nibbles and four Boolean flags always fit INTEGER.
+    turns = (fact for (_, schema), fact in zip(rt.record_fields(actual), leaves) if schema == rt.INTEGER)
+    limits = [integer_value_bounds(turn) for turn in turns]
+    return all(bounds is not None and -8 <= bounds[0] <= bounds[1] <= 7 for bounds in limits)
+
+
 def convert_value_facts(target, value, *, tick, require_safe=False):
     """Convert detached data, retaining proof for independent fields."""
     if target == value.spec:
@@ -558,10 +603,10 @@ def convert_value_facts(target, value, *, tick, require_safe=False):
             for fact in leaves:
                 if fact.uninitialized:
                     rt.require(rt.UNINITIALIZED)
-            if any(fact.complete and fact.constant is not UNKNOWN and fact.constant != 0.
-                   for fact in leaves[expected[1]:]):
+            discarded = leaves[expected[1]:]
+            if any(fact.complete and fact.constant is not UNKNOWN and fact.constant != 0. for fact in discarded):
                 raise rt.KarelRuntimeError('Joint width narrowing requires zero discarded axes')
-            unproven |= require_safe or not available
+            unproven |= not available or (require_safe and any(fact.constant is UNKNOWN for fact in discarded))
             for axis in range(expected[1]):
                 fact = leaves[axis] if axis < len(leaves) else Value(
                     0. if available else UNKNOWN, available, ['REAL'],
@@ -580,9 +625,14 @@ def convert_value_facts(target, value, *, tick, require_safe=False):
             _const_facts(expected, path, converted, output)
             return
 
+        proven_word = False
+        if require_safe and available and not missing:
+            if positional == 'cartesian' and _project_cartesian_facts(expected, actual, path, fact_at, output):
+                return
+            proven_word = word and _proven_config_word(expected, actual, leaves)
         # Unknown data can still prove compatible fields elsewhere in the record.
         requires_complete = positional == 'cartesian' or expected == ('POSITION',)
-        unproven |= require_safe or (requires_complete and not available)
+        unproven |= (require_safe and not proven_word) or (requires_complete and not available)
         for address, schema in _leaf_specs(expected, path):
             # CONFIG data casts preserve missing input, and an encoded SHORT
             # can introduce the missing sentinel even with complete input.

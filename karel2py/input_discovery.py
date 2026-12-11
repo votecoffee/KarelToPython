@@ -7443,7 +7443,7 @@ class _Analyzer(TeachDiscovery):
                 if kind == 'field' and parent.spec[0] in rt.RECORD_TYPES:
                     cell = self.child(parent, kind, operand, source)
                     expanded.append((cell, branch, observed))
-                elif kind == 'index' and parent.spec[0] == 'ARRAY':
+                elif kind == 'index' and parent.spec[0] in ('ARRAY', 'JOINTPOS'):
                     index, plan = operand
                     for (selected,), candidate, inputs in self.task_guard_expression_paths(
                             (index,), plan, calls, projections, branch, observed, private_reads=private_reads):

@@ -163,7 +163,13 @@ A builder can edit local PATH storage and convert compatible layouts
 without a robot model. Discovery retains unchanged fields and checks
 changed fields using known values, finite choices, or bounded integer
 ranges. Initialized STRING data can be resized with ordinary truncation.
-That applies to node seeds, `COPY_PATH`, and PATH or PATH ARRAY
+Joint-width conversions preserve editable axes, add zero axes when widening,
+and require every discarded axis to be known zero when narrowing. Bounded
+joint subscripts can also participate in the wait guard. Cartesian conversions
+preserve editable translation when orientation and CONFIG are known and the
+source axes are initialized. CONFIG accepts a word whose proven range fits
+0–65535 and can encode to INTEGER when every turn fits −8 through 7.
+These checks apply to node seeds, `COPY_PATH`, and PATH or PATH ARRAY
 assignments, by-value arguments, and returns inside the builder.
 Appending or inserting a node still requires an initialized seed. Discovery restores enclosing bindings and
 discards temporary records at scope exit, including on an early `RETURN`.

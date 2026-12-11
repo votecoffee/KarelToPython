@@ -2443,6 +2443,141 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
         self.assertEqual((values['SEEN'], values['SAVED'], values['ORIGIN']['nodes']),
                          (42, 'seque', [{'TALLY': 2.75, 'NOTE': 'sequence9'}]))
 
+    def test_pause_wait_converts_editable_joint_axes_in_private_paths(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('pad', 'JOINTPOS1', 'JOINTPOS2', '', 'point[2]', True),
+            ('zero-discard', 'JOINTPOS2', 'JOINTPOS1', 'origin[1].point[2]=0.0', 'point[1]', True),
+            ('editable-discard', 'JOINTPOS2', 'JOINTPOS1', 'origin[1].point[2]=supplied', 'point[1]', False),
+            ('nonzero-discard', 'JOINTPOS2', 'JOINTPOS1', 'origin[1].point[2]=1.0', 'point[1]', False),
+            ('missing-discard', 'JOINTPOS2', 'JOINTPOS1', '', 'point[1]', False),
+            ('outside-target-width', 'JOINTPOS1', 'JOINTPOS2', '', 'point[axis]', False),
+        )
+        for label, source_type, target_type, prepare, selected_axis, safe in cases:
+            with self.subTest(label=label):
+                if label == 'outside-target-width':
+                    test_axis = 'axis=3 IF point[axis]<>0.0 THEN task=unused ENDIF '
+                elif label == 'pad':
+                    test_axis = 'IF point[2]<>0.0 THEN task=unused ENDIF '
+                else:
+                    test_axis = ''
+                main = self.module(
+                    'MAIN', 'APPEND_NODE(origin,s) origin[1].point[1]=supplied origin[1].tally=2 '
+                            f"{prepare} RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO task=tally {test_axis}WAIT FOR PAUSE PROGRAM[task] '
+                            f'seen=published kept=point[1] sampled={selected_axis} ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    f'TYPE src_row=STRUCTURE point:{source_type} tally:INTEGER ENDSTRUCTURE '
+                    f'dst_row=STRUCTURE point:{target_type} tally:INTEGER ENDSTRUCTURE '
+                    'src_t=PATH NODEDATA=src_row dst_t=PATH NODEDATA=dst_row '
+                    'VAR origin:src_t supplied,kept,sampled:REAL axis,task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:dst_t BEGIN RETURN origin END build',
+                )
+                target = self.folder / f'joint-field-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='REAL', value=12.25)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['KEPT'], values['SAMPLED']),
+                                 (42, 12.25, 0.0 if label == 'pad' else 12.25))
+
+    def test_pause_wait_converts_cartesian_fields_with_editable_translation(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('extend', 'XYZWPR', 'XYZWPREXT', 'point.x', '', 'point.x', 'point.ext1=0.0', True),
+            ('to-position', 'XYZWPREXT', 'POSITION', 'point.x',
+             'origin[1].point.ext1=supplied origin[1].point.ext2=0.0 origin[1].point.ext3=0.0',
+             'point.location.x', 'point.location.y=2.0', True),
+            ('from-position', 'POSITION', 'XYZWPR', 'point.location.x', '', 'point.x', 'point.r=90.0', True),
+            ('missing-external-axis', 'XYZWPREXT', 'XYZWPR', 'point.x',
+             'origin[1].point.ext1=supplied', 'point.x', 'point.r=90.0', False),
+            ('missing-rotation', 'XYZWPR', 'XYZWPREXT', 'point.x', '', 'point.x', 'point.ext1=0.0', False),
+        )
+        for label, source_type, target_type, source_x, prepare, target_x, gate, safe in cases:
+            with self.subTest(label=label):
+                if label in ('missing-external-axis', 'missing-rotation'):
+                    init = ('origin[1].point.y=2.0 origin[1].point.z=3.0 origin[1].point.w=0.0 '
+                            'origin[1].point.p=0.0 origin[1].point.config_data=cfg')
+                    if label == 'missing-external-axis':
+                        init += ' origin[1].point.r=90.0'
+                else:
+                    init = 'origin[1].point=POS(1,2,3,0,0,90,cfg)'
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) APPEND_NODE(origin,s) "
+                            f'{init} origin[1].{source_x}=supplied {prepare} origin[1].tally=2 '
+                            "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {gate} THEN task=tally ELSE task=unused ENDIF '
+                            f'WAIT FOR PAUSE PROGRAM[task] seen=published saved={target_x} ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    f'TYPE src_row=STRUCTURE point:{source_type} tally:INTEGER ENDSTRUCTURE '
+                    f'dst_row=STRUCTURE point:{target_type} tally:INTEGER ENDSTRUCTURE '
+                    'src_t=PATH NODEDATA=src_row dst_t=PATH NODEDATA=dst_row '
+                    'VAR origin:src_t cfg:CONFIG supplied,saved:REAL task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:dst_t VAR made:dst_t st:INTEGER BEGIN '
+                    'COPY_PATH(origin,0,0,made,st,TRUE) RETURN made END build',
+                )
+                target = self.folder / f'cartesian-field-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='REAL', value=-5.75)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, -5.75))
+
+    def test_pause_wait_converts_only_in_range_config_word_fields(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('bounded-both', '(supplied AND 255)', '(supplied AND 7)', True),
+            ('unproved-word', 'supplied', '(supplied AND 7)', False),
+            ('unproved-turn', '(supplied AND 255)', 'supplied', False),
+        )
+        for label, word, turn, safe in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            'USING build()[1] DO WAIT FOR PAUSE PROGRAM[tally] '
+                            'seen=published encoded=cfg decoded=word.cfg_turn_no1 ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE src_row=STRUCTURE word:INTEGER cfg:CONFIG tally:INTEGER ENDSTRUCTURE '
+                    'dst_row=STRUCTURE word:CONFIG cfg:INTEGER tally:INTEGER ENDSTRUCTURE '
+                    'dst_t=PATH NODEDATA=dst_row '
+                    'VAR supplied,seen,published,encoded,decoded,bad,unused,s:INTEGER',
+                    'ROUTINE build:dst_t VAR made:dst_t seed:src_row st:INTEGER BEGIN '
+                    f'seed.tally=2 seed.word={word} seed.cfg.cfg_turn_no1={turn} '
+                    'seed.cfg.cfg_turn_no2=0 seed.cfg.cfg_turn_no3=0 seed.cfg.cfg_flip=FALSE '
+                    'seed.cfg.cfg_left=FALSE seed.cfg.cfg_up=FALSE seed.cfg.cfg_front=FALSE '
+                    'APPEND_NODE(made,seed,st,TRUE) RETURN made END build',
+                )
+                target = self.folder / f'config-field-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=255)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['ENCODED'], values['DECODED']), (42, 7, -1))
+
     def test_pause_wait_keeps_possible_narrowing_errors_and_partial_seeds_unresolved(self):
         cases = (
             ('interval-includes-sentinel', 'tally:INTEGER', 'tally:SHORT',
