@@ -69,11 +69,11 @@ child slices exchange declared scalar slots and bounded ordinary records
 and arrays, along with the variable-entry cache. Named array prefixes
 preserve their unused destination cells. Address discovery accepts literal
 strings, declared string constants, and bounded names assembled through
-STRING copies and concatenation in checked flow. A routine can use names
-assigned to globals in its program body. The completed call uses its
-captured owner and path to apply each feasible transfer. Extend this
-tracking to names supplied through linked routine results and to
-resource-backed aggregates.
+STRING copies and concatenation in checked flow, including values passed
+to or returned from routines with matching linked signatures. The completed
+call uses its captured owner and path to apply each feasible transfer.
+Extend this tracking to resource-backed aggregates and names obtained
+through additional string operations.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused

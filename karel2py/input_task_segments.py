@@ -1,21 +1,16 @@
 """Classify child statements that can be followed to a task boundary."""
 
-from collections import defaultdict, deque
 from dataclasses import dataclass
-from itertools import chain, islice, product
+from itertools import chain, islice
 
 from . import runtime as rt
 from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, NUMERIC_REGISTER_SIGNATURES, RECORD_TYPES
-from .dynamic import NAMED_GLOBAL_ROOT, named_path_step
 from .extended import OUTPUT_PORTS, PREDEFINED_FILE_NAMES, signature_for
 from .file_io import FILE_HANDLE_SIGNATURES
 from .fileops import NAMED_FILE_SIGNATURES
 from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
-from .input_value_conversions import (
-    MAX_SERVICE_CASES, SCALARS, Value, array_dimensions, bounded_string_concat,
-    merge_scalar_choices, ordinary_scalar_addresses,
-)
+from .input_value_conversions import SCALARS, Value, array_dimensions
 from .storage import tuple_spec
 from .queue_operations import QUEUE_SIGNATURES
 from .io_plan import contract_read_plan, contract_write_plan
@@ -292,171 +287,6 @@ def variable_task_signature(plan, node):
         if checked == _task_service_signature(node):
             return checked
     return None
-
-
-def _task_named_texts(operand, symbols, tick):
-    operand = _ungroup(operand)
-    tick()
-    kind, value = operand['kind'], operand['value']
-    if kind == 'name':
-        return symbols.get(value, ())
-    if kind == 'literal' and type(value) is str and value.isascii() and len(value) <= 254:
-        return (value,)
-    if kind == 'binary' and value == '+':
-        return bounded_string_concat(*(_task_named_texts(arg, symbols, tick) for arg in operand['args']))
-    return ()
-
-
-def _task_named_references(expression, tick):
-    expression = _ungroup(expression)
-    tick()
-    kind, value = expression['kind'], expression['value']
-    if kind == 'name':
-        yield value
-    elif kind == 'binary' and value == '+':
-        for operand in expression['args']:
-            yield from _task_named_references(operand, tick)
-
-
-def _task_named_assignment_candidates(assignments, symbols, tick):
-    """Grow bounded reservation candidates when another STRING name gains a value."""
-    dependents = defaultdict(set)
-    for index, (_, expression) in enumerate(assignments):
-        for name in _task_named_references(expression, tick):
-            dependents[name].add(index)
-    pending = deque(range(len(assignments)))
-    queued = set(pending)
-    while pending:
-        index = pending.popleft()
-        queued.remove(index)
-        name, expression = assignments[index]
-        previous = symbols.get(name)
-        if previous == ():
-            continue  # This name exceeded the scalar choice budget.
-        choices = _task_named_texts(expression, symbols, tick)
-        if not choices:
-            continue
-        combined = merge_scalar_choices((previous, choices)) if previous else choices
-        if combined != previous:
-            symbols[name] = combined
-            for dependent in sorted(dependents[name] - queued):
-                pending.append(dependent)
-                queued.add(dependent)
-
-
-def _task_named_scope(plan, routine, tick, program_symbols):
-    if routine is None:
-        variables, constants, body = plan['types'], plan['constants'], plan['body']
-        symbols = {}
-    else:
-        locals_ = routine['types'] | dict(routine['parameters'])
-        variables = plan['types'] | locals_
-        constants, body = plan['constants'] | routine['constants'], routine['body']
-        shadowed = locals_.keys() | routine['constants'].keys()
-        symbols = {name: choices for name, choices in program_symbols.items() if name not in shadowed}
-    symbols.update({name: (value,) for name, value in constants.items()
-                    if name not in variables and type(value) is str and value.isascii() and len(value) <= 254})
-    assignments = []
-    transfers = []
-    pending = list(body)
-    while pending:
-        node = pending.pop()
-        tick()
-        if type(node) is list:
-            pending.extend(node)
-            continue
-        if type(node) is not dict or 'kind' not in node:
-            continue
-        if node['kind'] == 'assign':
-            target, expression = node['args']
-            if target['kind'] == 'name' and variables.get(target['value'], [None])[0] == 'STRING':
-                assignments.append((target['value'], expression))
-        if variable_task_signature(plan, node):
-            transfers.append(node)
-        pending.extend(node[field] for field in ('args', 'body', 'alternate') if node.get(field))
-    # These are possible addresses. A transfer only occurs when discovery
-    # independently resolves the operands at that point in the checked flow.
-    _task_named_assignment_candidates(assignments, symbols, tick)
-    return symbols, transfers
-
-
-def _task_named_data_selection(spec, rest, tick):
-    """Resolve ordinary record fields and bounded ARRAY suffixes."""
-    if spec is None:
-        return None
-    spec = tuple_spec(spec)
-    parts = []
-    while rest and spec:
-        tick()
-        step = named_path_step(rest)
-        if step is None:
-            return None
-        kind, selector, consumed = step
-        rest = rest[consumed:]
-        if kind == 'field' and spec[0] == 'STRUCTURE':
-            spec = dict(spec[2]).get(selector)
-            parts.append(('field', selector))
-        elif kind == 'indexes' and spec[0] == 'ARRAY':
-            dimensions = rt.array_dimensions(spec)
-            if len(selector) > len(dimensions) or any(
-                    type(size) is not int or not 1 <= index <= size for index, size in zip(selector, dimensions)):
-                return None
-            try:
-                prefix = rt.array_prefix_type(spec, len(selector)) if not rest else None
-                spec = prefix or rt.indexed_type(spec, len(selector))
-            except rt.KarelRuntimeError:
-                return None
-            parts.extend(('index', index) for index in selector)
-        else:
-            return None
-    return (tuple(parts), spec) if spec else None
-
-
-def task_named_storage_addresses(linked_plans, tick, *, limit):
-    """Return shared scalar cells and named aggregate views in the checked contract."""
-    imported = {name: {local for local, _, _ in plan.get('imports', ())}
-                for name, plan in linked_plans.items()}
-    selections = {}
-    for plan in linked_plans.values():
-        if plan.get('status') != 'available':
-            continue
-        program_symbols = {}
-        for routine in (None, *plan['routines'].values()):
-            symbols, transfers = _task_named_scope(plan, routine, tick, program_symbols)
-            if routine is None:
-                program_symbols = symbols
-            for call in transfers:
-                owners, names = (_task_named_texts(operand, symbols, tick) for operand in call['args'][1:3])
-                if len(owners) * len(names) > MAX_SERVICE_CASES:
-                    continue
-                for owner, name in product(owners, names):
-                    tick()
-                    program, name = owner.upper() or plan['program'], name.upper()
-                    root = NAMED_GLOBAL_ROOT.match(name)
-                    if root is None or program not in imported or root[0] in imported[program]:
-                        continue
-                    target = linked_plans[program]
-                    spec = target.get('types', {}).get(root[0]) if target.get('status') == 'available' else None
-                    selection = _task_named_data_selection(spec, name[root.end():], tick)
-                    if selection is not None:
-                        parts, selected = selection
-                        selections[program, root[0], parts] = selected
-
-    cells = {key for key, spec in selections.items() if spec[0] in SCALARS}
-    if len(cells) > limit:
-        return frozenset(), frozenset()
-    aggregates = set()
-    for (program, root, parts), spec in selections.items():
-        if spec[0] not in ('ARRAY', 'STRUCTURE'):
-            continue
-        footprint = ordinary_scalar_addresses(spec, limit=limit, tick=tick)
-        if footprint is None:
-            continue
-        members = {(program, root, parts + address) for address in footprint}
-        if len(cells) + len(members - cells) <= limit:
-            cells.update(members)
-            aggregates.add((program, root, parts))
-    return frozenset(cells), frozenset(aggregates)
 
 
 def file_task_signature(plan, node):

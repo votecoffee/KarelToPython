@@ -34,6 +34,7 @@ from .input_position_values import (
     POSITION_CLEARED, POSITION_GETTERS, POSITION_MODIFIED, POSITION_SERVICES, POSITION_SETTERS,
     checked_position_facts, merge_positions, position_register_result,
 )
+from .input_named_task_values import task_named_storage_addresses
 from .input_task_segments import (
     BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, NAMED_VARIABLE_CALLS, REGISTER_SERVICES,
     STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
@@ -46,7 +47,7 @@ from .input_task_segments import (
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
     select_case_labels, selector_path_edit, source_task_pause,
-    structured_child, task_data_storage, task_handoff_window, task_named_storage_addresses, task_resource_storage,
+    structured_child, task_data_storage, task_handoff_window, task_resource_storage,
     variable_task_signature,
 )
 from .input_teach_catalog import TEACH_CATALOG_SERVICES, TEACH_EDIT_SERVICES
@@ -7004,12 +7005,14 @@ class _Analyzer(TeachDiscovery):
             if file_only and result is None and invocation.consumer is None:
                 # A procedure can write the value used later by its enclosing selector.
                 continue
+            string_result = bool(result and result[0] == 'STRING' and self.staged_named_variable_transfers())
             if result is None or not (
-                    result[0] in INTEGRAL_TYPES or result == ['BOOLEAN']
+                    result[0] in INTEGRAL_TYPES or result == ['BOOLEAN'] or string_result
                     or file_only and file_selector_result(result)):
                 return None
             integral = integral or result[0] in INTEGRAL_TYPES
-            destination = self.task_predicate_destination(blocks, depth, invocation.consumer, file_only=file_only)
+            destination = self.task_predicate_destination(blocks, depth, invocation.consumer, file_only=file_only,
+                                                          string_result=string_result)
             if destination is None:
                 return None
             base, consumer = destination
@@ -7024,7 +7027,7 @@ class _Analyzer(TeachDiscovery):
             return depth, base, consumer
         return None
 
-    def task_predicate_destination(self, blocks, depth, consumer, *, file_only=False):
+    def task_predicate_destination(self, blocks, depth, consumer, *, file_only=False, string_result=False):
         call_argument = file_receiver = index_arithmetic = checked_storage = False
         argument_mode = 'value'
         while isinstance(consumer, (_TaskExpression, _TaskArguments, _TaskSelection, _TaskFile,
@@ -7110,11 +7113,19 @@ class _Analyzer(TeachDiscovery):
                                      _TaskPathAssignment, _TaskPathQuery, _TaskServiceCall, _TaskQueueAssignment,
                                      _TaskPathRead, _TaskCollectionWrite, _TaskPortAccess))
             or isinstance(consumer, (_TaskRead, _TaskWrite)) and consumer.file_key is not None)
-        if index_arithmetic and not (file_receiver or checked_storage or selector_step):
+        named_string = (string_result and isinstance(consumer, _TaskServiceCall)
+                        and consumer.call['value'] in NAMED_VARIABLE_CALLS
+                        and len(consumer.actuals) in (1, 2))
+        string_assignment = string_result and isinstance(consumer, _TaskAssignment) and consumer.spec[0] == 'STRING'
+        forwarding_string = string_result and branch and consumer['kind'] == 'return'
+        string_destination = named_string or string_assignment or forwarding_string
+        if string_result and not (file_only or string_destination):
+            return None
+        if index_arithmetic and not (file_receiver or checked_storage or selector_step or string_destination):
             return None
         if consumer is None and (call_argument or file_receiver):
             return depth, None
-        if selector_step or branch or isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)):
+        if named_string or selector_step or branch or isinstance(consumer, (_TaskAssignment, _TaskFixedSelect)):
             return depth, consumer
         return None
 
@@ -7173,7 +7184,13 @@ class _Analyzer(TeachDiscovery):
 
     def run_task_predicate_values(self, blocks, flow, rules, consumer, cases):
         window = None
-        if consumer is None or isinstance(consumer, _TaskAssignment):
+        if isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_VARIABLE_CALLS:
+            # Finish the checked transfer within each returned operand's branch.
+            service = blocks.pop()
+            if not isinstance(service, _TaskServiceCall) or service.call is not consumer.call:
+                raise _TaskOrderUnknown()
+            cases = (((service, *frames), branch, required) for frames, branch, required in cases)
+        elif consumer is None or isinstance(consumer, _TaskAssignment):
             window = self.task_file_outcome_window(blocks)
         return self.run_task_outcomes(blocks, flow, rules, window, cases)
 

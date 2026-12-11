@@ -7105,6 +7105,74 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertTrue(result['programs']['MAIN']['values']['OK'])
                 self.assertEqual(result['programs'][selected]['values']['SAMPLE'], 45)
 
+    def test_linked_named_transfer_uses_checked_string_results_for_owner_and_path(self):
+        row = 'TYPE row_t=STRUCTURE first:INTEGER second:INTEGER ENDSTRUCTURE '
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD',status_name,ack,s) "
+                    "IF (s=0) AND (ack=0) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            row + 'VAR parcel:row_t e,ack,s,bad,unused:INTEGER ok:BOOLEAN',
+            'ROUTINE status_name:STRING[16] FROM LIB',
+        )
+        child = self.module(
+            'CHILD', "field_name=pick_path('parcel.',early) "
+                     "SET_VAR(e,pick_owner(early),field_name,37,written_status) PAUSE",
+            'VAR early:BOOLEAN field_name:STRING[16] e,written_status:INTEGER',
+            'ROUTINE pick_owner(early:BOOLEAN):STRING[8] FROM LIB '
+            'ROUTINE pick_path(prefix:STRING[8]; early:BOOLEAN):STRING[16] FROM LIB',
+        )
+        lib = self.module(
+            'LIB', declarations=row + 'VAR parcel:row_t',
+            routines="ROUTINE status_name:STRING[16] BEGIN RETURN 'written_status' END status_name "
+                     "ROUTINE pick_owner(early:BOOLEAN):STRING[8] BEGIN "
+                     "IF early THEN RETURN 'MAIN' ELSE RETURN 'LIB' ENDIF END pick_owner "
+                     "ROUTINE suffix(early:BOOLEAN):STRING[8] BEGIN "
+                     "IF early THEN RETURN 'first' ELSE RETURN 'second' ENDIF END suffix "
+                     "ROUTINE pick_path(prefix:STRING[8]; early:BOOLEAN):STRING[16] BEGIN "
+                     "RETURN prefix+suffix(early) END pick_path",
+        )
+        for early, owner, member in ((True, 'MAIN', 'FIRST'), (False, 'LIB', 'SECOND')):
+            with self.subTest(early=early):
+                target = self.folder / f'returned-name-{early}.run.json'
+                doc = create_project_document([main, child, lib], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['EARLY'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertTrue(result['programs']['MAIN']['values']['OK'])
+                self.assertEqual(result['programs'][owner]['values']['PARCEL'][member], 37)
+
+    def test_linked_variable_name_result_from_an_editable_string_stays_unresolved(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','written_status',ack,s) "
+                    "IF (s=0) AND (ack=0) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR sample,e,ack,s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN',select_name(early,editable),38,written_status) PAUSE",
+            'VAR early:BOOLEAN editable:STRING[8] e,written_status:INTEGER',
+            'ROUTINE select_name(early:BOOLEAN; name:STRING[8]):STRING[8] FROM LIB',
+        )
+        lib = self.module(
+            'LIB', routines='ROUTINE select_name(early:BOOLEAN; name:STRING[8]):STRING[8] BEGIN '
+                            "IF early THEN RETURN 'sample' ELSE RETURN name ENDIF END select_name",
+        )
+        target = self.folder / 'editable-returned-name.run.json'
+        doc = create_project_document([main, child, lib], target, entry='MAIN', discover=True, context={
+            'variables': [dict(program='CHILD', path='EARLY', type='BOOLEAN', value=False),
+                          dict(program='CHILD', path='EDITABLE', type=['STRING', 8], value='sample')],
+        })
+        report = doc['inputs']['template']['discovery']
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        result = runner.run_document(target)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['SAMPLE'], 38)
+
     def test_linked_named_member_handoff_keeps_untracked_sibling_writes_unresolved(self):
         row = 'TYPE row_t=STRUCTURE counter:INTEGER other:INTEGER ENDSTRUCTURE '
         main = self.module(

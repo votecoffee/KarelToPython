@@ -162,11 +162,12 @@ exchange declared scalar globals and bounded regions of fixed arrays and
 user records. A region can be a scalar member, a whole ordinary aggregate,
 or an array prefix. Its scalar footprint must fit the shared-storage
 analysis budget. The analyzer copies checked container facts with their
-cells. Bounded STRING assignments reserve possible addresses for a task
-handoff, including copies, concatenations, and program-body assignments
-to globals used by a routine. Synchronous and staged expression evaluation
-share the bounded operator logic. A transfer uses the finite values
-captured by the call and merges the effects of its alternatives. Equivalent index spellings
+cells. The named storage pass reserves possible addresses from bounded STRING
+expressions. It follows copies, concatenations, and arguments and returns
+across checked routine signatures. Synchronous and staged evaluation share
+the bounded operator logic. A named service can finish separately on each
+checked routine return path, keeping the selected address and effects together.
+Unrestricted values remain unresolved. Equivalent index spellings
 share cell facts while the variable-entry cache keeps the program's
 requested spelling. A shared access between the
 request and its pause wait leaves the ordering unresolved, as does a parent
