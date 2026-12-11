@@ -165,6 +165,8 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             ('published[2]', 'bank_t', 'consume_copy'),
             ('published[2,1]', 'grid_t', 'consume_row'),
             ('published[2]', 'bank_t', 'after_other_task'),
+            ('published[2]', 'bank_t', 'other_writes_source'),
+            ('published[2]', 'bank_t', 'other_writes_copy'),
         ):
             row_copy = action in ('row', 'consume_row')
             bank_copy = action == 'bank'
@@ -184,18 +186,18 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             else:
                 parent_action = ''
             child_source = {'consume_copy': 'duplicate', 'consume_row': 'duplicate[1,1]',
-                            'after_other_task': 'duplicate'}.get(action, receiver)
-            intervening_task = action == 'after_other_task'
+                            'after_other_task': 'duplicate', 'other_writes_source': 'duplicate',
+                            'other_writes_copy': 'duplicate'}.get(action, receiver)
+            intervening_task = action in ('after_other_task', 'other_writes_source', 'other_writes_copy')
             if intervening_task:
                 parent_action += "RUN_TASK('OTHER',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[3] "
-            cleanup = " CONT_TASK('OTHER',s)" if intervening_task else ''
             main = self.module(
                 'MAIN', "changed=FALSE RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
                         "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
                         f"ready=NOT UNINIT({receiver}) IF NOT ready THEN bad=unused ENDIF {parent_action}"
                         "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
                         "GET_VAR(e,'CHILD','observed',sample,s) GET_VAR(e,'CHILD','entry_id',key,s) "
-                        f"CONT_TASK('CHILD',s){cleanup}",
+                        "CONT_TASK('CHILD',s)",
                 types + f'VAR published:{schema} mirror:{mirror_type} duplicate:{duplicate_type} '
                         'replacement:QUEUE_TYPE changed,ready:BOOLEAN e,s,g,t,sample,key,bad,unused:INTEGER',
             )
@@ -217,7 +219,14 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             )
             modules = [main, child]
             if intervening_task:
-                modules.append(self.module('OTHER', 'PAUSE'))
+                other_destination = {'other_writes_source': receiver, 'other_writes_copy': 'duplicate'}.get(action)
+                other_body = ''
+                if other_destination:
+                    other_body = ("GET_VAR(e,'MAIN','replacement',spare,s) "
+                                  f"SET_VAR(e,'MAIN','{other_destination}',spare,s) ")
+                    if action == 'other_writes_copy':
+                        other_body += "SET_VAR(e,'MAIN','changed',TRUE,s) "
+                modules.append(self.module('OTHER', other_body + 'PAUSE', 'VAR spare:QUEUE_TYPE e,s:INTEGER'))
             for first, entries in ((True, [[1, 11]]), (False, [[2, 21], [3, 31]])):
                 with self.subTest(receiver=receiver, action=action, first=first):
                     target = self.folder / f'queue-layout-{schema}-{action}-{first}.run.json'
@@ -227,15 +236,18 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     report = doc['inputs']['template']['discovery']
                     codes = [row['code'] for row in report['unresolved']]
                     if intervening_task:
-                        self.assertIn('queue-topology', codes)
+                        self.assertEqual(set(codes), {'task-scheduling', 'task-wait', 'task-continuation'})
+                        self.assertEqual((codes.count('task-scheduling'), codes.count('task-wait')), (2, 4))
                     else:
                         self.assertEqual(codes, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
-                        self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                    self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
                     outcome = runner.run_document(target)['results']
-                    self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                    self.assertEqual(outcome['status'], 'paused' if intervening_task else 'completed', outcome['error'])
+                    if intervening_task:
+                        self.assertEqual(outcome['programs']['OTHER']['state'], 'paused')
                     values = outcome['programs']['MAIN']['values']
                     self.assertTrue(values['READY'])
-                    first_entry = [1, 77] if action == 'replace' else entries[0]
+                    first_entry = [1, 77] if action in ('replace', 'other_writes_copy') else entries[0]
                     self.assertEqual([values['KEY'], values['SAMPLE']], first_entry)
                     if action == 'consume_row':
                         self.assertEqual(values['PUBLISHED'][1][0]['entries'], [[1, 77]])
@@ -251,4 +263,6 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                             self.assertFalse(duplicate[1 - copied_index]['initialized'])
                             mirror, duplicate = mirror[copied_index], duplicate[copied_index]
                         self.assertEqual(mirror['entries'], entries)
-                        self.assertEqual(duplicate['entries'], entries)
+                        self.assertEqual(duplicate['entries'], [[1, 77]] if action == 'other_writes_copy' else entries)
+                    if action == 'other_writes_source':
+                        self.assertEqual(values['PUBLISHED'][1]['entries'], [[1, 77]])

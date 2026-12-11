@@ -8251,18 +8251,22 @@ class _Analyzer(TeachDiscovery):
         )
         unchanged_queues = set()
         copied_queues = {}
-        if same_handoff:
-            keys = self.shared_named_storage().queues
-            self.tick(len(keys))
-            paused_queues = suspension.flow.task_queues
-            for key in keys:
-                queue = shared.task_queues.get(key)
-                if queue is paused_queues.get(key) and (isinstance(queue, _JoinedQueue) or _detached_task_queue(queue)):
+        keys = self.shared_named_storage().queues
+        self.tick(len(keys))
+        paused_queues = suspension.flow.task_queues
+        for key in keys:
+            queue = shared.task_queues.get(key)
+            if isinstance(queue, _JoinedQueue):
+                # An intervening task can replace the queue, but an admitted
+                # detached summary keeps its origin until it is replaced.
+                if queue is paused_queues.get(key):
                     unchanged_queues.add(key)
-                elif isinstance(queue, _JoinedQueue):
+                else:
                     original = paused_queues.get(queue.origin.key)
                     if isinstance(original, _JoinedQueue) and original.origin is queue.origin:
                         copied_queues[key] = queue
+            elif same_handoff and _detached_task_queue(queue) and queue is paused_queues.get(key):
+                unchanged_queues.add(key)
 
         def cases():
             for outcome in suspension.path_outcomes:
