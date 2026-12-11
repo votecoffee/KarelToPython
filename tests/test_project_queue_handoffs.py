@@ -1076,6 +1076,8 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             ('resume-direct', False, "CONT_TASK('CHILD',st)", 'pending', ''),
             ('resume-linked', True, 'CONTINUE PROGRAM[offset+1]', 'box.selected',
              'FOR count=1 TO 1 DO number=box.selected+offset ENDFOR '),
+            ('resume-linked-captured', True, 'CONTINUE PROGRAM[offset+1]', 'box.selected',
+             'number=box.selected+offset '),
             ('launch-linked', True, "RUN_TASK('CHILD',0,FALSE,FALSE,0,st)", 'box.selected',
              'IF choose THEN number=box.selected+offset ELSE number=2+offset ENDIF '),
         )
@@ -1084,9 +1086,10 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 with self.subTest(label=label, choose=choose):
                     release = (f'offset=1 IF TRUE THEN {request} out=offset RETURN ENDIF published=0 '
                                if label == 'resume-return' else None)
+                    selectors = {'resume-direct': '2', 'resume-linked-captured': 'EVAL(EVAL(number))'}
                     modules = self.procedure_return_handoff(
                         linked=linked, request=request, actual=actual, preparation=preparation,
-                        release=release, selector='2' if label == 'resume-direct' else 'number',
+                        release=release, selector=selectors.get(label, 'number'),
                     )
                     target = self.folder / f'caller-wait-{label}-{choose}.run.json'
                     doc = create_project_document(modules, target, entry='MAIN', discover=True, context={
@@ -1229,6 +1232,98 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 )
                 target = self.folder / f'unproved-function-wait-{label}.run.json'
                 doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
+    def test_separate_task_requests_use_read_only_pause_wait_captures(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        cases = (
+            ('literal', '', 'EVAL(2)', False),
+            ('simple-prep', 'number=2 ', 'EVAL(number)', False),
+            ('indexed', 'slot=1 values[2]=2 ', 'EVAL(values[EVAL(slot+1)])', False),
+            ('live-offset', 'slot=1 ', 'EVAL(next_number(slot))-slot+1', False),
+            ('branch', 'IF choose THEN number=2 adjust=0 ELSE number=3 adjust=1 ENDIF ',
+             'EVAL(number)-EVAL(adjust)', False),
+            ('repeat-wait', 'number=2 ', 'EVAL(number)', True),
+        )
+        for label, preparation, selector, repeated in cases:
+            for choose in (False, True) if label == 'branch' else (False,):
+                with self.subTest(label=label, choose=choose):
+                    wait = f'WAIT FOR PAUSE PROGRAM[{selector}] '
+                    if repeated:
+                        wait += f'WAIT FOR PAUSE PROGRAM[{selector}] '
+                    main = self.module(
+                        'MAIN', f"RUN_TASK('CHILD',0,FALSE,FALSE,0,s) {preparation}{wait}before=published "
+                                f"CONTINUE PROGRAM[2] {preparation}{wait}after=published "
+                                "IF (before<>21) OR (after<>42) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                        'VAR values:ARRAY[2] OF INTEGER choose:BOOLEAN number,adjust,slot,published,before,after,bad,unused,s:INTEGER',
+                        'ROUTINE next_number(n:INTEGER):INTEGER BEGIN RETURN n+1 END next_number',
+                    )
+                    target = self.folder / f'separate-captured-wait-{label}-{choose}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    pause_codes = ['task-wait', 'task-wait'] if repeated else ['task-wait']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + (pause_codes + ['task-continuation']) * 2)
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('CHOOSE', 'required')] if label == 'branch' else [])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['BEFORE'], values['AFTER']), (21, 42))
+
+    def test_separate_parked_launch_can_sample_shared_selector(self):
+        main = self.module(
+            'MAIN', "target=2 RUN_TASK('CHILD',0,TRUE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[EVAL(target)] "
+                    "mailbox=42 CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[EVAL(2)] "
+                    "IF published<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR target,mailbox,published,unused,bad,s:INTEGER',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','target',id_no,s) GET_VAR(e,'MAIN','mailbox',message,s) "
+                     "SET_VAR(e,'MAIN','published',message,s) PAUSE",
+            'VAR e,s,id_no,message:INTEGER',
+        )
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['PUBLISHED'], 42)
+
+    def test_separate_requests_keep_unproved_pause_wait_captures_unresolved(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','shared_no',4,s) PAUSE", 'VAR e,s:INTEGER',
+        )
+        routines = ('ROUTINE pick:INTEGER BEGIN count=count+1 RETURN 2 END pick '
+                    'ROUTINE task_no(n:INTEGER; flag:BOOLEAN):INTEGER BEGIN RETURN n END task_no')
+        cases = (
+            ('shared-capture', 'EVAL(shared_no)'),
+            ('shared-live', 'EVAL(number)+shared_no-2'),
+            ('eager-shared', 'EVAL(task_no(number,TRUE OR (EVAL(shared_no)=2)))'),
+            ('effectful-capture', 'EVAL(pick())'),
+            ('launch-status', 'EVAL(s+2)'),
+            ('wrong-number', 'EVAL(1)'),
+            ('zero-divisor', 'EVAL(1 DIV divisor)'),
+            ('out-of-bounds', 'EVAL(values[EVAL(number+1)])'),
+        )
+        for label, selector in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "number=2 shared_no=2 divisor=0 count=0 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'WAIT FOR PAUSE PROGRAM[{selector}]',
+                    'VAR values:ARRAY[2] OF INTEGER number,shared_no,divisor,count,s:INTEGER',
+                    routines,
+                )
+                target = self.folder / f'unproved-separate-captured-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
                 report = doc['inputs']['template']['discovery']
                 self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
 

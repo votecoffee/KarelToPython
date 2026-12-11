@@ -132,8 +132,10 @@ procedure after implicit or explicit procedure returns. Discovery checks
 preparation on both sides of each return in its original scope. Checked
 scalar function results can feed assignments and their scalar expressions
 before a caller waits. Calls in scalar EVAL captures inside a pause-wait
-selector can launch or resume the child once per wait activation. Effectful
-live selectors, arguments to other routines, and loop or USING cleanup
+selector can launch or resume the child once per wait activation. A separate
+request can also synchronize with a later wait whose captures and live
+selector can be proved read-only. Effectful live selectors, arguments to
+other routines, and loop or USING cleanup
 still block that proof. A terminal resume can also complete through nested
 procedure returns.
 At a statement boundary,

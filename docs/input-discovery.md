@@ -123,7 +123,10 @@ expression and destination subscripts in the caller after the return.
 A selector such as `WAIT FOR PAUSE PROGRAM[EVAL(resume_child())]` can
 synchronize a checked launch or resume from inside the capture. Discovery
 follows scalar captures in evaluation order, including nested captures,
-and preserves them across polling. An effectful live selector can run
+and preserves them across polling. After a separate launch or resume, it
+can also prove the target from read-only captures and the live selector.
+Both can read private values while the child runs or shared values while
+it stays parked at entry. An effectful live selector can run
 again on each poll and remains unresolved. Unchecked result consumers,
 loop iteration or cleanup, and `USING` cleanup still stop the proof.
 A child launched already paused stays parked while the caller completes

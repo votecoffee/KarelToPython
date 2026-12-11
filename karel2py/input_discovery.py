@@ -5637,7 +5637,7 @@ class _Analyzer(TeachDiscovery):
             try:
                 cases, numbers = self.task_handoff_prepared_cases(handoff, [(projected, set())])
                 if numbers is None:
-                    numbers = self.computed_task_numbers(handoff.selector, cases, private_reads=not parked_entry)
+                    numbers = self.task_handoff_selector_numbers(handoff.selector, cases, private_reads=not parked_entry)
                 return next(iter(numbers)) if len(numbers) == 1 else UNKNOWN
             finally:
                 self.plan, self.frames = plan, frames
@@ -5659,11 +5659,21 @@ class _Analyzer(TeachDiscovery):
                 fact = assigned[output.key]
                 self.write(output, _Value(fact, complete=fact is not UNKNOWN, spec=output.spec), projected, target)
         if projected is not None:
-            numbers = self.computed_task_numbers(handoff.selector, ((projected, set()),),
-                                                 private_reads=not parked_entry)
+            numbers = self.task_handoff_selector_numbers(handoff.selector, ((projected, set()),),
+                                                         private_reads=not parked_entry)
             return next(iter(numbers)) if len(numbers) == 1 else UNKNOWN
         safe, number = self.task_handoff_value(selector, flow, assigned)
         return number if safe else UNKNOWN
+
+    def task_handoff_selector_numbers(self, target, cases, *, private_reads):
+        terms, selector = split_condition_captures(target, self.tick, capture_kind='wait_eval')
+        if not terms:
+            return self.computed_task_numbers(target, cases, private_reads=private_reads)
+        sampled = [((), branch, required) for branch, required in cases]
+        paths = self.task_handoff_sampled_pause_paths(selector, terms, sampled, private_reads=private_reads)
+        checked = self.task_handoff_bounded_paths(paths)
+        self.require_task_branch_inputs(set.intersection(*(required for _, _, required in checked)))
+        return {number for number, _, _ in checked}
 
     def task_handoff_prepared_cases(self, handoff, cases):
         if not handoff.binding_depths:
@@ -5734,22 +5744,30 @@ class _Analyzer(TeachDiscovery):
     def task_handoff_pause_capture_paths(self, capture, paths):
         sampled = [((*capture.samples, self.checked_pause_capture(value)), branch, required)
                    for (value,), branch, required in paths]
-        for term in capture.terms[len(capture.samples) + 1:]:
-            sampled = self.task_handoff_bounded_paths(self.task_handoff_pause_sample_paths(term, sampled))
+        remaining = capture.terms[len(capture.samples) + 1:]
+        yield from self.task_handoff_sampled_pause_paths(capture.selector, remaining, sampled, private_reads=True)
+
+    def task_handoff_sampled_pause_paths(self, selector, terms, sampled, *, private_reads):
+        # Model the eager captures in order before evaluating the live selector.
+        for term in terms:
+            paths = self.task_handoff_pause_sample_paths(term, sampled, private_reads=private_reads)
+            sampled = self.task_handoff_bounded_paths(paths)
         for samples, branch, required in sampled:
-            expression = (bind_condition_samples(capture.selector, samples, self.tick),)
+            expression = (bind_condition_samples(selector, samples, self.tick),)
             checked = self.task_guard_indices(expression, allow_samples=True)
-            for (value,), outcome, observed in self.task_handoff_expression_paths(expression, checked, [(branch, required)]):
+            for (value,), outcome, observed in self.task_handoff_expression_paths(
+                    expression, checked, [(branch, required)], private_reads=private_reads):
                 if type(value.constant) is not int:
                     raise _TaskOrderUnknown()
                 yield value.constant, outcome, observed
 
-    def task_handoff_pause_sample_paths(self, term, paths):
+    def task_handoff_pause_sample_paths(self, term, paths, *, private_reads):
         operand, = term['args']
         for samples, branch, required in paths:
             expression = (bind_condition_samples(operand, samples, self.tick),)
             checked = self.task_guard_indices(expression, allow_samples=True)
-            for (value,), outcome, observed in self.task_handoff_expression_paths(expression, checked, [(branch, required)]):
+            for (value,), outcome, observed in self.task_handoff_expression_paths(
+                    expression, checked, [(branch, required)], private_reads=private_reads):
                 yield (*samples, self.checked_pause_capture(value)), outcome, observed
 
     def task_handoff_result_expression_paths(self, node, previous, cases):
@@ -5833,13 +5851,13 @@ class _Analyzer(TeachDiscovery):
             self.write(location, stored, target_flow, step)
             yield target_flow, inputs
 
-    def task_handoff_expression_paths(self, expressions, checked, cases):
+    def task_handoff_expression_paths(self, expressions, checked, cases, *, private_reads=True):
         if checked is None:
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
         for branch, required in cases:
             paths = self.task_guard_expression_paths(expressions, plan, calls, projections, branch, required,
-                                                     private_reads=True)
+                                                     private_reads=private_reads)
             for values, candidate, observed in paths:
                 if (candidate.stopped or candidate.opaque or candidate.task_order_unknown
                         or any(not fact.complete or fact.uninitialized for fact in values)):
