@@ -851,8 +851,14 @@ def _merge(flows):
     for key in set().union(*(flow.port_simulation for flow in live)):
         value = first.port_simulation.get(key)
         simulation[key] = value if all(other.port_simulation.get(key) is value for other in live[1:]) else UNKNOWN
-    queues = {key: queue for key, queue in first.task_queues.items()
-              if all(key in flow.task_queues and flow.task_queues[key] == queue for flow in live[1:])}
+    queues = {}
+    for key, queue in first.task_queues.items():
+        if not all(key in flow.task_queues and flow.task_queues[key] == queue for flow in live[1:]):
+            continue
+        # Equal summaries can hide different values written on two paths.
+        if isinstance(queue, _TaskQueue) and any(flow.task_queues[key] is not queue for flow in live[1:]):
+            queue = replace(queue)
+        queues[key] = queue
     files = first.task_file_outputs
     if any(other.task_file_outputs != files for other in live[1:]):
         files = None
@@ -5761,7 +5767,7 @@ class _Analyzer(TeachDiscovery):
             if any(not isinstance(frame, tuple) for frame in captures):
                 raise _TaskOrderUnknown()
 
-    def refresh_task_shared(self, child, shared, *, resumed, retained_paths=frozenset()):
+    def refresh_task_shared(self, child, shared, *, resumed, retained_paths=frozenset(), retained_queues=frozenset()):
         child.teach = shared.teach.copy()
         child.program_attributes = shared.program_attributes.copy()
         child.requested_tasks = shared.requested_tasks.copy()
@@ -5780,7 +5786,7 @@ class _Analyzer(TeachDiscovery):
                     key is not None and key[:2] == ('variable', owner) and not named.shares_cell(key)
                     for key in changed)):
                 raise _TaskOrderUnknown()
-            self.copy_task_named_storage(shared, child, retained_paths=retained_paths)
+            self.copy_task_named_storage(shared, child, retained_paths=retained_paths, retained_queues=retained_queues)
         if resumed:
             # Another task can change a live port during the pause. Booleans
             # already stored in the child's variables keep their own values.
@@ -5805,7 +5811,7 @@ class _Analyzer(TeachDiscovery):
                                                            depths, queues)
         return self.task_named_storage
 
-    def copy_task_named_storage(self, source, destination, *, retained_paths=frozenset()):
+    def copy_task_named_storage(self, source, destination, *, retained_paths=frozenset(), retained_queues=frozenset()):
         shared = self.shared_named_storage()
         if not shared.active:
             return
@@ -5823,6 +5829,8 @@ class _Analyzer(TeachDiscovery):
             shared = replace(shared, whole_paths=shared.whole_paths - retained_paths,
                              cells=frozenset(key for key in shared.cells
                                              if shared.whole_path_key(key) not in retained_paths))
+        if retained_queues:
+            shared = replace(shared, queues=shared.queues - retained_queues)
         if shared.whole_paths:
             self.copy_task_whole_paths(source, destination, shared)
         self.tick(len(shared.queues))
@@ -7594,7 +7602,7 @@ class _Analyzer(TeachDiscovery):
             joined.task_queues[key] = current
 
     def join_task_branch_queue(self, first, last, *, detached=False):
-        if first == last:
+        if first is last:
             return first
         if not isinstance(first, _TaskQueue) or not isinstance(last, _TaskQueue):
             return UNKNOWN
@@ -8204,6 +8212,17 @@ class _Analyzer(TeachDiscovery):
             if same_handoff and shared.joined_paths.get(key) is joined
             and not self.task_shared_path_changed(key, suspension.flow, shared)
         )
+        unchanged_queues = frozenset()
+        if same_handoff:
+            keys = self.shared_named_storage().queues
+            self.tick(len(keys))
+            # Detached queues have no backing array that can change their data
+            # independently. The same object proves the caller kept this state.
+            unchanged_queues = frozenset(
+                key for key in keys
+                if isinstance(queue := suspension.flow.task_queues.get(key), _TaskQueue)
+                and queue.buffer is None and shared.task_queues.get(key) is queue
+            )
 
         def cases():
             for outcome in suspension.path_outcomes:
@@ -8211,7 +8230,13 @@ class _Analyzer(TeachDiscovery):
                 # When the caller still has the original shared state, recover
                 # the record identities and values for this particular branch.
                 retained_paths = frozenset(key for key in unchanged_paths if branch.path_orders.get(key) is not None)
-                self.refresh_task_shared(branch, shared, resumed=True, retained_paths=retained_paths)
+                retained_queues = frozenset(
+                    key for key in unchanged_queues
+                    if isinstance(queue := branch.task_queues.get(key), _TaskQueue)
+                    and queue.buffer is None and queue is not shared.task_queues[key]
+                )
+                self.refresh_task_shared(branch, shared, resumed=True,
+                                         retained_paths=retained_paths, retained_queues=retained_queues)
                 if unchanged_files:
                     branch.task_file_outputs = outcome.flow.task_file_outputs
                 yield outcome.continuation, branch, set()

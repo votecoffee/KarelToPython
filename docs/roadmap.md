@@ -89,7 +89,10 @@ collection arrays. The call holds the captured value while later status
 selectors run or pause. PATH and queue producers and subscripts of returned
 collection arrays can pause in bounded branches and resume with their
 transfer still pending. Matching detached queue layouts keep their entry
-IDs after the branches join. At a statement boundary, whole PATH
+IDs after the branches join. A child resuming from the same handoff can
+recover its branch's queue payloads while the caller still holds the same
+queue snapshot. Replacing a queue or an array cell makes the child use the
+new value for that cell. At a statement boundary, whole PATH
 replacements with the same header identity and node count can be joined
 by node position. Reads retain the node facts common to the branches.
 When replacements contain different node counts, PATH_LEN retains the

@@ -1,0 +1,154 @@
+"""Saved-project QUEUE_TYPE handoffs across synchronized task pauses."""
+from dataclasses import replace
+
+from karel2py import input_discovery, runner
+from karel2py.project_run import create_project_document
+from tests import project_run_support
+
+
+class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
+    def test_queue_join_keeps_identity_only_when_all_branches_share_the_snapshot(self):
+        key = ('variable', 'MAIN', 'PUBLISHED', ())
+        queue = input_discovery._TaskQueue(1, ((1, input_discovery.UNKNOWN),), 1)
+        first = input_discovery._Flow(task_queues={key: queue})
+        second = first.copy()
+        self.assertIs(input_discovery._merge([first, second]).task_queues[key], queue)
+
+        second.task_queues[key] = replace(queue)
+        joined = input_discovery._merge([first, second]).task_queues[key]
+        self.assertEqual(joined, queue)
+        self.assertIsNot(joined, queue)
+
+    def test_linked_named_queue_from_a_selected_routine_result(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','sent',code,s) GET_VAR(e,'','received',mirror,m) "
+                    "IF (s=0) AND (m=0) AND (code=0) "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR received,mirror:QUEUE_TYPE e,s,m,code,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        signature = 'ROUTINE make_queues:bank_t'
+        types = 'TYPE bank_t=ARRAY[2] OF QUEUE_TYPE'
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','received',make_queues()[2],sent) PAUSE",
+            types + ' VAR e,sent:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', declarations=types,
+            routines=signature + ' VAR rows:bank_t backing:ARRAY[1] OF INTEGER key,s:INTEGER '
+                     'BEGIN INIT_QUEUE(rows[2]) APPEND_QUEUE(41,rows[2],backing,key,s) RETURN rows END make_queues',
+        )
+        doc = create_project_document([main, child, library], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertFalse(report['inputs'])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        main_values = outcome['programs']['MAIN']['values']
+        self.assertTrue(main_values['OK'])
+        self.assertEqual(main_values['RECEIVED']['entries'], [[1, 41]])
+        self.assertEqual(main_values['MIRROR'], main_values['RECEIVED'])
+        self.assertEqual(outcome['programs']['CHILD']['values']['SENT'], 0)
+
+    def test_linked_named_queue_selection_resumes_producer_and_subscript_branches(self):
+        types = 'TYPE bank_t=ARRAY[2] OF QUEUE_TYPE '
+        choose = 'IF first THEN PAUSE picked=1 ELSE PAUSE picked=2 ENDIF '
+        add_later = 'APPEND_QUEUE(99,bank[1],b1,key,s) '
+        for operand in ('make_bank()', 'make_bank()[1]', 'make_bank()[slot_for()]'):
+            whole_bank = operand == 'make_bank()'
+            pause_in_subscript = 'slot_for' in operand
+            receiver = 'received[1]' if whole_bank else 'received'
+            destination_type = 'bank_t' if whole_bank else 'QUEUE_TYPE'
+            main = self.module(
+                'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                        "GET_VAR(e,'CHILD','sent',before,s) CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        f"GET_VAR(e,'CHILD','sent',after,s) GET_VAR(e,'','{receiver}',mirror,m) "
+                        "IF (before=91) AND (after=0) AND (s=0) AND (m=0) "
+                        "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+                types + f'VAR received:{destination_type} mirror:QUEUE_TYPE '
+                        'e,s,m,before,after,bad,unused:INTEGER ok:BOOLEAN',
+            )
+            routines = 'ROUTINE make_bank:bank_t BEGIN ' + ('' if pause_in_subscript else choose)
+            routines += 'RETURN bank END make_bank '
+            if pause_in_subscript:
+                routines += 'ROUTINE slot_for:INTEGER BEGIN ' + choose + add_later + 'RETURN picked END slot_for'
+            child = self.module(
+                'CHILD', "INIT_QUEUE(bank[1]) APPEND_QUEUE(41,bank[1],b1,key,s) "
+                         "INIT_QUEUE(bank[2]) APPEND_QUEUE(41,bank[2],b2,key,s) sent=91 "
+                         f"SET_VAR(e,'MAIN','received',{operand},sent) PAUSE",
+                types + 'VAR bank:bank_t b1,b2:ARRAY[2] OF INTEGER '
+                'first:BOOLEAN picked,e,s,sent,key:INTEGER', routines,
+            )
+            for first in (True, False):
+                with self.subTest(operand=operand, first=first):
+                    target = self.folder / f'queue-result-{whole_bank}-{pause_in_subscript}-{first}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('FIRST', 'conditional')])
+                    outcome = runner.run_document(target)['results']
+                    self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                    main_values = outcome['programs']['MAIN']['values']
+                    child_values = outcome['programs']['CHILD']['values']
+                    self.assertTrue(main_values['OK'])
+                    self.assertEqual(main_values['MIRROR']['entries'], [[1, 41]])
+                    if whole_bank:
+                        self.assertEqual([q['entries'] for q in main_values['RECEIVED']], [[[1, 41]], [[1, 41]]])
+                    self.assertEqual(child_values['PICKED'], 1 if first else 2)
+                    entries = [[1, 41], [2, 99]] if pause_in_subscript else [[1, 41]]
+                    self.assertEqual(child_values['BANK'][0]['entries'], entries)
+
+    def test_resumed_child_keeps_queue_payloads_until_the_captured_cell_is_replaced(self):
+        types = 'TYPE bank_t=ARRAY[2] OF QUEUE_TYPE '
+        for receiver, schema, replacement_target in (
+            ('published', 'QUEUE_TYPE', ''),
+            ('published[2]', 'bank_t', ''),
+            ('published[2]', 'bank_t', 'published[1]'),
+            ('published[2]', 'bank_t', 'published[2]'),
+        ):
+            replacing_source = replacement_target == receiver
+            parent_write = f"SET_VAR(e,'','{replacement_target}',replacement,s) " if replacement_target else ''
+            if replacing_source:
+                parent_write += 'changed=TRUE '
+            main = self.module(
+                'MAIN', "changed=FALSE RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                        "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        f"GET_VAR(e,'','{receiver}',mirror,s) {parent_write}"
+                        "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        "GET_VAR(e,'CHILD','observed',sample,s) CONT_TASK('CHILD',s)",
+                types + f'VAR published:{schema} mirror,replacement:QUEUE_TYPE changed:BOOLEAN e,s,sample:INTEGER',
+            )
+            child = self.module(
+                'CHILD', "INIT_QUEUE(spare) APPEND_QUEUE(77,spare,spare_buffer,key,s) "
+                         "SET_VAR(e,'MAIN','replacement',spare,s) INIT_QUEUE(origin) "
+                         f"SET_VAR(e,'MAIN','{receiver}',build(),s) PAUSE "
+                         f"GET_VAR(e,'MAIN','{receiver}',copied,s) GET_QUEUE(copied,read_buffer,observed,key,s) "
+                         "GET_VAR(e,'MAIN','changed',edited,s) IF edited THEN expected=77 ENDIF "
+                         "IF (observed<>expected) OR (key<>1) THEN bad=unused ENDIF PAUSE",
+                'VAR origin,spare,copied:QUEUE_TYPE first,edited:BOOLEAN '
+                'origin_buffer,spare_buffer,read_buffer:ARRAY[1] OF INTEGER e,s,key,expected,observed,bad,unused:INTEGER',
+                'ROUTINE build:QUEUE_TYPE BEGIN IF first THEN PAUSE expected=11 '
+                'ELSE PAUSE expected=21 ENDIF APPEND_QUEUE(expected,origin,origin_buffer,key,s) RETURN origin END build',
+            )
+            for first, original in ((True, 11), (False, 21)):
+                with self.subTest(receiver=receiver, replacement_target=replacement_target, first=first):
+                    target = self.folder / f'queue-payload-{schema}-{replacement_target}-{first}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+                    self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                    outcome = runner.run_document(target)['results']
+                    self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                    values = outcome['programs']['MAIN']['values']
+                    self.assertEqual(values['MIRROR']['entries'], [[1, original]])
+                    self.assertEqual(values['SAMPLE'], 77 if replacing_source else original)
+                    if replacement_target == 'published[1]':
+                        self.assertEqual(values['PUBLISHED'][0]['entries'], [[1, 77]])
