@@ -833,7 +833,9 @@ def _merge(flows):
     uncertain = any(flow.task_order_unknown for flow in live)
     for flow in live:
         for name, cursor in flow.paused_tasks.items():
-            if cursor is not None and any(branch.paused_tasks.get(name) is not cursor for branch in live):
+            # None means the task is parked at entry. A branch that did
+            # not launch it cannot share that pause.
+            if any(branch.paused_tasks.get(name, UNKNOWN) is not cursor for branch in live):
                 uncertain = True
             pauses[name] = cursor
     path_orders = {}
@@ -6001,7 +6003,8 @@ class _Analyzer(TeachDiscovery):
 
     def run_staged_entry_handoff(self, blocks, flow, body, index):
         # Advance the entry only through a wait the existing task model can reach.
-        handoff = task_handoff_window(body, index, terminal_entry=True, tick=self.tick)
+        terminal_entry = not self.frames and body is self.plan['body']
+        handoff = task_handoff_window(body, index, terminal_entry=terminal_entry, tick=self.tick)
         if handoff is None:
             return False
         previous = self.task_handoff
@@ -6119,8 +6122,7 @@ class _Analyzer(TeachDiscovery):
                 self.tick()
                 return _Suspension(tuple(blocks), child.copy())
             checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
-            if (checked_entry and not self.frames and body is self.plan['body']
-                    and self.run_staged_entry_handoff(blocks, child, body, index)):
+            if checked_entry and self.run_staged_entry_handoff(blocks, child, body, index):
                 continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'if':
                 guard = self.task_guard(node['args'][0], scope)

@@ -277,6 +277,74 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     if action == 'other_writes_source':
                         self.assertEqual(values['PUBLISHED'][1]['entries'], [[1, 77]])
 
+    def test_caller_copies_queues_after_a_task_wait_inside_checked_scopes(self):
+        launch = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) number=2 WAIT FOR PAUSE PROGRAM[number] "
+        capture = "copied=echo((published)) "
+        operation = launch + capture
+        parked = "RUN_TASK('CHILD',0,TRUE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+        echo = 'ROUTINE echo(value:QUEUE_TYPE):QUEUE_TYPE BEGIN RETURN value END echo '
+        child = self.module(
+            'CHILD', "INIT_QUEUE(origin) APPEND_QUEUE(21,origin,backing,key,s) "
+                     "SET_VAR(e,'MAIN','published',origin,s) PAUSE "
+                     "GET_VAR(e,'MAIN','copied',received,s) GET_QUEUE(received,reader,sample,key,s) PAUSE",
+            'VAR origin,received:QUEUE_TYPE backing,reader:ARRAY[1] OF INTEGER e,key,s,sample:INTEGER',
+        )
+        library = self.module(
+            'LIB', '',
+            routines=echo + 'ROUTINE launch_and_copy(target:QUEUE_TYPE) VAR number,e,s:INTEGER current:QUEUE_TYPE '
+                            f"BEGIN {launch}GET_VAR(e,'MAIN','published',current,s) "
+                            "target=echo((current)) END launch_and_copy",
+        )
+        scopes = (
+            ('if', f'IF TRUE THEN {operation}ELSE bad=unused ENDIF ', ''),
+            ('select', f'SELECT 2 OF CASE(2): {operation}ELSE: bad=unused ENDSELECT ', ''),
+            ('for', f'FOR counter=1 TO 1 DO {operation}ENDFOR ', ''),
+            ('while', f'counter=0 WHILE counter<1 DO {operation}counter=counter+1 ENDWHILE ', ''),
+            ('repeat', f'REPEAT {operation}UNTIL TRUE ', ''),
+            ('routine', 'launch_and_copy ',
+             f'ROUTINE launch_and_copy VAR number:INTEGER BEGIN {operation}END launch_and_copy'),
+            ('linked', 'launch_and_copy(copied) ', 'ROUTINE launch_and_copy(target:QUEUE_TYPE) FROM LIB'),
+            ('editable', f"IF choose THEN {parked}ELSE {parked}ENDIF "
+                         "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] " + capture, ''),
+        )
+        for scope, body, routine in scopes:
+            for choose in (False, True) if scope == 'editable' else (True,):
+                with self.subTest(scope=scope, choose=choose):
+                    main = self.module(
+                        'MAIN', body + "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                                       "GET_VAR(e,'CHILD','sample',sample,s) "
+                                       "IF sample<>21 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                        'VAR published,copied:QUEUE_TYPE choose:BOOLEAN bad,unused,e,s,number,counter,sample:INTEGER',
+                        echo + routine,
+                    )
+                    target = self.folder / f'caller-scope-{scope}-{choose}.run.json'
+                    modules = [main, child, library] if scope == 'linked' else [main, child]
+                    doc = create_project_document(modules, target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    codes = [row['code'] for row in report['unresolved']]
+                    self.assertEqual(set(codes), {'task-scheduling', 'task-wait', 'task-continuation'})
+                    self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'] if scope == 'editable' else [])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual(values['SAMPLE'], 21)
+                    self.assertEqual(values['COPIED']['entries'], [[1, 21]])
+
+    def test_caller_keeps_a_conditionally_parked_entry_unresolved(self):
+        main = self.module(
+            'MAIN', "IF choose THEN RUN_TASK('CHILD',0,TRUE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] ENDIF "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','sent',sample,s)",
+            'VAR choose:BOOLEAN e,s,sample:INTEGER',
+        )
+        child = self.module('CHILD', 'sent=21 PAUSE', 'VAR sent:INTEGER')
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        self.assertFalse(any('may resume a paused entry' in row['message'] for row in report['unresolved']))
+
     def test_queue_initialization_and_copy_status_can_vary_by_branch(self):
         for row, seed_sibling, route in (
             (False, False, 'named'), (True, True, 'named'), (True, False, 'named'),

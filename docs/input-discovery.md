@@ -74,9 +74,10 @@ its generated Python has a checkpoint before the first source action. In
 that case, discovery examines the body when a known `CONT_TASK`, later
 `RUN_TASK`, or numbered `CONTINUE`, `RESUME`, or `UNPAUSE` can release it.
 Task numbers refer to the saved module order. A task parked at entry
-contributes no body reads until a possible continuation. Potential reads remain
-visible if discovery cannot verify a leading checkpoint, including entries
-that use a label dispatcher.
+contributes no body reads until a possible continuation. Discovery combines
+branches with the same parked task only when every feasible branch reaches
+that pause. Potential reads remain visible if discovery cannot verify a
+leading checkpoint, including entries that use a label dispatcher.
 
 Discovery can also stop at an explicit top-level `PAUSE` in a child body
 limited to private scalar assignments, simple IF blocks, WRITE and event
@@ -84,10 +85,13 @@ signals. A known continuation resumes at the next statement and keeps
 initialization and scalar value facts from earlier statements in that child.
 Several such pauses can be tracked. For supported TP operations,
 `WAIT FOR PAUSE PROGRAM[n]` can establish the child boundary after a launch
-or continuation, including inside a synchronous routine. Simple assignments
-to parent-owned scalar storage may precede the wait, and the task number can
-come from a constant or a known scalar. The wait can follow a pause inside
-a statically chosen `IF` or `SELECT` branch. A continuation resumes within
+or continuation. The staged caller follows the request and wait in the same
+block, including a checked `IF` or `SELECT` arm, a bounded loop, or a local or
+pinned linked routine. Simple assignments to caller-owned scalar storage
+may precede the wait, and the task number can come from a constant or a known
+scalar. Queue value assignments and by-value routine calls after the wait use
+the published state. The wait can follow a child pause inside a statically
+chosen `IF` or `SELECT` branch. A continuation resumes within
 the same arm without reevaluating its condition or selector and rejoins the
 surrounding body when that arm ends. The wait can also follow pauses in
 `FOR`, `WHILE`, and `REPEAT` loops. Discovery follows `INTEGER`,
