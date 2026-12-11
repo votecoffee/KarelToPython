@@ -64,11 +64,16 @@ class TaskHandoffLoopTest:
 
 
 @dataclass(frozen=True)
+class TaskHandoffUsingExit:
+    owner: str
+
+
+@dataclass(frozen=True)
 class TaskHandoffReturn:
     statement: dict
     destination: dict | TaskPauseCapture | None
     expressions: tuple[tuple[dict, tuple[Value, ...]], ...] = ()
-    loop_cleanup: tuple[TaskHandoffForExit, ...] = ()
+    cleanup: tuple[TaskHandoffForExit | TaskHandoffUsingExit, ...] = ()
 
 
 @dataclass
@@ -121,7 +126,8 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
     preparation, depths = [], []
     for step, depth in following:
         tick()
-        kind = None if isinstance(step, (TaskHandoffReturn, TaskHandoffForExit, TaskHandoffLoopTest)) else step['kind']
+        synthetic = (TaskHandoffReturn, TaskHandoffForExit, TaskHandoffLoopTest, TaskHandoffUsingExit)
+        kind = None if isinstance(step, synthetic) else step['kind']
         if kind == 'wait':
             selector = task_pause_wait_target(step)
             if selector is None:

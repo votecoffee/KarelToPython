@@ -135,9 +135,13 @@ after the final known iteration of a `FOR` and observe a wait beyond the
 loop. A `WHILE` or `REPEAT` can finish normally when the next checked
 test exits on every feasible path. A first `REPEAT` test evaluates its
 scalar `EVAL` captures in order. Later tests reuse the samples from
-that activation. Possible additional iterations, shared reads or counter
-cleanup while the child runs, unchecked result consumers, and `USING`
-cleanup still stop the proof.
+that activation. A pause wait can also follow the end of a `USING` scope
+over ordinary records, including an early `RETURN`. Discovery keeps the
+captured reference, discards private temporary records at scope exit,
+and restores enclosing bindings before evaluating the caller's
+expression or wait. Possible additional iterations, shared reads or
+writes while the child runs, PATH and resource-bearing `USING` bindings,
+and unchecked result consumers still stop the proof.
 A child launched already paused stays parked while the caller completes
 the call or loop and prepares the wait.
 A final resume inside nested procedures can follow a checked child to

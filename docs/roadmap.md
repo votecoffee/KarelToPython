@@ -138,8 +138,10 @@ selector can be proved read-only. Explicit returns can unwind loops and
 clear private FOR counters before a caller waits. A wait can also follow
 the final known FOR iteration or a checked WHILE or REPEAT exit test.
 REPEAT retains its earlier EVAL samples when checking that exit.
+USING scopes over ordinary records can also close before the wait,
+including on an early return with an enclosing USING scope still active.
 Possible additional iterations, shared accesses while the child runs,
-USING cleanup, and unchecked result consumers
+PATH and resource-bearing USING bindings, and unchecked result consumers
 still block that proof. A terminal resume can also complete through nested
 procedure returns.
 At a statement boundary,
