@@ -2740,6 +2740,150 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
         values = result['programs']['MAIN']['values']
         self.assertEqual((values['SEEN'], values['YAW'], values['KEPT']), (42, -90.0, -450.0))
 
+    def test_pause_wait_converts_editable_record_array_arguments_and_returns(self):
+        cases = (
+            ('argument', 'normalize', '1,2', '1,2', True),
+            ('return', 'retype', '1,2', '1,2', True),
+            ('mismatched-shape', 'retype', '2,1', '2,1', False),
+        )
+        for label, routine, shape, second, safe in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            "USING build()[1] DO IF tag='GO' THEN task=tally ELSE task=unused ENDIF "
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published saved=sample ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE input_row=STRUCTURE tally:REAL tag:STRING[8] sample:INTEGER ENDSTRUCTURE '
+                    'output_row=STRUCTURE sample:INTEGER tag:STRING[2] tally:SHORT ENDSTRUCTURE '
+                    'output_line=ARRAY[2] OF output_row route_t=PATH NODEDATA=output_row '
+                    'VAR supplied,seen,task,saved,published,bad,unused,s:INTEGER',
+                    'ROUTINE normalize(rows:ARRAY OF output_line):ARRAY OF output_line BEGIN RETURN rows END normalize '
+                    'ROUTINE retype(rows:ARRAY[*,*] OF input_row):ARRAY OF output_line BEGIN RETURN rows END retype '
+                    f'ROUTINE build:route_t VAR incoming:ARRAY[{shape}] OF input_row '
+                    'ready:ARRAY[1] OF output_line out:route_t st:INTEGER BEGIN '
+                    "incoming[1,1].tally=1.5 incoming[1,1].tag='BAD' incoming[1,1].sample=9 "
+                    f"incoming[{second}].tally=2.75 incoming[{second}].tag='GO tail' incoming[{second}].sample=supplied "
+                    f'ready={routine}(incoming) APPEND_NODE(out,ready[1,2],st) RETURN out END build',
+                )
+                child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=24)]}
+                target = self.folder / f'checked-record-array-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, 24))
+
+
+    def test_pause_wait_converts_positional_arrays_in_local_builders(self):
+        main = self.module(
+            'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                    'USING build()[1] DO IF point.ext1=0.0 THEN task=tally ELSE task=unused ENDIF '
+                    'WAIT FOR PAUSE PROGRAM[task] seen=published saved=point.r ENDUSING '
+                    "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE point:XYZWPREXT tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+            'VAR cfg:CONFIG supplied,saved:REAL task,seen,published,bad,unused,s:INTEGER',
+            'ROUTINE build:route_t VAR incoming:ARRAY[2] OF XYZWPR bases:ARRAY[2] OF POSITION '
+            'outgoing:ARRAY[2] OF XYZWPREXT seed:row_t out:route_t st:INTEGER BEGIN '
+            'incoming[1]=POS(1,2,3,0,0,0,cfg) incoming[2]=incoming[1] incoming[2].r=supplied '
+            'bases=incoming bases[2].location.y=5.0 outgoing=bases '
+            'seed.point=outgoing[2] seed.tally=2 APPEND_NODE(out,seed,st) RETURN out END build',
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='REAL', value=-450.0)]}
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True, context=context)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['SEEN'], values['SAVED']), (42, -90.0))
+
+    def test_pause_wait_checks_numeric_and_string_arrays_in_local_builders(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('bounded', '(supplied AND 7)', True),
+            ('unchecked', 'supplied', False),
+            ('short-sentinel', '(supplied AND 1)+32766', False),
+        )
+        for label, operand, safe in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            "USING build()[1] DO IF tag='REA' THEN task=tally ELSE task=unused ENDIF "
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published saved=sample saved_text=note ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE row_t=STRUCTURE tag:STRING[3] note:STRING[3] tally:SHORT sample:SHORT ENDSTRUCTURE '
+                    'route_t=PATH NODEDATA=row_t VAR supplied,task,seen,published,bad,unused,s,saved:INTEGER '
+                    'supplied_text:STRING[8] saved_text:STRING[3]',
+                    'ROUTINE build:route_t VAR incoming:ARRAY[2] OF INTEGER small:ARRAY[2] OF SHORT '
+                    'texts:ARRAY[2] OF STRING[8] trimmed:ARRAY[2] OF STRING[3] '
+                    'seed:row_t out:route_t st:INTEGER BEGIN '
+                    f'incoming[1]=2 incoming[2]={operand} small=incoming '
+                    "texts[1]='READY' texts[2]=supplied_text trimmed=texts "
+                    'seed.tally=small[1] seed.sample=small[2] seed.tag=trimmed[1] seed.note=trimmed[2] '
+                    'APPEND_NODE(out,seed,st) RETURN out END build',
+                )
+                target = self.folder / f'checked-array-cast-{label}.run.json'
+                context = {'variables': [
+                    dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=11),
+                    dict(program='MAIN', path='SUPPLIED_TEXT', type=['STRING', 8], value='sample7'),
+                ]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED', 'SUPPLIED_TEXT'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED'], values['SAVED_TEXT']), (42, 3, 'sam'))
+
+    def test_pause_wait_checks_unchanged_config_fields_during_record_conversion(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        for bounded in (True, False):
+            with self.subTest(bounded=bounded):
+                turn = '(supplied AND 7)' if bounded else 'supplied'
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            'USING build()[1] DO WAIT FOR PAUSE PROGRAM[tally] '
+                            'seen=published saved=orientation.cfg_turn_no1 ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE source_t=STRUCTURE orientation:CONFIG tally:REAL ENDSTRUCTURE '
+                    'destination_t=STRUCTURE orientation:CONFIG tally:INTEGER ENDSTRUCTURE '
+                    'route_t=PATH NODEDATA=destination_t VAR cfg:CONFIG '
+                    'supplied,seen,published,saved,bad,unused,s:INTEGER',
+                    'ROUTINE build:route_t VAR src:source_t dst:destination_t out:route_t st:INTEGER BEGIN '
+                    f'src.orientation=cfg src.orientation.cfg_turn_no1={turn} src.tally=2.5 '
+                    'dst=src APPEND_NODE(out,dst,st) RETURN out END build',
+                )
+                target = self.folder / f'checked-config-copy-{bounded}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=3)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not bounded:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, 3))
+
     def test_pause_wait_converts_only_in_range_config_word_fields(self):
         child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
         cases = (

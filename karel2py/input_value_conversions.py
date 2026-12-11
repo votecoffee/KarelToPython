@@ -740,7 +740,7 @@ def _encode_config_facts(expected, path, fact_at, output, *, tick):
 
 def convert_value_facts(target, value, *, tick, require_safe=False):
     """Convert detached data, retaining proof for independent fields."""
-    if target == value.spec:
+    if target == value.spec and not require_safe:
         return value, False
     output = {}
     source_facts = {(): value} if value.spec[0] in SCALARS else value.facts or {}
@@ -762,12 +762,24 @@ def convert_value_facts(target, value, *, tick, require_safe=False):
             fact.position_bases = source.position_bases
         return fact
 
+    def copy_exact(spec, path):
+        nonlocal unproven
+        if spec[0] in SCALARS:
+            tick()
+            output[path] = cast(spec, spec, path)
+            return
+        for part, _, child in _children(spec):
+            address = path + part
+            if require_safe and spec == ('CONFIG',) and child == rt.INTEGER:
+                turn = fact_at(address, child)
+                if not turn.uninitialized and _config_turn_bounds(turn) is None:
+                    unproven = True
+            copy_exact(child, address)
+
     def project(expected, actual, path):
         tick()
         if expected == actual:
-            for address, schema in _leaf_specs(expected, path):
-                tick()
-                output[address] = cast(schema, schema, address)
+            copy_exact(expected, path)
         elif expected[0] == actual[0] == 'STRUCTURE':
             fields = dict(rt.record_fields(actual))
             for name, field in rt.record_fields(expected):
@@ -836,6 +848,8 @@ def convert_value_facts(target, value, *, tick, require_safe=False):
 
     with rt._numeric_scope('pythonic'):
         project(tuple_spec(target), tuple_spec(value.spec), ())
+    if target == value.spec:
+        return value, unproven
     if target[0] in SCALARS:
         return output[()], unproven
     return Value(complete=all(fact.complete for fact in output.values()), spec=target, facts=output), unproven

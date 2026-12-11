@@ -175,8 +175,13 @@ A converted POSITION can carry proof that its whole basis is valid through
 copies, branch joins, and changes to translation or CONFIG. Converting back
 uses each retained matrix as a unit. If only validity is known, discovery
 keeps the independent fields and leaves the Euler angles unknown.
-Checked scalar Cartesian and joint-width assignments inside the builder use
-these same proofs. Decoding a CONFIG word in 0–65535 preserves fixed components, finite choices, and
+Local data conversions inside the builder share these checks. Assignments,
+by-value arguments, and returns can convert records and compatible numeric,
+STRING, and positional arrays. Wildcard dimensions use the captured array's
+shape. Conversions preserve the receiver's component layout and require the
+same logical dimensions. Validation of the enclosing record or array
+checks the range of each initialized CONFIG turn, including unchanged fields.
+Decoding a CONFIG word in 0–65535 preserves fixed components, finite choices, and
 turn ranges. Encoding can target INTEGER, BYTE, or SHORT when the packed
 word fits, with SHORT limited to 32766 to preserve initialization. An IF
 guard can use a range that proves the outcome of its comparison.

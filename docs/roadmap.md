@@ -160,8 +160,10 @@ axes. Cartesian conversions carry editable translation, checked CONFIG, and
 Euler angles from XYZWPR and XYZWPREXT. Small sets of Euler choices carry
 converted orientation facts into guards. POSITION conversions can also carry
 validated bases across branches and round-trip through PATH records.
-Checked local Cartesian and joint-width assignments share the PATH conversion
-checks. CONFIG word decoding carries proven
+Local record and array assignments, by-value arguments, and returns share
+the PATH conversion checks. They preserve the receiver layout when the
+logical dimensions agree and retain proof for independent editable fields.
+CONFIG word decoding carries proven
 flags and turn choices through wait guards. Encoding carries editable data
 to INTEGER, BYTE, and SHORT when bounds guarantee initialized storage.
 The same conversion checks apply at assignment, by-value argument, and

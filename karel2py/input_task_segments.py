@@ -15,6 +15,7 @@ from .fileops import NAMED_FILE_SIGNATURES
 from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
 from .input_value_conversions import SCALARS, Value, array_dimensions
+from .schema_conversion import DATA_AGGREGATE_CONVERTERS
 from .storage import tuple_spec
 from .queue_operations import QUEUE_SIGNATURES
 from .io_plan import contract_read_plan, contract_write_plan
@@ -590,8 +591,10 @@ def _selector_routine_operands(scope, routine, tick, *, private_record=False):
                 return None
             if spec[0] in TASK_DATA_AGGREGATES:
                 conversion = statement.get('data_assignment_conversion')
-                allowed = ('receiver', 'cartesian', 'joint_width') if private_record else ('receiver',)
-                if statement.get('data_assignment') is not True or conversion and conversion[0] not in allowed:
+                if statement.get('data_assignment') is not True:
+                    return None
+                if conversion and conversion[0] != 'receiver' and not (
+                        private_record and conversion[0] in DATA_AGGREGATE_CONVERTERS):
                     return None
             operands.extend((arg, False) for arg in args)
         elif kind == 'call':

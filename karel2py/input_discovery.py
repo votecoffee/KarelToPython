@@ -12297,14 +12297,19 @@ class _Analyzer(TeachDiscovery):
                 converter = DATA_AGGREGATE_CONVERTERS.get(conversion)
                 if converter is None:
                     raise _TaskOrderUnknown()
-                if (conversion == 'array_schema' and rt.array_schema_compatible(expected, source)
+                if (self.private_record_owners is None and conversion == 'array_schema'
+                        and rt.array_schema_compatible(expected, source)
                         and rt._array_conversion_spec(expected, source) == source):
                     return value
                 self.tick(len(value.facts))
-                if (self.private_record_owners is not None and value.complete
-                        and conversion in ('cartesian', 'joint_width')
-                        and rt.positional_conversion_kind(expected, source) == conversion):
-                    projected, unproven = convert_value_facts(target, value, tick=self.tick, require_safe=True)
+                if self.private_record_owners is not None and value.complete:
+                    kind = pythonic_schema_conversion(expected, source, array_conversion=rt.array_schema_compatible)
+                    if conversion != kind:
+                        raise _TaskOrderUnknown()
+                    concrete = rt._array_conversion_spec(expected, source) if expected[0] == 'ARRAY' else expected
+                    schema = list_spec(concrete)
+                    self.task_data_schema(schema)
+                    projected, unproven = convert_value_facts(schema, value, tick=self.tick, require_safe=True)
                     if unproven:
                         raise _TaskOrderUnknown()
                     return projected
