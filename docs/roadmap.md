@@ -151,12 +151,15 @@ Discovery can enter or leave a USING scope over a borrowed record or
 private computed copy before a pause wait. Borrowed captures include live
 private PATH headers and nodes. Computed captures include checked record
 builders, VEC and POS values, and headers or selected nodes from private
-PATH results. PATH builders can edit their own storage and copy matching
-layouts. A wait inside the scope retains the binding for the rest of
-the block. Early returns restore the enclosing bindings. Writes to
-caller storage, PATH conversions in builders, detached records, shared
-or unresolved PATH topology, resource-bearing bindings, and shared
-accesses while the child runs still require review.
+PATH results. Builders can edit their own PATH storage, copy matching
+layouts, and convert compatible records without a robot model when
+source values are known. These conversions also work at checked
+assignment, by-value argument, and return boundaries. A wait inside the
+scope retains its binding for the rest of the block. Early returns
+restore enclosing bindings. Writes to caller storage, model-backed
+conversions, unproved source values, detached records, shared or
+unresolved PATH topology, resource-bearing bindings, and shared accesses
+while the child runs still require review.
 A terminal resume can also complete through nested procedure returns.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can

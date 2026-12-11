@@ -578,8 +578,11 @@ def _selector_routine_operands(scope, routine, tick, *, private_record=False):
                 target_dims, target_cell = array_dimensions(spec)
                 source_dims, source_cell = array_dimensions(source_spec)
                 storage = _selector_storage_schema(scope, target)
+                converts_path = private_record and (
+                    'path_assignment_type' in statement or 'path_array_conversion_type' in statement)
                 if (not (path_task_storage(storage) or queue_task_storage(storage))
-                        or target_cell != source_cell or len(target_dims) != len(source_dims)):
+                        or (target_cell != source_cell and not converts_path)
+                        or len(target_dims) != len(source_dims)):
                     return None
                 operands.extend((arg, False) for arg in args)
                 continue

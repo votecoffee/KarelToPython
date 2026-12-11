@@ -2697,6 +2697,8 @@ class _Analyzer(TeachDiscovery):
                 shifted = order.nodes[index if removing else offset:]
                 removed = order.nodes[offset] if removing else None
                 if layout == 'kinematic':
+                    if self.private_record_owners is not None:
+                        raise _TaskOrderUnknown()
                     self.context('robot', None)
                 if (self.can_publish_path(path, flow, conditional, argument_edit=True)
                         and self.node_edit_preserves_borrows(path, order, prefix, shifted, removed)):
@@ -3015,8 +3017,13 @@ class _Analyzer(TeachDiscovery):
         return True
 
     def convert_path_record(self, target, value, node):
+        if (self.private_record_owners is not None and target != value.spec
+                and materialized_value(value, allow_missing=True) is UNKNOWN):
+            raise _TaskOrderUnknown()
         converted, unproven = convert_value_facts(target, value, tick=self.tick)
         if unproven:
+            if self.private_record_owners is not None:
+                raise _TaskOrderUnknown()
             self.unresolved_at('conversion-value', 'Converted PATH field requires complete source data', node)
         return converted
 
@@ -3032,6 +3039,8 @@ class _Analyzer(TeachDiscovery):
         return _Value(complete=all(item.complete for item in records), spec=target, path_records=records)
 
     def convert_captured_paths(self, target, snapshots, layout, count, node, flow, *, operation, allow_missing=True):
+        if self.private_record_owners is not None and 'kinematic' in layout:
+            raise _TaskOrderUnknown()
         if not _path_conversion_needs_model(layout, count):
             return [self.convert_path_records(target, value, node) for value in snapshots]
         try:
@@ -8813,7 +8822,7 @@ class _Analyzer(TeachDiscovery):
                 self.start_task_collection_value(blocks, flow, scope, args[1], _TaskQueueAssignment(node))
                 return
             if path_task_storage(spec):
-                if node.get('path_array_conversion_type') is not None:
+                if node.get('path_array_conversion_type') is not None and self.private_record_owners is None:
                     raise _TaskOrderUnknown()
                 self.start_task_collection_value(blocks, flow, scope, args[1], _TaskPathAssignment(node, spec))
                 return
@@ -9606,7 +9615,7 @@ class _Analyzer(TeachDiscovery):
                 if type(first.constant) is not int or type(last.constant) is not int:
                     raise _TaskOrderUnknown()
                 convert = flags[0].constant if flags else False
-                self.check_record_capture_path_edit(target, status, convert)
+                self.check_record_capture_path_outputs(target, status)
                 arguments = (source, first.constant, last.constant, target, status, convert)
                 self.apply_path_copy(node, arguments, pending.source_generation, flow, False, staged=True)
             else:
@@ -9615,7 +9624,7 @@ class _Analyzer(TeachDiscovery):
                 flag = by_role.get(('i', 'BOOLEAN'))
                 target, status = by_role['r', 'PATH'], by_role['o', 'INTEGER']
                 convert = flag.constant if flag is not None else None
-                self.check_record_capture_path_edit(target, status, convert)
+                self.check_record_capture_path_outputs(target, status)
                 self.apply_path_edit(
                     node, target, bound.constant if bound is not None else None,
                     by_role.get(('i', 'PATH_NODE')), status, convert, flow, False,
@@ -9623,12 +9632,10 @@ class _Analyzer(TeachDiscovery):
         if flow.opaque or flow.stopped:
             raise _TaskOrderUnknown()
 
-    def check_record_capture_path_edit(self, target, status, convert):
+    def check_record_capture_path_outputs(self, target, status):
         if self.private_record_owners is not None:
             self.check_record_capture_write(target)
             self.check_record_capture_write(status)
-            if convert is not None and convert is not False:
-                raise _TaskOrderUnknown()
 
     def capture_task_read_leaves(self, blocks, records, flow, *, record_field=None):
         leaves = []
@@ -10421,6 +10428,17 @@ class _Analyzer(TeachDiscovery):
               and rt.collection_array_source_accepts(tuple_spec(expected), tuple_spec(value.spec))):
             return value
         raise _TaskOrderUnknown()
+
+    def checked_task_path_boundary(self, expected, value, node, flow):
+        if self.private_record_owners is not None and path_task_storage(value.spec):
+            if expected[0] == 'PATH' and expected != value.spec:
+                value = self.convert_path_value(expected, value, node, flow)
+            elif (expected[0] == 'ARRAY'
+                  and not rt.collection_array_source_accepts(tuple_spec(expected), tuple_spec(value.spec))):
+                value = self.convert_path_array_value(expected, value, node, flow)
+            if flow.stopped or flow.opaque:
+                raise _TaskOrderUnknown()
+        return self.checked_task_path_value(expected, value)
 
     def capture_task_selected_collection(self, loc, node, flow):
         if queue_task_storage(loc.spec):
@@ -11943,7 +11961,7 @@ class _Analyzer(TeachDiscovery):
         if value is not None:
             self.consume_task_value(blocks, flow, arguments, value)
 
-    def capture_task_argument(self, blocks, arguments, value):
+    def capture_task_argument(self, blocks, arguments, value, flow):
         pending = blocks[-1]
         call = arguments.call
         if not isinstance(pending, _TaskArguments) or pending.call is not call:
@@ -11953,7 +11971,7 @@ class _Analyzer(TeachDiscovery):
         if queue_task_storage(spec):
             checked = self.checked_task_queue_value(spec, value)
         elif path_task_storage(spec):
-            checked = self.checked_task_path_value(spec, value)
+            checked = self.checked_task_path_boundary(spec, value, call['args'][index], flow)
         elif spec[0] in TASK_DATA_AGGREGATES:
             conversion = call.get('data_arguments', {}).get(str(index))
             if conversion is not None:
@@ -11979,7 +11997,7 @@ class _Analyzer(TeachDiscovery):
         if spec is not None:
             if queue_task_storage(spec) or path_task_storage(spec):
                 value = (self.checked_task_queue_value(spec, value) if queue_task_storage(spec)
-                         else self.checked_task_path_value(spec, value))
+                         else self.checked_task_path_boundary(spec, value, node, flow))
                 if spec[0] == 'ARRAY':
                     resolved = _array_value_schema(spec, value.spec)
                     if resolved is None:
@@ -12129,11 +12147,13 @@ class _Analyzer(TeachDiscovery):
                 result = _Value(count, spec=['INTEGER'])
             self.consume_task_value(blocks, flow, consumer.consumer, result)
         elif isinstance(consumer, _TaskPathAssignment):
-            expected = consumer.spec if consumer.spec[0] == 'PATH' else value.spec
+            target, source = consumer.node['args']
+            expected = (consumer.spec if consumer.spec[0] == 'PATH'
+                        else consumer.node.get('path_array_conversion_type', value.spec))
             if not path_task_storage(expected):
                 raise _TaskOrderUnknown()
-            snapshot = self.checked_task_path_value(expected, value)
-            self.start_task_selection(blocks, flow, consumer.node['args'][0], consumer, assignment=snapshot)
+            snapshot = self.checked_task_path_boundary(expected, value, source, flow)
+            self.start_task_selection(blocks, flow, target, consumer, assignment=snapshot)
         elif isinstance(consumer, _TaskQueueAssignment):
             snapshot = self.checked_task_queue_value(value.spec, value)
             self.start_task_selection(blocks, flow, consumer.node['args'][0], consumer, assignment=snapshot)
@@ -12151,7 +12171,7 @@ class _Analyzer(TeachDiscovery):
         elif isinstance(consumer, _TaskPortAccess):
             self.finish_task_port_access(blocks, flow, consumer, value)
         elif isinstance(consumer, _TaskArguments):
-            self.capture_task_argument(blocks, consumer, value)
+            self.capture_task_argument(blocks, consumer, value, flow)
         elif isinstance(consumer, _TaskExpression):
             self.capture_task_expression_value(blocks, consumer, value)
         elif isinstance(consumer, _TaskFixedSelect):

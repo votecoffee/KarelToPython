@@ -2230,6 +2230,7 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             ('by-value-header', 'build((source))', False, 'RETURN incoming', ''),
             ('read-only-reference', 'build(source)', False, 'RETURN incoming', ''),
             ('copied-node', 'build()[1]', False, 'COPY_PATH(source,0,0,made,st,FALSE) RETURN made', ''),
+            ('exact-copy-with-flag', 'build()', False, 'COPY_PATH(source,0,0,made,st,TRUE) RETURN made', ''),
             ('assigned-header', 'build()', False, 'made=source RETURN made', ''),
             ('locally-edited-node', 'build()[1]', False,
              'seed.tally=19 seed.seen=5 APPEND_NODE(made,seed,st) seed.tally=7 '
@@ -2298,7 +2299,6 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             ('caller-path-edit', 'build(source)', 'APPEND_NODE(source_ref,st) RETURN source_ref', ''),
             ('caller-path-replace', 'build()', 'source=made RETURN source', ''),
             ('caller-status-write', 'build()', 'APPEND_NODE(made,s) RETURN made', ''),
-            ('explicit-conversion', 'build()', 'COPY_PATH(source,0,0,made,st,TRUE) RETURN made', ''),
             ('missing-returned-node', 'build()[2]', 'APPEND_NODE(made,st) RETURN made', ''),
         )
         for label, selector, builder, child_write in cases:
@@ -2315,6 +2315,87 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 child = self.module('CHILD', child_write + 'PAUSE',
                                     types + 'VAR incoming:route_t other:empty_t e,s:INTEGER')
                 target = self.folder / f'unproved-computed-path-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
+    def test_pause_wait_uses_context_free_path_conversions_in_a_computed_capture(self):
+        types = ('TYPE src_row=STRUCTURE tally:REAL mark:INTEGER ENDSTRUCTURE '
+                 'dst_row=STRUCTURE tally:INTEGER mark:INTEGER ENDSTRUCTURE '
+                 'src_t=PATH NODEDATA=src_row PATHHEADER=src_row '
+                 'dst_t=PATH NODEDATA=dst_row PATHHEADER=dst_row '
+                 'src_bank_t=ARRAY[2] OF src_t dst_bank_t=ARRAY[2] OF dst_t ')
+        cases = (
+            ('append-seed', 'build()[1]', '', 'dst_t',
+             'APPEND_NODE(made,origin[1],st,TRUE) RETURN made', 11),
+            ('insert-seed', 'build()[1]', '', 'dst_t',
+             'APPEND_NODE(made,st) INSERT_NODE(made,1,origin[2],st,TRUE) RETURN made', 13),
+            ('reverse-copy', 'build()[1]', '', 'dst_t',
+             'COPY_PATH(origin,2,1,made,st,TRUE) RETURN made', 13),
+            ('scalar-assignment', 'build()', '', 'dst_t', 'made=origin RETURN made', 17),
+            ('scalar-return', 'build()[1]', '', 'dst_t', 'RETURN origin', 11),
+            ('scalar-argument', 'build((origin))[2]', '(data:dst_t)', 'dst_t', 'RETURN data', 13),
+            ('array-assignment', 'build()[2]', '', 'dst_bank_t', 'made_bank=bank RETURN made_bank', 19),
+            ('array-return', 'build()[2]', '', 'dst_bank_t', 'RETURN bank', 19),
+            ('array-argument', 'build((bank))[2]', '(data:dst_bank_t)', 'dst_bank_t', 'RETURN data', 19),
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        for label, selector, parameters, result_type, builder, expected_mark in cases:
+            with self.subTest(label=label):
+                helper = (f'ROUTINE build{parameters}:{result_type} '
+                          f'VAR made:dst_t made_bank:dst_bank_t st:INTEGER BEGIN {builder} END build')
+                main = self.module(
+                    'MAIN', 'origin.tally=2.5 origin.mark=17 APPEND_NODE(origin,s) '
+                            'origin[1].tally=2.25 origin[1].mark=11 APPEND_NODE(origin,s) '
+                            'origin[2].tally=2.75 origin[2].mark=13 bank[1].tally=1.5 bank[1].mark=23 '
+                            'bank[2].tally=2.5 bank[2].mark=19 '
+                            "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING {selector} DO WAIT FOR PAUSE PROGRAM[EVAL(tally)] '
+                            "seen=published chosen=mark tally=7 ENDUSING "
+                            f"IF (seen<>42) OR (chosen<>{expected_mark}) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    types + 'VAR origin:src_t bank:src_bank_t published,seen,chosen,bad,unused,s:INTEGER',
+                    helper,
+                )
+                target = self.folder / f'converted-path-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['CHOSEN']), (42, expected_mark))
+                self.assertEqual(values['ORIGIN']['nodes'], [{'TALLY': 2.25, 'MARK': 11}, {'TALLY': 2.75, 'MARK': 13}])
+                self.assertEqual(values['BANK'][1]['data'], {'TALLY': 2.5, 'MARK': 19})
+
+    def test_pause_wait_keeps_unsafe_path_conversions_unresolved_in_a_computed_capture(self):
+        numeric_types = ('TYPE original=STRUCTURE tally:REAL ENDSTRUCTURE narrowed=STRUCTURE tally:SHORT ENDSTRUCTURE '
+                         'src_t=PATH NODEDATA=original dst_t=PATH NODEDATA=narrowed ')
+        model_types = ('TYPE original=STRUCTURE point:JOINTPOS1 ENDSTRUCTURE '
+                       'narrowed=STRUCTURE point:XYZWPREXT ENDSTRUCTURE '
+                       'src_t=PATH NODEDATA=original dst_t=PATH NODEDATA=narrowed ')
+        cases = (
+            ('editable-narrowing', False, 'seed.tally=supplied APPEND_NODE(made,seed,st,TRUE) RETURN made'),
+            ('out-of-range', False, 'seed.tally=40000.0 APPEND_NODE(made,seed,st,TRUE) RETURN made'),
+            ('narrow-missing-marker', False, 'seed.tally=32767.0 INSERT_NODE(made,1,seed,st,TRUE) RETURN made'),
+            ('unknown-flag', False, 'seed.tally=2.5 APPEND_NODE(made,seed,st,choose) RETURN made'),
+            ('model-seed', True, 'seed.point[1]=0.0 APPEND_NODE(made,seed,st,TRUE) RETURN made'),
+            ('model-copy', True, 'COPY_PATH(origin,0,0,made,st,TRUE) RETURN made'),
+            ('model-assignment', True, 'made=origin RETURN made'),
+        )
+        child = self.module('CHILD', 'PAUSE', 'VAR s:INTEGER')
+        for label, model, body in cases:
+            with self.subTest(label=label):
+                setup = 'APPEND_NODE(origin,s) origin[1].point[1]=0.0 ' if model else ''
+                main = self.module(
+                    'MAIN', f"{setup}RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            'USING build()[1] DO WAIT FOR PAUSE PROGRAM[2] ENDUSING',
+                    (model_types if model else numeric_types) +
+                    'VAR origin:src_t choose:BOOLEAN supplied:REAL s:INTEGER',
+                    f'ROUTINE build:dst_t VAR seed:original made:dst_t st:INTEGER BEGIN {body} END build',
+                )
+                target = self.folder / f'unproved-converted-path-wait-{label}.run.json'
                 doc = create_project_document([main, child], target, entry='MAIN', discover=True)
                 report = doc['inputs']['template']['discovery']
                 self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
