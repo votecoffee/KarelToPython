@@ -72,8 +72,9 @@ strings, declared string constants, and bounded names assembled through
 STRING copies and concatenation in checked flow, including values passed
 to or returned from routines with matching linked signatures. The completed
 call uses its captured owner and path to apply each feasible transfer.
-Extend this tracking to resource-backed aggregates and names obtained
-through additional string operations.
+Bounded calls to SUB_STR, STR_LEN, INDEX, CHR, and ORD can also compute
+addresses. Extend this tracking to resource-backed aggregates and
+additional address expressions.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused

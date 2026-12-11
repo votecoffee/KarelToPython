@@ -89,10 +89,10 @@ from .input_string_relations import (
     StringRelation, affected_string_peers, merge_string_relations, unequal_string_neighbors,
 )
 from .input_value_conversions import (
-    INTEGER_DOMAINS, MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
+    BOUNDED_TEXT_BUILTINS, INTEGER_DOMAINS, MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
     array_dimensions as _array_dimensions,
     array_prefix_addresses, array_prefix_values, bounded_operator_result, convert_value_facts, detached_facts,
-    editable_aggregate_fields,
+    bounded_text_builtin_choices, editable_aggregate_fields, evaluated_scalar_builtin,
     integer_operator_result, integer_value_bounds, materialized_value, merge_scalar_choices, operand_cases,
     scalar_options, stored_value as _stored_value,
     variable_array_prefix_size, variable_transfer_policy,
@@ -2318,20 +2318,29 @@ class _Analyzer(TeachDiscovery):
         known=[value.constant for value in values]
         if not complete:
             return _Value(complete=False)
-        if any(value is UNKNOWN for value in known):
-            bounded = integer_operator_result(name, values) if name == 'ABS' else None
-            return bounded if bounded is not None else _Value()
-        if any(type(value) not in (bool,int,float,str) or type(value) is int and value.bit_length()>64
-               or type(value) is str and len(value)>254 for value in known):return _Value()
+        has_unknown = any(value is UNKNOWN for value in known)
+        if name == 'ABS' and has_unknown:
+            return integer_operator_result(name, values) or _Value()
         try:
-            with rt._numeric_scope('pythonic'):result=rt.builtin(name,known,node.get('line'))
-            if type(result) not in (int,float,str) or type(result) is float and not math.isfinite(result):
-                raise ValueError('Expected a finite scalar result')
-        except (rt.KarelRuntimeError,ArithmeticError,ValueError,TypeError) as error:
-            self.unresolved_at('scalar-call','Checked scalar builtin cannot be evaluated: '+name+': '+str(error),node)
+            if has_unknown:
+                choices = bounded_text_builtin_choices(name, tuple(scalar_options(value) for value in values),
+                                                       node.get('line'))
+            elif any(type(value) not in (bool, int, float, str)
+                     or type(value) is int and value.bit_length() > 64
+                     or type(value) is str and len(value) > 254 for value in known):
+                return _Value()
+            else:
+                choices = (evaluated_scalar_builtin(name, known, node.get('line')),)
+        except (rt.KarelRuntimeError, ArithmeticError, ValueError, TypeError) as error:
+            self.unresolved_at('scalar-call', 'Checked scalar builtin cannot be evaluated: '+name+': '+str(error), node)
             return _Value(complete=False)
-        spec=['STRING',254] if type(result) is str else ['REAL'] if type(result) is float else ['INTEGER']
-        return _Value(result,spec=spec)
+        if not choices:
+            return _Value()
+        first = choices[0]
+        spec = ['STRING', 254] if type(first) is str else ['REAL'] if type(first) is float else ['INTEGER']
+        if len(choices) == 1:
+            return _Value(first, spec=spec)
+        return _Value(spec=spec, scalar_choices=choices)
 
     def metadata_operand(self, target, flow, conditional):
         while target['kind'] == 'group':
@@ -7099,7 +7108,8 @@ class _Analyzer(TeachDiscovery):
                               or kind == 'unary' and operator in ('+', '-'))
                 comparison = ((file_only or file_receiver) and kind == 'binary'
                               and operator in REVERSED_COMPARISONS)
-                scalar_builtin = (file_only and kind == 'call' and operator not in self.plan['routines']
+                scalar_builtin = (kind == 'call' and operator not in self.plan['routines']
+                                  and (file_only or string_result and operator in BOUNDED_TEXT_BUILTINS)
                                   and SCALAR_PURE.get(operator) == len(node['args']))
                 if not (kind == 'group' or negate or logical or arithmetic or comparison or scalar_builtin):
                     return None

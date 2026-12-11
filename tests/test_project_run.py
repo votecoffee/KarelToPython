@@ -7173,6 +7173,65 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['MAIN']['values']['SAMPLE'], 38)
 
+    def test_linked_named_transfer_uses_bounded_string_builtins(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','member_status',member_ack,s) "
+                    "GET_VAR(e,'CHILD','label_status',label_ack,other_status) "
+                    "IF (s=0) AND (other_status=0) AND (member_ack=0) AND (label_ack=0) "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE first:INTEGER second:INTEGER ENDSTRUCTURE '
+            'VAR parcel:row_t label_a,label_b,e,s,member_ack,label_ack,other_status,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "IF early THEN raw='xxparcel.first' code=65 ELSE raw='yyparcel.second' code=66 ENDIF "
+                     "member_name=SUB_STR(decorated(early),INDEX(raw,'parcel.'),STR_LEN(raw)) "
+                     "SET_VAR(e,'MAIN',member_name,31,member_status) "
+                     "SET_VAR(e,'MAIN','label_'+CHR(ORD(CHR(code),1)),37,label_status) PAUSE",
+            'VAR early:BOOLEAN raw,member_name:STRING[24] code,e,member_status,label_status:INTEGER',
+            'ROUTINE decorated(early:BOOLEAN):STRING[24] FROM LIB',
+        )
+        lib = self.module(
+            'LIB', routines="ROUTINE decorated(early:BOOLEAN):STRING[24] BEGIN "
+                            "IF early THEN RETURN 'xxparcel.first' ELSE RETURN 'yyparcel.second' ENDIF END decorated",
+        )
+        for early, member, label in ((True, 'FIRST', 'LABEL_A'), (False, 'SECOND', 'LABEL_B')):
+            with self.subTest(early=early):
+                target = self.folder / f'bounded-string-call-{early}.run.json'
+                doc = create_project_document([main, child, lib], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['EARLY'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertTrue(values['OK'])
+                self.assertEqual((values['PARCEL'][member], values[label]), (31, 37))
+
+    def test_linked_name_builtin_keeps_an_editable_character_code_unresolved(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','written_status',ack,s) "
+                    "IF (s=0) AND (ack=0) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR label_a,e,ack,s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','label_'+CHR(code),41,written_status) PAUSE",
+            'VAR code,e,written_status:INTEGER',
+        )
+        target = self.folder / 'editable-character-code.run.json'
+        doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+            'variables': [dict(program='CHILD', path='CODE', type='INTEGER', value=65)],
+        })
+        report = doc['inputs']['template']['discovery']
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        result = runner.run_document(target)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['LABEL_A'], 41)
+
     def test_linked_named_member_handoff_keeps_untracked_sibling_writes_unresolved(self):
         row = 'TYPE row_t=STRUCTURE counter:INTEGER other:INTEGER ENDSTRUCTURE '
         main = self.module(

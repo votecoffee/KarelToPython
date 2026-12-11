@@ -13,6 +13,7 @@ UNKNOWN = object()
 SCALARS = {'INTEGER', 'BYTE', 'SHORT', 'REAL', 'BOOLEAN', 'STRING', 'NUMERIC'}
 MAX_SCALAR_CHOICES = 8
 MAX_SERVICE_CASES = 24
+BOUNDED_TEXT_BUILTINS = frozenset(('SUB_STR', 'STR_LEN', 'INDEX', 'CHR', 'ORD'))
 INTEGER_DOMAINS = {'BYTE': (0, 255), 'SHORT': (-32768, 32766), 'INTEGER': (-2147483648, 2147483647)}
 
 
@@ -59,6 +60,21 @@ def bounded_string_concat(left, right):
     if max(map(len, left)) + max(map(len, right)) > 254:
         return ()
     return merge_scalar_choices((first + second,) for first, second in product(left, right))
+
+
+def evaluated_scalar_builtin(name, arguments, line=None):
+    with rt._numeric_scope('pythonic'):
+        result = rt.builtin(name, arguments, line)
+    if type(result) not in (int, float, str) or type(result) is float and not math.isfinite(result):
+        raise ValueError('Expected a finite scalar result')
+    return result
+
+
+def bounded_text_builtin_choices(name, operands, line=None):
+    """Use the same runtime function for each bounded combination of inputs."""
+    if name not in BOUNDED_TEXT_BUILTINS or not 1 <= math.prod(map(len, operands)) <= MAX_SERVICE_CASES:
+        return ()
+    return merge_scalar_choices((evaluated_scalar_builtin(name, choice, line),) for choice in product(*operands))
 
 
 def integer_value_bounds(value):

@@ -164,8 +164,9 @@ or an array prefix. Its scalar footprint must fit the shared-storage
 analysis budget. The analyzer copies checked container facts with their
 cells. The named storage pass reserves possible addresses from bounded STRING
 expressions. It follows copies, concatenations, and arguments and returns
-across checked routine signatures. Synchronous and staged evaluation share
-the bounded operator logic. A named service can finish separately on each
+across checked routine signatures. Address discovery and both evaluation
+paths use the same Pythonic runtime built-ins to fold bounded SUB_STR,
+STR_LEN, INDEX, CHR, and ORD inputs. A named service can finish separately on each
 checked routine return path, keeping the selected address and effects together.
 Unrestricted values remain unresolved. Equivalent index spellings
 share cell facts while the variable-entry cache keeps the program's
