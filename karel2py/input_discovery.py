@@ -328,6 +328,12 @@ class _TaskServiceCall:
     bank_inputs: int | None = None
     actuals: tuple[_Location | _Value | _VariableSource | FileKey, ...] = ()
 
+    @property
+    def captures_variable_source(self):
+        index = len(self.actuals)
+        return (self.call['value'] == 'SET_VAR' and index < len(self.signature)
+                and self.signature[index] == ('i', 'VARIABLE'))
+
 
 @dataclass(frozen=True)
 class _TaskAssignment:
@@ -7437,10 +7443,20 @@ class _Analyzer(TeachDiscovery):
         for key in set().union(*queues) - joined.task_queues.keys():
             initial = self.entry_initial_queues.get(key, UNKNOWN)
             current = queues[0].get(key, initial)
+            replaced = False
             for facts in queues[1:]:
-                current = self.join_task_branch_queue(current, facts.get(key, initial))
+                other = facts.get(key, initial)
+                detached = (isinstance(current, _TaskQueue) and isinstance(other, _TaskQueue)
+                            and current.buffer is other.buffer is None and current.generation != other.generation)
+                current = self.join_task_branch_queue(current, other, detached=detached)
                 if current is UNKNOWN:
                     break
+                replaced |= detached
+            if replaced and isinstance(current, _TaskQueue):
+                # Matching detached contents can survive a join. A live READ
+                # captured before the replacements must see a different identity.
+                self.serial += 1
+                current = replace(current, generation=self.serial)
             # An uncertain state cannot be reloaded from the saved context.
             joined.task_queues[key] = current
 
@@ -7928,7 +7944,8 @@ class _Analyzer(TeachDiscovery):
         for block in blocks:
             if isinstance(block, (tuple, _TaskLoop, _TaskUsing, _TaskWrite, _TaskServiceCall, _TaskPathService)):
                 continue
-            if isinstance(block, (_TaskExpression, _TaskSelection, _TaskFile)) and self.resumable_task_operand(block):
+            if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection, _TaskFile))
+                    and self.resumable_task_operand(block)):
                 continue
             if isinstance(block, _TaskRead):
                 # Composite validators can share mutable publication state.
@@ -7940,18 +7957,28 @@ class _Analyzer(TeachDiscovery):
                 result, consumer = block.frame['result'], block.consumer
                 if result is None and consumer is None:
                     continue
-                if result and self.resumable_task_operand(consumer, result_kind=result[0]):
+                if result and self.resumable_task_operand(consumer, result_spec=result):
                     continue
             return False
         return True
 
-    def resumable_task_operand(self, consumer, *, result_kind=None):
+    def resumable_task_operand(self, consumer, *, result_spec=None):
         while isinstance(consumer, _TaskExpression):
             self.tick()
             if consumer.result_cases is not None:
                 return False
             consumer = consumer.consumer
+        result_kind = result_spec[0] if result_spec else None
         needs_value_operand = result_kind is not None and result_kind not in INTEGRAL_TYPES
+        if isinstance(consumer, _TaskResultSelection):
+            target = consumer.consumer
+            if (consumer.node['kind'] != 'index'
+                    or not isinstance(target, _TaskServiceCall) or not target.captures_variable_source):
+                return False
+            if not consumer.values:
+                return result_kind is None or result_kind == 'ARRAY' and queue_task_storage(result_spec)
+            # A checked queue array is already detached when its subscript runs.
+            return not needs_value_operand and isinstance(consumer.values[0], _TaskQueueValue)
         if isinstance(consumer, _TaskSelection):
             if needs_value_operand:
                 return False
@@ -7969,6 +7996,8 @@ class _Analyzer(TeachDiscovery):
             signature = consumer.signature
             index = 0 if consumer.key is None else len(consumer.values) + 1
         elif isinstance(consumer, _TaskServiceCall):
+            if consumer.captures_variable_source and queue_task_storage(result_spec):
+                return True
             signature, index = consumer.signature, len(consumer.actuals)
         elif isinstance(consumer, _TaskPathService):
             signature, index = consumer.signature, len(consumer.operands)
@@ -8495,7 +8524,7 @@ class _Analyzer(TeachDiscovery):
             return
         operand = call['args'][index]
         passing, kind = pending.signature[index]
-        if named_variable and kind == 'VARIABLE' and passing == 'i':
+        if pending.captures_variable_source:
             self.capture_task_variable_source(blocks, flow, scope, pending, operand)
         elif kind == 'FILE':
             alias = scope.predefined_file_alias(operand)
@@ -10769,9 +10798,8 @@ class _Analyzer(TeachDiscovery):
             uninitialized = queue.cells[0][1] is None
             self.consume_task_value(blocks, flow, consumer.consumer, _Value(uninitialized, spec=['BOOLEAN']))
         elif isinstance(consumer, _TaskServiceCall):
-            index = len(consumer.actuals)
-            if consumer.call['value'] == 'SET_VAR' and consumer.signature[index] == ('i', 'VARIABLE'):
-                value = self.variable_expression_source(value, consumer.call['args'][index])
+            if consumer.captures_variable_source:
+                value = self.variable_expression_source(value, consumer.call['args'][len(consumer.actuals)])
                 spec = value.value.spec
                 if not (task_data_storage(spec) or value.queue is not None
                         or path_task_storage(spec) and self.has_path_snapshot(value.value)):

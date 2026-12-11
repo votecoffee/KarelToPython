@@ -86,7 +86,11 @@ pauses. A prefix copy checks the containing bank and releases backing array
 associations only for the selected receiver cells. SET_VAR captures checked
 PATH and queue routine results, including cells selected from returned
 collection arrays. The call holds the captured value while later status
-selectors run or pause.
+selectors run or pause. Queue producers and subscripts of returned queue
+arrays can pause in bounded branches and resume with their transfer still
+pending. Matching detached queue layouts keep their entry IDs after the
+branches join, with a new identity for later reads. Shared PATH layouts
+that diverge across branch outcomes still require review.
 Extend handoff tracking to model-backed conversions and additional
 resource-backed aggregates.
 Continue extracting service
