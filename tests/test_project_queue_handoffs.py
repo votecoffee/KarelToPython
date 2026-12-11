@@ -282,6 +282,8 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             (False, False, 'named'), (True, True, 'named'), (True, False, 'named'),
             (False, False, 'direct'), (True, True, 'direct'),
             (False, False, 'routine'), (True, True, 'routine'),
+            (False, False, 'caller'), (True, True, 'caller'),
+            (False, False, 'caller_routine'), (True, True, 'caller_routine'),
         ):
             types = 'TYPE grid_t=ARRAY[2,2] OF QUEUE_TYPE ' if row else ''
             schema = 'grid_t' if row else 'QUEUE_TYPE'
@@ -296,8 +298,20 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                             if row and not seed_sibling else
                             "IF g=3 THEN bad=unused ENDIF IF t=3 THEN bad=unused ENDIF ")
             modules = []
+            main_routines = ''
+            on_empty = on_ready = ''
+            resume = "CONT_TASK('CHILD',s)"
             if route == 'named':
                 copy = f"GET_VAR(e,'','{source}',mirror,g) SET_VAR(e,'','{destination}',mirror,t) "
+            elif route in ('caller', 'caller_routine'):
+                copy = f"mirror={source} "
+                if route == 'caller_routine':
+                    main_routines = 'ROUTINE echo(value:QUEUE_TYPE):QUEUE_TYPE BEGIN RETURN value END echo'
+                    on_empty = copy + (f"mirror[1]=echo(({cell})) " if row else f"mirror=echo(({cell})) ")
+                    on_ready = copy
+                    copy = ''
+                    resume = 'CONTINUE PROGRAM[task]'
+                copy += f"{destination}=mirror GET_VAR(e,'','{destination}',mirror,t) g=t "
             else:
                 copy = ("RUN_TASK('WORKER',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[3] "
                         "GET_VAR(e,'WORKER','g',g,s) GET_VAR(e,'WORKER','t',t,s) ")
@@ -322,15 +336,16 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     routines,
                 ))
             main = self.module(
-                'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) task=2 WAIT FOR PAUSE PROGRAM[task] "
                         "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
-                        f"IF UNINIT({cell}) THEN seen=empty_value ELSE seen=ready_value ENDIF "
+                        f"IF UNINIT({cell}) THEN seen=empty_value {on_empty}ELSE seen=ready_value {on_ready}ENDIF "
                         f"{copy}{status_check}"
-                        "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        f"{resume} WAIT FOR PAUSE PROGRAM[2] "
                         "GET_VAR(e,'CHILD','observed',sample,s) GET_VAR(e,'CHILD','copied_status',received,s) "
                         "CONT_TASK('CHILD',s)",
                 types + f'VAR published,duplicate:{schema} mirror:{mirror_type} '
-                        'e,s,g,t,seen,empty_value,ready_value,sample,received,bad,unused:INTEGER',
+                        'task,e,s,g,t,seen,empty_value,ready_value,sample,received,bad,unused:INTEGER',
+                main_routines,
             )
             child = self.module(
                 'CHILD', sibling + "IF first THEN PAUSE INIT_QUEUE(source) "
@@ -358,7 +373,7 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     })
                     report = doc['inputs']['template']['discovery']
                     codes = [item['code'] for item in report['unresolved']]
-                    if route == 'named':
+                    if not modules:
                         self.assertEqual(codes, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
                     else:
                         self.assertEqual(set(codes), {'task-scheduling', 'task-wait', 'task-continuation'})
@@ -368,7 +383,7 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                         expected_inputs.update(('EMPTY_MARKER', 'READY_MARKER'))
                     self.assertEqual({item['path'] for item in report['inputs']}, expected_inputs)
                     outcome = runner.run_document(target)['results']
-                    self.assertEqual(outcome['status'], 'completed' if route == 'named' else 'paused', outcome['error'])
+                    self.assertEqual(outcome['status'], 'paused' if modules else 'completed', outcome['error'])
                     if modules:
                         worker = outcome['programs']['WORKER']['values']
                         self.assertIs(worker['CHECKED'], not first)

@@ -5767,7 +5767,9 @@ class _Analyzer(TeachDiscovery):
         depth = self.suspended_depth + len(self.frames) + 1
         caller_plan, caller_roots, caller_depth = self.plan, self.task_roots, self.suspended_depth
         caller_frames, caller_exits, caller_values = self.frames, self.exits, self.capture_values
-        caller_checked_segment, caller_blocks = self.checked_child_segment, self.task_blocks
+        caller_entry_segment, caller_checked_segment = self.checked_entry_segment, self.checked_child_segment
+        caller_blocks = self.task_blocks
+        self.checked_entry_segment = False
         self.checked_child_segment = rules is not None
         self.task_blocks = ()
         self.plan, self.task_roots, self.suspended_depth = plan, (*caller_roots, plan['program']), depth
@@ -5794,7 +5796,8 @@ class _Analyzer(TeachDiscovery):
         finally:
             self.plan, self.task_roots, self.suspended_depth = caller_plan, caller_roots, caller_depth
             self.frames, self.exits, self.capture_values = caller_frames, caller_exits, caller_values
-            self.checked_child_segment, self.task_blocks = caller_checked_segment, caller_blocks
+            self.checked_entry_segment, self.checked_child_segment = caller_entry_segment, caller_checked_segment
+            self.task_blocks = caller_blocks
 
     def check_task_path_resume(self, suspension, shared):
         # A replaced descriptor can leave an earlier operand pointing at a
@@ -5996,6 +5999,32 @@ class _Analyzer(TeachDiscovery):
         owner = self.frames[-1]['key'][0] if self.frames else self.task_roots[-1]
         return self.linked_plans[owner]
 
+    def run_staged_entry_handoff(self, blocks, flow, body, index):
+        # Advance the entry only through a wait the existing task model can reach.
+        handoff = task_handoff_window(body, index, terminal_entry=True, tick=self.tick)
+        if handoff is None:
+            return False
+        previous = self.task_handoff
+        self.task_handoff = handoff
+        try:
+            self.statement(body[index], flow, False)
+        finally:
+            self.task_handoff = previous
+        if flow.opaque or flow.task_order_unknown:
+            raise _TaskOrderUnknown()
+        if handoff.waiter is not None:
+            if not handoff.reached:
+                raise _TaskOrderUnknown()
+            wait_index = index + len(handoff.assignments) + 1
+            for step in body[index + 1:wait_index]:
+                self.statement(step, flow, False)
+                if flow.opaque or flow.stopped or flow.task_order_unknown:
+                    raise _TaskOrderUnknown()
+            self.tick()
+            self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', handoff.waiter)
+            blocks[-1] = (body, wait_index + 1)
+        return True
+
     def scheduled_segment(self, blocks, child, rules, *, stop_depth=0):
         while len(blocks) > stop_depth and not (child.stopped and not child.opaque):
             frame = blocks[-1]
@@ -6090,6 +6119,9 @@ class _Analyzer(TeachDiscovery):
                 self.tick()
                 return _Suspension(tuple(blocks), child.copy())
             checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
+            if (checked_entry and not self.frames and body is self.plan['body']
+                    and self.run_staged_entry_handoff(blocks, child, body, index)):
+                continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'if':
                 guard = self.task_guard(node['args'][0], scope)
                 if guard is not None:
@@ -6224,7 +6256,7 @@ class _Analyzer(TeachDiscovery):
         operands = reads_for(indices, MAX_CALL_DEPTH)
         return (operands, calls, projections) if operands is not None else None
 
-    def task_file_guard_operand(self, predicate, scope):
+    def task_uninit_guard_operand(self, predicate, scope):
         while predicate['kind'] == 'group':
             predicate = predicate['args'][0]
         if (predicate['kind'] != 'call' or predicate['value'] != 'UNINIT'
@@ -6233,7 +6265,8 @@ class _Analyzer(TeachDiscovery):
         operand = predicate['args'][0]
         while operand['kind'] == 'group':
             operand = operand['args'][0]
-        if scope.reference_schema(operand, staged=True) != ['FILE'] or scope.predefined_file_alias(operand) is not None:
+        if (scope.reference_schema(operand, staged=True) not in (['FILE'], ['QUEUE_TYPE'])
+                or scope.predefined_file_alias(operand) is not None):
             return None
         if operand['kind'] == 'name':
             return operand
@@ -6314,7 +6347,7 @@ class _Analyzer(TeachDiscovery):
                     variable = variable['args'][0]
                 limit = self.task_guard_literal(constant, scope)
                 if type(limit) is bool and comparison in ('=', '<>'):
-                    if self.task_file_guard_operand(variable, scope) is not None:
+                    if self.task_uninit_guard_operand(variable, scope) is not None:
                         test = GuardRead(variable)
                     else:
                         test = self.task_guard_scalar_reference(variable, scope)
@@ -6336,20 +6369,17 @@ class _Analyzer(TeachDiscovery):
         test = self.task_guard_scalar_reference(predicate, scope)
         if test is not None:
             return test
-        if self.task_file_guard_operand(predicate, scope) is not None:
+        if self.task_uninit_guard_operand(predicate, scope) is not None:
             return GuardRead(predicate)
         literal = self.task_guard_literal(predicate, scope)
         return literal if type(literal) is bool else None
 
-    def task_file_guard_paths(self, operand, flow, required):
-        outputs = flow.task_file_outputs
-        if outputs is None:
-            raise _TaskOrderUnknown()
+    def task_uninit_guard_paths(self, operand, flow, required):
         while operand['kind'] == 'group':
             operand = operand['args'][0]
         if operand['kind'] == 'name':
             loc = self.task_select_location(operand, flow)
-            if loc is None or loc.spec != ['FILE']:
+            if loc is None:
                 raise _TaskOrderUnknown()
             locations = ((loc, flow, required),)
         else:
@@ -6357,8 +6387,18 @@ class _Analyzer(TeachDiscovery):
             while base['kind'] == 'group':
                 base = base['args'][0]
             root = self.slot(base['value'], base, flow)
+            if root is None:
+                raise _TaskOrderUnknown()
             locations = self.task_guard_array_paths(root, operand, flow, required)
         for loc, candidate, observed in locations:
+            if loc.spec == ['QUEUE_TYPE']:
+                value = self.task_queue_uninit_value(loc, candidate, load_storage=True)
+                for uninitialized in scalar_options(value):
+                    yield uninitialized, candidate.copy(), observed
+                continue
+            outputs = candidate.task_file_outputs
+            if loc.spec != ['FILE'] or outputs is None:
+                raise _TaskOrderUnknown()
             for closed in scalar_options(outputs.uninit(loc.key)):
                 branch = candidate.copy()
                 branch.task_file_outputs = outputs.refine_uninit(loc.key, closed)
@@ -6689,7 +6729,7 @@ class _Analyzer(TeachDiscovery):
             yield from self.task_guard_pair_paths(test, flow, required, addresses)
             return
         if test.source['kind'] == 'call':
-            for selected, branch, observed in self.task_file_guard_paths(test.source['args'][0], flow, required):
+            for selected, branch, observed in self.task_uninit_guard_paths(test.source['args'][0], flow, required):
                 yield selected, branch, observed, addresses
             return
         for location, fact, branch, observed in self.task_guard_reference_paths(
@@ -7659,6 +7699,11 @@ class _Analyzer(TeachDiscovery):
     def join_task_branch_queue(self, first, last, *, detached=False):
         if first is last:
             return first
+        if isinstance(first, _JoinedQueue) and isinstance(last, _JoinedQueue) and first.origin is last.origin:
+            # Separate copies of the same paused snapshot agree on content, but
+            # the joined copy must have its own identity.
+            self.serial += 1
+            return replace(first, generation=self.serial)
         if not isinstance(first, _TaskQueue) or not isinstance(last, _TaskQueue):
             return UNKNOWN
         if ((not detached and first.generation != last.generation) or first.sequence != last.sequence
@@ -9735,7 +9780,7 @@ class _Analyzer(TeachDiscovery):
                             integer_bounds=snapshot.integer_bounds or value.integer_bounds)
         if location is None and refine:
             location = self.task_select_location(source, flow)
-        operand = self.task_file_guard_operand(source, scope) if refine else None
+        operand = self.task_uninit_guard_operand(source, scope) if refine else None
         if isinstance(retained_source, _Location):
             # Guards inside a label can narrow the captured value when its
             # source cell has remained unchanged.
@@ -9747,7 +9792,7 @@ class _Analyzer(TeachDiscovery):
         if operand is not None:
             # Read-only labels leave the descriptor and checked subscripts stable.
             states = ((_Value(closed, spec=['BOOLEAN']), branch, required)
-                      for closed, branch, required in self.task_file_guard_paths(operand, flow, set()))
+                      for closed, branch, required in self.task_uninit_guard_paths(operand, flow, set()))
 
         arms = self.task_select_arms(node, labels, states, location=location, refine=refine, snapshot=snapshot)
         call = self.task_predicate_call(blocks, file_only=True) if rules is not None else None
