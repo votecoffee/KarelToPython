@@ -96,7 +96,8 @@ from .input_value_conversions import (
     array_dimensions as _array_dimensions,
     array_prefix_addresses, array_prefix_values, bounded_operator_result, convert_value_facts, detached_facts,
     bounded_text_builtin_choices, editable_aggregate_fields, evaluated_scalar_builtin,
-    integer_value_bounds, materialized_value, merge_scalar_choices, operand_cases,
+    integer_value_bounds, materialized_value, merge_position_bases, merge_scalar_choices, operand_cases,
+    position_basis_paths,
     scalar_options, stored_value as _stored_value,
     variable_array_prefix_size, variable_transfer_policy,
 )
@@ -691,6 +692,8 @@ class _Flow:
     # After a label writes to the source, retain facts from before the write.
     select_sources: dict[object, _Location | _SelectSnapshot] = field(default_factory=dict)
     joined_paths: dict[tuple, _JoinedPath] = field(default_factory=dict)
+    # Each matrix is stored once, at the NORMAL.X address of its POSITION.
+    position_bases: dict = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -705,7 +708,7 @@ class _Flow:
                      self.teach.copy(), self.scalar_choices.copy(), self.task_queues.copy(), self.task_file_outputs,
                      self.integer_bounds.copy(), self.string_exclusions.copy(), self.string_relations.copy(),
                      self.string_ranges.copy(), self.string_orders.copy(), self.string_order_widths.copy(),
-                     self.select_sources.copy(), self.joined_paths.copy())
+                     self.select_sources.copy(), self.joined_paths.copy(), self.position_bases.copy())
 
     def take(self, other):
         self.handlers = other.handlers
@@ -713,6 +716,7 @@ class _Flow:
         self.task_order_unknown = other.task_order_unknown
         self.path_shape_unknown, self.path_orders = other.path_shape_unknown, other.path_orders
         self.joined_paths = other.joined_paths
+        self.position_bases = other.position_bases
         self.defined,self.assigned,self.maybe,self.constants = other.defined,other.assigned,other.maybe,other.constants
         self.stopped,self.opaque = other.stopped,other.opaque
         self.uninitialized = other.uninitialized
@@ -920,7 +924,9 @@ def _merge(flows):
                   if all(flow.select_sources.get(capture) == source for flow in live[1:])},
                  {key: joined for key, joined in first.joined_paths.items()
                   if key in path_orders and all(flow.joined_paths.get(key) is joined
-                                               and flow.path_orders.get(key) == path_orders[key] for flow in live)})
+                                               and flow.path_orders.get(key) == path_orders[key] for flow in live)},
+                 {key: bases for key in first.position_bases
+                  if (bases := merge_position_bases(flow.position_bases.get(key) for flow in live)) is not None})
 
 
 def _path_record_identity(part):
@@ -986,7 +992,9 @@ def _merged_value(values,spec=None):
         if all(limit is not None for limit in limits):
             bounds = (min(lower for lower, _ in limits), max(upper for _, upper in limits))
     return _Value(constant, all(item.complete for item in values), schema, facts, path_records,
-                  uninitialized=all(item.uninitialized for item in values), scalar_choices=choices, integer_bounds=bounds)
+                  uninitialized=all(item.uninitialized for item in values), scalar_choices=choices, integer_bounds=bounds,
+                  position_bases=merge_position_bases(item.position_bases for item in values)
+                  if schema == ['REAL'] else None)
 
 
 class _Analyzer(TeachDiscovery):
@@ -1081,6 +1089,7 @@ class _Analyzer(TeachDiscovery):
         flow.uninitialized.clear()
         flow.changed_path_aggregates.clear()
         flow.record_storage.clear()
+        flow.position_bases.clear()
         flow.path_orders = dict.fromkeys(flow.path_orders)
         flow.joined_paths.clear()
         flow.retired_paths.clear()
@@ -1944,7 +1953,9 @@ class _Analyzer(TeachDiscovery):
         if loc.spec and loc.spec[0] not in SCALARS:
             facts = {
                 leaf.parts[len(loc.parts):]: self.storage_read_fact(
-                    leaf, flow, leaf.key in initialized, uninitialized=self.leaf_uninitialized(leaf, flow))
+                    leaf, flow, leaf.key in initialized,
+                    uninitialized=self.leaf_uninitialized(leaf, flow),
+                    include_basis=len(leaf.parts) - len(loc.parts) >= 2)
                 for leaf in leaves
             }
         uninitialized = bool(scalar and raw_scalar and self.leaf_uninitialized(loc, flow))
@@ -1952,13 +1963,14 @@ class _Analyzer(TeachDiscovery):
         fact.facts = facts
         return fact
 
-    def storage_read_fact(self, loc, flow, complete, *, uninitialized=False):
+    def storage_read_fact(self, loc, flow, complete, *, uninitialized=False, include_basis=False):
         key = loc.key
         defined = key in flow.defined
         fact = _Value(flow.constants.get(key, UNKNOWN) if defined else UNKNOWN,
                       complete, loc.spec, uninitialized=uninitialized,
                       scalar_choices=flow.scalar_choices.get(key, ()) if defined else (),
-                      integer_bounds=flow.integer_bounds.get(key) if defined else None)
+                      integer_bounds=flow.integer_bounds.get(key) if defined else None,
+                      position_bases=flow.position_bases.get(key) if include_basis and defined and complete else None)
         if (defined and complete and not uninitialized and loc.spec[0] == 'STRING'
                 and (flow.string_relations or flow.string_orders or key in flow.string_ranges)):
             values, _, _, _ = self.task_string_constraints(loc, fact, flow)
@@ -1992,8 +2004,11 @@ class _Analyzer(TeachDiscovery):
         facts={}
         for leaf in leaves:
             key=leaf.parts[len(loc.parts):]
-            fact=_stored_value(leaf.spec,value.facts.get(key,_Value(complete=value.complete)))
-            if value.spec != loc.spec:
+            received = value.facts.get(key, _Value(complete=value.complete))
+            fact = _stored_value(leaf.spec, received)
+            if value.spec == loc.spec:
+                fact.position_bases = received.position_bases
+            else:
                 fact.constant = UNKNOWN
                 fact.scalar_choices = ()
                 fact.integer_bounds = None
@@ -2081,6 +2096,12 @@ class _Analyzer(TeachDiscovery):
         stored=self.stored(loc,value,leaves,node)
         if flow.string_relations or flow.string_orders or flow.select_sources:
             self.retire_scalar_facts(flow, {leaf.key for leaf in leaves})
+        if flow.position_bases:
+            for leaf in leaves:
+                if (len(leaf.parts) >= 2 and leaf.parts[-2][0] == 'field'
+                        and leaf.parts[-2][1] in rt.POSITION_READ_ONLY_FIELDS):
+                    anchor = position_basis_paths(leaf.parts[:-2])[0]
+                    flow.position_bases.pop((*leaf.key[:3], anchor), None)
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
@@ -2103,6 +2124,8 @@ class _Analyzer(TeachDiscovery):
                         flow.scalar_choices[key] = fact.scalar_choices
                     if fact.complete and fact.integer_bounds is not None:
                         flow.integer_bounds[key] = fact.integer_bounds
+                    if fact.complete and fact.position_bases is not None:
+                        flow.position_bases[key] = fact.position_bases
         if len(flow.maybe)>MAX_FACTS:raise _Limit('Analysis storage limit reached')
 
     def retire_scalar_facts(self, flow, written):
@@ -6786,6 +6809,13 @@ class _Analyzer(TeachDiscovery):
             self.tick(len(old) + len(current))
             setattr(destination, field, {key: value for key, value in old.items() if not shared(key)}
                     | {key: value for key, value in current.items() if shared(key)})
+        # A shared scalar update must not combine two different bases.
+        for key in source.position_bases.keys() | destination.position_bases.keys():
+            covered = tuple(shared((*key[:3], part)) for part in position_basis_paths(key[3][:-2]))
+            if all(covered) and key in source.position_bases:
+                destination.position_bases[key] = source.position_bases[key]
+            elif any(covered):
+                destination.position_bases.pop(key, None)
 
     def discover_staged_entry(self, flow, rules):
         """Attempt a synchronous entry with checked collection operations."""
@@ -8655,7 +8685,7 @@ class _Analyzer(TeachDiscovery):
             self.tick(len(keys))
             setattr(result, field, {remap(key) for key in keys})
         for field in ('constants', 'scalar_choices', 'integer_bounds', 'string_exclusions',
-                      'string_ranges', 'record_storage'):
+                      'string_ranges', 'record_storage', 'position_bases'):
             facts = getattr(result, field)
             self.tick(len(facts))
             setattr(result, field, {remap(key): fact for key, fact in facts.items()})
@@ -12271,6 +12301,13 @@ class _Analyzer(TeachDiscovery):
                         and rt._array_conversion_spec(expected, source) == source):
                     return value
                 self.tick(len(value.facts))
+                if (self.private_record_owners is not None and value.complete
+                        and conversion in ('cartesian', 'joint_width')
+                        and rt.positional_conversion_kind(expected, source) == conversion):
+                    projected, unproven = convert_value_facts(target, value, tick=self.tick, require_safe=True)
+                    if unproven:
+                        raise _TaskOrderUnknown()
+                    return projected
                 captured = materialized_value(value, allow_missing=True)
                 if captured is UNKNOWN:
                     raise _TaskOrderUnknown()
@@ -12656,6 +12693,7 @@ class _Analyzer(TeachDiscovery):
         flow.joined_paths = {key: joined for key, joined in flow.joined_paths.items() if key[1] != owner}
         flow.retired_paths = {key: order for key, order in flow.retired_paths.items() if key[0][1] != owner}
         flow.record_storage = {key: stored for key, stored in flow.record_storage.items() if key[1] != owner}
+        flow.position_bases = {key: bases for key, bases in flow.position_bases.items() if key[1] != owner}
         flow.changed_path_aggregates = {key for key in flow.changed_path_aggregates if key[1] != owner}
         flow.task_queues = {key: queue for key, queue in flow.task_queues.items() if key[1] != owner}
         flow.select_sources = {capture: source for capture, source in flow.select_sources.items()
@@ -13151,6 +13189,7 @@ class _Analyzer(TeachDiscovery):
             self.lose_activation_order()
             self.lose_task_order(flow)
             before=flow.copy();body=flow.copy();body.constants.clear()
+            body.position_bases.clear()
             body.scalar_choices.clear()
             body.integer_bounds.clear()
             body.string_exclusions.clear()
@@ -13164,6 +13203,7 @@ class _Analyzer(TeachDiscovery):
             exits_before_body = len(self.exits)
             flow.constants.clear()
             flow.scalar_choices.clear()
+            flow.position_bases.clear()
             flow.integer_bounds.clear()
             flow.string_exclusions.clear()
             flow.string_ranges.clear()
@@ -13202,6 +13242,7 @@ class _Analyzer(TeachDiscovery):
                 self.lose_activation_order()
                 self.lose_task_order(flow)
                 before=flow.copy();body=flow.copy();body.constants.clear()
+                body.position_bases.clear()
                 body.scalar_choices.clear()
                 body.integer_bounds.clear()
                 body.string_exclusions.clear()

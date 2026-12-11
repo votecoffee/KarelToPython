@@ -171,8 +171,12 @@ initialized and each turn fits −8 through 7. Conversions from XYZWPR or
 XYZWPREXT also accept editable Euler angles. Discovery evaluates small sets
 of angle choices with the runtime conversion. With wider choices, it
 retains independent fields and leaves the converted orientation unknown.
-Converting from POSITION still requires a known rotation matrix. Decoding a
-CONFIG word in 0–65535 preserves fixed components, finite choices, and
+A converted POSITION can carry proof that its whole basis is valid through
+copies, branch joins, and changes to translation or CONFIG. Converting back
+uses each retained matrix as a unit. If only validity is known, discovery
+keeps the independent fields and leaves the Euler angles unknown.
+Checked scalar Cartesian and joint-width assignments inside the builder use
+these same proofs. Decoding a CONFIG word in 0–65535 preserves fixed components, finite choices, and
 turn ranges. Encoding can target INTEGER, BYTE, or SHORT when the packed
 word fits, with SHORT limited to 32766 to preserve initialization. An IF
 guard can use a range that proves the outcome of its comparison.

@@ -2626,6 +2626,120 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 values = result['programs']['MAIN']['values']
                 self.assertEqual((values['SEEN'], values['SAVED']), (42, expected))
 
+    def test_pause_wait_round_trips_validated_position_with_editable_angles(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('translation', 'point.y=2.0', 90.0),
+            ('ambiguous-yaw', 'point.r=0.0', None),
+        )
+        for label, gate, expected in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {gate} THEN task=tally ELSE task=unused ENDIF '
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published saved=point.r ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE src_row=STRUCTURE point:XYZWPR tally:INTEGER ENDSTRUCTURE '
+                    'basis_row=STRUCTURE point:POSITION tally:INTEGER ENDSTRUCTURE '
+                    'dst_row=STRUCTURE point:XYZWPREXT tally:INTEGER ENDSTRUCTURE '
+                    'basis_t=PATH NODEDATA=basis_row dst_t=PATH NODEDATA=dst_row '
+                    'VAR cfg:CONFIG supplied,saved:REAL task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:dst_t VAR seed:src_row mid:basis_t out:dst_t st:INTEGER BEGIN '
+                    'seed.point=POS(1,2,3,0,0,0,cfg) seed.point.r=supplied seed.tally=2 '
+                    'APPEND_NODE(mid,seed,st,TRUE) mid[1].point.location.x=5.0 '
+                    'COPY_PATH(mid,0,0,out,st,TRUE) RETURN out END build',
+                )
+                target = self.folder / f'position-round-trip-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='REAL', value=450.0)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if expected is None:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, expected))
+
+    def test_pause_wait_uses_correlated_position_bases_at_path_return(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        accepted = '(point.r=90.0) OR (point.r=-90.0)'
+        cases = (
+            ('both-yaws', False, accepted, True),
+            ('both-local-yaws', True, accepted, True),
+            ('one-yaw', False, 'point.r=90.0', False),
+        )
+        for label, local, gate, safe in cases:
+            with self.subTest(label=label):
+                record = 'seed' if local else 'mid[1]'
+                select_basis = (
+                    f'IF choose THEN {record}.point=POS(1,2,3,0,0,90,cfg) '
+                    f'ELSE {record}.point=POS(1,2,3,0,0,-90,cfg) ENDIF '
+                    f'{record}.point.config_data.cfg_flip=TRUE {record}.tally=2 '
+                )
+                init = '' if local else 'APPEND_NODE(mid,s) ' + select_basis
+                builder = (
+                    'ROUTINE build:dst_t VAR mid:basis_t seed:basis_row st:INTEGER BEGIN '
+                    + select_basis + 'APPEND_NODE(mid,seed,st) RETURN mid END build'
+                    if local else 'ROUTINE build:dst_t BEGIN RETURN mid END build'
+                )
+                main = self.module(
+                    'MAIN', f"CNV_STR_CONF('N',cfg,s) {init} RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {gate} THEN task=tally ELSE task=unused ENDIF '
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE basis_row=STRUCTURE point:POSITION tally:INTEGER ENDSTRUCTURE '
+                    'dst_row=STRUCTURE point:XYZWPR tally:INTEGER ENDSTRUCTURE '
+                    'basis_t=PATH NODEDATA=basis_row dst_t=PATH NODEDATA=dst_row '
+                    'VAR mid:basis_t cfg:CONFIG choose:BOOLEAN task,seen,published,bad,unused,s:INTEGER',
+                    builder,
+                )
+                target = self.folder / f'position-basis-choices-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual(values['SEEN'], 42)
+
+    def test_pause_wait_converts_local_pose_and_joint_assignments_before_path_append(self):
+        main = self.module(
+            'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                    'USING build()[1] DO IF (point.x=5.0) AND (axes[2]=0.0) THEN task=tally '
+                    'ELSE task=unused ENDIF WAIT FOR PAUSE PROGRAM[task] '
+                    'seen=published yaw=point.r kept=axes[1] ENDUSING '
+                    "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE point:XYZWPREXT axes:JOINTPOS2 tally:INTEGER ENDSTRUCTURE '
+            'route_t=PATH NODEDATA=row_t VAR cfg:CONFIG supplied,yaw,kept:REAL '
+            'task,seen,published,bad,unused,s:INTEGER',
+            'ROUTINE build:route_t VAR pose:XYZWPR frame:POSITION joints:JOINTPOS1 '
+            'seed:row_t out:route_t st:INTEGER BEGIN '
+            'pose=POS(1,2,3,0,0,0,cfg) pose.r=supplied frame=pose frame.location.x=5.0 '
+            'joints[1]=supplied seed.point=frame seed.axes=joints seed.tally=2 '
+            'APPEND_NODE(out,seed,st) RETURN out END build',
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='REAL', value=-450.0)]}
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True, context=context)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['SEEN'], values['YAW'], values['KEPT']), (42, -90.0, -450.0))
+
     def test_pause_wait_converts_only_in_range_config_word_fields(self):
         child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
         cases = (

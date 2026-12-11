@@ -31,6 +31,7 @@ class Value:
     whole_record_missing: bool = False
     scalar_choices: tuple = ()
     integer_bounds: tuple[int, int] | None = None
+    position_bases: tuple | None = None  # Empty means a validated but variable basis.
 
 
 def scalar_options(value, *, real=False):
@@ -356,6 +357,22 @@ def _materialize(spec, path, fact_at):
     return result
 
 
+def position_basis_paths(path):
+    """Stable scalar addresses of the read-only POSITION basis, in column order."""
+    return tuple(path + (('field', name), ('field', axis))
+                 for name in rt.POSITION_READ_ONLY_FIELDS for axis in ('X', 'Y', 'Z'))
+
+
+def merge_position_bases(groups):
+    groups = tuple(groups)
+    if any(group is None for group in groups):
+        return None
+    if any(not group for group in groups):
+        return ()
+    cases = tuple(dict.fromkeys(basis for group in groups for basis in group))
+    return cases if len(cases) <= MAX_SERVICE_CASES else ()
+
+
 def _const_facts(spec, path, value, output):
     if spec[0] in SCALARS:
         missing = value is rt.UNINITIALIZED
@@ -364,6 +381,15 @@ def _const_facts(spec, path, value, output):
         return
     for parts, slot, child in _children(spec):
         _const_facts(child, path + parts, value.values[slot], output)
+    if spec == ('POSITION',):
+        addresses = position_basis_paths(path)
+        basis = tuple(output[address].constant for address in addresses)
+        if all(type(item) is float and math.isfinite(item) for item in basis):
+            try:
+                rt._position_rotation(value)
+            except rt.KarelRuntimeError:
+                return
+            output[addresses[0]].position_bases = (basis,)
 
 
 def materialized_value(value, *, allow_missing=False):
@@ -524,22 +550,11 @@ def _pose_orientation_specs(spec, path):
             yield from _leaf_specs(schema, path + (('field', name),))
 
 
-def _convert_pose_angle_cases(expected, path, pose, editable_angles, output, *, tick):
+def _project_pose_samples(expected, path, poses, output, *, tick):
     orientation = tuple(_pose_orientation_specs(expected, path))
-    count = math.prod(map(len, editable_angles.values()))
-    if not 0 < count <= MAX_SERVICE_CASES:
-        # Finite Euler angles always produce a rotation. A sample supplies
-        # only the independent fields when the angle choices cannot be listed.
-        _const_facts(expected, path, rt.convert_position(expected, pose), output)
-        for address, schema in orientation:
-            output[address] = Value(spec=list(schema))
-        return
-
-    names = [address[-1][1] for address in editable_angles]
     converted = []
-    for case in product(*editable_angles.values()):
+    for pose in poses:
         tick(len(orientation))
-        pose.values.update(zip(names, case))
         facts = {}
         _const_facts(expected, path, rt.convert_position(expected, pose), facts)
         converted.append(facts)
@@ -550,6 +565,50 @@ def _convert_pose_angle_cases(expected, path, pose, editable_angles, output, *, 
             output[address] = Value(choices[0], spec=list(schema))
         else:
             output[address] = Value(spec=list(schema), scalar_choices=choices)
+    if expected == ('POSITION',):
+        anchor = orientation[0][0]
+        output[anchor].position_bases = merge_position_bases(facts[anchor].position_bases for facts in converted)
+
+
+def _project_pose_without_orientation(expected, path, pose, output):
+    """Use the sample only for fields unaffected by the source orientation."""
+    _const_facts(expected, path, rt.convert_position(expected, pose), output)
+    for address, schema in _pose_orientation_specs(expected, path):
+        output[address] = Value(spec=list(schema))
+    if expected == ('POSITION',):
+        output[position_basis_paths(path)[0]].position_bases = ()
+
+
+def _convert_pose_angle_cases(expected, path, pose, editable_angles, output, *, tick):
+    count = math.prod(map(len, editable_angles.values()))
+    if not 0 < count <= MAX_SERVICE_CASES:
+        # Any finite set of Euler angles produces a valid rotation.
+        _project_pose_without_orientation(expected, path, pose, output)
+        return
+
+    names = [address[-1][1] for address in editable_angles]
+
+    def poses():
+        for case in product(*editable_angles.values()):
+            pose.values.update(zip(names, case))
+            yield pose
+
+    _project_pose_samples(expected, path, poses(), output, tick=tick)
+
+
+def _convert_position_basis_cases(expected, path, pose, bases, output, *, tick):
+    if not bases:
+        _project_pose_without_orientation(expected, path, pose, output)
+        return
+
+    def poses():
+        for basis in bases:
+            components = iter(basis)
+            for name in rt.POSITION_READ_ONLY_FIELDS:
+                pose.values[name].values.update((axis, next(components)) for axis in ('X', 'Y', 'Z'))
+            yield pose
+
+    _project_pose_samples(expected, path, poses(), output, tick=tick)
 
 
 def _project_cartesian_facts(expected, actual, path, fact_at, output, *, tick):
@@ -575,8 +634,17 @@ def _project_cartesian_facts(expected, actual, path, fact_at, output, *, tick):
         independent[address] = fact
         config_addresses.append(address)
 
+    bases = None
+    basis_sample = {}
     editable_angles = {}
-    if actual != ('POSITION',):
+    if actual == ('POSITION',):
+        components = position_basis_paths(path)
+        if any(fact_at(address, rt.REAL).constant is UNKNOWN for address in components):
+            bases = fact_at(components[0], rt.REAL).position_bases
+            if bases is not None:
+                identity = (1., 0., 0., 0., 1., 0., 0., 0., 1.)
+                basis_sample = dict(zip(components, bases[0] if bases else identity))
+    else:
         for address, schema in _pose_orientation_specs(actual, path):
             fact = fact_at(address, schema)
             if fact.constant is UNKNOWN:
@@ -586,6 +654,8 @@ def _project_cartesian_facts(expected, actual, path, fact_at, output, *, tick):
                 ) else ()
 
     def for_validation(address, schema):
+        if address in basis_sample:
+            return Value(basis_sample[address], spec=['REAL'])
         if address in editable_angles:
             return Value(0., spec=['REAL'])
         fact = independent.get(address)
@@ -601,6 +671,8 @@ def _project_cartesian_facts(expected, actual, path, fact_at, output, *, tick):
         return False
     if editable_angles:
         _convert_pose_angle_cases(expected, path, known, editable_angles, output, tick=tick)
+    elif bases is not None:
+        _convert_position_basis_cases(expected, path, known, bases, output, tick=tick)
     else:
         _const_facts(expected, path, rt.convert_position(expected, known), output)
     for origin, target in zip((*addresses, *config_addresses), (*location(expected), *config_addresses)):
@@ -685,7 +757,10 @@ def convert_value_facts(target, value, *, tick, require_safe=False):
             if fact is not None:
                 return fact
             unproven = True
-        return _cast_scalar(expected, actual, source)
+        fact = _cast_scalar(expected, actual, source)
+        if expected == actual and fact.complete:
+            fact.position_bases = source.position_bases
+        return fact
 
     def project(expected, actual, path):
         tick()

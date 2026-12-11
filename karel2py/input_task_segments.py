@@ -590,7 +590,8 @@ def _selector_routine_operands(scope, routine, tick, *, private_record=False):
                 return None
             if spec[0] in TASK_DATA_AGGREGATES:
                 conversion = statement.get('data_assignment_conversion')
-                if statement.get('data_assignment') is not True or conversion and conversion[0] != 'receiver':
+                allowed = ('receiver', 'cartesian', 'joint_width') if private_record else ('receiver',)
+                if statement.get('data_assignment') is not True or conversion and conversion[0] not in allowed:
                     return None
             operands.extend((arg, False) for arg in args)
         elif kind == 'call':
