@@ -503,8 +503,13 @@ def array_prefix_values(value, count, *, tick):
             yield Value(complete=all(fact.complete for fact in members.values()), spec=element, facts=members)
 
 
+def _config_turn_bounds(fact):
+    bounds = integer_value_bounds(fact)
+    return bounds if bounds is not None and -8 <= bounds[0] <= bounds[1] <= 7 else None
+
+
 def _project_cartesian_facts(expected, actual, path, fact_at, output):
-    """Convert initialized pose data with known orientation and CONFIG."""
+    """Convert initialized poses with fixed orientation and validated CONFIG."""
     def location(spec):
         prefix = path + ((('field', 'LOCATION'),) if spec == ('POSITION',) else ())
         return tuple(prefix + (('field', axis),) for axis in ('X', 'Y', 'Z'))
@@ -517,35 +522,90 @@ def _project_cartesian_facts(expected, actual, path, fact_at, output):
     independent = {
         address: fact_at(address, rt.REAL) for address in (*addresses, *external_axes)
     }
+    config_root = path + (('field', 'CONFIG_DATA'),)
+    config_addresses = []
+    for address, schema in _leaf_specs(('CONFIG',), config_root):
+        fact = fact_at(address, schema)
+        if schema == rt.INTEGER and _config_turn_bounds(fact) is None:
+            return False
+        independent[address] = fact
+        config_addresses.append(address)
 
     def for_validation(address, schema):
         fact = independent.get(address)
         if fact is None:
             return fact_at(address, schema)
-        # Initialized REAL data is finite. These fields do not affect rotation
-        # or CONFIG, and the runtime conversion drops the source external axes.
-        return Value(0., spec=['REAL']) if fact.constant is UNKNOWN else fact
+        # The runtime validates rotation while forwarding XYZ and CONFIG.
+        # The source external axes are discarded.
+        if fact.constant is UNKNOWN:
+            return Value(False if schema == rt.BOOLEAN else 0, spec=list(schema))
+        return fact
 
     known = _materialize(actual, path, for_validation)
     if known is UNKNOWN:
         return False
     _const_facts(expected, path, rt.convert_position(expected, known), output)
-    for origin, target in zip(addresses, location(expected)):
+    for origin, target in zip((*addresses, *config_addresses), (*location(expected), *config_addresses)):
         if independent[origin].constant is UNKNOWN:
             output[target] = independent[origin]
     return True
 
 
-def _proven_config_word(expected, actual, leaves):
-    if expected == ('CONFIG',):
-        bounds = integer_value_bounds(leaves[0])
-        return bounds is not None and 0 <= bounds[0] <= bounds[1] <= 65535
-    if expected != ('INTEGER',):
+def _decode_config_facts(source, path, output, *, tick):
+    bounds = integer_value_bounds(source)
+    if bounds is None or not 0 <= bounds[0] <= bounds[1] <= 65535:
         return False
-    # The three signed nibbles and four Boolean flags always fit INTEGER.
-    turns = (fact for (_, schema), fact in zip(rt.record_fields(actual), leaves) if schema == rt.INTEGER)
-    limits = [integer_value_bounds(turn) for turn in turns]
-    return all(bounds is not None and -8 <= bounds[0] <= bounds[1] <= 7 for bounds in limits)
+    words = scalar_options(source)
+    for name, schema, shift, mask in rt._config_word_fields():
+        if words:
+            bits = {word >> shift & mask for word in words}
+        else:
+            lo, hi = (value >> shift for value in bounds)
+            # At most one cycle of this field is needed, even for a wide word range.
+            bits = {value & mask for value in range(lo, min(hi, lo + mask) + 1)}
+        tick(len(bits))
+        values = tuple(rt._decode_config_word_field(schema, item) for item in sorted(bits))
+        address = path + (('field', name),)
+        if len(values) == 1:
+            output[address] = Value(values[0], spec=list(schema))
+        else:
+            limits = (min(values), max(values)) if schema == rt.INTEGER else None
+            choices = values if len(values) <= MAX_SCALAR_CHOICES else ()
+            output[address] = Value(spec=list(schema), scalar_choices=choices, integer_bounds=limits)
+    return True
+
+
+def _encode_config_facts(expected, path, fact_at, output, *, tick):
+    """Bound each independent contribution to an initialized CONFIG word."""
+    parts = []
+    for name, schema, shift, mask in rt._config_word_fields():
+        fact = fact_at(path + (('field', name),), schema)
+        choices = scalar_options(fact)
+        if schema == rt.INTEGER:
+            bounds = _config_turn_bounds(fact)
+            if bounds is None:
+                return False
+            values = choices or range(bounds[0], bounds[1] + 1)
+        else:
+            values = choices or (False, True)
+        tick(len(values))
+        parts.append(tuple((value & mask) << shift for value in values))
+
+    low = sum(min(items) for items in parts)
+    high = sum(max(items) for items in parts)
+    # The SHORT maximum is a missing marker in receiving storage.
+    if high > INTEGER_DOMAINS[expected[0]][1]:
+        return False
+    if low == high:
+        output[path] = Value(low, spec=list(expected))
+        return True
+    choices = ()
+    size = math.prod(map(len, parts))
+    if size <= MAX_SCALAR_CHOICES:
+        tick(size)
+        choices = tuple(sorted(sum(items) for items in product(*parts)))
+    output[path] = Value(spec=list(expected), scalar_choices=choices, integer_bounds=(low, high))
+    return True
 
 
 def convert_value_facts(target, value, *, tick, require_safe=False):
@@ -625,14 +685,16 @@ def convert_value_facts(target, value, *, tick, require_safe=False):
             _const_facts(expected, path, converted, output)
             return
 
-        proven_word = False
         if require_safe and available and not missing:
             if positional == 'cartesian' and _project_cartesian_facts(expected, actual, path, fact_at, output):
                 return
-            proven_word = word and _proven_config_word(expected, actual, leaves)
+            if word == 'decode' and _decode_config_facts(leaves[0], path, output, tick=tick):
+                return
+            if word == 'encode' and _encode_config_facts(expected, path, fact_at, output, tick=tick):
+                return
         # Unknown data can still prove compatible fields elsewhere in the record.
         requires_complete = positional == 'cartesian' or expected == ('POSITION',)
-        unproven |= (require_safe and not proven_word) or (requires_complete and not available)
+        unproven |= require_safe or (requires_complete and not available)
         for address, schema in _leaf_specs(expected, path):
             # CONFIG data casts preserve missing input, and an encoded SHORT
             # can introduce the missing sentinel even with complete input.

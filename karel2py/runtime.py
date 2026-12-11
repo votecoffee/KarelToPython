@@ -2250,24 +2250,36 @@ def config_word_kind(target,source):
     return None
 
 
+def _config_word_fields():
+    """Yield field names, types, shifts and masks for the portable CONFIG word."""
+    fields = record_fields(('CONFIG',))
+    for index, (name, schema) in enumerate(fields[:3]):
+        yield name, schema, 4 * index, 15
+    for index, (name, schema) in enumerate(fields[3:]):
+        yield name, schema, 12 + index, 1
+
+
+def _decode_config_word_field(schema, bits):
+    if schema == BOOLEAN:
+        return bool(bits)
+    return bits - 16 if bits >= 8 else bits
+
+
 def config_word_value(target,value,line=None):
     """An explicit Pythonic 16-bit value codec; never native CONFIG memory."""
     if not _pythonic():raise KarelRuntimeError('CONFIG word conversion requires Pythonic mode',line)
-    fields=record_fields(('CONFIG',));turns=fields[:3];flags=fields[3:]
     if target==('CONFIG',):
         word=integer(value,line)
         if not 0<=word<=65535:raise KarelRuntimeError('CONFIG word requires INTEGER in 0..65535',line)
         result=Structure(('CONFIG',))
-        for index,(name,_) in enumerate(turns):
-            nibble=(word>>(4*index))&15;result.values[name]=nibble-16 if nibble>=8 else nibble
-        for index,(name,_) in enumerate(flags):result.values[name]=bool(word&(1<<(12+index)))
+        for name, schema, shift, mask in _config_word_fields():
+            result.values[name] = _decode_config_word_field(schema, (word >> shift) & mask)
         return result
     if target not in (('INTEGER',),('BYTE',),('SHORT',)):
         raise KarelRuntimeError('CONFIG word output requires INTEGER, BYTE or SHORT',line)
     captured=positional_value(('CONFIG',),value,line)
     if not fully_initialized(captured):raise KarelRuntimeError('CONFIG word encoding requires complete initialized CONFIG data',line)
-    word=sum((captured.values[name]&15)<<(4*index) for index,(name,_) in enumerate(turns))
-    word|=sum(int(captured.values[name])<<(12+index) for index,(name,_) in enumerate(flags))
+    word = sum((captured.values[name] & mask) << shift for name, _, shift, mask in _config_word_fields())
     checked(target,word,line)
     # Keep the expression value until receiving SHORT storage applies its sentinel.
     return word

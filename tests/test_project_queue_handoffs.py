@@ -2578,6 +2578,124 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 values = result['programs']['MAIN']['values']
                 self.assertEqual((values['SEEN'], values['ENCODED'], values['DECODED']), (42, 7, -1))
 
+    def test_pause_wait_uses_decoded_config_fields_in_guards(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('fixed-flags', 'seed.word=(supplied AND 255)', '(NOT word.cfg_flip) AND (NOT word.cfg_front)', -1),
+            ('signed-nibble', 'seed.word=(supplied AND 1)+7',
+             '(word.cfg_turn_no1=7) OR (word.cfg_turn_no1=-8)', -8),
+            ('separate-word-choices', 'IF (supplied AND 1)=1 THEN seed.word=15 ELSE seed.word=7 ENDIF',
+             '(word.cfg_turn_no1=7) OR (word.cfg_turn_no1=-1)', -1),
+        )
+        for label, prepare, gate, decoded in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {gate} THEN task=tally ELSE task=unused ENDIF '
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published saved=word.cfg_turn_no1 ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE src_row=STRUCTURE word:INTEGER tally:INTEGER ENDSTRUCTURE '
+                    'dst_row=STRUCTURE word:CONFIG tally:INTEGER ENDSTRUCTURE '
+                    'dst_t=PATH NODEDATA=dst_row VAR supplied,task,saved,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:dst_t VAR made:dst_t seed:src_row st:INTEGER BEGIN '
+                    f'{prepare} seed.tally=2 APPEND_NODE(made,seed,st,TRUE) RETURN made END build',
+                )
+                target = self.folder / f'decoded-config-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=255)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, decoded))
+
+    def test_pause_wait_encodes_config_to_proven_byte_and_short_words(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('byte', 'BYTE', '(supplied AND 7)-8', -1, 0, 'FALSE', 255, 255),
+            ('byte-interval', 'BYTE', '(supplied AND 7)', '(supplied AND 7)', 0, 'FALSE', 119, 119),
+            ('byte-interval-ambiguous', 'BYTE', '(supplied AND 7)', '(supplied AND 7)', 0, 'FALSE', 118, None),
+            ('short', 'SHORT', '(supplied AND 7)-8', -1, -1, 'FALSE', 32767, 4095),
+            ('short-high-bits', 'SHORT', '(supplied AND 7)', -1, -1, 'TRUE', 32766, 32759),
+            ('short-sentinel', 'SHORT', '(supplied AND 7)-8', -1, -1, 'TRUE', 32766, None),
+            ('byte-overflow', 'BYTE', '(supplied AND 7)-8', -1, 1, 'FALSE', 255, None),
+        )
+        for label, word_type, low_turn, middle_turn, high_turn, flags, upper, encoded in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF (tally=2) AND (word<={upper}) THEN task=tally ELSE task=unused ENDIF '
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published saved=word ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE src_row=STRUCTURE word:CONFIG tally:INTEGER ENDSTRUCTURE '
+                    f'dst_row=STRUCTURE word:{word_type} tally:INTEGER ENDSTRUCTURE '
+                    'dst_t=PATH NODEDATA=dst_row VAR supplied,task,saved,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:dst_t VAR made:dst_t seed:src_row st:INTEGER BEGIN '
+                    f'seed.word.cfg_turn_no1={low_turn} seed.word.cfg_turn_no2={middle_turn} '
+                    f'seed.word.cfg_turn_no3={high_turn} seed.word.cfg_flip={flags} '
+                    f'seed.word.cfg_left={flags} seed.word.cfg_up={flags} seed.word.cfg_front=FALSE '
+                    'seed.tally=2 APPEND_NODE(made,seed,st,TRUE) RETURN made END build',
+                )
+                target = self.folder / f'encoded-config-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=255)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if encoded is None:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, encoded))
+
+    def test_pause_wait_preserves_editable_config_in_cartesian_conversion(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        for bounded in (True, False):
+            with self.subTest(bounded=bounded):
+                turn = '(supplied AND 7)-8' if bounded else 'supplied'
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) APPEND_NODE(origin,s) "
+                            'origin[1].point=POS(1,2,3,0,0,90,cfg) origin[1].tally=2 '
+                            f'origin[1].point.config_data.cfg_turn_no1={turn} '
+                            'origin[1].point.config_data.cfg_flip=toggle '
+                            "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            'USING build()[1] DO IF point.config_data.cfg_turn_no1<0 '
+                            'THEN task=tally ELSE task=unused ENDIF '
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published saved=point.config_data.cfg_turn_no1 '
+                            'saved_flip=point.config_data.cfg_flip ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE src_row=STRUCTURE point:XYZWPR tally:INTEGER ENDSTRUCTURE '
+                    'dst_row=STRUCTURE point:POSITION tally:INTEGER ENDSTRUCTURE '
+                    'src_t=PATH NODEDATA=src_row dst_t=PATH NODEDATA=dst_row '
+                    'VAR origin:src_t cfg:CONFIG supplied,task,seen,saved,published,bad,unused,s:INTEGER '
+                    'toggle,saved_flip:BOOLEAN',
+                    'ROUTINE build:dst_t VAR made:dst_t st:INTEGER BEGIN '
+                    'COPY_PATH(origin,0,0,made,st,TRUE) RETURN made END build',
+                )
+                target = self.folder / f'cartesian-config-{bounded}.run.json'
+                context = {'variables': [
+                    dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=255),
+                    dict(program='MAIN', path='TOGGLE', type='BOOLEAN', value=True),
+                ]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not bounded:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED', 'TOGGLE'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED'], values['SAVED_FLIP']), (42, -1, True))
+
     def test_pause_wait_keeps_possible_narrowing_errors_and_partial_seeds_unresolved(self):
         cases = (
             ('interval-includes-sentinel', 'tally:INTEGER', 'tally:SHORT',

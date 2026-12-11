@@ -5974,13 +5974,16 @@ class _Analyzer(TeachDiscovery):
             self.write(location, stored, target_flow, step)
             yield target_flow, inputs
 
-    def task_handoff_expression_paths(self, expressions, checked, cases, *, private_reads=True):
+    def task_handoff_expression_paths(self, expressions, checked, cases, *, private_reads=True,
+                                      keep_wide_integer_bounds=False):
         if checked is None:
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
         for branch, required in cases:
-            paths = self.task_guard_expression_paths(expressions, plan, calls, projections, branch, required,
-                                                     private_reads=private_reads)
+            paths = self.task_guard_expression_paths(
+                expressions, plan, calls, projections, branch, required,
+                keep_wide_integer_bounds=keep_wide_integer_bounds, private_reads=private_reads,
+            )
             for values, candidate, observed in paths:
                 if (candidate.stopped or candidate.opaque or candidate.task_order_unknown
                         or any(not fact.complete or fact.uninitialized for fact in values)):
@@ -6180,7 +6183,10 @@ class _Analyzer(TeachDiscovery):
         labels = tuple(label for _, label in select_case_labels(step)) if selecting else ()
         expressions = (step['args'][0], *labels)[len(captured):]
         if expressions:
-            paths = self.task_handoff_expression_paths(expressions, self.task_handoff_guard_indices(expressions), cases)
+            paths = self.task_handoff_expression_paths(
+                expressions, self.task_handoff_guard_indices(expressions), cases,
+                keep_wide_integer_bounds=not selecting,
+            )
         else:
             paths = (((), branch, required) for branch, required in cases)
         for remaining, candidate, observed in paths:
@@ -7520,7 +7526,8 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown() from None
                 next_paths = []
                 for value, candidate, inputs in self.task_guard_read_paths(
-                        missing.key, missing.source, calls, projections, branch, observed, private_reads=private_reads):
+                        missing.key, missing.source, calls, projections, branch, observed,
+                        keep_wide_integer_bounds=keep_wide_integer_bounds, private_reads=private_reads):
                     next_paths.append((bindings | {missing.key: value}, candidate, inputs))
                     if completed + len(pending) + len(next_paths) > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown() from None
@@ -11804,8 +11811,21 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         operands = tuple(value.constant for value in values)
         if any(value is UNKNOWN for value in operands):
-            bounded = bounded_operator_result(node['value'], values)
-            return bounded if bounded is not None else _Value(complete=all(value.complete for value in values))
+            operator = node['value']
+            bounded = bounded_operator_result(operator, values)
+            if bounded is not None:
+                return bounded
+            if operator in REVERSED_COMPARISONS:
+                left, right = values
+                if type(left.constant) is int:
+                    left, right = right, left
+                    operator = REVERSED_COMPARISONS[operator]
+                bounds = integer_value_bounds(left)
+                if bounds is not None and type(right.constant) is int:
+                    feasible = {selected for selected, _ in comparison_paths(bounds, operator, right.constant)}
+                    if len(feasible) == 1:
+                        return _Value(feasible.pop(), spec=['BOOLEAN'])
+            return _Value(complete=all(value.complete for value in values))
         if any(type(value) not in (bool, int, float, str) for value in operands):
             raise _TaskOrderUnknown()
         operation = rt.unary if node['kind'] == 'unary' else rt.binary

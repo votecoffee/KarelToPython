@@ -156,9 +156,10 @@ compatible layouts without a robot model. Unchanged fields can remain
 editable. Changed fields can use known values, finite choices, bounded
 integer ranges, and initialized STRING data with a different capacity.
 Joint conversions preserve editable axes and require known zero for dropped
-axes. Cartesian conversions can carry editable translation with fixed
-orientation and CONFIG. In-range CONFIG word conversions also carry
-editable data.
+axes. Cartesian conversions can carry editable translation and CONFIG with
+fixed orientation and checked turns. CONFIG word decoding carries proven
+flags and turn choices through wait guards. Encoding carries editable data
+to INTEGER, BYTE, and SHORT when bounds guarantee initialized storage.
 The same conversion checks apply at assignment, by-value argument, and
 return boundaries. A wait inside the
 scope retains its binding for the rest of the block. Early returns

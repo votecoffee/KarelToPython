@@ -166,9 +166,12 @@ ranges. Initialized STRING data can be resized with ordinary truncation.
 Joint-width conversions preserve editable axes, add zero axes when widening,
 and require every discarded axis to be known zero when narrowing. Bounded
 joint subscripts can also participate in the wait guard. Cartesian conversions
-preserve editable translation when orientation and CONFIG are known and the
-source axes are initialized. CONFIG accepts a word whose proven range fits
-0–65535 and can encode to INTEGER when every turn fits −8 through 7.
+preserve editable translation and CONFIG when orientation is known, source
+axes and flags are initialized, and each turn fits −8 through 7. Decoding a
+CONFIG word in 0–65535 preserves fixed components, finite choices, and
+turn ranges. Encoding can target INTEGER, BYTE, or SHORT when the packed
+word fits, with SHORT limited to 32766 to preserve initialization. An IF
+guard can use a range that proves the outcome of its comparison.
 These checks apply to node seeds, `COPY_PATH`, and PATH or PATH ARRAY
 assignments, by-value arguments, and returns inside the builder.
 Appending or inserting a node still requires an initialized seed. Discovery restores enclosing bindings and
