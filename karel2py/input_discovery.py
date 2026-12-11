@@ -27,7 +27,7 @@ from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, U
 from .input_guards import (
     GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
     comparison_paths, guard_index_names, guard_index_routine, guard_integer_index_key, guard_paths, guard_reads_call,
-    guard_reads_port, guard_repeat_captures, storage_projection,
+    guard_reads_port, guard_repeat_captures, real_pair_comparison_paths, storage_projection,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
@@ -7528,7 +7528,8 @@ class _Analyzer(TeachDiscovery):
                 elif kind == 'index' and parent.spec[0] in ('ARRAY', 'JOINTPOS'):
                     index, plan = operand
                     for (selected,), candidate, inputs in self.task_guard_expression_paths(
-                            (index,), plan, calls, projections, branch, observed, private_reads=private_reads):
+                            (index,), plan, calls, projections, branch, observed,
+                            keep_numeric_bounds=True, private_reads=private_reads):
                         value = selected.constant
                         if type(value) is not int:
                             raise _TaskOrderUnknown()
@@ -7620,7 +7621,9 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
         try:
-            paths = self.task_guard_expression_paths(indices, plan, calls, projections, flow.copy(), required)
+            paths = self.task_guard_expression_paths(
+                indices, plan, calls, projections, flow.copy(), required, keep_numeric_bounds=True,
+            )
             for indices_at_case, candidate, observed in paths:
                 cells = self.array_choice_cells(root, shape, indices_at_case, node)
                 if cells is None or len(cells) != 1:
@@ -7832,12 +7835,9 @@ class _Analyzer(TeachDiscovery):
                 yield from self.task_guard_integer_paths(location, fact, test.comparison, test.limit, flow, required)
             elif fact.spec[0] == 'STRING':
                 yield from self.task_guard_string_paths(location, fact, test.comparison, test.limit, flow, required)
+            elif fact.real_bounds is not None and not scalar_options(fact, real=True):
+                yield from self.task_guard_real_paths(location, fact, test.comparison, test.limit, flow, required)
             else:
-                if fact.real_bounds is not None and not scalar_options(fact, real=True):
-                    result = bounded_operator_result(test.comparison, (fact, _Value(test.limit)))
-                    if result is not None and type(result.constant) is bool:
-                        yield result.constant, flow.copy(), required
-                        return
                 comparison = dict(kind='binary', value=test.comparison, line=test.source.get('line'))
                 for choice in self.task_guard_finite_choices(fact):
                     result = self.checked_task_operator(comparison, (_Value(choice), _Value(test.limit)))
@@ -8047,6 +8047,15 @@ class _Analyzer(TeachDiscovery):
             self.refine_task_branch_value(branch, loc, choices, interval)
             yield selected, branch, required
 
+    def task_guard_real_paths(self, loc, fact, operator, limit, flow, required):
+        bounds = real_value_bounds(fact)
+        if bounds is None:
+            raise _TaskOrderUnknown()
+        for selected, interval in comparison_paths(bounds, operator, float(limit), real=True):
+            branch = flow.copy()
+            self.refine_task_branch_value(branch, loc, (), interval)
+            yield selected, branch, required
+
     def task_guard_pair_paths(self, test, flow, required, addresses):
         for left, left_fact, branch, observed in self.task_guard_reference_paths(
                 test.left, flow, required, addresses=addresses):
@@ -8070,10 +8079,10 @@ class _Analyzer(TeachDiscovery):
         if left != right and any(
                 fact.real_bounds is not None and not scalar_options(fact, real=True)
                 for fact in (left_value, right_fact)):
-            result = bounded_operator_result(operator, (left_value, right_fact))
-            if result is not None and type(result.constant) is bool:
-                yield result.constant, flow.copy(), required
-                return
+            yield from self.task_guard_ranged_numeric_pair_paths(
+                operator, left, left_value, right, right_fact, flow, required,
+            )
+            return
         if left == right:
             if left_integral:
                 if integer_value_bounds(left_value) is None:
@@ -8101,6 +8110,40 @@ class _Analyzer(TeachDiscovery):
                 self.refine_task_branch_value(case, left, (first,))
                 self.refine_task_branch_value(case, right, (second,))
                 yield result.constant, case, required
+
+    def task_guard_ranged_numeric_pair_paths(self, operator, left, first, right, second, flow, required):
+        first_bounds, second_bounds = real_value_bounds(first), real_value_bounds(second)
+        if first_bounds is None or second_bounds is None:
+            raise _TaskOrderUnknown()
+        known = bounded_operator_result(operator, (first, second))
+        if known is not None and type(known.constant) is bool:
+            yield known.constant, flow.copy(), required
+            return
+        first_integral, second_integral = first.spec[0] in INTEGRAL_TYPES, second.spec[0] in INTEGRAL_TYPES
+        first_choices = self.task_guard_integer_choices(first) if first_integral else scalar_options(first, real=True)
+        second_choices = self.task_guard_integer_choices(second) if second_integral else scalar_options(second, real=True)
+        if first_choices:
+            left, right, first = right, left, second
+            operator, second_choices = REVERSED_COMPARISONS[operator], first_choices
+        if second_choices:
+            # At least one operand is an editable REAL range without exact choices.
+            for limit in second_choices:
+                branch = flow.copy()
+                self.refine_task_branch_value(branch, right, (limit,))
+                yield from self.task_guard_real_paths(left, first, operator, limit, branch, required)
+            return
+
+        for selected, first_range, second_range in real_pair_comparison_paths(first_bounds, operator, second_bounds):
+            if first_integral:
+                first_range = (math.ceil(first_range[0]), math.floor(first_range[1]))
+            if second_integral:
+                second_range = (math.ceil(second_range[0]), math.floor(second_range[1]))
+            if first_range[0] > first_range[1] or second_range[0] > second_range[1]:
+                continue
+            branch = flow.copy()
+            self.refine_task_branch_value(branch, left, (), first_range)
+            self.refine_task_branch_value(branch, right, (), second_range)
+            yield selected, branch, required
 
     def task_guard_ordered_string_pairs(self, operator, left, left_fact, right, right_fact, flow, required):
         if self.leaf_uninitialized(left, flow) or self.leaf_uninitialized(right, flow):
@@ -8354,6 +8397,9 @@ class _Analyzer(TeachDiscovery):
             flow.constants[key] = choices[0]
         elif choices:
             flow.scalar_choices[key] = choices
+        elif location.spec == ['REAL']:
+            # A zero-width range can contain either sign of zero.
+            flow.real_bounds[key] = interval
         elif interval[0] == interval[1]:
             flow.constants[key] = interval[0]
         else:

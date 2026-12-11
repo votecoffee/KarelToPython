@@ -8055,14 +8055,14 @@ BEGIN
 END CHILD
 """
         cases = (
-            ('literal', 'span.low>=4.0', 41, True),
-            ('ordered-fields', 'span.low<span.high', 41, True),
-            ('integer-and-real', 'ceiling>span.low', 41, True),
-            ('same-field', 'span.low=span.low', 41, True),
-            ('decisive-false', 'span.low>100.0', 17, True),
-            ('overlapping', 'span.low<10.0', 41, False),
+            ('literal', 'span.low>=4.0', 41),
+            ('ordered-fields', 'span.low<span.high', 41),
+            ('integer-and-real', 'ceiling>span.low', 41),
+            ('same-field', 'span.low=span.low', 41),
+            ('decisive-false', 'span.low>100.0', 17),
+            ('overlapping', 'span.low<10.0', 41),
         )
-        for label, guard, expected, safe in cases:
+        for label, guard, expected in cases:
             with self.subTest(label=label):
                 variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=5),
                              dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
@@ -8070,11 +8070,84 @@ END CHILD
                     [('MAIN', main), ('CHILD', child.format(guard=guard))],
                     files={'payload': {'hex': '29000000'}}, variables=variables,
                 )
+                inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional')]
+                if label in ('decisive-false', 'overlapping'):
+                    inputs.append(('variable', 'CHILD', 'FALLBACK', 'conditional'))
+                self.assert_inputs(report, inputs)
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+    def test_real_guard_ranges_keep_file_selectors_correlated_across_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+TYPE raw_t=STRUCTURE cursor:REAL edge:REAL pivot:INTEGER ENDSTRUCTURE
+     span_t=STRUCTURE cursor:REAL edge:REAL pivot:REAL ENDSTRUCTURE
+VAR source:raw_t span:span_t bank:ARRAY[2] OF FILE flag:BOOLEAN
+    supplied,result,fallback,slot:INTEGER
+ROUTINE file_slot(value:REAL):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[{opened}]('RB','payload')
+  source.cursor=(supplied AND 255)/256.0+1.5
+  source.edge=(supplied AND 31)/64.0+2.0
+  source.pivot=2
+  slot={slot_value}
+  span=source
+  flag=({guard}) AND NOT UNINIT(bank[file_slot(span.cursor)])
+  PAUSE
+  {after_pause}
+  IF flag THEN READ bank[file_slot(span.cursor)](result) ELSE result=fallback ENDIF
+  {close_second}
+  CLOSE FILE bank[{opened}]
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE file_slot(value:REAL):INTEGER BEGIN RETURN TRUNC(value) END file_slot
+BEGIN END LIB
+"""
+        cases = (
+            ('strict-low', 'span.cursor<2.0', 1, 64, 41, True),
+            ('inclusive-low', 'span.cursor<=1.9999999999999998', 1, 64, 41, True),
+            ('inclusive-high', 'span.cursor>=2.0', 2, 128, 41, True),
+            ('strict-high', 'span.cursor>1.9999999999999998', 2, 128, 41, True),
+            ('equal', 'span.cursor=2.0', 2, 128, 41, True),
+            ('unequal-low', 'span.cursor<>2.0', 1, 64, 41, True),
+            ('unequal-equal', 'span.cursor<>2.0', 1, 128, 17, True),
+            ('unequal-high', 'span.cursor<>2.0', 1, 192, 17, True),
+            ('fixed-real-cell', 'span.cursor<span.pivot', 1, 64, 41, True),
+            ('fixed-integer-cell', 'span.cursor>=slot', 2, 128, 41, True),
+            ('overlapping-integer-cell', 'span.cursor>=slot', 2, 128, 41, True),
+            ('overlapping-real-cells', 'span.cursor>=span.edge', 2, 192, 41, True),
+            ('overlapping-real-cells-false', 'span.cursor>=span.edge', 2, 64, 17, True),
+            ('overlapping-real-equality', 'span.cursor=span.edge', 2, 128, 41, True),
+            ('edited-after-pause', 'span.cursor<2.0', 1, 64, 73, True),
+            ('unproved-file-index', 'span.cursor>=1.75', 1, 64, 41, False),
+        )
+        for label, guard, opened, supplied, expected, safe in cases:
+            with self.subTest(label=label):
+                variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                files = {'payload': {'hex': '29000000'}}
+                slot_value = '(supplied AND 31)+2' if label == 'overlapping-integer-cell' else '2'
+                after_pause = close_second = ''
+                if label == 'edited-after-pause':
+                    after_pause = "span.cursor=2.75 OPEN FILE bank[2]('RB','replacement')"
+                    close_second = 'CLOSE FILE bank[2]'
+                    files['replacement'] = {'hex': '49000000'}
+                report, result = self.prepare(
+                    [('MAIN', main), ('CHILD', child.format(guard=guard, opened=opened,
+                                                          slot_value=slot_value, after_pause=after_pause,
+                                                          close_second=close_second)),
+                     ('LIB', library)], files=files, variables=variables,
+                )
                 if safe:
-                    inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional')]
-                    if expected == 17:
-                        inputs.append(('variable', 'CHILD', 'FALLBACK', 'conditional'))
-                    self.assert_inputs(report, inputs)
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                                ('variable', 'CHILD', 'FALLBACK', 'conditional')])
                     self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
                 else:
                     self.assertIn('condition-source', [row['code'] for row in report['unresolved']])

@@ -1,6 +1,7 @@
 """Explore checked Boolean guards in source order."""
 
 from dataclasses import dataclass
+import math
 
 from .compiler_language import INTEGRAL_TYPES
 from .input_task_segments import resolve_routine, select_case_labels
@@ -8,6 +9,7 @@ from .input_task_segments import resolve_routine, select_case_labels
 
 INDEX_SCALAR_TYPES = (*INTEGRAL_TYPES, 'REAL', 'STRING', 'BOOLEAN')
 REVERSED_COMPARISONS = {'<': '>', '<=': '>=', '>': '<', '>=': '<=', '=': '=', '<>': '<>'}
+NEGATED_COMPARISONS = {'<': '>=', '<=': '>', '>': '<=', '>=': '<', '=': '<>', '<>': '='}
 
 
 @dataclass(frozen=True)
@@ -345,22 +347,55 @@ def guard_index_routine(call, plan, linked_plans, pure_builtins, active, check_r
     return GuardIndexRoutine(parameters, routine['result'], constants, locals_, body)
 
 
-def comparison_paths(bounds, operator, limit):
-    """Yield feasible truth values and corresponding inclusive integer intervals."""
+def comparison_paths(bounds, operator, limit, *, real=False):
+    """Yield feasible truth values and inclusive numeric intervals."""
     lower, upper = bounds
+    before = math.nextafter(limit, -math.inf) if real else limit - 1
+    after = math.nextafter(limit, math.inf) if real else limit + 1
     if operator in ('=', '<>'):
         equal = operator == '='
-        intervals = ((equal, limit, limit), (not equal, lower, limit - 1), (not equal, limit + 1, upper))
+        intervals = ((equal, limit, limit), (not equal, lower, before), (not equal, after, upper))
     elif operator in ('<', '<='):
-        last = limit - (operator == '<')
-        intervals = ((True, lower, last), (False, last + 1, upper))
+        intervals = ((True, lower, before), (False, limit, upper)) if operator == '<' else (
+            (True, lower, limit), (False, after, upper))
     else:
-        first = limit + (operator == '>')
-        intervals = ((True, first, upper), (False, lower, first - 1))
+        intervals = ((True, after, upper), (False, lower, limit)) if operator == '>' else (
+            (True, limit, upper), (False, lower, before))
     for selected, lo, hi in intervals:
         lo, hi = max(lo, lower), min(hi, upper)
         if lo <= hi:
             yield selected, (lo, hi)
+
+
+def real_pair_comparison_paths(left, operator, right):
+    """Enclose each value separately after a comparison between two ranges."""
+    if right[0] == right[1]:
+        for selected, part in comparison_paths(left, operator, right[0], real=True):
+            yield selected, part, right
+        return
+    if left[0] == left[1]:
+        for selected, part in comparison_paths(right, REVERSED_COMPARISONS[operator], left[0], real=True):
+            yield selected, left, part
+        return
+
+    def ordered_range(bounds, comparison, other):
+        limit = other[1] if comparison in ('<', '<=') else other[0]
+        return next((part for matches, part in comparison_paths(bounds, comparison, limit, real=True)
+                     if matches), None)
+
+    for selected, comparison in ((True, operator), (False, NEGATED_COMPARISONS[operator])):
+        if comparison == '=':
+            low, high = max(left[0], right[0]), min(left[1], right[1])
+            if low <= high:
+                yield selected, (low, high), (low, high)
+        elif comparison == '<>':
+            if left[0] != left[1] or right[0] != right[1] or left[0] != right[0]:
+                yield selected, left, right
+        else:
+            first = ordered_range(left, comparison, right)
+            second = ordered_range(right, REVERSED_COMPARISONS[comparison], left)
+            if first is not None and second is not None:
+                yield selected, first, second
 
 
 def guard_paths(guard, flow, required, read, tick):

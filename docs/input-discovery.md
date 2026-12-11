@@ -1487,8 +1487,12 @@ fields against the runtime's rules even when another field is missing.
 For `JOINTPOS`, known axis initialization states are enough even when
 the axis values are editable inputs. A checked file guard can use proven
 REAL ranges in comparisons against literals, other REAL cells, or integral
-cells. The guard stays unresolved if the range allows both outcomes and
-discovery cannot distinguish the cases. Discovery keeps the result with the
+cells. It follows both feasible outcomes and retains each outcome's bounds
+across pauses. Strict comparisons use the adjacent representable REAL
+values at the boundary. A comparison between two ranges retains a bound for
+each cell. A linked helper such as one that applies `TRUNC` can use the refined
+range to prove one FILE array element. If an evaluated path still permits
+several file indexes, the selection stays unresolved. Discovery keeps the result with the
 path that selected the cell and
 follows Boolean short-circuiting. It stays partial when the address,
 initialization state, or validity of the record cannot be established.
