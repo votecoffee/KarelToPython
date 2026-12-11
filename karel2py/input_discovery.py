@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 import hashlib
-from itertools import chain, groupby, islice, product
+from itertools import chain, groupby, islice, product, tee
 import math
 from pathlib import Path
 import re
@@ -6001,10 +6001,23 @@ class _Analyzer(TeachDiscovery):
         owner = self.frames[-1]['key'][0] if self.frames else self.task_roots[-1]
         return self.linked_plans[owner]
 
-    def run_staged_entry_handoff(self, blocks, flow, body, index):
-        # Advance the entry only through a wait the existing task model can reach.
+    def staged_handoff_steps(self, blocks, stop_depth):
+        for depth in range(len(blocks) - 1, stop_depth - 1, -1):
+            frame = blocks[depth]
+            # Leave loop iteration, routine return, and USING cleanup to their
+            # own frames. An alternative cannot advance its common caller.
+            if not isinstance(frame, tuple):
+                return
+            self.tick()
+            body, index = frame
+            for position in range(index, len(body)):
+                yield depth, body, position
+
+    def run_staged_entry_handoff(self, blocks, flow, body, index, *, stop_depth):
         terminal_entry = not self.frames and body is self.plan['body']
-        handoff = task_handoff_window(body, index, terminal_entry=terminal_entry, tick=self.tick)
+        preview, continuation = tee(self.staged_handoff_steps(blocks, stop_depth))
+        following = (pending[position] for _, pending, position in preview)
+        handoff = task_handoff_window(body[index], following, terminal_entry=terminal_entry, tick=self.tick)
         if handoff is None:
             return False
         previous = self.task_handoff
@@ -6015,18 +6028,21 @@ class _Analyzer(TeachDiscovery):
             self.task_handoff = previous
         if flow.opaque or flow.task_order_unknown:
             raise _TaskOrderUnknown()
-        if handoff.waiter is not None:
-            if not handoff.reached:
+        if handoff.waiter is None:
+            return True
+        if not handoff.reached:
+            raise _TaskOrderUnknown()
+        for depth, pending, position in continuation:
+            step = pending[position]
+            if step is handoff.waiter:
+                self.tick()
+                self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', step)
+                blocks[depth:] = [(pending, position + 1)]
+                return True
+            self.statement(step, flow, False)
+            if flow.opaque or flow.stopped or flow.task_order_unknown:
                 raise _TaskOrderUnknown()
-            wait_index = index + len(handoff.assignments) + 1
-            for step in body[index + 1:wait_index]:
-                self.statement(step, flow, False)
-                if flow.opaque or flow.stopped or flow.task_order_unknown:
-                    raise _TaskOrderUnknown()
-            self.tick()
-            self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', handoff.waiter)
-            blocks[-1] = (body, wait_index + 1)
-        return True
+        raise _TaskOrderUnknown()
 
     def scheduled_segment(self, blocks, child, rules, *, stop_depth=0):
         while len(blocks) > stop_depth and not (child.stopped and not child.opaque):
@@ -6122,7 +6138,7 @@ class _Analyzer(TeachDiscovery):
                 self.tick()
                 return _Suspension(tuple(blocks), child.copy())
             checked_entry = self.checked_entry_segment and len(self.task_roots) == 1
-            if checked_entry and self.run_staged_entry_handoff(blocks, child, body, index):
+            if checked_entry and self.run_staged_entry_handoff(blocks, child, body, index, stop_depth=stop_depth):
                 continue
             if scope is not None and (checked_entry or self.checked_child_segment) and node['kind'] == 'if':
                 guard = self.task_guard(node['args'][0], scope)
@@ -11776,7 +11792,8 @@ class _Analyzer(TeachDiscovery):
             handoff = None
             if self.track_tasks and len(self.task_roots) == 1:
                 terminal_entry = not self.frames and body is self.plan['body']
-                handoff = task_handoff_window(body, index, terminal_entry=terminal_entry, tick=self.tick)
+                following = (body[position] for position in range(index + 1, len(body)))
+                handoff = task_handoff_window(node, following, terminal_entry=terminal_entry, tick=self.tick)
             guard = self.find_open_guard(body, index, flow)
             previous_handoff, previous_guard = self.task_handoff, self.open_guard
             self.task_handoff, self.open_guard = handoff, guard

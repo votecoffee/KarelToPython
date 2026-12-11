@@ -63,9 +63,8 @@ def task_scalar_operand(node):
     return node if node['kind'] in ('name', 'literal', 'real_literal', 'predefined') else None
 
 
-def task_handoff_window(body, index, *, terminal_entry, tick):
+def task_handoff_window(node, following, *, terminal_entry, tick):
     """Find a pause wait reached through straight-line scalar assignments."""
-    node = body[index]
     args = node['args']
     if node['kind'] == 'call' and args[0]['kind'] == 'call' and args[0]['value'] in ('RUN_TASK', 'CONT_TASK'):
         request = args[0]
@@ -74,12 +73,9 @@ def task_handoff_window(body, index, *, terminal_entry, tick):
     else:
         return None
 
-    if index == len(body) - 1:
-        return TaskHandoff(request) if terminal_entry else None
     assignments = []
-    for position in range(index + 1, len(body)):
+    for step in following:
         tick()
-        step = body[position]
         if step['kind'] == 'wait' and len(step['args']) == 1:
             condition = step['args'][0]
             if condition['kind'] != 'wait_pause' or condition['args'][0] is None:
@@ -93,7 +89,7 @@ def task_handoff_window(body, index, *, terminal_entry, tick):
         if target['kind'] != 'name' or operand is None:
             return None
         assignments.append((target, operand))
-    return None
+    return TaskHandoff(request) if terminal_entry and not assignments else None
 
 
 def explicit_pause(node):

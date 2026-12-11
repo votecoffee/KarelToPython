@@ -332,6 +332,85 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     self.assertEqual(values['SAMPLE'], 21)
                     self.assertEqual(values['COPIED']['entries'], [[1, 21]])
 
+    def test_caller_waits_in_an_enclosing_block_for_a_branch_task_request(self):
+        child = self.module(
+            'CHILD', "INIT_QUEUE(origin) APPEND_QUEUE(21,origin,backing,key,s) "
+                     "SET_VAR(e,'MAIN','published',origin,s) PAUSE "
+                     "GET_VAR(e,'MAIN','copied',received,s) GET_QUEUE(received,reader,sample,key,s) PAUSE",
+            'VAR origin,received:QUEUE_TYPE backing,reader:ARRAY[1] OF INTEGER e,key,s,sample:INTEGER',
+        )
+        launch = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) first=2 "
+        wait_and_copy = "number=first WAIT FOR PAUSE PROGRAM[number] copied=echo((published)) "
+        echo = 'ROUTINE echo(value:QUEUE_TYPE):QUEUE_TYPE BEGIN RETURN value END echo '
+        library = self.module(
+            'LIB', '',
+            routines=echo + 'ROUTINE launch_and_copy(target:QUEUE_TYPE) '
+                            'VAR first,number,e,s:INTEGER current:QUEUE_TYPE '
+                            f"BEGIN IF TRUE THEN {launch}ENDIF number=first WAIT FOR PAUSE PROGRAM[number] "
+                            "GET_VAR(e,'MAIN','published',current,s) target=echo((current)) END launch_and_copy",
+        )
+        cases = (
+            ('if', f'IF TRUE THEN {launch}ELSE bad=unused ENDIF {wait_and_copy}', ''),
+            ('select', f'SELECT 2 OF CASE(2): {launch}ELSE: bad=unused ENDSELECT {wait_and_copy}', ''),
+            ('nested', f'IF TRUE THEN SELECT 2 OF CASE(2): {launch}ELSE: bad=unused ENDSELECT '
+                       f'ELSE bad=unused ENDIF {wait_and_copy}', ''),
+            ('inside-loop', f'FOR i=1 TO 1 DO IF TRUE THEN {launch}ENDIF {wait_and_copy}ENDFOR ', ''),
+            ('routine', 'launch_and_copy number=2 ',
+             f'ROUTINE launch_and_copy VAR first,number:INTEGER BEGIN IF TRUE THEN {launch}ENDIF '
+             f'{wait_and_copy}END launch_and_copy'),
+            ('linked', 'launch_and_copy(copied) number=2 ', 'ROUTINE launch_and_copy(target:QUEUE_TYPE) FROM LIB'),
+        )
+        for scope, body, routine in cases:
+            with self.subTest(scope=scope):
+                main = self.module(
+                    'MAIN', body + "IF TRUE THEN CONTINUE PROGRAM[number] ELSE bad=unused ENDIF "
+                                   "WAIT FOR PAUSE PROGRAM[number] GET_VAR(e,'CHILD','sample',sample,s) "
+                                   "IF sample<>21 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'VAR published,copied:QUEUE_TYPE bad,unused,e,s,i,first,number,sample:INTEGER',
+                    echo + routine,
+                )
+                target = self.folder / f'enclosing-wait-{scope}.run.json'
+                modules = [main, child, library] if scope == 'linked' else [main, child]
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual(values['SAMPLE'], 21)
+                self.assertEqual(values['COPIED']['entries'], [[1, 21]])
+
+    def test_enclosing_pause_wait_still_requires_proven_task_order(self):
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','mailbox',sent,s) PAUSE",
+            'VAR e,s,sent:INTEGER',
+        )
+        launch = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)"
+        cases = (
+            ('editable', f'IF choose THEN {launch} ENDIF ', '', 2),
+            ('loop', f'FOR i=1 TO 1 DO {launch} ENDFOR ', '', 2),
+            ('routine', 'launch_child ', f'ROUTINE launch_child BEGIN {launch} END launch_child', 2),
+            ('shared-write', f'IF TRUE THEN {launch} ENDIF mailbox=9 ', '', 2),
+            ('shared-read', f'IF TRUE THEN {launch} ENDIF snapshot=mailbox ', '', 2),
+            ('wrong-number', f'IF TRUE THEN {launch} ENDIF ', '', 1),
+        )
+        for label, body, routines, number in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', f"mailbox=7 {body}WAIT FOR PAUSE PROGRAM[{number}] "
+                            "GET_VAR(e,'CHILD','sent',sample,s)",
+                    'VAR choose:BOOLEAN i,e,s,mailbox,sample,snapshot:INTEGER',
+                    routines,
+                )
+                target = self.folder / f'enclosing-wait-unresolved-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                self.assertFalse(any(row['message'] == 'The child pause depends on scheduler admission'
+                                     for row in report['unresolved']))
+
     def test_caller_keeps_a_conditionally_parked_entry_unresolved(self):
         main = self.module(
             'MAIN', "IF choose THEN RUN_TASK('CHILD',0,TRUE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] ENDIF "

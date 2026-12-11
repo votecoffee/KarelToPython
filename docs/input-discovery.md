@@ -85,12 +85,14 @@ signals. A known continuation resumes at the next statement and keeps
 initialization and scalar value facts from earlier statements in that child.
 Several such pauses can be tracked. For supported TP operations,
 `WAIT FOR PAUSE PROGRAM[n]` can establish the child boundary after a launch
-or continuation. The staged caller follows the request and wait in the same
-block, including a checked `IF` or `SELECT` arm, a bounded loop, or a local or
-pinned linked routine. Simple assignments to caller-owned scalar storage
-may precede the wait, and the task number can come from a constant or a known
-scalar. Queue value assignments and by-value routine calls after the wait use
-the published state. The wait can follow a child pause inside a statically
+or continuation. The staged caller can find the wait in the same block or
+in an enclosing block after a statically selected `IF` or `SELECT` arm.
+Simple assignments to private caller scalars can run between the request and
+the wait, and a constant or known scalar can supply the task number.
+Discovery requires review if the path to the wait crosses an uncertain
+branch, exits a loop body or routine, or accesses shared storage.
+Queue value assignments and by-value routine calls after the wait use the
+published state. The wait can follow a child pause inside a statically
 chosen `IF` or `SELECT` branch. A continuation resumes within
 the same arm without reevaluating its condition or selector and rejoins the
 surrounding body when that arm ends. The wait can also follow pauses in

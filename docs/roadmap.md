@@ -106,11 +106,12 @@ from such copies, including across a synchronized handoff through another
 child. Replacing the copy makes the child use the replacement. Entry operations
 such as GET_QUEUE and queue WRITE still require proven entries.
 Caller analysis follows requests with a proven numbered pause wait in the
-same block, including checked branches, bounded loops, and pinned routine
-bodies. A task parked at entry can be resumed after a branch join when every
-feasible arm parked it. Requests with a pause that cannot be proved, a wait
-in a different block, or shared writes before the wait still require review
-in staged caller analysis. At a statement boundary,
+same block or after leaving a statically selected IF or SELECT arm. This
+also works inside a bounded loop or a pinned routine when the path to the
+wait stays inside that loop body or routine. A task parked at entry can be
+resumed after a branch join when every feasible arm parked it. An uncertain
+branch, a loop or routine exit before the wait, and intervening access to
+shared storage still require review. At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.
 When replacements contain different node counts, PATH_LEN retains the
