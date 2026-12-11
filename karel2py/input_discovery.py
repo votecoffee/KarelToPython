@@ -37,7 +37,7 @@ from .input_position_values import (
 from .input_named_task_values import collection_prefix_container, task_named_storage_addresses
 from .input_task_segments import (
     BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, NAMED_VARIABLE_CALLS, REGISTER_SERVICES,
-    STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, TaskHandoffReturn, TaskPauseCapture,
+    STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, TaskHandoffForExit, TaskHandoffReturn, TaskPauseCapture,
     bank_call_plan, bank_task_plan, bind_condition_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_selector_result, file_task_signature, file_task_storage,
@@ -5693,6 +5693,11 @@ class _Analyzer(TeachDiscovery):
             cases = self.task_handoff_preparation_cases(steps, cases)
             if result is None:
                 continue
+            if result.destination is None:
+                for branch, _ in cases:
+                    for cleanup in result.loop_cleanup:
+                        self.task_handoff_clear_counter(cleanup, branch)
+                continue
             paths = self.task_handoff_return_paths(result, cases)
             if isinstance(result.destination, TaskPauseCapture):
                 checked = self.task_handoff_bounded_paths(self.task_handoff_pause_capture_paths(result.destination, paths))
@@ -5715,18 +5720,31 @@ class _Analyzer(TeachDiscovery):
         # in the caller. A parameter write can change a destination subscript.
         paths = self.task_handoff_expression_paths(expressions, self.task_guard_indices(expressions), cases)
         captured = self.task_handoff_bounded_paths(paths)
-        frame = self.frames.pop()
-        self.plan = self.task_frame_plan()
+        frame = self.frames[-1]
         checked = []
         for (value,), branch, observed in captured:
             if value.constant is UNKNOWN:
                 raise _TaskOrderUnknown()
             value = self.checked_task_scalar(frame['result'], value, result.statement, result=True)
+            for cleanup in result.loop_cleanup:
+                self.task_handoff_clear_counter(cleanup, branch)
             self.clear_routine_storage(branch, frame['owner'])
             checked.append(((value,), branch, observed))
+        self.frames.pop()
+        self.plan = self.task_frame_plan()
         for node, previous in result.expressions:
             checked = self.task_handoff_bounded_paths(self.task_handoff_result_expression_paths(node, previous, checked))
         return checked
+
+    def task_handoff_clear_counter(self, cleanup, flow):
+        self.tick()
+        counter = cleanup.counter
+        # The captured cell must be safe to clear while the child runs.
+        if (counter.kind not in ('local', 'variable') or counter.named_data or counter.path_slot is not None
+                or counter.retains_path_record or not task_data_storage(counter.root_spec)
+                or self.shared_named_storage().shares_cell(counter.key)):
+            raise _TaskOrderUnknown()
+        self.clear_task_counter(counter, cleanup.node, flow)
 
     def task_handoff_result_store_paths(self, destination, assignment, paths):
         for (value,), branch, observed in paths:
@@ -5787,6 +5805,10 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         for step in steps:
             self.tick()
+            if isinstance(step, TaskHandoffForExit):
+                for branch, _ in cases:
+                    self.task_handoff_clear_counter(step, branch)
+                continue
             if step['kind'] == 'assign':
                 paths = self.task_handoff_assignment_paths(step, cases)
             elif step['kind'] in ('if', 'select'):
@@ -6057,7 +6079,7 @@ class _Analyzer(TeachDiscovery):
         if shared.active and not handoff.binding_depths:
             for step in handoff.preparation:
                 self.tick()
-                if step['kind'] != 'assign':
+                if not isinstance(step, dict) or step['kind'] != 'assign':
                     continue
                 target, source = step['args']
                 operand = task_scalar_operand(source)
@@ -6095,9 +6117,10 @@ class _Analyzer(TeachDiscovery):
         fresh = checked_request and name not in flow.requested_tasks
         parked_entry = fresh and pause and plan.get('entry_checkpoint') is True
         pending = self.task_handoff
-        if parked_entry and pending is not None and pending.request is node and pending.binding_depths:
-            # Let ordinary caller execution reach the wait. The parked child
-            # cannot observe shared writes while those procedures return.
+        if (parked_entry and pending is not None and pending.request is node
+                and (pending.binding_depths or any(isinstance(step, TaskHandoffForExit) for step in pending.preparation))):
+            # Let ordinary caller execution unwind frames and reach the wait.
+            # The parked child cannot observe these intervening writes.
             pending.parked_at_entry = True
             handoff = None
         else:
@@ -6442,6 +6465,7 @@ class _Analyzer(TeachDiscovery):
     def staged_handoff_steps(self, blocks, stop_depth):
         bindings = len(self.frames)
         returning = None
+        cleanup = []
         consumed_expressions = 0
         waiting = None
         for depth in range(len(blocks) - 1, stop_depth - 1, -1):
@@ -6455,17 +6479,31 @@ class _Analyzer(TeachDiscovery):
                     yield depth, None, bindings, waiting.node
                 return
             if isinstance(frame, _TaskRoutine):
-                if not frame.returns_without_value:
+                if frame.returns_without_value:
+                    if cleanup:
+                        yield depth, None, bindings, TaskHandoffReturn(returning, None, loop_cleanup=tuple(cleanup))
+                else:
                     result = self.staged_handoff_function_return(blocks, depth, stop_depth, frame, returning)
                     if result is None:
                         return
-                    yield depth, None, bindings, result
+                    yield depth, None, bindings, replace(result, loop_cleanup=tuple(cleanup))
                     consumed_expressions = len(result.expressions)
                     if isinstance(result.destination, TaskPauseCapture):
                         waiting = result.destination
                 bindings -= 1
                 returning = None
+                cleanup.clear()
                 continue
+            if isinstance(frame, _TaskLoop):
+                if returning is not None:
+                    if frame.counter is not None:
+                        cleanup.append(TaskHandoffForExit(frame.node, frame.counter))
+                    continue
+                if (frame.counter is not None and frame.values is not None
+                        and frame.iterations == len(frame.values)):
+                    yield depth, None, bindings, TaskHandoffForExit(frame.node, frame.counter)
+                    continue
+                return
             # Other pending operands and cleanup frames can still do work.
             if not isinstance(frame, tuple):
                 return

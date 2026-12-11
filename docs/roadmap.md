@@ -134,8 +134,10 @@ scalar function results can feed assignments and their scalar expressions
 before a caller waits. Calls in scalar EVAL captures inside a pause-wait
 selector can launch or resume the child once per wait activation. A separate
 request can also synchronize with a later wait whose captures and live
-selector can be proved read-only. Effectful live selectors, arguments to
-other routines, and loop or USING cleanup
+selector can be proved read-only. Explicit returns can unwind loops and
+clear private FOR counters before a caller waits. A wait can also follow
+the final known FOR iteration. Remaining iterations, shared cleanup
+while the child runs, USING cleanup, and unchecked result consumers
 still block that proof. A terminal resume can also complete through nested
 procedure returns.
 At a statement boundary,

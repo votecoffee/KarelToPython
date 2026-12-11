@@ -51,10 +51,17 @@ class TaskPauseCapture:
 
 
 @dataclass(frozen=True)
+class TaskHandoffForExit:
+    node: dict
+    counter: object
+
+
+@dataclass(frozen=True)
 class TaskHandoffReturn:
     statement: dict
-    destination: dict | TaskPauseCapture
+    destination: dict | TaskPauseCapture | None
     expressions: tuple[tuple[dict, tuple[Value, ...]], ...] = ()
+    loop_cleanup: tuple[TaskHandoffForExit, ...] = ()
 
 
 @dataclass
@@ -71,7 +78,7 @@ class TaskHandoff:
     @property
     def computed_preparation(self):
         return bool(self.binding_depths) or any(
-            step['kind'] != 'assign' or step['args'][0]['kind'] != 'name'
+            not isinstance(step, dict) or step['kind'] != 'assign' or step['args'][0]['kind'] != 'name'
             or task_scalar_operand(step['args'][1]) is None for step in self.preparation)
 
 
@@ -107,7 +114,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
     preparation, depths = [], []
     for step, depth in following:
         tick()
-        kind = None if isinstance(step, TaskHandoffReturn) else step['kind']
+        kind = None if isinstance(step, (TaskHandoffReturn, TaskHandoffForExit)) else step['kind']
         if kind == 'wait':
             selector = task_pause_wait_target(step)
             if selector is None:

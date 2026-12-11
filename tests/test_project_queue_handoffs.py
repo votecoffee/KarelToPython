@@ -390,7 +390,7 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
         launch = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)"
         cases = (
             ('editable', f'IF choose THEN {launch} ENDIF ', '', 2),
-            ('loop', f'FOR i=1 TO 1 DO {launch} ENDFOR ', '', 2),
+            ('loop', f'FOR i=1 TO 2 DO {launch} ENDFOR ', '', 2),
             ('routine-effect', 'launch_child ', f'ROUTINE launch_child BEGIN {launch} DELAY 1 END launch_child', 2),
             ('shared-write', f'IF TRUE THEN {launch} ENDIF mailbox=9 ', '', 2),
             ('shared-read', f'IF TRUE THEN {launch} ENDIF snapshot=mailbox ', '', 2),
@@ -1119,8 +1119,8 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             ('callee-only-number', False, 'number=1 ', 'offset=2 ' + request + ' out=offset '),
             ('request-status', True, 'number=pending+offset ', 'offset=2 ' + request + ' out=st+offset '),
             ('shared-write', False, 'published=42 number=pending+offset ', None),
-            ('loop-return', False, 'number=pending+offset ',
-             "offset=1 FOR st=1 TO 2 DO CONT_TASK('CHILD',offset) out=1 RETURN ENDFOR "),
+            ('loop-fallthrough', False, 'number=pending+offset ',
+             "offset=1 FOR st=1 TO 2 DO CONT_TASK('CHILD',offset) out=1 ENDFOR "),
         )
         for label, linked, preparation, release in cases:
             with self.subTest(label=label):
@@ -1129,6 +1129,160 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 )
                 target = self.folder / f'unproved-caller-wait-{label}.run.json'
                 doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
+    def test_pause_wait_follows_procedure_return_through_loop_cleanup(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        resume = "CONT_TASK('CHILD',s) wanted=2 RETURN "
+        cases = (
+            ('while', f'WHILE TRUE DO {resume}ENDWHILE ', ''),
+            ('repeat', f'REPEAT {resume}UNTIL EVAL(unused)>0 ', ''),
+            ('nested-counter', 'FOR outer=2 TO 3 DO FOR rows[slot].tally=250 TO 255 DO '
+                               f'slot=2 {resume}ENDFOR ENDFOR ',
+             'IF NOT UNINIT(outer) THEN bad=unused ENDIF '),
+        )
+        for label, loop, after in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "slot=1 outer=9 rows[1].tally=44 rows[2].tally=77 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            "WAIT FOR PAUSE PROGRAM[2] before=published release_child() "
+                            f"WAIT FOR PAUSE PROGRAM[EVAL(wanted)] after=published {after}"
+                            "IF (before<>21) OR (after<>42) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE row_t=STRUCTURE tally:BYTE ENDSTRUCTURE '
+                    'VAR rows:ARRAY[2] OF row_t outer:SHORT slot,wanted,published,before,after,bad,unused,s:INTEGER',
+                    f'ROUTINE release_child BEGIN {loop}END release_child',
+                )
+                target = self.folder / f'loop-return-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['BEFORE'], values['AFTER']), (21, 42))
+                if label == 'nested-counter':
+                    self.assertEqual(values['OUTER'], {'uninitialized': True})
+                    self.assertEqual(values['ROWS'], [{'TALLY': {'unknown_byte': True}}, {'TALLY': 77}])
+
+    def test_pause_wait_captures_function_result_before_loop_cleanup(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                task_number = 3 if linked else 2
+                owner = 'LIB' if linked else 'MAIN'
+                routine = ('ROUTINE resume_number:INTEGER VAR st:INTEGER BEGIN '
+                           f"FOR counter={task_number} TO 5 DO CONT_TASK('CHILD',st) RETURN counter ENDFOR "
+                           'RETURN 1 END resume_number')
+                declarations = 'VAR published,before,after,s,bad,unused:INTEGER'
+                if linked:
+                    library = self.module('LIB', declarations='VAR counter:SHORT', routines=routine)
+                    routine = 'ROUTINE resume_number:INTEGER FROM LIB'
+                else:
+                    declarations += ' counter:SHORT'
+                main = self.module(
+                    'MAIN', f"RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[{task_number}] before=published "
+                            'WAIT FOR PAUSE PROGRAM[EVAL(resume_number())] after=published '
+                            "IF (before<>21) OR (after<>42) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    declarations,
+                    routine,
+                )
+                target = self.folder / f'loop-result-wait-{linked}.run.json'
+                modules = [main, library, child] if linked else [main, child]
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['BEFORE'], values['AFTER']), (21, 42))
+                self.assertEqual(result['programs'][owner]['values']['COUNTER'], {'uninitialized': True})
+
+    def test_pause_wait_follows_the_final_for_iteration(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        cases = (
+            ('only-iteration', 'FOR counter=2 TO 2 DO {request} wanted=counter ENDFOR '),
+            ('last-iteration', 'FOR counter=1 TO 2 DO IF counter=2 THEN {request} wanted=counter ENDIF ENDFOR '),
+            ('nested-last', 'slot=1 FOR counter=1 TO 2 DO FOR cells[slot]=2 TO 2 DO '
+                            'IF counter=2 THEN {request} wanted=cells[1] slot=2 ENDIF ENDFOR ENDFOR '),
+        )
+        for label, loop in cases:
+            with self.subTest(label=label):
+                launch = loop.format(request="RUN_TASK('CHILD',0,FALSE,FALSE,0,s)")
+                resume = loop.format(request='RESUME PROGRAM[2]')
+                main = self.module(
+                    'MAIN', f'cells[2]=17 {launch}WAIT FOR PAUSE PROGRAM[EVAL(wanted)] before=published '
+                            f'{resume}WAIT FOR PAUSE PROGRAM[EVAL(wanted)] after=published '
+                            'IF (before<>21) OR (after<>42) OR NOT UNINIT(counter) THEN bad=unused ENDIF '
+                            "CONT_TASK('CHILD',s)",
+                    'VAR cells:ARRAY[2] OF SHORT counter:SHORT slot,wanted,published,before,after,bad,unused,s:INTEGER',
+                )
+                target = self.folder / f'final-iteration-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['BEFORE'], values['AFTER'], values['COUNTER']),
+                                 (21, 42, {'uninitialized': True}))
+                self.assertEqual(values['CELLS'], [{'uninitialized': True}, 17])
+
+    def test_parked_child_waits_after_shared_for_counter_cleanup(self):
+        main = self.module(
+            'MAIN', "FOR counter=2 TO 2 DO RUN_TASK('CHILD',0,TRUE,FALSE,0,s) ENDFOR "
+                    "WAIT FOR PAUSE PROGRAM[EVAL(2)] cleared=UNINIT(counter) counter=9 "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "IF NOT cleared OR (published<>9) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR cleared:BOOLEAN counter,published,bad,unused,s:INTEGER',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','counter',sample,s) SET_VAR(e,'MAIN','published',sample,s) PAUSE",
+            'VAR e,s,sample:INTEGER',
+        )
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['CLEARED'], values['PUBLISHED']), (True, 9))
+
+    def test_pause_wait_does_not_use_unsafe_loop_return_cleanup(self):
+        cases = (
+            ('shared-counter', "SET_VAR(e,'MAIN','counter',9,s) PAUSE", '2', 'RETURN ', 3),
+            ('shared-final-iteration', "SET_VAR(e,'MAIN','counter',9,s) PAUSE", '2', '', 2),
+            ('cleared-selector', 'PAUSE', 'counter', 'RETURN ', 3),
+            ('remaining-iterations', 'PAUSE', '2', '', 3),
+        )
+        for label, child_body, selector, exiting, stop in cases:
+            with self.subTest(label=label):
+                child = self.module('CHILD', child_body, 'VAR e,s:INTEGER')
+                main = self.module(
+                    'MAIN', f'release_child() WAIT FOR PAUSE PROGRAM[{selector}]',
+                    'VAR counter,s:INTEGER',
+                    f"ROUTINE release_child BEGIN FOR counter=2 TO {stop} DO RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                    f'{exiting}ENDFOR END release_child',
+                )
+                target = self.folder / f'unproved-loop-return-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
                 report = doc['inputs']['template']['discovery']
                 self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
 

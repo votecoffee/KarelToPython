@@ -127,10 +127,15 @@ and preserves them across polling. After a separate launch or resume, it
 can also prove the target from read-only captures and the live selector.
 Both can read private values while the child runs or shared values while
 it stays parked at entry. An effectful live selector can run
-again on each poll and remains unresolved. Unchecked result consumers,
-loop iteration or cleanup, and `USING` cleanup still stop the proof.
+again on each poll and remains unresolved. An explicit `RETURN` can
+leave active `FOR`, `WHILE`, and `REPEAT` loops before a caller waits.
+Discovery evaluates a scalar return value before clearing the private
+counters captured by active `FOR` loops. It can also clear those counters
+after the final known iteration of a `FOR` and observe a wait beyond the
+loop. Remaining iterations, shared counter cleanup while the child runs,
+unchecked result consumers, and `USING` cleanup still stop the proof.
 A child launched already paused stays parked while the caller completes
-the call and prepares the wait.
+the call or loop and prepares the wait.
 A final resume inside nested procedures can follow a checked child to
 completion when the remaining caller frames only return. An unsynchronized
 resume with caller work still pending requires review. Queue value assignments
