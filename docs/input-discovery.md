@@ -2097,21 +2097,22 @@ branches, bounded FOR ranges, ARRAY/register addresses and own-program variable
 paths. For example, `samples[ROUND(SQRT(4))]` identifies `SAMPLES[2]`.
 
 Arguments are analyzed once, left to right. Earlier values are captured before
-later argument effects; internal routine writes still affect following source.
-A nonreturning argument skips the remaining arguments and continuation. Unknown
-arguments contribute their ordinary input reads without invented values; their
-results remain unknown. Known INTEGER-to-REAL storage promotion retains the
-floating category, including through internal results and arithmetic. Existing
-STRING clipping and narrow storage conversions can discard constant facts.
-Unavailable scalar storage never supplies a stale
-known value, including the SHORT missing sentinel.
+later argument effects. Internal routine writes still affect following source.
+A nonreturning argument skips the remaining arguments and continuation.
+`SQRT`, `LN`, `EXP`, `ROUND`, and `TRUNC` can carry proven numeric ranges.
+The unary trigonometric calls can evaluate small sets of possible operands.
+An unknown argument without enough bounds still contributes its input reads.
+INTEGER-to-REAL promotion retains the floating category through internal
+results and arithmetic. A scalar assignment, private parameter, or routine
+return can retain the converted integer range when every possible result is
+an initialized value in the destination type. Unavailable storage, including
+the SHORT missing sentinel, supplies no scalar fact.
 
-Only known bounded primitive scalars enter the fixed whitelist of trusted pure
+Only known scalars and bounded operand cases enter the fixed whitelist of pure
 runtime helpers, under a temporary Pythonic numeric scope that restores the
 caller's mode on success or failure. Existing finite math domains, ties-to-even
-rounding, degree-based trig and bounded ASCII rules apply. Known domain failures
-produce explicit `scalar-call` gaps; discovery does not publish a successful
-result or invent an initial value for the destination. Existing step, contract
+rounding, degree-based trig and bounded ASCII rules apply. A domain failure in
+a checked case produces a `scalar-call` gap. Existing step, contract
 and storage budgets remain. Geometry constructors, services, external callbacks
 and target Python code are never executed by scalar folding.
 

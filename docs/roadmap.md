@@ -163,6 +163,9 @@ Builders can edit their own PATH storage and convert compatible layouts without
 a robot model. Unchanged fields can remain
 editable. Changed fields can use known values, finite choices, bounded
 integer or REAL ranges, and initialized STRING data with a different capacity.
+Scalar assignments, private arguments, and returns carry proven REAL-to-integral
+ranges. Selected math builtins preserve bounds through scalar calculations
+that feed private PATH data and pause guards.
 Joint conversions preserve editable axes and require known zero for dropped
 axes. Cartesian conversions carry editable translation, checked CONFIG, and
 Euler angles from XYZWPR and XYZWPREXT. Small sets of Euler choices carry

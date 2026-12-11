@@ -3398,6 +3398,62 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 values = result['programs']['MAIN']['values']
                 self.assertEqual((values['SEEN'], values['SAVED']), (42, expected))
 
+    def test_pause_wait_uses_checked_numeric_functions_and_scalar_narrowing(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('root', 'SQRT((supplied AND 255)+1)*10.0', 'converted=narrow(raw)', 'SHORT',
+             '(sample>=10) AND (sample<=160)', 31, 9),
+            ('log', 'LN((supplied AND 255)+1.0)*10.0', 'converted=raw', 'SHORT',
+             '(sample>=0) AND (sample<56)', 23, 9),
+            ('exp', 'EXP(((supplied AND 63)+1)/100.0)', 'converted=adapt(raw)', 'SHORT', 'sample=1', 1, 9),
+            ('sine-choices', 'SIN(supplied AND 1)*1000.0', 'converted=raw', 'SHORT',
+             '(sample>=0) AND (sample<=18)', 17, 9),
+            ('round', 'ROUND((supplied AND 255)+0.5)', 'converted=ROUND(raw+0.5)', 'INTEGER',
+             '(sample>=0) AND (sample<=256)', 10, 9),
+            ('truncate', '(supplied AND 255)/10.0-0.75', 'converted=TRUNC(raw)', 'INTEGER',
+             '(sample>=0) AND (sample<25)', 0, 9),
+            ('byte', '(supplied AND 255)-0.75', 'converted=raw', 'BYTE',
+             '(sample>=0) AND (sample<255)', 8, 9),
+            ('negative-root', 'SQRT((supplied AND 255)-1)', 'converted=raw', 'SHORT', 'sample>=0', None, 9),
+            ('nonpositive-log', 'LN(supplied AND 255)', 'converted=raw', 'SHORT', 'sample>=0', None, 9),
+            ('exp-overflow', 'EXP(supplied AND 1023)', 'converted=raw', 'SHORT', 'sample>=0', None, 9),
+            ('possible-tangent-pole', 'TAN((supplied AND 1)+89)', 'converted=raw', 'SHORT', 'sample>=0', None, 8),
+            ('reserved-round', '(supplied AND 1)+2147483646.5', 'converted=ROUND(raw)', 'INTEGER',
+             'sample>=0', None, 8),
+            ('short-sentinel', '(supplied AND 1)+32766.9', 'converted=adapt(raw)', 'SHORT',
+             'sample>=0', None, 8),
+            ('byte-overflow', '(supplied AND 1)+255.75', 'converted=raw', 'BYTE', 'sample>=0', None, 8),
+        )
+        for label, expression, convert, schema, guard, expected, supplied in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {guard} THEN task=tally ELSE task=unused ENDIF '
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published saved=sample ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    f'TYPE row_t=STRUCTURE sample:{schema} tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+                    'VAR supplied,task,seen,published,saved,bad,unused,s:INTEGER',
+                    'ROUTINE narrow(value:SHORT):SHORT BEGIN RETURN value END narrow '
+                    'ROUTINE adapt(value:REAL):SHORT BEGIN RETURN value END adapt '
+                    f'ROUTINE build:route_t VAR raw:REAL converted:{schema} seed:row_t out:route_t st:INTEGER BEGIN '
+                    f'raw={expression} {convert} seed.sample=converted seed.tally=2 '
+                    'APPEND_NODE(out,seed,st) RETURN out END build',
+                )
+                target = self.folder / f'numeric-range-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if expected is None:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, expected))
+
     def test_pause_wait_preserves_an_editable_explicit_frame_origin(self):
         child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
         cases = (

@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from itertools import islice, product
 import math
+import sys
 
 from . import runtime as rt
 from .extended import _variable_compatible
@@ -18,6 +19,8 @@ BOUNDED_INTEGER_UNARY = frozenset(('+', '-', 'NOT'))
 BOUNDED_INTEGER_BINARY = frozenset(('+', '-', '*', 'DIV', 'MOD', 'AND', 'OR'))
 INTEGER_COMPARISONS = frozenset(('=', '<>', '<', '<=', '>', '>='))
 BOUNDED_TEXT_BUILTINS = frozenset(('SUB_STR', 'STR_LEN', 'INDEX', 'CHR', 'ORD'))
+MONOTONE_NUMERIC_BUILTINS = frozenset(('SQRT', 'LN', 'EXP', 'ROUND', 'TRUNC'))
+BOUNDED_NUMERIC_BUILTINS = MONOTONE_NUMERIC_BUILTINS | frozenset(rt.UNARY_TRIG_FUNCTIONS)
 INTEGER_DOMAINS = {'BYTE': (0, 255), 'SHORT': (-32768, 32766), 'INTEGER': (-2147483648, 2147483647)}
 
 
@@ -123,6 +126,60 @@ def real_value_bounds(value):
     if bounds is not None and all(math.isfinite(item) for item in bounds):
         return bounds
     return None
+
+
+def bounded_numeric_builtin_result(name, values, line=None):
+    """Check finite arguments or a supported monotone function's input range."""
+    if name not in BOUNDED_NUMERIC_BUILTINS or len(values) != 1:
+        return None
+    argument, = values
+    choices = scalar_options(argument, real=True)
+    if not choices and name in rt.UNARY_TRIG_FUNCTIONS:
+        limits = integer_value_bounds(argument)
+        if limits is not None and limits[1] - limits[0] < MAX_SERVICE_CASES:
+            choices = range(limits[0], limits[1] + 1)
+    if choices and all(type(item) in (int, float) for item in choices):
+        results = [Value(evaluated_scalar_builtin(name, (item,), line)) for item in choices]
+        schema = rt.INTEGER if name in ('ROUND', 'TRUNC') else rt.REAL
+        return _merged_known_field(schema, results)
+    if name not in MONOTONE_NUMERIC_BUILTINS:
+        return None
+    limits = real_value_bounds(argument)
+    if limits is None:
+        return None
+    low, high = (evaluated_scalar_builtin(name, (item,), line) for item in limits)
+    if name in ('ROUND', 'TRUNC'):
+        if low == high:
+            return Value(low, spec=['INTEGER'])
+        return Value(spec=['INTEGER'], integer_bounds=(low, high))
+    if name in ('LN', 'EXP'):
+        # Allow libm rounding near the endpoints and leave overflow unresolved.
+        if name == 'EXP' and limits[1] >= math.nextafter(math.log(sys.float_info.max), -math.inf):
+            return None
+        low -= 4 * math.ulp(low)
+        high += 4 * math.ulp(high)
+        if name == 'EXP':
+            low = max(0., low)
+        if not math.isfinite(high):
+            return None
+    return Value(spec=['REAL'], real_bounds=(low, high))
+
+
+def _real_integral_storage_facts(spec, value):
+    """Project Pythonic truncation only when all results fit initialized storage."""
+    bounds = real_value_bounds(value)
+    if bounds is None:
+        return None
+    low, high = map(math.trunc, bounds)
+    minimum, maximum = INTEGER_DOMAINS[spec[0]]
+    if spec == ['INTEGER']:
+        maximum -= 1  # MAXINT is reserved in INTEGER cells.
+    if not minimum <= low <= high <= maximum:
+        return None
+    if low == high:
+        return Value(low, spec=spec)
+    choices = tuple(dict.fromkeys(map(math.trunc, value.scalar_choices)))
+    return Value(spec=spec, scalar_choices=choices, integer_bounds=(low, high))
 
 
 def _real_comparison_result(operator, values):
@@ -291,10 +348,10 @@ def stored_value(spec, value):
         capacity = spec[1] if len(spec) > 1 else None
         if type(capacity) is not int or len(constant) > capacity:
             constant = UNKNOWN
-    elif spec and spec[0] in ('INTEGER', 'BYTE', 'SHORT') and type(constant) is float:
-        if spec == ['SHORT'] and math.isfinite(constant) and math.trunc(constant) == 32767:
-            complete, uninitialized = False, True
-        constant = UNKNOWN
+    elif spec and spec[0] in INTEGER_DOMAINS and (type(constant) is float or value.spec == ['REAL']):
+        if spec == ['SHORT'] and type(constant) is float and math.isfinite(constant) and math.trunc(constant) == 32767:
+            return Value(complete=False, spec=spec, uninitialized=True)
+        return _real_integral_storage_facts(spec, value) or Value(complete=False, spec=spec)
     if spec == ['SHORT'] and constant == 32767:
         complete, uninitialized = False, True
     bounds = value.integer_bounds
@@ -610,6 +667,8 @@ def _proven_scalar_cast(expected, actual, source, *, tick):
         return _cast_scalar(expected, actual, source)
 
     spec = list(expected)
+    if actual == rt.REAL and expected[0] in INTEGER_DOMAINS:
+        return _real_integral_storage_facts(spec, source)
     choices = scalar_options(source)
     if choices:
         tick(len(choices))
@@ -628,9 +687,7 @@ def _proven_scalar_cast(expected, actual, source, *, tick):
     if expected[0] == actual[0] == 'STRING':
         # Initialized STRING storage is ASCII. A capacity change can truncate it.
         return Value(spec=spec)
-    if actual == ('REAL',) and expected[0] in INTEGER_DOMAINS:
-        bounds = real_value_bounds(source)
-    elif actual[0] in INTEGER_DOMAINS and (expected[0] in INTEGER_DOMAINS or expected == ('REAL',)):
+    if actual[0] in INTEGER_DOMAINS and (expected[0] in INTEGER_DOMAINS or expected == rt.REAL):
         bounds = integer_value_bounds(source)
     else:
         return None

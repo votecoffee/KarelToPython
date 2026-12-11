@@ -95,7 +95,7 @@ from .input_value_conversions import (
     BOUNDED_TEXT_BUILTINS, INTEGER_DOMAINS, MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
     array_dimensions as _array_dimensions,
     array_prefix_addresses, array_prefix_values, bounded_operator_result, convert_value_facts, detached_facts,
-    bounded_text_builtin_choices, editable_aggregate_fields, evaluated_scalar_builtin,
+    bounded_numeric_builtin_result, bounded_text_builtin_choices, editable_aggregate_fields, evaluated_scalar_builtin,
     integer_value_bounds, materialized_value, merge_position_bases, merge_scalar_choices, operand_cases,
     position_basis_paths, real_value_bounds,
     scalar_options, stored_value as _stored_value,
@@ -2021,6 +2021,10 @@ class _Analyzer(TeachDiscovery):
 
     def stored(self,loc,value,leaves,node):
         stored=_stored_value(loc.spec,value)
+        if (self.private_record_owners is not None and loc.spec[0] in INTEGER_DOMAINS
+                and (value.spec == ['REAL'] or type(value.constant) is float)
+                and not (stored.complete or stored.uninitialized)):
+            raise _TaskOrderUnknown()
         if not value.complete and self.copy_requires_complete(loc.spec,value.spec):
             self.unresolved_at('conversion-value','Converted value requires complete source data: '+loc.path,node)
             return _Value(complete=False,spec=loc.spec)
@@ -2497,6 +2501,9 @@ class _Analyzer(TeachDiscovery):
             return bounded_operator_result(name, values) or _Value()
         try:
             if has_unknown:
+                numeric = bounded_numeric_builtin_result(name, values, node.get('line'))
+                if numeric is not None:
+                    return numeric
                 choices = bounded_text_builtin_choices(name, tuple(scalar_options(value) for value in values),
                                                        node.get('line'))
             elif any(type(value) not in (bool, int, float, str)
@@ -12397,7 +12404,10 @@ class _Analyzer(TeachDiscovery):
         if value.uninitialized:
             raise _TaskOrderUnknown()
         if value.constant is UNKNOWN:
-            return _stored_value(spec, value)
+            stored = _stored_value(spec, value)
+            if value.spec == ['REAL'] and spec[0] in INTEGER_DOMAINS and not stored.complete:
+                raise _TaskOrderUnknown()
+            return stored
         target, raw, line = tuple(spec), value.constant, node.get('line')
         try:
             with rt._numeric_scope('pythonic'):

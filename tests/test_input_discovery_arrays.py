@@ -232,10 +232,18 @@ class ArrayMetadataAndReturnDiscoveryTests(unittest.TestCase):
         self.assertTrue(report['complete'], report['unresolved'])
         self.assertEqual(names(report), {('variable', 'AGAIN'): 'required', ('variable', 'X'): 'conditional'})
 
-    def test_scalar_result_coercion_cannot_hide_a_reachable_branch(self):
-        report,_=scan('IF make()=1 THEN n=x ELSE n=y ENDIF',routines='ROUTINE make:INTEGER BEGIN RETURN 1.9 END make')
-        self.assertEqual(names(report),{('variable','X'):'conditional',('variable','Y'):'conditional'})
-        self.assertTrue(report['complete'])
+    def test_scalar_result_coercion_resolves_only_proven_branches(self):
+        for source, expected in (
+            ('1.9', {('variable', 'X'): 'required'}),
+            ('2.9', {('variable', 'Y'): 'required'}),
+            ('(selector AND 1)+1.9', {('variable', 'SELECTOR'): 'required',
+                                     ('variable', 'X'): 'conditional', ('variable', 'Y'): 'conditional'}),
+        ):
+            with self.subTest(source=source):
+                report, _ = scan('IF make()=1 THEN n=x ELSE n=y ENDIF', decl='n,x,y,selector:INTEGER',
+                                 routines=f'ROUTINE make:INTEGER BEGIN RETURN {source} END make')
+                self.assertEqual(names(report), expected)
+                self.assertTrue(report['complete'], report['unresolved'])
 
     def test_discovery_has_no_runtime_or_target_execution_and_does_not_mutate_contract(self):
         source=(ROOT/'examples/array_formal_forwarding.kl').read_text(encoding='utf-8')
