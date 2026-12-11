@@ -9952,6 +9952,96 @@ class SavedProjectTests(unittest.TestCase):
                     names = set(results['context']['files'])
                     self.assertEqual(names, ({source, target} if keeps_source else {target}) if choose else set())
 
+    def test_linked_file_cursor_services_keep_handle_and_status_across_operand_pauses(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', "OPEN FILE streams[1]('RB','data') OPEN FILE streams[2]('RB','other') "
+                     'slot=1 status[1]=97 remaining[1]=91 remaining[2]=93 '
+                     'SET_FILE_POS(streams[slot],(1+seek_pos())-1,status[slot]) '
+                     'BYTES_AHEAD(streams[1],remaining[1+output_offset()],check_status) '
+                     'READ streams[1](result) other_pos=GET_FILE_POS(streams[2]) '
+                     'CLOSE FILE streams[1] CLOSE FILE streams[2]',
+            'VAR streams:ARRAY[2] OF FILE status,remaining:ARRAY[2] OF INTEGER '
+            'slot,check_status,result,other_pos:INTEGER near,first:BOOLEAN',
+            'ROUTINE seek_pos:INTEGER BEGIN slot=2 IF near THEN PAUSE RETURN 4 ELSE PAUSE RETURN 8 ENDIF END seek_pos '
+            'ROUTINE output_offset:INTEGER BEGIN IF first THEN PAUSE RETURN 0 ELSE PAUSE RETURN 1 ENDIF END output_offset',
+        )
+        files = {'data': {'hex': '0b0000001600000021000000'}, 'other': {'hex': '4d000000'}}
+        for near, first in ((True, False), (False, True)):
+            with self.subTest(near=near, first=first):
+                doc_path = self.folder / f'paused-seek-{near}.run.json'
+                doc = create_project_document([main, child], doc_path, entry='MAIN', discover=True, context={
+                    'files': files, 'variables': [
+                        dict(program='CHILD', path='NEAR', type='BOOLEAN', value=near),
+                        dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first),
+                    ],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation',
+                                  'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['FIRST', 'NEAR'])
+                outcome = runner.run_document(doc_path)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                values = outcome['programs']['CHILD']['values']
+                self.assertEqual((values['STATUS'], values['CHECK_STATUS'], values['OTHER_POS']), ([97, 0], 0, 0))
+                self.assertEqual((values['REMAINING'], values['RESULT']), ([91, 8], 22) if near else ([4, 93], 33))
+
+    def test_linked_rejected_seek_keeps_cursor_after_paused_offset(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', "OPEN FILE stream('RB','data') SET_FILE_POS(stream,4,s) "
+                     'SET_FILE_POS(stream,target_pos(),s) cursor=GET_FILE_POS(stream) '
+                     'READ stream(result) CLOSE FILE stream',
+            'VAR stream:FILE allowed:BOOLEAN s,cursor,result:INTEGER',
+            'ROUTINE target_pos:INTEGER BEGIN IF allowed THEN PAUSE RETURN 8 ELSE PAUSE RETURN -2 ENDIF END target_pos',
+        )
+        target = self.folder / 'paused-invalid-seek.run.json'
+        doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+            'files': {'data': {'hex': '0b0000001600000021000000'}},
+            'variables': [dict(program='CHILD', path='ALLOWED', type='BOOLEAN', value=False)],
+        })
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        outcome = runner.run_document(target)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        values = outcome['programs']['CHILD']['values']
+        self.assertEqual((values['S'], values['CURSOR'], values['RESULT']), (2, 4, 22))
+
+    def test_linked_file_attribute_keeps_closed_handle_through_paused_value(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', "slot=1 SET_FILE_ATR(streams[slot],ATR_EOL,terminator()) "
+                     "SET_FILE_ATR(streams[2],ATR_REVERSE) OPEN FILE streams[1]('WO','text') "
+                     "OPEN FILE streams[2]('WB','binary') WRITE streams[1]('X',CR) WRITE streams[2](258::2) "
+                     'CLOSE FILE streams[1] CLOSE FILE streams[2]',
+            'VAR streams:ARRAY[2] OF FILE slot:INTEGER pipe:BOOLEAN',
+            'ROUTINE terminator:INTEGER BEGIN slot=2 IF pipe THEN PAUSE RETURN 124 ELSE PAUSE RETURN 58 ENDIF END terminator',
+        )
+        for pipe, ending in ((True, b'|'), (False, b':')):
+            with self.subTest(pipe=pipe):
+                target = self.folder / f'paused-file-attribute-{pipe}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'files': {}, 'variables': [dict(program='CHILD', path='PIPE', type='BOOLEAN', value=pipe)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['PIPE'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['context']['files'], {
+                    'text': {'hex': (b'X' + ending).hex()}, 'binary': {'hex': '0102'},
+                })
+
     def test_linked_wildcard_copy_keeps_sampled_source_through_paused_destination(self):
         main = self.module(
             'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",

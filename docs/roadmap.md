@@ -57,8 +57,10 @@ slices exchange numeric and string register state with the parent.
 Queue, bank, and named FILE calls share staged argument capture. Checked
 pauses can resume integral calls nested in expressions and ordinary service
 output subscripts, and STRING or BOOLEAN arguments to named FILE services.
-Extend checked plans to other service families and broaden continuation
-support for additional operand types and storage references.
+FILE handle procedures share operand capture and keep their selected
+descriptor across pauses in later inputs or outputs. Extend checked
+plans to other service families and broaden continuation support for
+additional operand types and storage references.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused

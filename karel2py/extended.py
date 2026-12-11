@@ -10,6 +10,7 @@ import re
 import fnmatch
 import inspect
 from .file_io import (
+    DEFAULT_FILE_ATTRIBUTE_VALUE, FILE_HANDLE_SIGNATURES,
     FILE_READ_TIMEOUT_STATUS, FILE_TIMEOUT_ATTRIBUTE, MAX_FILE_TIMEOUT_MS, FileHandle,
     binary_format, binary_read_fields, file_piece, file_read, set_file_attribute,
 )
@@ -159,8 +160,7 @@ PROCEDURES = {
     'INTSCT_VL_PL': (arg('VIEW_LINES'),arg('POSE'),arg('POINT_PATH','r'),OI),
     **NAMED_FILE_SIGNATURES,
     **QUEUE_SIGNATURES,
-    'SET_FILE_POS': (arg('FILE'),I,OI), 'BYTES_AHEAD': (arg('FILE'),OI,OI),
-    'SET_FILE_ATR': (arg('FILE'),I,I), 'CLR_IO_STAT': (arg('FILE'),),
+    **FILE_HANDLE_SIGNATURES,
     'XML_ADDTAG': (arg('FILE'),S,I,B,I,OI), 'XML_REMTAG': (arg('FILE'),S,OI),
     'XML_SCAN': (arg('FILE'),OS,OI,OI,OI),
     'XML_GETDATA': (arg('FILE'),OI,arg('STRING_ARRAY','r'),arg('STRING_ARRAY','r'),OS,arg('BOOLEAN','o'),OI),
@@ -252,7 +252,7 @@ def variable_write_call(name,arguments=()):
 def signature_for(name,arity):
     """Match explicit source arguments, including omitted group/reference slots."""
     signature=PROCEDURES.get(name,FUNCTIONS.get(name,((),None))[0])
-    if name in OPTIONAL_REFERENCE and arity==len(signature)-1: return signature[:-1]
+    if (name in OPTIONAL_REFERENCE or name == 'SET_FILE_ATR') and arity==len(signature)-1: return signature[:-1]
     if name in OPTIONAL_PATH_NODE:
         if arity==len(signature)-1:return (*signature[:-2],signature[-1])
         if arity==len(signature)+1:return (*signature,B)
@@ -2700,7 +2700,8 @@ class ExecutionContext:
         if name in OPTIONAL_PATH_NODE:signature=signature_for(name,len(args))
         if name in OPTIONAL_REFERENCE and len(args)==len(signature)-1: signature=signature[:-1]
         elif name=='COPY_PATH' and len(args)==len(signature)-1:args.append(False)
-        elif name in OPTIONAL_LAST and len(args)==len(signature)-1: args.append(None if name in {'MOTION_CTL','CURPOS','CURJPOS','CNV_CNF_STRG','CHECK_EPOS'}|TPE_OPTIONAL_GROUP|POSITION_OPTIONAL_GROUP else 0 if name in ('SET_FILE_ATR','CREATE_VAR') else 1)
+        elif name=='SET_FILE_ATR' and len(args)==len(signature)-1:args.append(DEFAULT_FILE_ATTRIBUTE_VALUE)
+        elif name in OPTIONAL_LAST and len(args)==len(signature)-1: args.append(None if name in {'MOTION_CTL','CURPOS','CURJPOS','CNV_CNF_STRG','CHECK_EPOS'}|TPE_OPTIONAL_GROUP|POSITION_OPTIONAL_GROUP else 0 if name=='CREATE_VAR' else 1)
         if name in OPTIONAL_GROUP and len(args)==len(signature)-1:
             group=rt.task_root(state).robot_group
             args.insert(OPTIONAL_GROUP[name],1 if group is None else group)

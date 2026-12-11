@@ -134,6 +134,13 @@ while the call retains earlier file names, patterns, and handles. File
 operations validate the completed arguments before publishing a directory
 page, comparison report, or batch mutation.
 
+FILE handle procedures share the service operand capture step and retain
+the selected descriptor while later inputs or writable outputs pause.
+Discovery checks cursor operations against the descriptor after argument
+capture. The compiler records the supplied operands of `SET_FILE_ATR`
+and discovery also accepts earlier contracts that include its defaulted
+value slot. Runtime and discovery share that default.
+
 For behavior-preserving moves, compare generated Python, diagnostics, source
 maps, and report content at a fixed version. Run the tests for the affected
 passes and the authored examples that exercise their interfaces. Runtime and
