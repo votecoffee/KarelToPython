@@ -2221,6 +2221,104 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 report = doc['inputs']['template']['discovery']
                 self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
 
+    def test_pause_wait_enters_computed_using_from_a_returned_path(self):
+        types = ('TYPE row_t=STRUCTURE tally:INTEGER seen:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t PATHHEADER=row_t bank_t=ARRAY[2] OF route_t ')
+        cases = (
+            ('returned-header', 'build()', False, 'RETURN source', ''),
+            ('zero-header', 'build()[0]', False, 'RETURN source', ''),
+            ('by-value-header', 'build((source))', False, 'RETURN incoming', ''),
+            ('read-only-reference', 'build(source)', False, 'RETURN incoming', ''),
+            ('copied-node', 'build()[1]', False, 'COPY_PATH(source,0,0,made,st,FALSE) RETURN made', ''),
+            ('assigned-header', 'build()', False, 'made=source RETURN made', ''),
+            ('locally-edited-node', 'build()[1]', False,
+             'seed.tally=19 seed.seen=5 APPEND_NODE(made,seed,st) seed.tally=7 '
+             'INSERT_NODE(made,1,seed,st) DELETE_NODE(made,2,st) '
+             'IF PATH_LEN(made)=1 THEN made[1].tally=1 ENDIF RETURN made', ''),
+            ('linked-bank-header', 'build()[slot]', True,
+             'bank[2].tally=2 bank[2].seen=5 RETURN bank', 'slot=2 '),
+        )
+        for label, selector, linked, builder, initial in cases:
+            with self.subTest(label=label):
+                number = 3 if linked else 2
+                if linked:
+                    library = self.module(
+                        'LIB', declarations=types + 'VAR spare:INTEGER',
+                        routines=f'ROUTINE build:bank_t VAR bank:bank_t BEGIN {builder} END build',
+                    )
+                    routine = 'ROUTINE build:bank_t FROM LIB'
+                elif label in ('by-value-header', 'read-only-reference'):
+                    routine = f'ROUTINE build(incoming:route_t):route_t BEGIN {builder} END build'
+                else:
+                    routine = f'ROUTINE build:route_t VAR made:route_t seed:row_t st:INTEGER BEGIN {builder} END build'
+                request = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)"
+                child_prefix = ''
+                if linked:
+                    request += " WAIT FOR PAUSE PROGRAM[3] prior=published CONT_TASK('CHILD',s)"
+                    child_prefix = "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                main = self.module(
+                    'MAIN', f'{initial}source.tally=1 source.seen=7 APPEND_NODE(source,s) '
+                            f'source[1].tally=1 source[1].seen=9 {request} '
+                            f'USING {selector} DO tally=tally+1 WAIT FOR PAUSE PROGRAM[EVAL(tally)] '
+                            'seen=published saved=seen final_no=tally ENDUSING '
+                            f"IF (source.tally<>1) OR (source[1].seen<>9) OR (saved<>42) OR (final_no<>{number}) "
+                            "THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    types + 'VAR source:route_t slot,published,prior,saved,final_no,bad,unused,s:INTEGER',
+                    routine,
+                )
+                child = self.module('CHILD', child_prefix + "SET_VAR(e,'MAIN','published',42,s) PAUSE",
+                                    'VAR e,s:INTEGER')
+                target = self.folder / f'computed-path-result-wait-{label}.run.json'
+                modules = [main, library, child] if linked else [main, child]
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * (2 if linked else 1))
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SAVED'], values['FINAL_NO']), (42, number))
+                if linked:
+                    self.assertEqual(values['PRIOR'], 21)
+                self.assertEqual(values['SOURCE'], {'data': {'TALLY': 1, 'SEEN': 7},
+                                                    'nodes': [{'TALLY': 1, 'SEEN': 9}]})
+
+    def test_pause_wait_rejects_shared_or_effectful_computed_path_captures(self):
+        types = ('TYPE row_t=STRUCTURE tally:INTEGER ENDSTRUCTURE empty_t=PATH NODEDATA=row_t '
+                 'route_t=PATH NODEDATA=row_t PATHHEADER=row_t ')
+        cases = (
+            ('shared-source', 'build()', 'RETURN source', "SET_VAR(e,'MAIN','source',incoming,s) "),
+            ('shared-topology-query', 'build()', 'made.tally=2+PATH_LEN(empty_source) RETURN made',
+             "APPEND_NODE(other,s) SET_VAR(e,'MAIN','empty_source',other,s) "),
+            ('shared-empty-snapshot', 'build()[1]',
+             'COPY_PATH(empty_source,0,0,empty_local,st) made.tally=2 '
+             'IF st=0 THEN APPEND_NODE(made,st) ENDIF RETURN made',
+             "SET_VAR(e,'MAIN','empty_source',other,s) "),
+            ('caller-path-edit', 'build(source)', 'APPEND_NODE(source_ref,st) RETURN source_ref', ''),
+            ('caller-path-replace', 'build()', 'source=made RETURN source', ''),
+            ('caller-status-write', 'build()', 'APPEND_NODE(made,s) RETURN made', ''),
+            ('explicit-conversion', 'build()', 'COPY_PATH(source,0,0,made,st,TRUE) RETURN made', ''),
+            ('missing-returned-node', 'build()[2]', 'APPEND_NODE(made,st) RETURN made', ''),
+        )
+        for label, selector, builder, child_write in cases:
+            with self.subTest(label=label):
+                parameter = '(source_ref:route_t)' if label == 'caller-path-edit' else ''
+                routine = (f'ROUTINE build{parameter}:route_t VAR made:route_t empty_local:empty_t st:INTEGER '
+                           f'BEGIN {builder} END build')
+                main = self.module(
+                    'MAIN', "source.tally=2 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING {selector} DO WAIT FOR PAUSE PROGRAM[2] ENDUSING',
+                    types + 'VAR source:route_t empty_source:empty_t s:INTEGER',
+                    routine,
+                )
+                child = self.module('CHILD', child_write + 'PAUSE',
+                                    types + 'VAR incoming:route_t other:empty_t e,s:INTEGER')
+                target = self.folder / f'unproved-computed-path-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
     def test_pause_wait_keeps_new_using_with_unsafe_captures_unresolved(self):
         cases = (
             ('different-records', 'IF choose THEN slot=1 ELSE slot=2 ENDIF USING rows[slot]',

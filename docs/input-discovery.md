@@ -157,12 +157,16 @@ in-scope pause wait and subsequent statements. Feasible paths must
 capture the same borrowed storage. A computed copy can hold different
 values along those paths. Checked record-returning routines can build
 the copy using private inputs and their own local storage. `VEC` and `POS`
-constructors can also supply the copy. Discovery restores enclosing
+constructors can also supply the copy. A checked PATH result can supply
+its header or a selected node, including from a returned PATH array.
+A builder can edit local PATH storage and copy records with matching
+layouts while checking the source topology. Discovery restores enclosing
 bindings and discards temporary records at scope exit, including on an
-early `RETURN`. It retains a live PATH node if its position shifts.
-Shared accesses while the child runs, writes from a capture routine to
-caller storage, resource-bearing bindings, detached PATH records, and
-unresolved PATH topology can still prevent the proof.
+early `RETURN`. It retains a live borrowed PATH node if its position shifts.
+Shared topology or other shared accesses while the child runs, writes
+from a capture routine to caller storage, conversion flags on PATH
+operations in the builder, and unresolved record selections still
+prevent the proof.
 A child launched already paused stays parked while the caller completes
 the call or loop and prepares the wait.
 A final resume inside nested procedures can follow a checked child to

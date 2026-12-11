@@ -1324,6 +1324,8 @@ class _Analyzer(TeachDiscovery):
     def can_publish_path(self, loc, flow, conditional, *, argument_edit=False):
         if loc is None or not self.definite_path_effect(flow, conditional):
             return False
+        if self.private_record_owners is not None:
+            return loc.kind == 'local' and loc.owner in self.private_record_owners
         if self.checked_child_segment and loc.kind == 'variable' and loc.owner == self.task_roots[-1]:
             return True
         if not self.frames:
@@ -1544,7 +1546,16 @@ class _Analyzer(TeachDiscovery):
         kind = 'created-header' if index == 0 else 'created-node'
         return self.child(loc, kind, -origin, node) if origin < 0 else self.child(loc, 'index', origin, node)
 
+    def check_record_capture_path(self, path):
+        if self.private_record_owners is not None:
+            shared = self.shared_named_storage()
+            if (path.kind not in ('local', 'variable')
+                    or path.key in shared.paths or shared.whole_path_member(path.key)):
+                raise _TaskOrderUnknown()
+
     def known_path_count(self, loc, flow, conditional):
+        if loc is not None and self.private_record_owners is not None:
+            self.check_record_capture_path(loc)
         if loc is None or flow.opaque or flow.path_shape_unknown or conditional or None in flow.path_orders:
             return None
         if loc.key in flow.path_orders:
@@ -2015,11 +2026,15 @@ class _Analyzer(TeachDiscovery):
                 flow.changed_path_aggregates = {old for old in flow.changed_path_aggregates
                                                 if old[:3] != key[:3] or old[3][:len(loc.parts)] != loc.parts}
 
+    def check_record_capture_write(self, loc):
+        if self.private_record_owners is not None:
+            if (loc is None or loc.kind != 'local' or loc.owner not in self.private_record_owners
+                    or not (task_data_storage(loc.root_spec) or path_task_storage(loc.root_spec))):
+                raise _TaskOrderUnknown()
+
     def write(self, loc, value, flow, node, *, definite=True, track_path_storage=True, shaped_record=False):
         if self.private_record_owners is not None:
-            if (loc is None or loc.kind != 'local' or not task_data_storage(loc.root_spec)
-                    or loc.owner not in self.private_record_owners):
-                raise _TaskOrderUnknown()
+            self.check_record_capture_write(loc)
         if loc is None:
             flow.select_sources.clear()
             flow.path_shape_unknown = True
@@ -3094,6 +3109,7 @@ class _Analyzer(TeachDiscovery):
             has_header = source.spec[2] is not None
             records = [source.path_records[index if has_header else index - 1] for index in selected]
             return records if not require_storage or all(record.complete for record in records) else None
+        self.check_record_capture_path(source)
         values = []
         for index in selected:
             loc = (self.retired_path_child(source, index, node, flow, archived) if archived is not None
@@ -9590,19 +9606,29 @@ class _Analyzer(TeachDiscovery):
                 if type(first.constant) is not int or type(last.constant) is not int:
                     raise _TaskOrderUnknown()
                 convert = flags[0].constant if flags else False
+                self.check_record_capture_path_edit(target, status, convert)
                 arguments = (source, first.constant, last.constant, target, status, convert)
                 self.apply_path_copy(node, arguments, pending.source_generation, flow, False, staged=True)
             else:
                 by_role = dict(zip(pending.signature, operands, strict=True))
                 bound = by_role.get(('i', 'INTEGER'))
                 flag = by_role.get(('i', 'BOOLEAN'))
+                target, status = by_role['r', 'PATH'], by_role['o', 'INTEGER']
+                convert = flag.constant if flag is not None else None
+                self.check_record_capture_path_edit(target, status, convert)
                 self.apply_path_edit(
-                    node, by_role['r', 'PATH'], bound.constant if bound is not None else None,
-                    by_role.get(('i', 'PATH_NODE')), by_role['o', 'INTEGER'],
-                    flag.constant if flag is not None else None, flow, False,
+                    node, target, bound.constant if bound is not None else None,
+                    by_role.get(('i', 'PATH_NODE')), status, convert, flow, False,
                 )
         if flow.opaque or flow.stopped:
             raise _TaskOrderUnknown()
+
+    def check_record_capture_path_edit(self, target, status, convert):
+        if self.private_record_owners is not None:
+            self.check_record_capture_write(target)
+            self.check_record_capture_write(status)
+            if convert is not None and convert is not False:
+                raise _TaskOrderUnknown()
 
     def capture_task_read_leaves(self, blocks, records, flow, *, record_field=None):
         leaves = []
@@ -10440,6 +10466,7 @@ class _Analyzer(TeachDiscovery):
     def finish_task_path_assignment(self, blocks, flow, loc, selection):
         assignment = selection.consumer
         node, value = assignment.node, selection.assignment
+        self.check_record_capture_write(loc)
         if not path_task_storage(loc.spec) or value is None:
             raise _TaskOrderUnknown()
         scalar = loc.spec[0] == 'PATH'

@@ -560,7 +560,7 @@ def _selector_routine_operands(scope, routine, tick, *, private_record=False):
         tick()
         statement = statements.pop()
         kind, args = statement['kind'], statement['args']
-        if private_record and kind not in ('assign', 'if', 'select', 'return') and kind not in STRUCTURED_LOOPS:
+        if private_record and kind not in ('assign', 'call', 'if', 'select', 'return') and kind not in STRUCTURED_LOOPS:
             return None
         if kind == 'assign':
             target, source = args
@@ -572,7 +572,7 @@ def _selector_routine_operands(scope, routine, tick, *, private_record=False):
                 continue
             spec = scope.reference_schema(target, staged=True)
             if path_task_storage(spec) or queue_task_storage(spec):
-                if private_record:
+                if private_record and not path_task_storage(spec):
                     return None
                 source_spec = _selector_collection_value(scope, source)
                 target_dims, target_cell = array_dimensions(spec)
@@ -896,7 +896,10 @@ def _checked_selector_expression(entry, linked_plans, expression, tick, *, named
         pending.extend((scope, operand, False, active) for operand in node['args'])
         if interface is None:
             if private_record:
-                if procedure or name not in CONSTANT_BUILTINS and name not in ('POS', 'VEC'):
+                if procedure:
+                    if not (selector_path_edit(scope, node) or _selector_path_copy(scope, node)):
+                        return False
+                elif name not in CONSTANT_BUILTINS and name not in ('POS', 'VEC') and not _selector_path_query(scope, node):
                     return False
                 continue
             if procedure:
@@ -917,8 +920,9 @@ def _checked_selector_expression(entry, linked_plans, expression, tick, *, named
         if procedure != (result is None) or result is not None and not file_selector_result(result):
             return False
         formals, passing = routine['parameters'], node.get('passing', ())
-        if private_record and (procedure or not task_data_storage(result)
-                               or any(not task_data_storage(spec) for spec in routine['types'].values())):
+        if private_record and (procedure or any(
+                not (task_data_storage(spec) or path_task_storage(spec))
+                for spec in (result, *routine['types'].values()))):
             return False
         if len(formals) != len(passing) or any(
                 not (file_selector_result(spec) or mode == 'reference' and file_task_storage(spec))
