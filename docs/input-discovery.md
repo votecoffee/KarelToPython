@@ -98,9 +98,14 @@ Checked `IF` and `SELECT` blocks can also prepare the wait. Discovery
 checks the predicates, selector, and every CASE label, then follows the
 reachable assignments until every path identifies the requested child.
 Private `FOR` loops over ordinary scalar counters, `WHILE` loops, and
-`REPEAT` loops without `EVAL` captures can prepare the wait when they finish
-within 32 iterations. A `FOR` evaluates its final bound after assigning the
-initial counter value, and clears the counter on exit even with zero iterations.
+`REPEAT` loops can prepare the wait when they finish within 32 iterations. A
+`FOR` evaluates its final bound after assigning the initial counter value and
+clears the counter on exit even with zero iterations. After the first `REPEAT`
+body, discovery evaluates checked scalar `EVAL` operands in source order,
+including nested captures and captures the live test would short-circuit. It
+retains each path's samples for the rest of that activation, including samples
+used in subscripts. Aggregate captures, shared reads, and captures whose value
+or effects cannot be proved keep the handoff unresolved.
 For a child running toward an in-body pause, shared accesses, unsupported
 actions, or a request and wait separated by a loop or routine exit require review. Queue value assignments and by-value routine
 calls after the wait use the published state. Later waits can observe the

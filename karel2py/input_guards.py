@@ -124,7 +124,8 @@ def storage_projection(node, tick, max_depth, subscript_reads, *, allow_using=Fa
 
 
 def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, checked_routine=None,
-                      checked_projection=None, required=None, repeat_condition=False, short_circuits=None):
+                      checked_projection=None, required=None, repeat_condition=False, short_circuits=None,
+                      allow_samples=False):
     """Identify possible name reads and, when requested, unconditional reads."""
     names = {}
     pending = [(index, 0, True) for index in reversed(indices)]
@@ -153,6 +154,8 @@ def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, chec
             elif pure_builtins.get(value) != len(node['args']):
                 return None
             pending.extend((child, depth + 1, always) for child in reversed(node['args']))
+        elif kind == 'wait_sample' and allow_samples:
+            continue
         elif kind == 'repeat_eval' and repeat_condition:
             if node.get('capture_type') not in INDEX_SCALAR_TYPES:
                 return None

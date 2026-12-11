@@ -5772,13 +5772,47 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown() from None
 
     def task_handoff_loop_paths(self, node, cases, depth):
+        predicate, = node['args']
         repeat = node['kind'] == 'repeat'
-        expression = tuple(node['args'])
-        checked = self.task_guard_indices(expression)
-        if checked is None:
-            raise _TaskOrderUnknown()
         if repeat:
             cases = self.task_handoff_preparation_cases(node['body'], cases, depth=depth + 1)
+            tests = self.task_handoff_repeat_tests(predicate, cases)
+        else:
+            tests = ((predicate, cases),)
+        for test, paths in tests:
+            yield from self.task_handoff_loop_test_paths(node, test, paths, depth, repeat=repeat)
+
+    def task_handoff_repeat_tests(self, predicate, cases):
+        captures, live = repeat_capture_parts(predicate, self.tick)
+        if not captures:
+            yield predicate, cases
+            return
+        sampled = [((), branch, required) for branch, required in cases]
+        # EVAL operands run after the first body, before the live Boolean test.
+        for capture in captures:
+            if capture.get('capture_type') not in INDEX_SCALAR_TYPES:
+                raise _TaskOrderUnknown()
+            operand, = capture['args']
+            next_paths = []
+            for samples, branch, required in sampled:
+                expression = (bind_repeat_samples(operand, samples, self.tick),)
+                checked = self.task_guard_indices(expression, allow_samples=True)
+                for (value,), candidate, observed in self.task_handoff_expression_paths(
+                        expression, checked, [(branch, required)]):
+                    if value.constant is UNKNOWN:
+                        raise _TaskOrderUnknown()
+                    next_paths.append(((*samples, value), candidate, observed))
+                    if len(next_paths) > MAX_SERVICE_CASES:
+                        raise _TaskOrderUnknown()
+            sampled = next_paths
+        for samples, branch, required in sampled:
+            yield bind_repeat_samples(live, samples, self.tick), [(branch, required)]
+
+    def task_handoff_loop_test_paths(self, node, predicate, cases, depth, *, repeat):
+        expression = (predicate,)
+        checked = self.task_guard_indices(expression, allow_samples=repeat)
+        if checked is None:
+            raise _TaskOrderUnknown()
         for iterations in range(int(repeat), MAX_LOOP_ITERATIONS + 1):
             self.tick()
             continuing = []
@@ -6475,7 +6509,7 @@ class _Analyzer(TeachDiscovery):
                 return number if value == '+' else -number
         return UNKNOWN
 
-    def task_guard_indices(self, indices, *, allow_using=False, port_scope=None):
+    def task_guard_indices(self, indices, *, allow_using=False, port_scope=None, allow_samples=False):
         calls, projections = {}, {}
 
         def check_projection(node, max_depth):
@@ -6510,7 +6544,7 @@ class _Analyzer(TeachDiscovery):
             reads = guard_index_names(
                 expressions, self.plan['routines'], SCALAR_PURE, tick=self.tick, max_depth=max_depth,
                 checked_routine=lambda call: check_routine(call, self.plan, ()),
-                checked_projection=check_projection, short_circuits=short_circuits)
+                checked_projection=check_projection, short_circuits=short_circuits, allow_samples=allow_samples)
             return (reads, bool(short_circuits)) if reads is not None else None
 
         def subscript_reads(node, max_depth):
@@ -6845,6 +6879,8 @@ class _Analyzer(TeachDiscovery):
                     raise _GuardReadPending(key, node)
                 raise _TaskOrderUnknown()
             return binding
+        if kind == 'wait_sample':
+            return value
         if kind == 'repeat_eval':
             if samples is None or id(node) not in samples:
                 raise _TaskOrderUnknown()

@@ -959,7 +959,6 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             ('shared-predicate', 'WHILE (shared_no=1) AND (counter<1) DO counter=counter+1 ENDWHILE '),
             ('loop-budget', 'FOR counter=1 TO 33 DO number=2 ENDFOR '),
             ('nonterminating', 'WHILE TRUE DO number=2 ENDWHILE '),
-            ('repeat-capture', 'REPEAT number=2 UNTIL EVAL(number)=2 '),
             ('reached-action', 'REPEAT DELAY 1 UNTIL TRUE '),
         )
         for label, preparation in cases:
@@ -970,6 +969,73 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     'VAR shared_no,counter,number,s:INTEGER',
                 )
                 target = self.folder / f'unsafe-handoff-loop-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                codes = [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']]
+                self.assertIn('condition-source', codes)
+
+    def test_repeat_captures_prepare_a_task_wait_once_per_activation(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        cases = (
+            ('after-first-body', 'number=0 REPEAT number=number+1 UNTIL number=EVAL(number+1) ', False),
+            ('nested', 'number=0 REPEAT number=number+1 UNTIL number=EVAL(EVAL(number)+1) ', False),
+            ('subscript', 'limits[2]=2 slot=0 number=0 REPEAT slot=slot+1 number=number+1 '
+                          'UNTIL number=limits[EVAL(slot+1)] ', False),
+            ('reentered', 'FOR pass_no=0 TO 1 DO number=0 REPEAT number=number+1 '
+                          'UNTIL number=EVAL(next_number(pass_no)) ENDFOR ', False),
+            ('correlated', 'IF choose THEN bias=1 ELSE bias=2 ENDIF limit=bias number=0 '
+                           'REPEAT limit=limit+1 number=number+1 UNTIL number=EVAL(limit) '
+                           'number=number-bias+1 ', True),
+            ('eager', 'number=0 REPEAT number=number+2 UNTIL (number=2) OR EVAL(choose) ', True),
+        )
+        for label, preparation, editable in cases:
+            for choose in (False, True) if editable else (False,):
+                with self.subTest(label=label, choose=choose):
+                    main = self.module(
+                        'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                                f"{preparation}WAIT FOR PAUSE PROGRAM[number] before=published "
+                                f"CONT_TASK('CHILD',s) {preparation}WAIT FOR PAUSE PROGRAM[number] after=published "
+                                "IF (before<>21) OR (after<>42) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                        'VAR limits:ARRAY[2] OF INTEGER choose:BOOLEAN '
+                        'number,slot,pass_no,bias,limit,published,before,after,bad,unused,s:INTEGER',
+                        'ROUTINE next_number(n:INTEGER):INTEGER BEGIN RETURN n+1 END next_number',
+                    )
+                    target = self.folder / f'capture-handoff-{label}-{choose}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('CHOOSE', 'required')] if editable else [])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['BEFORE'], values['AFTER'], values['NUMBER']), (21, 42, 2))
+
+    def test_repeat_captures_keep_unsafe_handoffs_unresolved(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','shared_no',4,s) PAUSE", 'VAR e,s:INTEGER',
+        )
+        effect = 'ROUTINE change_flag:BOOLEAN BEGIN calls=calls+1 RETURN TRUE END change_flag'
+        cases = (
+            ('shared-eager-capture', 'REPEAT number=2 UNTIL TRUE OR EVAL(shared_no=1) ', ''),
+            ('eager-domain-error', 'REPEAT number=2 UNTIL TRUE OR EVAL((1 DIV divisor)=1) ', ''),
+            ('over-budget', 'number=0 REPEAT number=number+1 UNTIL number=EVAL(-1) ', ''),
+            ('effectful-capture', 'REPEAT number=2 UNTIL TRUE OR EVAL(change_flag()) ', effect),
+        )
+        for label, preparation, routines in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "shared_no=1 divisor=0 calls=0 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f"{preparation}WAIT FOR PAUSE PROGRAM[number]",
+                    'VAR shared_no,divisor,calls,number,s:INTEGER',
+                    routines,
+                )
+                target = self.folder / f'unproved-capture-handoff-{label}.run.json'
                 doc = create_project_document([main, child], target, entry='MAIN', discover=True)
                 codes = [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']]
                 self.assertIn('condition-source', codes)
