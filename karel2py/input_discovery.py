@@ -607,6 +607,14 @@ class _PathOrder:
         return self.nodes[slot.position - 1] if 1 <= slot.position <= len(self.nodes) else None
 
 
+@dataclass(frozen=True, eq=False)
+class _JoinedPath:
+    """Identify a PATH published from several branches at one handoff."""
+
+    # An empty tuple means the joined state has an exact record order.
+    lengths: tuple[int, ...] = ()
+
+
 @dataclass
 class _Flow:
     defined: set = field(default_factory=set)
@@ -658,8 +666,7 @@ class _Flow:
     string_order_widths: dict = field(default_factory=dict)
     # After a label writes to the source, retain facts from before the write.
     select_sources: dict[object, _Location | _SelectSnapshot] = field(default_factory=dict)
-    # A joined whole-PATH replacement may prove lengths without record identities.
-    path_length_options: dict[tuple, tuple[int, ...]] = field(default_factory=dict)
+    joined_paths: dict[tuple, _JoinedPath] = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -674,14 +681,14 @@ class _Flow:
                      self.teach.copy(), self.scalar_choices.copy(), self.task_queues.copy(), self.task_file_outputs,
                      self.integer_bounds.copy(), self.string_exclusions.copy(), self.string_relations.copy(),
                      self.string_ranges.copy(), self.string_orders.copy(), self.string_order_widths.copy(),
-                     self.select_sources.copy(), self.path_length_options.copy())
+                     self.select_sources.copy(), self.joined_paths.copy())
 
     def take(self, other):
         self.handlers = other.handlers
         self.requested_tasks, self.paused_tasks = other.requested_tasks, other.paused_tasks
         self.task_order_unknown = other.task_order_unknown
         self.path_shape_unknown, self.path_orders = other.path_shape_unknown, other.path_orders
-        self.path_length_options = other.path_length_options
+        self.joined_paths = other.joined_paths
         self.defined,self.assigned,self.maybe,self.constants = other.defined,other.assigned,other.maybe,other.constants
         self.stopped,self.opaque = other.stopped,other.opaque
         self.uninitialized = other.uninitialized
@@ -876,9 +883,9 @@ def _merge(flows):
                  _merge_string_ranges(live, constants, choices), orders, widths,
                  {capture: source for capture, source in first.select_sources.items()
                   if all(flow.select_sources.get(capture) == source for flow in live[1:])},
-                 {key: lengths for key, lengths in first.path_length_options.items()
-                  if key in path_orders and path_orders[key] is None
-                  and all(flow.path_length_options.get(key) is lengths for flow in live[1:])})
+                 {key: joined for key, joined in first.joined_paths.items()
+                  if key in path_orders and all(flow.joined_paths.get(key) is joined
+                                               and flow.path_orders.get(key) == path_orders[key] for flow in live)})
 
 
 def _path_record_identity(part):
@@ -1039,7 +1046,7 @@ class _Analyzer(TeachDiscovery):
         flow.changed_path_aggregates.clear()
         flow.record_storage.clear()
         flow.path_orders = dict.fromkeys(flow.path_orders)
-        flow.path_length_options.clear()
+        flow.joined_paths.clear()
         flow.retired_paths.clear()
         flow.variable_entries.clear()
         flow.next_variable_entry = None
@@ -1529,8 +1536,9 @@ class _Analyzer(TeachDiscovery):
             return _Value(count, spec=['INTEGER'])
         if conditional or flow.opaque or flow.path_shape_unknown or flow.task_order_unknown or None in flow.path_orders:
             return None
-        lengths = flow.path_length_options.get(loc.key)
-        if lengths:
+        joined = flow.joined_paths.get(loc.key)
+        if joined is not None and joined.lengths:
+            lengths = joined.lengths
             choices = lengths if len(lengths) <= MAX_SCALAR_CHOICES else ()
             return _Value(spec=['INTEGER'], scalar_choices=choices, integer_bounds=(lengths[0], lengths[-1]))
         return None
@@ -1993,6 +2001,10 @@ class _Analyzer(TeachDiscovery):
             self.unresolved_at('variable-storage', 'Named aggregate write may detach borrowed fields: '+loc.path, node)
             self.opaque(flow)
             return
+        if flow.joined_paths:
+            # A field write can break the branch relationship without moving a node.
+            path_key = self.shared_named_storage().whole_path_key(loc.key)
+            flow.joined_paths.pop(path_key, None)
         self.update_record_storage(loc, value, flow, definite, shaped_record)
         if loc.spec[0] not in SCALARS and track_path_storage and not (definite and (value.complete or shaped_record)):
             dimensions, terminal = _array_dimensions(loc.root_spec)
@@ -2653,6 +2665,7 @@ class _Analyzer(TeachDiscovery):
                         order, nodes=nodes, detached=detached,
                         previous_max_size=max(order.previous_max_size, count), inserted=inserted,
                     )
+                    flow.joined_paths.pop(path.key, None)
                     self.write(status, _Value(0, spec=['INTEGER']), flow, node)
                     return _Value()
 
@@ -3066,7 +3079,7 @@ class _Analyzer(TeachDiscovery):
             header_generation = self.serial
         flow.path_orders[target.key] = _PathOrder(tuple(nodes), header, detached, self.serial, retired_slots,
                                                  header_generation=header_generation)
-        flow.path_length_options.pop(target.key, None)
+        flow.joined_paths.pop(target.key, None)
 
     def named_indexes_valid(self, spec, numbers, *, ending):
         """Use the runtime's ARRAY boundaries before following physical storage."""
@@ -5839,7 +5852,8 @@ class _Analyzer(TeachDiscovery):
             for key in shared.whole_paths.intersection(flow.path_orders):
                 order = flow.path_orders[key]
                 if order is None:
-                    if key not in flow.path_length_options:
+                    joined = flow.joined_paths.get(key)
+                    if joined is None or not joined.lengths:
                         raise _TaskOrderUnknown()
                     continue
                 if order.detached or order.retired_slots:
@@ -5859,10 +5873,10 @@ class _Analyzer(TeachDiscovery):
                 destination.path_orders[key] = source.path_orders[key]
             else:
                 destination.path_orders.pop(key, None)
-            if key in source.path_length_options:
-                destination.path_length_options[key] = source.path_length_options[key]
+            if key in source.joined_paths:
+                destination.joined_paths[key] = source.joined_paths[key]
             else:
-                destination.path_length_options.pop(key, None)
+                destination.joined_paths.pop(key, None)
         self.tick(len(source.record_storage) + len(destination.record_storage))
         destination.record_storage = {
             key: value for key, value in destination.record_storage.items() if not shared.whole_path_member(key)
@@ -5874,9 +5888,10 @@ class _Analyzer(TeachDiscovery):
 
     @staticmethod
     def task_shared_path_changed(key, left, right):
-        # Equal counts from a later replacement do not prove it is the same PATH.
-        return (left.path_orders.get(key) != right.path_orders.get(key)
-                or left.path_length_options.get(key) is not right.path_length_options.get(key))
+        order = left.path_orders.get(key)
+        # With only lengths, equality of the counts cannot establish identity.
+        return (order != right.path_orders.get(key)
+                or order is None and left.joined_paths.get(key) is not right.joined_paths.get(key))
 
     def shared_saved_path(self, location, flow):
         return (not (flow.opaque or flow.path_shape_unknown or flow.task_order_unknown)
@@ -7489,7 +7504,7 @@ class _Analyzer(TeachDiscovery):
             return _merge(outcomes)
         shared = self.shared_named_storage()
         replacements = {}
-        length_options = {}
+        summaries = {}
         node_maps = [{} for _ in outcomes]
         for key in sorted(shared.whole_paths, key=repr):
             self.tick(len(outcomes))
@@ -7510,12 +7525,13 @@ class _Analyzer(TeachDiscovery):
             lengths = tuple(sorted({len(order.nodes) for order in orders}))
             if len(lengths) > 1:
                 # Keep PATH_LEN usable while exact record lookup stays blocked.
-                length_options[key] = lengths
+                summaries[key] = _JoinedPath(lengths)
                 continue
             generation = self.serial + len(first.nodes) + 1
             nodes = tuple(-serial for serial in range(self.serial + 1, generation))
             self.serial = generation
             replacements[key] = replace(first, nodes=nodes, generation=self.serial)
+            summaries[key] = _JoinedPath()
             for mapping, order in zip(node_maps, orders, strict=True):
                 for old, new in zip(order.nodes, nodes, strict=True):
                     mapping[(*key[:3], (*key[3], ('created-node', -old)))] = ('created-node', -new)
@@ -7526,7 +7542,7 @@ class _Analyzer(TeachDiscovery):
             merge_inputs = [self.rebase_task_path_facts(flow, shared.whole_depths, mapping, replacements)
                             for flow, mapping in zip(outcomes, node_maps, strict=True)]
         joined = _merge(merge_inputs)
-        joined.path_length_options.update(length_options)
+        joined.joined_paths.update(summaries)
         return joined
 
     def rebase_task_path_facts(self, flow, depths, mapping, orders):
@@ -8184,15 +8200,16 @@ class _Analyzer(TeachDiscovery):
         unchanged_files = (same_handoff and shared.task_file_outputs is not None
                            and shared.task_file_outputs is suspension.flow.task_file_outputs)
         unchanged_paths = frozenset(
-            key for key, lengths in suspension.flow.path_length_options.items()
-            if same_handoff and shared.path_length_options.get(key) is lengths
+            key for key, joined in suspension.flow.joined_paths.items()
+            if same_handoff and shared.joined_paths.get(key) is joined
+            and not self.task_shared_path_changed(key, suspension.flow, shared)
         )
 
         def cases():
             for outcome in suspension.path_outcomes:
                 branch = outcome.flow.copy()
-                # The caller still has the exact length summary published by
-                # this suspension. Each branch can use its own record identities.
+                # When the caller still has the original shared state, recover
+                # the record identities and values for this particular branch.
                 retained_paths = frozenset(key for key in unchanged_paths if branch.path_orders.get(key) is not None)
                 self.refresh_task_shared(branch, shared, resumed=True, retained_paths=retained_paths)
                 if unchanged_files:
@@ -11390,7 +11407,7 @@ class _Analyzer(TeachDiscovery):
         flow.string_exclusions = {key: values for key, values in flow.string_exclusions.items() if key[1] != owner}
         flow.string_ranges = {key: bounds for key, bounds in flow.string_ranges.items() if key[1] != owner}
         flow.path_orders = {key: order for key, order in flow.path_orders.items() if key is None or key[1] != owner}
-        flow.path_length_options = {key: lengths for key, lengths in flow.path_length_options.items() if key[1] != owner}
+        flow.joined_paths = {key: joined for key, joined in flow.joined_paths.items() if key[1] != owner}
         flow.retired_paths = {key: order for key, order in flow.retired_paths.items() if key[0][1] != owner}
         flow.record_storage = {key: stored for key, stored in flow.record_storage.items() if key[1] != owner}
         flow.changed_path_aggregates = {key for key in flow.changed_path_aggregates if key[1] != owner}

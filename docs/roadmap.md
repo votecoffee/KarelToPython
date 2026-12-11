@@ -95,10 +95,12 @@ by node position. Reads retain the node facts common to the branches.
 When replacements contain different node counts, PATH_LEN retains the
 possible lengths across synchronized handoffs. Integer comparisons can
 rule out branches outside those choices. A child resuming from the same
-handoff can use its branch's exact PATH layout when the caller still has
-the original length summary. The resume also refreshes other shared
-storage from the caller. Caller record lookups still require proven
-positions, and live record references still require review.
+handoff can recover its branch's exact records whether the shared state
+holds a single layout or several possible lengths. A caller write to
+the PATH invalidates that recovery and the child uses the current shared
+state. The resume also refreshes other shared storage from the caller.
+Caller record lookups still require proven positions, and live record
+references still require review.
 Extend handoff tracking to model-backed conversions and additional
 resource-backed aggregates.
 Continue extracting service

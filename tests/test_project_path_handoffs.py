@@ -201,3 +201,48 @@ class SavedProjectPathHandoffTests(project_run_support.ProjectRunFixture):
                     values = outcome['programs']['MAIN']['values']
                     last = (77 if edit else 11) if first else 40
                     self.assertEqual((values['N'], values['SAMPLE']), (count, last + 9))
+
+    def test_resumed_child_keeps_equal_length_branch_values_until_parent_writes(self):
+        types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=node_t bank_t=ARRAY[2] OF route_t ')
+        for receiver, schema, edit in (
+            ('received', 'route_t', ''), ('received[2]', 'bank_t', ''),
+            ('received[2]', 'bank_t', 'assignment'), ('received[2]', 'bank_t', 'SET_VAR'),
+        ):
+            if edit == 'assignment':
+                parent_write = f'{receiver}[1].amount=77 changed=TRUE '
+            elif edit == 'SET_VAR':
+                parent_write = "SET_VAR(e,'','received[2,1].amount',77,s) changed=TRUE "
+            else:
+                parent_write = ''
+            main = self.module(
+                'MAIN', "changed=FALSE RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                        "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        f"n=PATH_LEN({receiver}) {parent_write}CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        "GET_VAR(e,'CHILD','last',sample,s) CONT_TASK('CHILD',s)",
+                types + f'VAR received:{schema} changed:BOOLEAN e,s,n,sample:INTEGER',
+            )
+            child = self.module(
+                'CHILD', "seed.amount=11 APPEND_NODE(origin,seed,s) "
+                         f"SET_VAR(e,'MAIN','{receiver}',build(),s) PAUSE "
+                         f"GET_VAR(e,'MAIN','{receiver}',chosen,s) GET_VAR(e,'MAIN','changed',edited,s) "
+                         "IF edited THEN expected=77 ENDIF "
+                         "last=chosen[1].amount IF last<>expected THEN bad=unused ENDIF PAUSE",
+                types + 'VAR origin,chosen:route_t seed:node_t first,edited:BOOLEAN e,s,last,expected,bad,unused:INTEGER',
+                'ROUTINE build:route_t BEGIN IF first THEN PAUSE expected=11 ELSE PAUSE expected=21 ENDIF '
+                'origin[1].amount=expected RETURN origin END build',
+            )
+            for first, original in ((True, 11), (False, 21)):
+                with self.subTest(receiver=receiver, edited=edit, first=first):
+                    target = self.folder / f'path-value-{schema}-{edit}-{first}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+                    self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                    outcome = runner.run_document(target)['results']
+                    self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                    values = outcome['programs']['MAIN']['values']
+                    self.assertEqual((values['N'], values['SAMPLE']), (1, 77 if edit else original))
