@@ -7423,7 +7423,8 @@ class _Analyzer(TeachDiscovery):
             self.plan, self.frames, self.task_blocks = caller_plan, caller_frames, caller_blocks
             self.required_input_observer = caller_observer
 
-        joined = _merge(outcomes)
+        merge_inputs = self.align_task_path_outcomes(outcomes, suspensions) if suspensions is not None else outcomes
+        joined = _merge(merge_inputs)
         self.merge_task_branch_queues(outcomes, joined)
         if joined.task_file_outputs is None:
             backend = getattr(self.saved_bindings, 'memory_files', None)
@@ -7437,6 +7438,72 @@ class _Analyzer(TeachDiscovery):
         self.require_task_branch_inputs(set.intersection(*required))
         flow.take(joined)
         return tuple(outcomes)
+
+    def align_task_path_outcomes(self, outcomes, suspensions):
+        """Align fresh whole-PATH replacements by position at a statement boundary."""
+        if any(cursor is not None and (cursor.path_outcomes or len(cursor.blocks) != 1
+                                      or not isinstance(cursor.blocks[0], tuple)) for cursor in suspensions):
+            return outcomes
+        if any(flow.paused_tasks or flow.retired_paths or flow.path_shape_unknown for flow in outcomes):
+            return outcomes
+        shared = self.shared_named_storage()
+        replacements = {}
+        node_maps = [{} for _ in outcomes]
+        for key in sorted(shared.whole_paths, key=repr):
+            self.tick(len(outcomes))
+            orders = [flow.path_orders.get(key) for flow in outcomes]
+            first = orders[0]
+            if first is None or any(order is None for order in orders) or all(order == first for order in orders):
+                continue
+            if first.detached or first.retired_slots or first.previous_max_size or first.inserted:
+                continue
+            self.tick(sum(len(order.nodes) for order in orders))
+            layout = replace(first, nodes=(), generation=0)
+            if any(len(order.nodes) != len(first.nodes) or any(origin >= 0 for origin in order.nodes)
+                   or replace(order, nodes=(), generation=0) != layout for order in orders):
+                continue
+            if (any(path == key for path, _ in self.pending_path_values)
+                    or any(True for _ in self.active_path_borrows(_Location(*key)))):
+                continue
+            generation = self.serial + len(first.nodes) + 1
+            nodes = tuple(-serial for serial in range(self.serial + 1, generation))
+            self.serial = generation
+            replacements[key] = replace(first, nodes=nodes, generation=self.serial)
+            for mapping, order in zip(node_maps, orders, strict=True):
+                for old, new in zip(order.nodes, nodes, strict=True):
+                    mapping[(*key[:3], (*key[3], ('created-node', -old)))] = ('created-node', -new)
+        if not replacements:
+            return outcomes
+        # Only the joined state gets new identities. Suspended branches retain
+        # their own facts until the next synchronized handoff.
+        return [self.rebase_task_path_facts(flow, shared.whole_depths, mapping, replacements)
+                for flow, mapping in zip(outcomes, node_maps, strict=True)]
+
+    def rebase_task_path_facts(self, flow, depths, mapping, orders):
+        def remap(key):
+            depth = depths.get(key[:3])
+            if depth is not None and len(key[3]) > depth:
+                parts = key[3]
+                node = mapping.get((*key[:3], parts[:depth + 1]))
+                if node is not None:
+                    return (*key[:3], (*parts[:depth], node, *parts[depth + 1:]))
+            return key
+
+        result = flow.copy()
+        result.path_orders.update(orders)
+        comparisons = chain.from_iterable(chain(flow.string_relations, flow.string_orders))
+        captured = (loc.key for loc in flow.select_sources.values() if isinstance(loc, _Location))
+        self.retire_scalar_facts(result, {key for key in chain(comparisons, captured) if remap(key) != key})
+        for field in ('defined', 'assigned', 'maybe', 'uninitialized', 'changed_path_aggregates'):
+            keys = getattr(result, field)
+            self.tick(len(keys))
+            setattr(result, field, {remap(key) for key in keys})
+        for field in ('constants', 'scalar_choices', 'integer_bounds', 'string_exclusions',
+                      'string_ranges', 'record_storage'):
+            facts = getattr(result, field)
+            self.tick(len(facts))
+            setattr(result, field, {remap(key): fact for key, fact in facts.items()})
+        return result
 
     def merge_task_branch_queues(self, outcomes, joined):
         queues = [flow.task_queues for flow in outcomes]
@@ -7976,9 +8043,12 @@ class _Analyzer(TeachDiscovery):
                     or not isinstance(target, _TaskServiceCall) or not target.captures_variable_source):
                 return False
             if not consumer.values:
-                return result_kind is None or result_kind == 'ARRAY' and queue_task_storage(result_spec)
-            # A checked queue array is already detached when its subscript runs.
-            return not needs_value_operand and isinstance(consumer.values[0], _TaskQueueValue)
+                return result_kind is None or result_kind == 'ARRAY' and (
+                    queue_task_storage(result_spec) or path_task_storage(result_spec))
+            # A checked collection array is already detached when its subscript runs.
+            value = consumer.values[0]
+            return not needs_value_operand and (isinstance(value, _TaskQueueValue) or (
+                isinstance(value, _Value) and path_task_storage(value.spec) and self.has_path_snapshot(value)))
         if isinstance(consumer, _TaskSelection):
             if needs_value_operand:
                 return False
@@ -7996,7 +8066,7 @@ class _Analyzer(TeachDiscovery):
             signature = consumer.signature
             index = 0 if consumer.key is None else len(consumer.values) + 1
         elif isinstance(consumer, _TaskServiceCall):
-            if consumer.captures_variable_source and queue_task_storage(result_spec):
+            if consumer.captures_variable_source and (queue_task_storage(result_spec) or path_task_storage(result_spec)):
                 return True
             signature, index = consumer.signature, len(consumer.actuals)
         elif isinstance(consumer, _TaskPathService):
