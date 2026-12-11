@@ -2092,6 +2092,135 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['MAIN']['values']['PUBLISHED'], 9)
 
+    def test_pause_wait_enters_using_with_a_private_computed_copy(self):
+        cases = (
+            ('value', 'snapshot((source))', False),
+            ('read-only-reference', 'snapshot(source)', False),
+            ('path-node-copy', 'snapshot((route[1]))', False),
+            ('linked-builder', 'snapshot((source))', True),
+        )
+        types = ('TYPE row_t=STRUCTURE tally:INTEGER seen:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t ')
+        for label, operand, linked in cases:
+            with self.subTest(label=label):
+                number = 3 if linked else 2
+                routine = 'ROUTINE snapshot(value:row_t):row_t BEGIN RETURN value END snapshot'
+                if linked:
+                    library = self.module(
+                        'LIB', declarations=types + 'VAR n:INTEGER',
+                        routines='ROUTINE snapshot(value:row_t):row_t VAR copy:row_t BEGIN '
+                                 'copy=value IF copy.tally=1 THEN copy.tally=2 ELSE copy.tally=0 ENDIF '
+                                 'RETURN copy END snapshot',
+                    )
+                    routine = 'ROUTINE snapshot(value:row_t):row_t FROM LIB'
+                setup = 'source.tally=1 source.seen=7 '
+                if label == 'path-node-copy':
+                    setup += 'APPEND_NODE(route,s) route[1].tally=1 route[1].seen=7 '
+                main = self.module(
+                    'MAIN', f"{setup}RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING {operand} DO tally=tally+1 WAIT FOR PAUSE PROGRAM[EVAL(tally)] '
+                            f'seen=published saved=seen final_no=tally ENDUSING '
+                            f"IF (source.tally<>1) OR (source.seen<>7) OR (saved<>42) OR (final_no<>{number}) "
+                            "THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    types + 'VAR source:row_t route:route_t published,saved,final_no,bad,unused,s:INTEGER',
+                    routine,
+                )
+                child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+                target = self.folder / f'computed-using-wait-{label}.run.json'
+                modules = [main, library, child] if linked else [main, child]
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SAVED'], values['FINAL_NO']), (42, number))
+                self.assertEqual(values['SOURCE'], {'TALLY': 1, 'SEEN': 7})
+                if label == 'path-node-copy':
+                    self.assertEqual(values['ROUTE']['nodes'], [{'TALLY': 1, 'SEEN': 7}])
+
+    def test_pause_wait_merges_paths_into_the_same_computed_using_copy(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) IF choose THEN source.tally=11 ELSE source.tally=13 ENDIF "
+                    'USING snapshot((source)) DO WAIT FOR PAUSE PROGRAM[2] saved=tally tally=9 seen=published '
+                    "ENDUSING IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE tally:INTEGER ENDSTRUCTURE '
+            'VAR source:row_t choose:BOOLEAN saved,seen,published,bad,unused,s:INTEGER',
+            'ROUTINE snapshot(value:row_t):row_t BEGIN RETURN value END snapshot',
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        for choose in (True, False):
+            with self.subTest(choose=choose):
+                target = self.folder / f'computed-using-choice-wait-{choose}.run.json'
+                context = {'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                expected = 11 if choose else 13
+                self.assertEqual((values['SAVED'], values['SEEN'], values['SOURCE']), (expected, 42, {'TALLY': expected}))
+
+    def test_pause_wait_preserves_computed_geometry_in_a_new_loop_scope(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('vector', '', 'VEC(counter,2,3)'),
+            ('pose', "CNV_STR_CONF('N',cfg,s) ", 'POS(counter,2,3,0,0,0,cfg)'),
+        )
+        for label, setup, constructor in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', f"{setup}RUN_TASK('CHILD',0,FALSE,FALSE,0,s) FOR counter=1 TO 2 DO "
+                            f'USING {constructor} DO IF counter=1 THEN WAIT FOR PAUSE PROGRAM[EVAL(ROUND(x+1))] '
+                            'observed=published x=42 ELSE IF x<>2 THEN bad=unused ENDIF ENDIF '
+                            "total=x+y+z ENDUSING ENDFOR IF (observed<>42) OR (total<>7) THEN bad=unused "
+                            "ENDIF CONT_TASK('CHILD',s)",
+                    'VAR total:REAL cfg:CONFIG counter,observed,published,bad,unused,s:INTEGER',
+                )
+                target = self.folder / f'computed-geometry-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['OBSERVED'], values['TOTAL']), (42, 7.0))
+
+    def test_pause_wait_keeps_computed_captures_with_shared_reads_or_external_writes_unresolved(self):
+        cases = (
+            ('aggregate-read', 'snapshot((source))', 'RETURN value',
+             "SET_VAR(e,'MAIN','source.tally',2,s) "),
+            ('reference-read', 'snapshot(source)', 'RETURN value',
+             "SET_VAR(e,'MAIN','source.tally',2,s) "),
+            ('shared-scalar', 'snapshot((source))', 'value.tally=published RETURN value',
+             "SET_VAR(e,'MAIN','published',2,s) "),
+            ('global-write', 'snapshot((source))', 'source.tally=2 RETURN value', ''),
+            ('reference-write', 'snapshot(source)', 'value.tally=2 RETURN value', ''),
+            ('procedure-call', 'snapshot((source))', 'update() RETURN value', ''),
+        )
+        types = 'TYPE row_t=STRUCTURE tally:INTEGER ENDSTRUCTURE '
+        for label, selector, helper, child_write in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "source.tally=1 published=2 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING {selector} DO WAIT FOR PAUSE PROGRAM[2] ENDUSING',
+                    types + 'VAR source:row_t published,s:INTEGER',
+                    'ROUTINE update BEGIN source.tally=2 END update '
+                    f'ROUTINE snapshot(value:row_t):row_t BEGIN {helper} END snapshot',
+                )
+                child = self.module('CHILD', child_write + 'PAUSE', 'VAR e,s:INTEGER')
+                target = self.folder / f'unproved-computed-using-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
     def test_pause_wait_keeps_new_using_with_unsafe_captures_unresolved(self):
         cases = (
             ('different-records', 'IF choose THEN slot=1 ELSE slot=2 ENDIF USING rows[slot]',
@@ -2100,7 +2229,7 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             ('shared-record', 'USING rows[1]',
              "replacement.tally=2 SET_VAR(e,'MAIN','rows[1]',replacement,s) "),
             ('shared-path', 'USING route[1]', "SET_VAR(e,'MAIN','route',empty_route,s) "),
-            ('computed-value', 'USING snapshot((rows[1]))', "SET_VAR(e,'MAIN','published',2,s) "),
+            ('effectful-capture', 'USING snapshot(rows[1])', "SET_VAR(e,'MAIN','published',2,s) "),
         )
         types = 'TYPE row_t=STRUCTURE tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
         for label, selector, write in cases:
@@ -2109,7 +2238,7 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     'MAIN', "slot=1 APPEND_NODE(route,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
                             f'{selector} DO WAIT FOR PAUSE PROGRAM[2] ENDUSING',
                     types + 'VAR route:route_t rows:ARRAY[2] OF row_t choose:BOOLEAN slot,published,s:INTEGER',
-                    'ROUTINE snapshot(value:row_t):row_t BEGIN RETURN value END snapshot',
+                    'ROUTINE snapshot(value:row_t):row_t BEGIN value.tally=2 RETURN value END snapshot',
                 )
                 child = self.module('CHILD', write + 'PAUSE',
                                     types + 'VAR empty_route:route_t replacement:row_t e,s:INTEGER')

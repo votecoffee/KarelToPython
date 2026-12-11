@@ -41,7 +41,7 @@ from .input_task_segments import (
     TaskHandoffBranchWait, TaskHandoffCaseLabel, TaskHandoffForExit, TaskHandoffLoopTest,
     TaskHandoffReturn, TaskHandoffUsingExit, TaskLoopFrame, TaskPauseCapture, TaskUsingFrame,
     bank_call_plan, bank_task_plan, bind_condition_samples, bounded_child,
-    checked_file_index_expression,
+    checked_file_index_expression, checked_record_capture_rules,
     explicit_pause, file_selector_result, file_task_signature, file_task_storage,
     named_file_continuation_end, named_file_task_signature,
     path_task_signature, path_task_storage,
@@ -1029,6 +1029,7 @@ class _Analyzer(TeachDiscovery):
         self.task_handoff = None
         self.open_guard = None
         self.required_input_observer = None
+        self.private_record_owners = None
         plans = linked_plans if linked_plans is not None else {plan['program']: plan}
         self.imports = {
             name: {local: (owner.upper(), foreign) for local, owner, foreign in item.get('imports', [])}
@@ -1838,6 +1839,12 @@ class _Analyzer(TeachDiscovery):
         ))
 
     def read(self, loc, node, flow, conditional, *, partial=False, path_io=False, raw_scalar=False):
+        private = self.private_record_owners is not None
+        if private:
+            if (loc.kind not in ('variable', 'local') or loc.named_data or not task_data_storage(loc.spec)):
+                raise _TaskOrderUnknown()
+            if path_task_storage(loc.root_spec):
+                self.task_private_path_using_binding(loc, node, flow)
         if self.lost_path_reference(loc, flow):
             self.unresolved_at('path-topology', 'Captured PATH reference has an unresolved origin: '+loc.path, node)
             return _Value(complete=False, spec=loc.spec)
@@ -1865,6 +1872,8 @@ class _Analyzer(TeachDiscovery):
             self.unresolved_at('schema','Resource or unsupported value read: '+loc.path,node)
             return _Value(complete=False,spec=loc.spec)
         keys={leaf.key for leaf in leaves}
+        if private and any(self.shared_named_storage().shares_cell(key) for key in keys):
+            raise _TaskOrderUnknown()
         missing=keys-flow.defined
         scalar = loc.spec and loc.spec[0] in SCALARS
         partial_copy = raw_scalar or partial and loc.spec and not scalar
@@ -2007,6 +2016,10 @@ class _Analyzer(TeachDiscovery):
                                                 if old[:3] != key[:3] or old[3][:len(loc.parts)] != loc.parts}
 
     def write(self, loc, value, flow, node, *, definite=True, track_path_storage=True, shaped_record=False):
+        if self.private_record_owners is not None:
+            if (loc is None or loc.kind != 'local' or not task_data_storage(loc.root_spec)
+                    or loc.owner not in self.private_record_owners):
+                raise _TaskOrderUnknown()
         if loc is None:
             flow.select_sources.clear()
             flow.path_shape_unknown = True
@@ -6009,7 +6022,9 @@ class _Analyzer(TeachDiscovery):
                 yield from self.task_handoff_arm_wait_paths(body, [(branch, observed)], depth=depth + 1)
 
     def task_handoff_using_paths(self, step, cases, *, depth, check_waits):
-        frame = self.new_task_using_frame(step)
+        owners = self.task_handoff.using_owners
+        frame = self.new_task_using_frame(step, owner=owners.get(id(step)))
+        owners[id(step)] = frame.owner
         active = self.task_blocks
         for using, branch, observed in self.task_handoff_using_bindings(frame, cases):
             self.task_blocks = (*active, using)
@@ -6031,14 +6046,52 @@ class _Analyzer(TeachDiscovery):
 
     def task_handoff_using_bindings(self, frame, cases):
         node = frame.node
-        if any(mode != 'storage_reference' for _, mode in node['using_captures']):
-            raise _TaskOrderUnknown()
         bindings = [(frame, flow, required) for flow, required in cases]
-        for selector in node['args']:
-            paths = (path for using, flow, required in bindings
-                     for path in self.task_handoff_using_reference_paths(selector, using, flow, required))
+        for selector, (_, mode) in zip(node['args'], node['using_captures'], strict=True):
+            if mode == 'storage_reference':
+                paths = (path for using, flow, required in bindings
+                         for path in self.task_handoff_using_reference_paths(selector, using, flow, required))
+            elif mode == 'computed_value':
+                paths = self.task_handoff_using_value_paths(selector, bindings)
+            else:
+                raise _TaskOrderUnknown()
             bindings = self.task_handoff_bounded_paths(paths)
         return [(replace(using, entered=True), branch, observed) for using, branch, observed in bindings]
+
+    def task_handoff_using_value_paths(self, node, bindings):
+        routine = self.frames[-1]['name'] if self.frames else None
+        checked = checked_record_capture_rules(self.plan, self.linked_plans, node, self.tick, routine=routine)
+        if checked is None:
+            raise _TaskOrderUnknown()
+        rules, scope = checked
+        for using, flow, required in bindings:
+            branch, observed = flow.copy(), required.copy()
+            value = self.task_handoff_record_value(node, branch, observed, rules, scope)
+            blocks = [using]
+            self.consume_task_value(blocks, branch, using, value)
+            yield blocks[0], branch, observed
+
+    def task_handoff_record_value(self, node, flow, observed, rules, scope):
+        plan, frames, active = self.plan, self.frames, self.task_blocks
+        prior_owners, observer = self.private_record_owners, self.required_input_observer
+        blocks = list(active)
+        stop_depth = len(blocks)
+        results = _TaskCallResults()
+        self.frames, self.task_blocks = frames.copy(), blocks
+        self.private_record_owners, self.required_input_observer = set(), observed
+        try:
+            value = self.task_data_operand(node, flow, scope, blocks, results)
+            if value is None:
+                suspension = self.scheduled_segment(blocks, flow, rules, stop_depth=stop_depth)
+                if suspension is not None or len(results.values) != 1:
+                    raise _TaskOrderUnknown()
+                value, = results.values
+            if flow.stopped or flow.opaque or flow.task_order_unknown or not isinstance(value, _Value):
+                raise _TaskOrderUnknown()
+            return value
+        finally:
+            self.plan, self.frames, self.task_blocks = plan, frames, active
+            self.private_record_owners, self.required_input_observer = prior_owners, observer
 
     def task_handoff_using_reference_paths(self, node, using, flow, required):
         root = node
@@ -6872,10 +6925,12 @@ class _Analyzer(TeachDiscovery):
         computed_preparation = handoff.computed_preparation
         if computed_preparation:
             active_blocks = self.task_blocks
+            self.task_handoff = handoff
             try:
                 cases, numbers, branch_wait = self.task_handoff_prepared_cases(handoff, [(flow.copy(), set())])
             finally:
                 self.task_blocks = active_blocks
+                self.task_handoff = previous
             expected = handoff.branch_wait
             if branch_wait is None:
                 if expected is not None:
@@ -7358,7 +7413,7 @@ class _Analyzer(TeachDiscovery):
             expanded = []
             for parent, branch, observed in paths:
                 self.tick()
-                if kind == 'field' and parent.spec[0] == 'STRUCTURE':
+                if kind == 'field' and parent.spec[0] in rt.RECORD_TYPES:
                     cell = self.child(parent, kind, operand, source)
                     expanded.append((cell, branch, observed))
                 elif kind == 'index' and parent.spec[0] == 'ARRAY':
@@ -9407,12 +9462,14 @@ class _Analyzer(TeachDiscovery):
         blocks.pop()
         self.capture_task_read_leaves(blocks, records, flow)
 
-    def new_task_using_frame(self, node):
+    def new_task_using_frame(self, node, *, owner=None):
         captures = node.get('using_captures')
         if not captures or len(captures) != len(node['args']):
             raise _TaskOrderUnknown()
-        self.serial += 1
-        return TaskUsingFrame(node, '@USING:' + str(self.serial))
+        if owner is None:
+            self.serial += 1
+            owner = '@USING:' + str(self.serial)
+        return TaskUsingFrame(node, owner)
 
     def task_using_scopes(self):
         for frame in reversed(self.task_blocks):
@@ -12442,6 +12499,8 @@ class _Analyzer(TeachDiscovery):
             self.opaque(flow);return None
         routine = target_routine
         self.serial+=1;owner='@'+name+':'+str(self.serial)
+        if self.private_record_owners is not None:
+            self.private_record_owners.add(owner)
         bindings=[]
         for (formal,spec),item in zip(routine['parameters'],actual):
             source=item.spec if isinstance(item,(_Value,_Location,_TaskQueueValue)) else None

@@ -150,19 +150,19 @@ the iteration and the captured `FOR` counter and bounds. A first `REPEAT`
 test evaluates its scalar `EVAL` captures in order after the first body.
 If it runs before the wait, the same samples carry through to later tests.
 Paths that reach the wait with different loop state still require review.
-After a task request, discovery can enter a `USING`
-scope over a borrowed ordinary record or a live private PATH record.
-It checks the subscripts while capturing the reference, then keeps the
-binding through an in-scope pause wait and subsequent statements.
-All feasible paths to the wait must capture the same records. This
-covers nested scopes and headers or nodes in PATH arrays. A pause wait
-can also follow scope exit, including an early `RETURN`. Discovery
-retains a captured live node if its position shifts and restores the
-enclosing bindings on exit. It discards private temporary records at
-scope exit. Computed captures during a new scope entry, detached PATH
-records, shared or unresolved PATH topology, and resource-bearing bindings
-remain unresolved. Shared accesses while the child runs and unchecked
-result consumers can also prevent the proof.
+After a task request, discovery can enter a `USING` scope over a
+borrowed ordinary record, a live private PATH record, or a private computed
+copy. It checks subscripts during entry and keeps the binding through an
+in-scope pause wait and subsequent statements. Feasible paths must
+capture the same borrowed storage. A computed copy can hold different
+values along those paths. Checked record-returning routines can build
+the copy using private inputs and their own local storage. `VEC` and `POS`
+constructors can also supply the copy. Discovery restores enclosing
+bindings and discards temporary records at scope exit, including on an
+early `RETURN`. It retains a live PATH node if its position shifts.
+Shared accesses while the child runs, writes from a capture routine to
+caller storage, resource-bearing bindings, detached PATH records, and
+unresolved PATH topology can still prevent the proof.
 A child launched already paused stays parked while the caller completes
 the call or loop and prepares the wait.
 A final resume inside nested procedures can follow a checked child to

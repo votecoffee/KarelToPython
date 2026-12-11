@@ -147,13 +147,14 @@ Discovery can also reach a pause wait inside a newly entered loop. It
 preserves the iteration, the captured FOR counter and bounds, and any
 REPEAT EVAL samples already taken. Ambiguous loop state before the same
 wait remains unresolved.
-Discovery can enter or leave a USING scope over a borrowed record before
-a pause wait, including nested scopes and live private PATH headers or
-nodes. A wait inside the scope retains the captured references for the
-rest of the block. Early returns restore the enclosing bindings.
-Computed captures during a new scope entry, detached records, shared or
-unresolved PATH topology, resource-bearing bindings, shared accesses while
-the child runs, and unchecked result consumers still require review.
+Discovery can enter or leave a USING scope over a borrowed record or
+private computed copy before a pause wait. Borrowed captures include live
+private PATH headers and nodes. Computed captures include checked record
+builders and VEC and POS values. A wait inside the scope retains the
+binding for the rest of the block. Early returns restore the enclosing
+bindings. Capture routines that write to caller storage, detached
+records, shared or unresolved PATH topology, resource-bearing bindings,
+and shared accesses while the child runs still require review.
 A terminal resume can also complete through nested procedure returns.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can

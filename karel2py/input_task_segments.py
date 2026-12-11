@@ -1,6 +1,6 @@
 """Classify child statements that can be followed to a task boundary."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain, islice
 from typing import TYPE_CHECKING
 
@@ -139,7 +139,7 @@ class TaskHandoffBranchWait:
     @staticmethod
     def same_frame(frame, other):
         if isinstance(frame, TaskUsingFrame):
-            # A projected USING owns no temporary storage. Compare its captured references.
+            # Both projections reuse the owner of a copied record.
             return isinstance(other, TaskUsingFrame) and frame.node is other.node and frame.bindings == other.bindings
         if isinstance(frame, TaskLoopFrame):
             return isinstance(other, TaskLoopFrame) and frame.node is other.node and frame == other
@@ -162,6 +162,7 @@ class TaskHandoff:
     parked_at_entry: bool = False
     check_branch_waits: bool = False
     branch_wait: TaskHandoffBranchWait | None = None
+    using_owners: dict[int, str] = field(default_factory=dict)
 
     @property
     def computed_preparation(self):
@@ -551,7 +552,7 @@ def source_task_pause(body, start, tick, *, nested_only=False):
     return False
 
 
-def _file_index_routine_operands(scope, routine, tick):
+def _selector_routine_operands(scope, routine, tick, *, private_record=False):
     """Collect the operands of a selector routine that cannot suspend."""
     operands = []
     statements = list(routine['body'])
@@ -559,16 +560,20 @@ def _file_index_routine_operands(scope, routine, tick):
         tick()
         statement = statements.pop()
         kind, args = statement['kind'], statement['args']
+        if private_record and kind not in ('assign', 'if', 'select', 'return') and kind not in STRUCTURED_LOOPS:
+            return None
         if kind == 'assign':
             target, source = args
             port = scope.port_operand(target)
             if port is not None:
-                if port[0] not in OUTPUT_PORTS:
+                if private_record or port[0] not in OUTPUT_PORTS:
                     return None
                 operands.extend((arg, False) for arg in args)
                 continue
             spec = scope.reference_schema(target, staged=True)
             if path_task_storage(spec) or queue_task_storage(spec):
+                if private_record:
+                    return None
                 source_spec = _selector_collection_value(scope, source)
                 target_dims, target_cell = array_dimensions(spec)
                 source_dims, source_cell = array_dimensions(source_spec)
@@ -847,6 +852,18 @@ def _selector_variable_call(scope, call):
 
 def checked_file_index_expression(plan, linked_plans, expression, tick, *, routine=None, named_variables=False):
     entry = _SegmentRules(plan, tick, structured=True, routine=routine)
+    return _checked_selector_expression(entry, linked_plans, expression, tick, named_variables=named_variables)
+
+
+def checked_record_capture_rules(plan, linked_plans, expression, tick, *, routine=None):
+    rules = _SegmentRules(plan, tick, structured=True)
+    scope = rules.routine_scope(plan, routine) if routine is not None else rules
+    if _checked_selector_expression(scope, linked_plans, expression, tick, private_record=True):
+        return rules, scope
+    return None
+
+
+def _checked_selector_expression(entry, linked_plans, expression, tick, *, named_variables=False, private_record=False):
     pending = [(entry, expression, False, frozenset())]
     while pending:
         tick()
@@ -855,12 +872,18 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         kind = node['kind']
         if not procedure:
             if kind in ('name', 'literal', 'real_literal', 'predefined'):
+                if private_record and kind == 'name' and node['value'] in scope.types:
+                    spec = scope.types[node['value']]
+                    if not (task_data_storage(spec) or path_task_storage(spec)):
+                        return False
                 continue
+            if private_record and scope.port_operand(node) is not None:
+                return False
             if kind == 'using_ref' and task_data_storage(node['value'][1]):
                 continue
             scalar_capture = (kind == 'repeat_eval' and node.get('capture_type') in SCALARS
                               and not node.get('capture_collection') and not node.get('capture_file'))
-            path_range = kind == 'path_io_range' and len(node['args']) == 3 and _selector_path_value(
+            path_range = not private_record and kind == 'path_io_range' and len(node['args']) == 3 and _selector_path_value(
                 scope, node['args'][0],
             )
             if scalar_task_operator(node) or kind in ('index', 'field') or scalar_capture or path_range:
@@ -872,6 +895,10 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         interface = owner['routines'].get(name)
         pending.extend((scope, operand, False, active) for operand in node['args'])
         if interface is None:
+            if private_record:
+                if procedure or name not in CONSTANT_BUILTINS and name not in ('POS', 'VEC'):
+                    return False
+                continue
             if procedure:
                 if not (_selector_queue_call(scope, node) or selector_path_edit(scope, node)
                         or _selector_path_copy(scope, node) or _selector_file_procedure(scope, node)
@@ -890,6 +917,9 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         if procedure != (result is None) or result is not None and not file_selector_result(result):
             return False
         formals, passing = routine['parameters'], node.get('passing', ())
+        if private_record and (procedure or not task_data_storage(result)
+                               or any(not task_data_storage(spec) for spec in routine['types'].values())):
+            return False
         if len(formals) != len(passing) or any(
                 not (file_selector_result(spec) or mode == 'reference' and file_task_storage(spec))
                 for (_, spec), mode in zip(formals, passing, strict=True)):
@@ -898,7 +928,7 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
         if key in active:
             return False
         target_scope = entry.routine_scope(target, name)
-        operands = _file_index_routine_operands(target_scope, routine, tick)
+        operands = _selector_routine_operands(target_scope, routine, tick, private_record=private_record)
         if operands is None:
             return False
         pending.extend((target_scope, operand, is_procedure, active | {key}) for operand, is_procedure in operands)
