@@ -127,6 +127,19 @@ def integer_operator_result(operator, values):
     return Value(spec=['INTEGER'], scalar_choices=choices, integer_bounds=(lo, hi))
 
 
+def bounded_operator_result(operator, values):
+    """Evaluate supported finite scalar alternatives in either discovery path."""
+    if operator == '+' and len(values) == 2:
+        strings = bounded_string_concat(*(scalar_options(value) for value in values))
+        if len(strings) == 1:
+            return Value(strings[0], spec=['STRING', 254])
+        if strings:
+            return Value(spec=['STRING', 254], scalar_choices=strings)
+    if operator in ('MOD', 'AND', '+', '-'):
+        return integer_operator_result(operator, values)
+    return None
+
+
 def operand_cases(values, indices):
     """Expand only bounded input operands, leaving other facts unknown."""
     from itertools import product

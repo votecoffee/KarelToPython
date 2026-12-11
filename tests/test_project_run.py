@@ -7046,6 +7046,65 @@ class SavedProjectTests(unittest.TestCase):
                 values = outcome['programs']['MAIN']['values']
                 self.assertEqual((values['RESULT'], values['E']), (value, entry))
 
+    def test_linked_named_transfer_reserves_names_assembled_in_a_checked_loop(self):
+        main = self.module(
+            'MAIN', "parcel.first=7 parcel.second=9 "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','written_status',ack,s) "
+                    "IF (s=0) AND (ack=0) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE first:INTEGER second:INTEGER ENDSTRUCTURE '
+            'VAR parcel:row_t e,ack,s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "IF early THEN suffix='first' ELSE suffix='second' ENDIF "
+                     "FOR i=1 TO 1 DO copy_suffix=suffix target_name='parcel.'+copy_suffix ENDFOR "
+                     "SET_VAR(e,'MAIN',target_name,31,written_status) PAUSE",
+            'VAR early:BOOLEAN suffix,copy_suffix:STRING[8] target_name:STRING[16] i,e,written_status:INTEGER',
+        )
+        for early, expected in ((True, {'FIRST': 31, 'SECOND': 9}), (False, {'FIRST': 7, 'SECOND': 31})):
+            with self.subTest(early=early):
+                target = self.folder / f'loop-name-{early}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['EARLY'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertTrue(result['programs']['MAIN']['values']['OK'])
+                self.assertEqual(result['programs']['MAIN']['values']['PARCEL'], expected)
+
+    def test_linked_named_transfer_reserves_global_owner_used_in_a_child_routine(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','written_status',ack,s) "
+                    "IF (s=0) AND (ack=0) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR sample,e,ack,s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "IF early THEN owner_name='MAIN' ELSE owner_name='LIB' ENDIF publish PAUSE",
+            'VAR early:BOOLEAN owner_name:STRING[8] e,written_status:INTEGER',
+            "ROUTINE publish VAR local_owner:STRING[8] BEGIN local_owner=owner_name "
+            "SET_VAR(e,local_owner,'sample',45,written_status) END publish",
+        )
+        lib = self.module('LIB', declarations='VAR sample:INTEGER')
+        for early, selected in ((True, 'MAIN'), (False, 'LIB')):
+            with self.subTest(early=early):
+                target = self.folder / f'child-owner-{early}.run.json'
+                doc = create_project_document([main, child, lib], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['EARLY'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertTrue(result['programs']['MAIN']['values']['OK'])
+                self.assertEqual(result['programs'][selected]['values']['SAMPLE'], 45)
+
     def test_linked_named_member_handoff_keeps_untracked_sibling_writes_unresolved(self):
         row = 'TYPE row_t=STRUCTURE counter:INTEGER other:INTEGER ENDSTRUCTURE '
         main = self.module(

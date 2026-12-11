@@ -1,5 +1,6 @@
 """Classify child statements that can be followed to a task boundary."""
 
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from itertools import chain, islice, product
 
@@ -306,15 +307,56 @@ def _task_named_texts(operand, symbols, tick):
     return ()
 
 
-def _task_named_scope(plan, routine, tick):
+def _task_named_references(expression, tick):
+    expression = _ungroup(expression)
+    tick()
+    kind, value = expression['kind'], expression['value']
+    if kind == 'name':
+        yield value
+    elif kind == 'binary' and value == '+':
+        for operand in expression['args']:
+            yield from _task_named_references(operand, tick)
+
+
+def _task_named_assignment_candidates(assignments, symbols, tick):
+    """Grow bounded reservation candidates when another STRING name gains a value."""
+    dependents = defaultdict(set)
+    for index, (_, expression) in enumerate(assignments):
+        for name in _task_named_references(expression, tick):
+            dependents[name].add(index)
+    pending = deque(range(len(assignments)))
+    queued = set(pending)
+    while pending:
+        index = pending.popleft()
+        queued.remove(index)
+        name, expression = assignments[index]
+        previous = symbols.get(name)
+        if previous == ():
+            continue  # This name exceeded the scalar choice budget.
+        choices = _task_named_texts(expression, symbols, tick)
+        if not choices:
+            continue
+        combined = merge_scalar_choices((previous, choices)) if previous else choices
+        if combined != previous:
+            symbols[name] = combined
+            for dependent in sorted(dependents[name] - queued):
+                pending.append(dependent)
+                queued.add(dependent)
+
+
+def _task_named_scope(plan, routine, tick, program_symbols):
     if routine is None:
         variables, constants, body = plan['types'], plan['constants'], plan['body']
+        symbols = {}
     else:
-        variables = plan['types'] | routine['types'] | dict(routine['parameters'])
+        locals_ = routine['types'] | dict(routine['parameters'])
+        variables = plan['types'] | locals_
         constants, body = plan['constants'] | routine['constants'], routine['body']
-    fixed = {name: (value,) for name, value in constants.items()
-             if name not in variables and type(value) is str and value.isascii() and len(value) <= 254}
-    assigned = {}
+        shadowed = locals_.keys() | routine['constants'].keys()
+        symbols = {name: choices for name, choices in program_symbols.items() if name not in shadowed}
+    symbols.update({name: (value,) for name, value in constants.items()
+                    if name not in variables and type(value) is str and value.isascii() and len(value) <= 254})
+    assignments = []
     transfers = []
     pending = list(body)
     while pending:
@@ -328,17 +370,14 @@ def _task_named_scope(plan, routine, tick):
         if node['kind'] == 'assign':
             target, expression = node['args']
             if target['kind'] == 'name' and variables.get(target['value'], [None])[0] == 'STRING':
-                name = target['value']
-                previous = assigned.get(name)
-                values = _task_named_texts(expression, fixed, tick)
-                if values and previous != ():
-                    assigned[name] = merge_scalar_choices((previous, values)) if previous else values
+                assignments.append((target['value'], expression))
         if variable_task_signature(plan, node):
             transfers.append(node)
         pending.extend(node[field] for field in ('args', 'body', 'alternate') if node.get(field))
-    # Assignment candidates reserve possible shared cells. Actual operands
-    # still have to resolve to a finite set when a transfer runs.
-    return fixed | assigned, transfers
+    # These are possible addresses. A transfer only occurs when discovery
+    # independently resolves the operands at that point in the checked flow.
+    _task_named_assignment_candidates(assignments, symbols, tick)
+    return symbols, transfers
 
 
 def _task_named_data_selection(spec, rest, tick):
@@ -381,8 +420,11 @@ def task_named_storage_addresses(linked_plans, tick, *, limit):
     for plan in linked_plans.values():
         if plan.get('status') != 'available':
             continue
+        program_symbols = {}
         for routine in (None, *plan['routines'].values()):
-            symbols, transfers = _task_named_scope(plan, routine, tick)
+            symbols, transfers = _task_named_scope(plan, routine, tick, program_symbols)
+            if routine is None:
+                program_symbols = symbols
             for call in transfers:
                 owners, names = (_task_named_texts(operand, symbols, tick) for operand in call['args'][1:3])
                 if len(owners) * len(names) > MAX_SERVICE_CASES:

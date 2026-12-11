@@ -90,7 +90,7 @@ from .input_string_relations import (
 from .input_value_conversions import (
     INTEGER_DOMAINS, MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
     array_dimensions as _array_dimensions,
-    array_prefix_addresses, array_prefix_values, bounded_string_concat, convert_value_facts, detached_facts,
+    array_prefix_addresses, array_prefix_values, bounded_operator_result, convert_value_facts, detached_facts,
     editable_aggregate_fields,
     integer_operator_result, integer_value_bounds, materialized_value, merge_scalar_choices, operand_cases,
     scalar_options, stored_value as _stored_value,
@@ -2257,8 +2257,8 @@ class _Analyzer(TeachDiscovery):
                             and (type(result) is not int or result.bit_length()<=64)
                             and (type(result) is not float or math.isfinite(result))):return _Value(result)
                 except (ArithmeticError,TypeError,ValueError,rt.KarelRuntimeError):pass
-            elif value in ('MOD', 'AND', '+', '-'):
-                bounded = integer_operator_result(value, values)
+            else:
+                bounded = bounded_operator_result(value, values)
                 if bounded is not None:
                     return bounded
             return _Value(spec=['BOOLEAN'] if kind=='binary' and value in ('=','<>','<','<=','>','>=') else None)
@@ -10187,12 +10187,7 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         operands = tuple(value.constant for value in values)
         if any(value is UNKNOWN for value in operands):
-            if node['value'] == '+' and len(values) == 2:
-                strings = bounded_string_concat(*(scalar_options(value) for value in values))
-                if strings:
-                    spec = ['STRING', 254]
-                    return _merged_value([_Value(value, spec=spec) for value in strings], spec)
-            bounded = integer_operator_result(node['value'], values) if node['value'] in ('MOD', 'AND', '+', '-') else None
+            bounded = bounded_operator_result(node['value'], values)
             return bounded if bounded is not None else _Value(complete=all(value.complete for value in values))
         if any(type(value) not in (bool, int, float, str) for value in operands):
             raise _TaskOrderUnknown()
