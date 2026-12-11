@@ -122,6 +122,10 @@ a value for an assignment, an `IF` test, a `SELECT` selector, or a
 already evaluated before the call, including the captured `SELECT`
 selector and any earlier labels with known values. It checks the remaining
 scalar expression, destination subscripts, or later labels in the caller.
+Proven numeric return ranges can pass through private assignments, caller
+expressions, and loop preparation. A bounded `SELECT` can settle the handoff
+when all possible values select the same arm, including an explicit `ELSE`
+when every checked label falls outside the range.
 All `CASE` labels are checked in order before the selected arm, even
 after a match. Discovery can reach a pause wait inside a selected
 `IF` or `SELECT` arm after either a function result or a standalone
@@ -134,7 +138,8 @@ runs, and an earlier unsupported wait still require review.
 A selector such as `WAIT FOR PAUSE PROGRAM[EVAL(resume_child())]` can
 synchronize a checked launch or resume from inside the capture. Discovery
 follows scalar captures in evaluation order, including nested captures,
-and preserves them across polling. After a separate launch or resume, it
+and preserves them across polling. Numeric `EVAL` captures can retain a range
+when the resulting pause selector still identifies one task. After a separate launch or resume, it
 can also prove the target from read-only captures and the live selector.
 Both can read private values while the child runs or shared values while
 it stays parked at entry. An effectful live selector can run

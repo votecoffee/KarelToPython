@@ -94,7 +94,7 @@ def integer_range_paths(labels, bounds, tick):
         yield SelectPath(arm, interval=(first, upper))
 
 
-def select_paths(labels, *, choices=(), bounds=None, string_capacity=None,
+def select_paths(labels, *, choices=(), bounds=None, real_bounds=None, string_capacity=None,
                  excluded_strings=frozenset(), string_range=None, tick=None):
     """Partition the selector domain by possible first matches and ELSE ranges."""
     if bounds is not None and any(isinstance(values, range) for _, values in labels):
@@ -118,6 +118,17 @@ def select_paths(labels, *, choices=(), bounds=None, string_capacity=None,
             lower = value + 1
         if lower <= upper:
             yield SelectPath(None, interval=(lower, upper))
+    elif real_bounds is not None:
+        lower, upper = real_bounds
+        for label, arms in first_matches.items():
+            if lower <= label <= upper:
+                for arm in arms:
+                    yield SelectPath(arm)
+        # A varying REAL range can include an unmatched value. Keep the
+        # original range on that path, since excluding exact values can
+        # fragment a floating-point interval.
+        if lower != upper or lower not in first_matches:
+            yield SelectPath(None)
     else:
         string_labels = []
         for label, arms in first_matches.items():

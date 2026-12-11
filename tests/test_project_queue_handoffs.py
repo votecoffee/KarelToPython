@@ -1788,6 +1788,93 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 if linked:
                     self.assertEqual(values['BEFORE'], 21)
 
+    def test_task_handoff_preserves_numeric_return_ranges_until_the_wait(self):
+        source = '((supplied AND 63)/4.0)+1.0'
+        cases = (
+            ('call-expression', False, 'REAL', 'RETURN value', '',
+             f'IF start({source})+1.0<19.0 THEN {{wait}} first=published ELSE first=unused ENDIF', True),
+            ('linked-expression', True, 'REAL', 'RETURN value', '',
+             f'IF scale+start({source})<21.0 THEN {{wait}} first=published ELSE first=unused ENDIF', True),
+            ('assignment', False, 'REAL', 'RETURN value', f'saved=start({source}) ',
+             'IF (saved>=1) AND (saved<17) THEN {wait} first=published ELSE first=unused ENDIF', True),
+            ('returned-short', False, 'SHORT', 'RETURN value', f'saved=start({source}) ',
+             'IF (saved>=1) AND (saved<17) THEN {wait} first=published ELSE first=unused ENDIF', True),
+            ('select-else', False, 'REAL', 'RETURN value', '',
+             f'SELECT start({source}) OF CASE(0.5,17.0): first=unused ELSE: {{wait}} first=published ENDSELECT', True),
+            ('while', False, 'REAL', 'RETURN value', f'working=start({source}) ',
+             'WHILE working<18.0 DO working=working+20.0 ENDWHILE {wait} first=published', True),
+            ('repeat', False, 'REAL', 'RETURN value', f'working=start({source}) ',
+             'REPEAT working=working+20.0 UNTIL EVAL(working)>20.0 {wait} first=published', True),
+            ('for-bound', False, 'REAL', 'RETURN value', 'working=start((supplied AND 63)/128.0+2.0) ',
+             'FOR counter=TRUNC(working) TO TRUNC(working) DO wanted=counter ENDFOR '
+             'WAIT FOR PAUSE PROGRAM[wanted] first=published', True),
+            ('sampled-wait', False, 'REAL', 'RETURN value', '',
+             'WAIT FOR PAUSE PROGRAM[TRUNC(EVAL(start((supplied AND 63)/128.0+2.0)))] first=published', True),
+            ('overlapping-guard', False, 'REAL', 'RETURN value', '',
+             f'IF start({source})<9.0 THEN {{wait}} first=published ELSE first=unused ENDIF', False),
+            ('overlapping-case', False, 'REAL', 'RETURN value', '',
+             f'SELECT start({source}) OF CASE(3.0): first=unused ELSE: {{wait}} first=published ENDSELECT', False),
+            ('ambiguous-task', False, 'REAL', 'RETURN value', '',
+             'WAIT FOR PAUSE PROGRAM[TRUNC(EVAL(start((supplied AND 63)/32.0+2.0)))] first=published', False),
+            ('no-else', False, 'REAL', 'RETURN value', '',
+             f'SELECT start({source}) OF CASE(7.0): {{wait}} first=published ENDSELECT', False),
+            ('possible-preparation-error', False, 'REAL', 'RETURN value',
+             f'working=start({source}) adjusted=1.0/(working-1.0) ',
+             '{wait} first=published', False),
+            ('possible-sentinel', False, 'SHORT', 'RETURN value',
+             'saved=start((supplied AND 1)+32766.9) ',
+             'IF saved>=0 THEN {wait} first=published ELSE first=unused ENDIF', False),
+            ('possible-maxint', False, 'INTEGER', 'RETURN TRUNC(value)+1',
+             'first=start((supplied AND 1)+2147483645.5) ',
+             '{wait} first=published', False),
+        )
+        for label, linked, schema, returning, preparation, control, safe in cases:
+            with self.subTest(label=label):
+                number = 3 if linked else 2
+                request = "CONT_TASK('CHILD',st)" if linked else "RUN_TASK('CHILD',0,FALSE,FALSE,0,st)"
+                routine = (f'ROUTINE start(value:REAL):{schema} VAR st:INTEGER BEGIN '
+                           f'{request} {returning} END start')
+                modules = []
+                before = ''
+                first_pause = ''
+                if linked:
+                    modules.append(self.module('LIB', declarations='VAR n:INTEGER', routines=routine))
+                    routine = f'ROUTINE start(value:REAL):{schema} FROM LIB'
+                    before = f"RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[{number}] prior=published "
+                    first_pause = "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                child = self.module('CHILD', first_pause + "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+                branch = control.format(wait=f'WAIT FOR PAUSE PROGRAM[{number}]')
+                main = self.module(
+                    'MAIN', f'scale=(supplied AND 255)/64.0 {before}{preparation}{branch} '
+                            "IF first<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'VAR supplied,prior,first,published,bad,unused,s,counter,wanted:INTEGER '
+                    'scale,working,adjusted:REAL saved:SHORT',
+                    routine,
+                )
+                target = self.folder / f'return-range-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=24)]}
+                doc = create_project_document([main, *modules, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                expected = ['task-scheduling'] + ['task-wait', 'task-continuation'] * (1 + int(linked))
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                else:
+                    self.assertEqual(codes, expected)
+                    self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual(values['FIRST'], 42)
+                if label in ('assignment', 'returned-short'):
+                    self.assertEqual(values['SAVED'], 7)
+                if label in ('while', 'repeat'):
+                    self.assertEqual(values['WORKING'], 27.0)
+                if label == 'for-bound':
+                    self.assertEqual(values['WANTED'], 2)
+                if linked:
+                    self.assertEqual(values['PRIOR'], 21)
+
     def test_task_handoff_reaches_pause_wait_inside_returned_branch(self):
         cases = (
             ('if-then', False, 'IF request_number(slot)=2 THEN wanted=slot {wait} first=published '

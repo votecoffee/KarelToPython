@@ -220,7 +220,7 @@ class _TaskRepeatCapture:
     terms: tuple[dict, ...]
     predicate: dict
     samples: 'tuple[_Value | _TaskQueueValue | _Location, ...]' = ()
-    require_known_scalar: bool = False
+    check_scalar: bool = False
 
 
 @dataclass(frozen=True)
@@ -5887,14 +5887,16 @@ class _Analyzer(TeachDiscovery):
         expressions = (operand,)
         # Capture the result in the callee before evaluating the caller's
         # remaining operands. A parameter write can change their values.
-        paths = self.task_handoff_expression_paths(expressions, self.task_handoff_guard_indices(expressions), cases)
+        paths = self.task_handoff_expression_paths(
+            expressions, self.task_handoff_guard_indices(expressions), cases,
+        )
         captured = self.task_handoff_bounded_paths(paths)
         frame = self.frames[-1]
         checked = []
         for (value,), branch, observed in captured:
-            if value.constant is UNKNOWN:
-                raise _TaskOrderUnknown()
+            self.checked_handoff_scalar(value)
             value = self.checked_task_scalar(frame['result'], value, result.statement, result=True)
+            self.checked_handoff_scalar(value)
             checked.append(((value,), branch, observed))
         branches = [branch for _, branch, _ in checked]
         self.task_handoff_cleanup(result.cleanup, branches)
@@ -5915,19 +5917,20 @@ class _Analyzer(TeachDiscovery):
 
     def task_handoff_result_store_paths(self, destination, assignment, paths):
         for (value,), branch, observed in paths:
-            if value.constant is UNKNOWN:
-                raise _TaskOrderUnknown()
+            self.checked_handoff_scalar(value)
             yield from self.task_handoff_store_paths(destination, value, assignment, branch, observed)
 
-    def checked_pause_capture(self, value):
+    def checked_handoff_scalar(self, value):
         if (not isinstance(value, _Value) or not value.complete or value.uninitialized
-                or type(value.constant) not in (int, float, str, bool)
                 or value.spec and value.spec[0] not in INDEX_SCALAR_TYPES):
+            raise _TaskOrderUnknown()
+        numeric_bounds = value.integer_bounds is not None or value.real_bounds is not None
+        if type(value.constant) not in (int, float, str, bool) and not numeric_bounds:
             raise _TaskOrderUnknown()
         return value
 
     def task_handoff_pause_capture_paths(self, capture, paths):
-        sampled = [((*capture.samples, self.checked_pause_capture(value)), branch, required)
+        sampled = [((*capture.samples, self.checked_handoff_scalar(value)), branch, required)
                    for (value,), branch, required in paths]
         remaining = capture.terms[len(capture.samples) + 1:]
         yield from self.task_handoff_sampled_pause_paths(capture.selector, remaining, sampled, private_reads=True)
@@ -5953,11 +5956,11 @@ class _Analyzer(TeachDiscovery):
             checked = self.task_handoff_guard_indices(expression, allow_samples=True)
             for (value,), outcome, observed in self.task_handoff_expression_paths(
                     expression, checked, [(branch, required)], private_reads=private_reads):
-                yield (*samples, self.checked_pause_capture(value)), outcome, observed
+                yield (*samples, self.checked_handoff_scalar(value)), outcome, observed
 
     def task_handoff_result_expression_paths(self, node, previous, cases):
-        if any(not value.complete or value.uninitialized or value.constant is UNKNOWN for value in previous):
-            raise _TaskOrderUnknown()
+        for value in previous:
+            self.checked_handoff_scalar(value)
         for (value,), branch, observed in cases:
             samples = [
                 dict(operand, kind='wait_sample', value=captured, args=[])
@@ -6029,10 +6032,9 @@ class _Analyzer(TeachDiscovery):
         plan, calls, projections = checked
         for branch, required in cases:
             paths = self.task_guard_expression_paths((source,), plan, calls, projections, branch, required,
-                                                     private_reads=True)
+                                                     private_reads=True, keep_numeric_bounds=True)
             for (value,), candidate, observed in paths:
-                if not value.complete:
-                    raise _TaskOrderUnknown()
+                self.checked_handoff_scalar(value)
                 # KAREL evaluates the source before the destination subscripts.
                 yield from self.task_handoff_store_paths(destination, value, step, candidate, observed)
 
@@ -6044,7 +6046,7 @@ class _Analyzer(TeachDiscovery):
             yield target_flow, inputs
 
     def task_handoff_expression_paths(self, expressions, checked, cases, *, private_reads=True,
-                                      keep_numeric_bounds=False):
+                                      keep_numeric_bounds=True):
         if checked is None:
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
@@ -6205,7 +6207,7 @@ class _Analyzer(TeachDiscovery):
         expressions = tuple(chain.from_iterable(reversed(selectors)))
         if expressions:
             checked = self.task_handoff_guard_indices(expressions)
-            paths = self.task_handoff_expression_paths(expressions, checked, [(flow, required)])
+            paths = self.task_handoff_expression_paths(expressions, checked, [(flow, required)], keep_numeric_bounds=False)
         else:
             paths = (((), flow, required),)
         for values, branch, observed in paths:
@@ -6252,10 +6254,7 @@ class _Analyzer(TeachDiscovery):
         labels = tuple(label for _, label in select_case_labels(step)) if selecting else ()
         expressions = (step['args'][0], *labels)[len(captured):]
         if expressions:
-            paths = self.task_handoff_expression_paths(
-                expressions, self.task_handoff_guard_indices(expressions), cases,
-                keep_numeric_bounds=not selecting,
-            )
+            paths = self.task_handoff_expression_paths(expressions, self.task_handoff_guard_indices(expressions), cases)
         else:
             paths = (((), branch, required) for branch, required in cases)
         for remaining, candidate, observed in paths:
@@ -6372,9 +6371,7 @@ class _Analyzer(TeachDiscovery):
                 checked = self.task_handoff_guard_indices(expression, allow_samples=True)
                 for (value,), candidate, observed in self.task_handoff_expression_paths(
                         expression, checked, [(branch, required)]):
-                    if value.constant is UNKNOWN:
-                        raise _TaskOrderUnknown()
-                    next_paths.append(((*samples, value), candidate, observed))
+                    next_paths.append(((*samples, self.checked_handoff_scalar(value)), candidate, observed))
                     if len(next_paths) > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown()
             sampled = next_paths
@@ -6463,7 +6460,7 @@ class _Analyzer(TeachDiscovery):
         count = 0
         for flow, required in cases:
             paths = self.task_guard_expression_paths((target,), plan, calls, projections, flow.copy(), required,
-                                                     private_reads=private_reads)
+                                                     private_reads=private_reads, keep_numeric_bounds=True)
             for (value,), branch, observed in paths:
                 count += 1
                 if (count > MAX_SERVICE_CASES or branch.stopped or branch.opaque or branch.task_order_unknown
@@ -7783,7 +7780,11 @@ class _Analyzer(TeachDiscovery):
         source, clauses = node['args']
         kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
-        selector = self.checked_select_value(value.constant, category, source)
+        selector = value.constant
+        if selector is UNKNOWN:
+            self.checked_handoff_scalar(value)
+        else:
+            selector = self.checked_select_value(selector, category, source)
         cases = []
         for _, labels, _ in clauses:
             values = tuple(
@@ -7791,6 +7792,17 @@ class _Analyzer(TeachDiscovery):
                 for label in labels
             )
             cases.append(values)
+        if selector is UNKNOWN:
+            labels = [(arm, (label,)) for arm, values in enumerate(cases) for label in values]
+            arms = {path.arm for path in self.task_select_paths(node, value, labels, excluded_strings=frozenset())}
+            if len(arms) != 1:
+                raise _TaskOrderUnknown()
+            arm, = arms
+            if arm is not None:
+                return clauses[arm][2]
+            if not node['has_else']:
+                raise _TaskOrderUnknown()
+            return node['alternate']
         try:
             with rt._numeric_scope('pythonic'):
                 arm = rt.select_case(selector, cases, node['has_else'], node.get('line'), category=category)
@@ -10728,6 +10740,8 @@ class _Analyzer(TeachDiscovery):
             if bounds is None:
                 raise _TaskOrderUnknown()
             return select_paths(labels, bounds=bounds, tick=self.tick)
+        if kind == 'REAL':
+            return select_paths(labels, real_bounds=real_value_bounds(value))
         return select_paths(labels)
 
     def task_guard_value_cases(self, guard, flow, consumer):
@@ -12170,12 +12184,12 @@ class _Analyzer(TeachDiscovery):
             self.write(loc, value, flow, consumer.node, shaped_record=True)
             blocks[-1] = replace(consumer, bindings=(*consumer.bindings, loc))
         elif isinstance(consumer, TaskPauseCapture):
-            sample = self.checked_pause_capture(value)
+            sample = self.checked_handoff_scalar(value)
             blocks[-1] = replace(consumer, samples=(*consumer.samples, sample))
         elif isinstance(consumer, _TaskRepeatCapture):
             term = consumer.terms[len(consumer.samples)]
-            if consumer.require_known_scalar and (not isinstance(value, _Value) or value.constant is UNKNOWN):
-                raise _TaskOrderUnknown()
+            if consumer.check_scalar:
+                self.checked_handoff_scalar(value)
             if isinstance(value, _Location):
                 expected = tuple_spec(term.get('capture_file', ['FILE']))
                 actual = tuple_spec(value.spec)
@@ -12405,8 +12419,11 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         if value.constant is UNKNOWN:
             stored = _stored_value(spec, value)
-            if value.spec == ['REAL'] and spec[0] in INTEGER_DOMAINS and not stored.complete:
-                raise _TaskOrderUnknown()
+            if spec[0] in INTEGER_DOMAINS:
+                if value.spec == ['REAL'] and not stored.complete:
+                    raise _TaskOrderUnknown()
+                if value.integer_bounds is not None and stored.integer_bounds is None:
+                    raise _TaskOrderUnknown()
             return stored
         target, raw, line = tuple(spec), value.constant, node.get('line')
         try:
@@ -12504,7 +12521,7 @@ class _Analyzer(TeachDiscovery):
                 blocks[-1] = loop
             elif terms:
                 # Even a sample the live test skips can fail during eager capture.
-                blocks.append(_TaskRepeatCapture(terms, live, require_known_scalar=checked_selector))
+                blocks.append(_TaskRepeatCapture(terms, live, check_scalar=checked_selector))
                 return
         predicate = loop.repeat_predicate or predicate
         if loop.repeat_predicate is not None and not loop.staged_repeat_test:
