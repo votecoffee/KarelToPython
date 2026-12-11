@@ -174,15 +174,18 @@ Unrestricted values remain unresolved. Named PATH headers and nodes
 exchange proven record and field facts when saved positions are stable.
 Whole named PATH copies share the complete layout and record facts of
 a standalone PATH, a fixed PATH array, or a bounded prefix of that array.
-Each array prefix shares only its selected cells. The transfer uses the
+Each prefix checks the containing bank and publishes only its selected cells.
+The transfer uses the
 same layout validation, numeric conversion, and status logic, including
 for uninitialized fields. Changing a layout while its record is borrowed
 leaves the resume unresolved.
 Field-only PATH handoffs still require stable positions and tracked writes.
-Named QUEUE_TYPE copies and fixed queue arrays share logical queue facts.
-The transfer snapshots entries and sequence state, then publishes a fresh
-receiver without a backing array association. When replacement branches
-disagree on a queue, discovery keeps that queue unresolved across the pause.
+Named QUEUE_TYPE copies, fixed queue arrays, and bounded prefixes share
+logical queue facts. The transfer snapshots entries and sequence state,
+then publishes a fresh receiver without a backing array association.
+Prefix checks include neighboring cells in the containing component.
+When replacement branches disagree on a queue, discovery keeps that queue
+unresolved across the pause.
 Equivalent index spellings share cell facts while the variable-entry cache
 keeps the program's requested spelling. A shared access between the
 request and its pause wait leaves the ordering unresolved, as does a parent

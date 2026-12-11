@@ -80,11 +80,12 @@ record positions are proven. Whole named PATH copies carry their layouts
 and record facts across synchronized pauses. This includes fixed PATH
 arrays and bounded prefixes, numeric field conversions, and copies with
 uninitialized fields. Replacing a layout during a suspended record borrow
-leaves resume unresolved. Named QUEUE_TYPE values and fixed queue arrays
-carry entry IDs and initialization state across synchronized pauses.
-Transfers release the receiver's previous backing array association.
-Extend handoff tracking to queue array prefixes, model-backed conversions,
-and additional resource-backed aggregates.
+leaves resume unresolved. Named QUEUE_TYPE values, fixed queue arrays, and
+bounded prefixes carry entry IDs and initialization state across synchronized
+pauses. A prefix copy checks the containing bank and releases backing array
+associations only for the selected receiver cells.
+Extend handoff tracking to model-backed conversions and additional
+resource-backed aggregates.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused

@@ -12110,6 +12110,125 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['SEEN'], chosen_id)
 
+    def test_linked_named_queue_prefixes_copy_only_selected_rows_across_pause(self):
+        main = self.module(
+            'MAIN', "SET_VAR(e,'','source[2,2]',spare,s) "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','copy_status',a,s) GET_VAR(e,'CHILD','set_status',b,t) "
+                    "GET_VAR(e,'','published[2]',mirror,m) "
+                    "IF (s=0) AND (t=0) AND (a=12311) AND (b=12311) AND (m=12311) "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR source,published:ARRAY[2,2] OF QUEUE_TYPE mirror:ARRAY[2] OF QUEUE_TYPE '
+            'spare:QUEUE_TYPE e,s,t,m,a,b,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','source[1]',scratch[2],copy_status) "
+                     "SET_VAR(e,'MAIN','published[2]',scratch[2],set_status) PAUSE",
+            'VAR scratch:ARRAY[2,2] OF QUEUE_TYPE e,copy_status,set_status:INTEGER',
+        )
+        def queue(entry, value):
+            return dict(initialized=True, sequence=entry, entries=[[entry, value]])
+
+        uninitialized = dict(initialized=False, sequence=0, entries=[])
+        first_row = [queue(3, 11), uninitialized]
+        second_row = [queue(8, 31), queue(9, 37)]
+        untouched = [queue(5, 17), queue(6, 19)]
+        spare = queue(11, 61)
+        schema = ['ARRAY', [2, 2], ['QUEUE_TYPE']]
+        seed = {'variables': [
+            dict(program='MAIN', path='SOURCE', type=schema, value=[first_row, second_row]),
+            dict(program='MAIN', path='PUBLISHED', type=schema, value=[untouched, second_row]),
+            dict(program='MAIN', path='SPARE', type=['QUEUE_TYPE'], value=spare),
+        ]}
+        doc = self.create(main, child, context=seed, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertFalse(report['inputs'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        def shown(row):
+            return [dict(initialized=value['initialized'], entries=value['entries']) for value in row]
+
+        main_values = result['programs']['MAIN']['values']
+        self.assertTrue(main_values['OK'])
+        self.assertEqual(main_values['PUBLISHED'], [shown(untouched), shown(first_row)])
+        self.assertEqual(main_values['SOURCE'], [shown(first_row), shown([second_row[0], spare])])
+        self.assertEqual(main_values['MIRROR'], shown(first_row))
+        child_values = result['programs']['CHILD']['values']
+        self.assertEqual(child_values['SCRATCH'], [shown([uninitialized, uninitialized]), shown(first_row)])
+
+    def test_linked_named_nested_queue_prefix_tracks_its_own_bank(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','written_status',code,s) "
+                    "IF (s=0) AND (code=0) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE plate_t=ARRAY[2,2] OF QUEUE_TYPE '
+            'VAR racks:ARRAY[2] OF plate_t e,s,code,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','racks[1][2]',picked,s) "
+                     "SET_VAR(e,'MAIN','racks[2,1]',picked,written_status) PAUSE",
+            'VAR picked:ARRAY[2] OF QUEUE_TYPE e,s,written_status:INTEGER',
+        )
+        def queue(entry):
+            return dict(initialized=True, sequence=entry, entries=[[entry, 10 * entry]])
+
+        payload = [[[queue(1), queue(2)], [queue(3), queue(4)]],
+                   [[queue(5), queue(6)], [queue(7), queue(8)]]]
+        schema = ['ARRAY', 2, ['ARRAY', [2, 2], ['QUEUE_TYPE'], 'PLATE_T']]
+        seed = dict(program='MAIN', path='RACKS', type=schema, value=payload)
+        doc = self.create(main, child, context={'variables': [seed]}, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertFalse(report['inputs'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertTrue(values['OK'])
+        self.assertEqual([[[item['entries'][0][0] for item in row] for row in bank] for bank in values['RACKS']],
+                         [[[1, 2], [3, 4]], [[3, 4], [7, 8]]])
+
+    def test_linked_queue_prefix_leaves_unproved_neighbor_layout_unresolved(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','read_status',code,s) "
+                    "IF (s=0) AND (code=0) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR source:ARRAY[2,2] OF QUEUE_TYPE e,s,code,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "IF left_side THEN selected='source[2,1]' ELSE selected='source[2,2]' ENDIF "
+                     "SET_VAR(e,'MAIN',selected,spare,s) PAUSE "
+                     "GET_VAR(e,'MAIN','source[1]',picked,read_status) PAUSE",
+            'VAR left_side:BOOLEAN selected:STRING[20] spare:QUEUE_TYPE picked:ARRAY[2] OF QUEUE_TYPE '
+            'e,s,read_status:INTEGER',
+        )
+        def queue(entry):
+            return dict(initialized=True, sequence=entry, entries=[[entry, 10 * entry]])
+
+        context = [
+            dict(program='MAIN', path='SOURCE', type=['ARRAY', [2, 2], ['QUEUE_TYPE']],
+                 value=[[queue(1), queue(2)], [queue(3), queue(4)]]),
+            dict(program='CHILD', path='SPARE', type=['QUEUE_TYPE'], value=queue(8)),
+        ]
+        for left_side, expected in ((True, [8, 4]), (False, [3, 8])):
+            with self.subTest(left_side=left_side):
+                target = self.folder / f'queue-prefix-neighbor-{left_side}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [*context, dict(program='CHILD', path='LEFT_SIDE', type='BOOLEAN', value=left_side)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertTrue(values['OK'])
+                self.assertEqual([item['entries'][0][0] for item in values['SOURCE'][1]], expected)
+                copied = result['programs']['CHILD']['values']['PICKED']
+                self.assertEqual([item['entries'][0][0] for item in copied], [1, 2])
+
     def test_linked_named_path_fields_keep_their_bank_cell_and_status(self):
         types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
                  'head_t=STRUCTURE total:INTEGER ENDSTRUCTURE '

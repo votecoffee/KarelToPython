@@ -283,6 +283,19 @@ def _task_named_data_selection(spec, rest, tick):
     return (tuple(parts), spec, path_cell) if spec else None
 
 
+def collection_prefix_container(spec, depth):
+    """Locate the ARRAY component that owns an incomplete flat subscript."""
+    start = 0
+    while spec and spec[0] == 'ARRAY' and start < depth:
+        shape = spec[1]
+        rank = len(shape) if type(shape) in (list, tuple) else 1
+        if start < depth < start + rank:
+            return start, spec
+        start += rank
+        spec = spec[2]
+    return None
+
+
 def _collection_array_offsets(spec, tick, limit):
     try:
         units = collection_array_cost(spec)
@@ -321,23 +334,27 @@ def task_named_storage_addresses(linked_plans, tick, *, limit):
             selection = _task_named_data_selection(spec, name[root.end():], tick)
             if selection is not None:
                 parts, selected, path_cell = selection
-                selections[program, root[0], parts] = selected, path_cell
+                container = (collection_prefix_container(tuple_spec(spec), len(parts))
+                             if rt.collection_array_type(selected) else None)
+                selections[program, root[0], parts] = selected, path_cell, container
 
-    cells = {key for key, (spec, _) in selections.items() if spec[0] in SCALARS}
-    whole_paths = {key for key, (spec, _) in selections.items() if spec[0] == 'PATH'}
-    queues = {key for key, (spec, _) in selections.items() if spec[0] == 'QUEUE_TYPE'}
+    cells = {key for key, (spec, _, _) in selections.items() if spec[0] in SCALARS}
+    whole_paths = {key for key, (spec, _, _) in selections.items() if spec[0] == 'PATH'}
+    queues = {key for key, (spec, _, _) in selections.items() if spec[0] == 'QUEUE_TYPE'}
     if len(cells) + len(whole_paths) + len(queues) > limit:
         return frozenset(), frozenset(), frozenset(), frozenset(), frozenset()
-    paths = {(*key[:2], path_cell) for key, (spec, path_cell) in selections.items()
+    paths = {(*key[:2], path_cell) for key, (spec, path_cell, _) in selections.items()
              if spec[0] in SCALARS and path_cell is not None}
     aggregates = set()
-    for (program, root, parts), (spec, path_cell) in selections.items():
+    for (program, root, parts), (spec, path_cell, container) in selections.items():
         if spec[0] not in ('ARRAY', 'STRUCTURE'):
             continue
         if spec[0] == 'ARRAY' and rt.collection_array_type(spec):
-            offsets = _collection_array_offsets(spec, tick, limit)
+            # A collection prefix is bounded by the contents of its containing bank.
+            depth, storage = container if container is not None else (len(parts), spec)
+            offsets = _collection_array_offsets(storage, tick, limit)
             if offsets is not None:
-                members = {(program, root, parts + offset) for offset in offsets}
+                members = {(program, root, parts[:depth] + offset) for offset in offsets}
                 collection = whole_paths if rt.array_leaf_spec(spec)[0] == 'PATH' else queues
                 used = len(cells) + len(whole_paths) + len(queues)
                 if used + len(members - collection) <= limit:

@@ -34,7 +34,7 @@ from .input_position_values import (
     POSITION_CLEARED, POSITION_GETTERS, POSITION_MODIFIED, POSITION_SERVICES, POSITION_SETTERS,
     checked_position_facts, merge_positions, position_register_result,
 )
-from .input_named_task_values import task_named_storage_addresses
+from .input_named_task_values import collection_prefix_container, task_named_storage_addresses
 from .input_task_segments import (
     BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, NAMED_VARIABLE_CALLS, REGISTER_SERVICES,
     STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
@@ -2756,21 +2756,16 @@ class _Analyzer(TeachDiscovery):
         for index in range(1, size + 1):
             yield from self.path_array_cells(self.child(loc, 'index', index, node), node)
 
-    def path_array_prefix_owner(self, loc):
-        depth = len(loc.parts)
-        spec = loc.root_spec
-        first = 0
-        while spec and spec[0] == 'ARRAY' and first < depth:
-            rank = len(spec[1]) if type(spec[1]) is list else 1
-            if first < depth < first + rank:
-                return replace(loc, parts=loc.parts[:first], spec=spec)
-            first += rank
-            spec = spec[2]
-        return loc
+    def collection_prefix_owner(self, loc):
+        container = collection_prefix_container(loc.root_spec, len(loc.parts))
+        if container is None:
+            return loc
+        depth, spec = container
+        return replace(loc, parts=loc.parts[:depth], spec=spec)
 
     def path_array_layout(self, loc, node, flow, conditional):
         """Check the snapshot budget, including the owner of a row or plane."""
-        owner = self.path_array_prefix_owner(loc)
+        owner = self.collection_prefix_owner(loc)
         try:
             units = collection_array_cost(tuple_spec(owner.spec))
         except ValueError as error:
@@ -8980,15 +8975,23 @@ class _Analyzer(TeachDiscovery):
         return tuple(fields)
 
     def capture_named_queue(self, loc, node, flow):
-        if loc.spec[0] == 'ARRAY':
-            # An incomplete array prefix also requires the containing bank's storage proof.
-            if self.path_array_prefix_owner(loc) is not loc:
-                raise _TaskOrderUnknown()
+        owner = self.collection_prefix_owner(loc) if loc.spec[0] == 'ARRAY' else loc
+        if owner.spec[0] == 'ARRAY':
             try:
-                collection_array_cost(tuple_spec(loc.spec))
+                collection_array_cost(tuple_spec(owner.spec))
             except ValueError:
                 raise _TaskOrderUnknown() from None
-        return self.capture_task_queue_value(loc, node, flow)
+        captured = self.capture_task_queue_value(owner, node, flow)
+        if owner is loc:
+            return captured
+        # Validate the whole bank, then rebase only the selected queue cells.
+        prefix = loc.parts[len(owner.parts):]
+        depth = len(prefix)
+        self.tick(len(captured.cells))
+        cells = tuple((parts[depth:], queue) for parts, queue in captured.cells if parts[:depth] == prefix)
+        if not cells:
+            raise _TaskOrderUnknown()
+        return _TaskQueueValue(loc.spec, cells)
 
     def capture_task_queue_value(self, loc, node, flow):
         source = tuple_spec(loc.spec)
