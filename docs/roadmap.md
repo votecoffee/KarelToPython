@@ -74,8 +74,10 @@ to or returned from routines with matching linked signatures. The completed
 call uses its captured owner and path to apply each feasible transfer.
 Bounded calls to SUB_STR, STR_LEN, INDEX, CHR, and ORD can compute
 addresses from checked integer calculations, including return values
-from linked routines. Extend discovery to resource-backed aggregates
-and additional address expressions.
+from linked routines. Synchronized transfers also share named PATH headers
+and nodes, including records in fixed PATH arrays, when saved storage and
+record positions are proven. Extend handoff tracking to whole PATH copies,
+topology edits, and additional resource-backed aggregates.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused

@@ -11631,6 +11631,138 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['text_output'], ' 42\n')
         self.assertEqual(result['programs']['LIB']['values']['STORED'], {'AMOUNT': 42})
 
+    def test_linked_named_path_records_cross_synchronized_task_handoffs(self):
+        types = ('TYPE row_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'head_t=STRUCTURE total:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t PATHHEADER=head_t ')
+        main = self.module(
+            'MAIN', "route[1].amount=23 replacement.amount=61 "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','bank[1][1]',observed,s) "
+                    "GET_VAR(e,'','route[0].total',header,hs) "
+                    "IF (s=0) AND (hs=0) AND (observed.amount=24) AND (header=25) "
+                    "THEN first_ready=TRUE ELSE bad=unused ENDIF "
+                    "SET_VAR(e,'CHILD','bank[1,1]',replacement,s) "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','resume_value',after,s) "
+                    "IF (s=0) AND (after=61) THEN second_ready=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            types+'VAR route:route_t replacement,observed:row_t '
+                  'e,s,hs,header,after,bad,unused:INTEGER first_ready,second_ready:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','route[1].amount',seen,s) "
+                     "SET_VAR(e,'','bank[1,1].amount',seen+1,s) "
+                     "SET_VAR(e,'MAIN','route.total',seen+2,s) PAUSE "
+                     "GET_VAR(e,'','bank[1,1].amount',resume_value,s) PAUSE",
+            types+'VAR bank:ARRAY[2] OF route_t e,s,seen,resume_value:INTEGER',
+        )
+        row = ['STRUCTURE', 'ROW_T', [['AMOUNT', ['INTEGER']]]]
+        head = ['STRUCTURE', 'HEAD_T', [['TOTAL', ['INTEGER']]]]
+        path = ['PATH', row, head]
+        route = dict(program='MAIN', path='ROUTE', type=path,
+                     value=dict(nodes=[{'AMOUNT': MISSING}], data={'TOTAL': MISSING}))
+        bank = dict(program='CHILD', path='BANK', type=['ARRAY', 2, path], value=[
+            dict(nodes=[{'AMOUNT': 5}], data={'TOTAL': 2}),
+            dict(nodes=[{'AMOUNT': 99}], data={'TOTAL': 7}),
+        ])
+        doc = self.create(main, child, context={'variables': [route, bank]}, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation', 'task-wait', 'task-continuation'])
+        self.assertFalse(report['inputs'])
+        self.assertEqual({(row['program'], row['path']) for row in report['path_storage']},
+                         {('MAIN', 'ROUTE'), ('CHILD', 'BANK')})
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertTrue(values['FIRST_READY'] and values['SECOND_READY'])
+        self.assertEqual(values['OBSERVED'], {'AMOUNT': 24})
+        self.assertEqual(values['ROUTE']['data'], {'TOTAL': 25})
+        child_bank = result['programs']['CHILD']['values']['BANK']
+        self.assertEqual(child_bank[0]['nodes'], [{'AMOUNT': 61}])
+        self.assertEqual(child_bank[1], bank['value'][1])
+
+    def test_linked_named_path_handoff_keeps_changed_topology_unresolved(self):
+        types = ('TYPE row_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t ')
+        main = self.module(
+            'MAIN', "APPEND_NODE(route,s) route[2].amount=42 "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','observed',out,s) "
+                    "IF (s=0) AND (out=42) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            types+'VAR route:route_t e,s,out,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','route[2].amount',observed,s) PAUSE",
+            'VAR e,s,observed:INTEGER',
+        )
+        path = ['PATH', ['STRUCTURE', 'ROW_T', [['AMOUNT', ['INTEGER']]]], None]
+        seed = dict(program='MAIN', path='ROUTE', type=path, value=dict(nodes=[{'AMOUNT': 5}], data=None))
+        doc = self.create(main, child, context={'variables': [seed]}, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertTrue(values['OK'])
+        self.assertEqual(values['ROUTE']['nodes'], [{'AMOUNT': 5}, {'AMOUNT': 42}])
+
+    def test_linked_bounded_names_select_saved_path_nodes(self):
+        types = ('TYPE row_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t ')
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','written_status',ack,s) "
+                    "IF (s=0) AND (ack=0) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            types+'VAR route:route_t e,s,ack,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "IF first THEN name='route[1].amount' ELSE name='route[2].amount' ENDIF "
+                     "SET_VAR(e,'MAIN',name,37,written_status) PAUSE",
+            'VAR first:BOOLEAN name:STRING[20] e,written_status:INTEGER',
+        )
+        path = ['PATH', ['STRUCTURE', 'ROW_T', [['AMOUNT', ['INTEGER']]]], None]
+        seed = dict(program='MAIN', path='ROUTE', type=path,
+                    value=dict(nodes=[{'AMOUNT': 5}, {'AMOUNT': 8}], data=None))
+        for first, expected in ((True, [37, 8]), (False, [5, 37])):
+            with self.subTest(first=first):
+                target = self.folder / f'bounded-path-member-{first}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [seed, dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertTrue(values['OK'])
+                self.assertEqual([node['AMOUNT'] for node in values['ROUTE']['nodes']], expected)
+
+    def test_linked_named_path_handoff_keeps_untracked_sibling_writes_unresolved(self):
+        types = ('TYPE row_t=STRUCTURE amount:INTEGER seen:BOOLEAN ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=row_t ')
+        main = self.module(
+            'MAIN', "route[1].amount=42 route[1].seen=TRUE "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','observed',out,s) "
+                    "IF (s=0) AND (out=42) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            types+'VAR route:route_t e,s,out,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module('CHILD', "GET_VAR(e,'MAIN','route[1].amount',observed,s) PAUSE",
+                            'VAR e,s,observed:INTEGER')
+        path = ['PATH', ['STRUCTURE', 'ROW_T', [['AMOUNT', ['INTEGER']], ['SEEN', ['BOOLEAN']]]], None]
+        seed = dict(program='MAIN', path='ROUTE', type=path,
+                    value=dict(nodes=[{'AMOUNT': 5, 'SEEN': False}], data=None))
+        doc = self.create(main, child, context={'variables': [seed]}, discover=True)
+        self.assertIn('condition-source', [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertTrue(values['OK'])
+        self.assertEqual(values['ROUTE']['nodes'], [{'AMOUNT': 42, 'SEEN': True}])
+
     def test_linked_named_path_fields_keep_their_bank_cell_and_status(self):
         types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
                  'head_t=STRUCTURE total:INTEGER ENDSTRUCTURE '

@@ -233,11 +233,13 @@ def _candidate_expressions(linked_plans, tick):
 
 
 def _task_named_data_selection(spec, rest, tick):
-    """Resolve ordinary record fields and bounded ARRAY suffixes."""
+    """Resolve ordinary data and saved PATH record positions from their schema."""
     if spec is None:
         return None
     spec = tuple_spec(spec)
+    root_path = rt.array_leaf_spec(spec)[0] == 'PATH'
     parts = []
+    path_cell = None
     while rest and spec:
         tick()
         step = named_path_step(rest)
@@ -245,23 +247,40 @@ def _task_named_data_selection(spec, rest, tick):
             return None
         kind, selector, consumed = step
         rest = rest[consumed:]
-        if kind == 'field' and spec[0] == 'STRUCTURE':
+        if kind == 'field':
+            if spec[0] == 'PATH':
+                if not root_path or path_cell is not None:
+                    return None
+                path_cell = tuple(parts)
+                parts.append(('index', 0))
+                spec = spec[2]
+            if spec is None or spec[0] != 'STRUCTURE':
+                return None
             spec = dict(spec[2]).get(selector)
             parts.append(('field', selector))
-        elif kind == 'indexes' and spec[0] == 'ARRAY':
-            dimensions = rt.array_dimensions(spec)
-            if len(selector) > len(dimensions) or any(
-                    type(size) is not int or not 1 <= index <= size for index, size in zip(selector, dimensions)):
+            continue
+        if spec[0] not in ('ARRAY', 'PATH'):
+            return None
+        dimensions = rt.array_dimensions(spec)
+        count = len(selector)
+        if any(type(size) is not int or not 1 <= index <= size for index, size in zip(selector, dimensions)):
+            return None
+        indexes = tuple(('index', index) for index in selector)
+        if (spec[0] == 'PATH' and count == 1 or rt.collection_array_node_type(spec, count) is not None):
+            record = selector[-1]
+            if not root_path or path_cell is not None or not 0 <= record <= 32767:
                 return None
+            path_cell = (*parts, *indexes[:-1])
+            path = rt.array_leaf_spec(spec)
+            spec = path[2] if record == 0 else path[1] or rt.PREDEFINED_STRUCTURES['STD_PTH_NODE']
+        else:
             try:
-                prefix = rt.array_prefix_type(spec, len(selector)) if not rest else None
-                spec = prefix or rt.indexed_type(spec, len(selector))
+                prefix = rt.array_prefix_type(spec, count) if not rest else None
+                spec = prefix or rt.indexed_type(spec, count)
             except rt.KarelRuntimeError:
                 return None
-            parts.extend(('index', index) for index in selector)
-        else:
-            return None
-    return (tuple(parts), spec) if spec else None
+        parts.extend(indexes)
+    return (tuple(parts), spec, path_cell) if spec else None
 
 
 def task_named_storage_addresses(linked_plans, tick, *, limit):
@@ -286,14 +305,16 @@ def task_named_storage_addresses(linked_plans, tick, *, limit):
             spec = target.get('types', {}).get(root[0]) if target.get('status') == 'available' else None
             selection = _task_named_data_selection(spec, name[root.end():], tick)
             if selection is not None:
-                parts, selected = selection
-                selections[program, root[0], parts] = selected
+                parts, selected, path_cell = selection
+                selections[program, root[0], parts] = selected, path_cell
 
-    cells = {key for key, spec in selections.items() if spec[0] in SCALARS}
+    cells = {key for key, (spec, _) in selections.items() if spec[0] in SCALARS}
     if len(cells) > limit:
-        return frozenset(), frozenset()
+        return frozenset(), frozenset(), frozenset()
+    paths = {(*key[:2], path_cell) for key, (spec, path_cell) in selections.items()
+             if spec[0] in SCALARS and path_cell is not None}
     aggregates = set()
-    for (program, root, parts), spec in selections.items():
+    for (program, root, parts), (spec, path_cell) in selections.items():
         if spec[0] not in ('ARRAY', 'STRUCTURE'):
             continue
         footprint = ordinary_scalar_addresses(spec, limit=limit, tick=tick)
@@ -303,4 +324,6 @@ def task_named_storage_addresses(linked_plans, tick, *, limit):
         if len(cells) + len(members - cells) <= limit:
             cells.update(members)
             aggregates.add((program, root, parts))
-    return frozenset(cells), frozenset(aggregates)
+            if path_cell is not None:
+                paths.add((program, root, path_cell))
+    return frozenset(cells), frozenset(aggregates), frozenset(paths)
