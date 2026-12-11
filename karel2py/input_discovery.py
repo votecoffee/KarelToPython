@@ -38,7 +38,8 @@ from .input_named_task_values import collection_prefix_container, task_named_sto
 from .input_task_segments import (
     BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, NAMED_VARIABLE_CALLS, REGISTER_SERVICES,
     STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
-    TaskHandoffForExit, TaskHandoffLoopTest, TaskHandoffReturn, TaskHandoffUsingExit, TaskPauseCapture,
+    TaskHandoffCaseLabel, TaskHandoffForExit, TaskHandoffLoopTest, TaskHandoffReturn, TaskHandoffUsingExit,
+    TaskPauseCapture,
     bank_call_plan, bank_task_plan, bind_condition_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_selector_result, file_task_signature, file_task_storage,
@@ -5694,16 +5695,20 @@ class _Analyzer(TeachDiscovery):
             cases = self.task_handoff_preparation_cases(steps, cases)
             if result is None:
                 continue
-            if result.destination is None:
+            consumer = result.destination
+            if consumer is None:
                 self.task_handoff_cleanup(result.cleanup, [branch for branch, _ in cases])
                 continue
             paths = self.task_handoff_return_paths(result, cases)
-            if isinstance(result.destination, TaskPauseCapture):
-                checked = self.task_handoff_bounded_paths(self.task_handoff_pause_capture_paths(result.destination, paths))
+            if isinstance(consumer, TaskPauseCapture):
+                checked = self.task_handoff_bounded_paths(self.task_handoff_pause_capture_paths(consumer, paths))
                 return [(branch, required) for _, branch, required in checked], {number for number, _, _ in checked}
-            destination = self.task_handoff_destination(result.destination['args'][0])
-            stores = self.task_handoff_result_store_paths(destination, result.destination, paths)
-            cases = self.task_handoff_bounded_paths(stores)
+            if isinstance(consumer, TaskHandoffCaseLabel) or consumer['kind'] in ('if', 'select'):
+                prepared = self.task_handoff_result_branch_paths(consumer, paths)
+            else:
+                destination = self.task_handoff_destination(consumer['args'][0])
+                prepared = self.task_handoff_result_store_paths(destination, consumer, paths)
+            cases = self.task_handoff_bounded_paths(prepared)
         return cases, None
 
     def task_handoff_pop_scope(self, match):
@@ -5751,8 +5756,8 @@ class _Analyzer(TeachDiscovery):
     def task_handoff_return_paths(self, result, cases):
         operand, = result.statement['args']
         expressions = (operand,)
-        # Capture the result in the callee, then resolve the assignment target
-        # in the caller. A parameter write can change a destination subscript.
+        # Capture the result in the callee before evaluating the caller's
+        # remaining operands. A parameter write can change their values.
         paths = self.task_handoff_expression_paths(expressions, self.task_handoff_guard_indices(expressions), cases)
         captured = self.task_handoff_bounded_paths(paths)
         frame = self.frames[-1]
@@ -5920,12 +5925,24 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 yield values, candidate, observed
 
-    def task_handoff_branch_paths(self, step, cases, depth):
+    def task_handoff_result_branch_paths(self, consumer, paths):
+        if isinstance(consumer, TaskHandoffCaseLabel):
+            step, prefix = consumer.node, consumer.captured
+        else:
+            step, prefix = consumer, ()
+        for (value,), branch, required in paths:
+            yield from self.task_handoff_branch_paths(step, [(branch, required)], 0, captured=(*prefix, value))
+
+    def task_handoff_branch_paths(self, step, cases, depth, *, captured=()):
         selecting = step['kind'] == 'select'
         labels = tuple(label for _, label in select_case_labels(step)) if selecting else ()
-        expressions = (step['args'][0], *labels)
-        paths = self.task_handoff_expression_paths(expressions, self.task_handoff_guard_indices(expressions), cases)
-        for (value, *label_values), candidate, observed in paths:
+        expressions = (step['args'][0], *labels)[len(captured):]
+        if expressions:
+            paths = self.task_handoff_expression_paths(expressions, self.task_handoff_guard_indices(expressions), cases)
+        else:
+            paths = (((), branch, required) for branch, required in cases)
+        for remaining, candidate, observed in paths:
+            value, *label_values = (*captured, *remaining)
             if selecting:
                 body = self.checked_task_select_body(step, value, iter(label_values))
             else:
@@ -6512,12 +6529,12 @@ class _Analyzer(TeachDiscovery):
         bindings = len(self.frames)
         returning = None
         cleanup = []
-        consumed_expressions = 0
+        consumed_frames = 0
         waiting = None
         for depth in range(len(blocks) - 1, stop_depth - 1, -1):
             self.tick()
-            if consumed_expressions:
-                consumed_expressions -= 1
+            if consumed_frames:
+                consumed_frames -= 1
                 continue
             frame = blocks[depth]
             if waiting is not None:
@@ -6533,7 +6550,9 @@ class _Analyzer(TeachDiscovery):
                     if result is None:
                         return
                     yield depth, None, bindings, replace(result, cleanup=tuple(cleanup))
-                    consumed_expressions = len(result.expressions)
+                    consumed_frames = len(result.expressions)
+                    if isinstance(result.destination, TaskHandoffCaseLabel):
+                        consumed_frames += 1
                     if isinstance(result.destination, TaskPauseCapture):
                         waiting = result.destination
                 bindings -= 1
@@ -6602,6 +6621,20 @@ class _Analyzer(TeachDiscovery):
             destination = consumer
         elif isinstance(consumer, _TaskAssignment) and consumer.port is None and consumer.spec[0] in INDEX_SCALAR_TYPES:
             destination = consumer.node
+        elif isinstance(consumer, _TaskFixedSelect):
+            destination = consumer.node
+        elif isinstance(consumer, dict) and consumer['kind'] in ('if', 'select'):
+            destination = consumer
+        elif isinstance(consumer, _TaskSelect):
+            labels = consumer.captured_labels
+            if (depth - 1 < stop_depth or blocks[depth - 1] is not consumer
+                    or consumer.selected.constant is UNKNOWN or labels is None or len(labels) != consumer.index):
+                return None
+            self.tick(len(labels))
+            if any(len(choices) != 1 for _, choices in labels):
+                return None
+            captured = (consumer.selected, *(_Value(choices[0]) for _, choices in labels))
+            destination = TaskHandoffCaseLabel(consumer.node, captured)
         else:
             return None
         return TaskHandoffReturn(returning, destination, tuple(expressions))

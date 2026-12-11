@@ -69,9 +69,16 @@ class TaskHandoffUsingExit:
 
 
 @dataclass(frozen=True)
+class TaskHandoffCaseLabel:
+    node: dict
+    # SELECT operand followed by the CASE labels already evaluated.
+    captured: tuple[Value, ...]
+
+
+@dataclass(frozen=True)
 class TaskHandoffReturn:
     statement: dict
-    destination: dict | TaskPauseCapture | None
+    destination: dict | TaskHandoffCaseLabel | TaskPauseCapture | None
     expressions: tuple[tuple[dict, tuple[Value, ...]], ...] = ()
     cleanup: tuple[TaskHandoffForExit | TaskHandoffUsingExit, ...] = ()
 

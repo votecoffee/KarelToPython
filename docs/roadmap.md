@@ -130,9 +130,11 @@ wait number through a writable parameter bound to ordinary private storage.
 A caller's wait can synchronize a launch or resume in a local or linked
 procedure after implicit or explicit procedure returns. Discovery checks
 preparation on both sides of each return in its original scope. Checked
-scalar function results can feed assignments and their scalar expressions
-before a caller waits. Calls in scalar EVAL captures inside a pause-wait
-selector can launch or resume the child once per wait activation. A separate
+scalar function results can feed assignments, IF tests, SELECT selectors,
+and CASE labels before a common caller wait. SELECT retains the captured
+selector and earlier known labels, and checks later labels even after a
+match. Calls in scalar EVAL captures inside a pause-wait selector can launch
+or resume the child once per wait activation. A separate
 request can also synchronize with a later wait whose captures and live
 selector can be proved read-only. Explicit returns can unwind loops and
 clear private FOR counters before a caller waits. A wait can also follow

@@ -1732,6 +1732,88 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 if pairs == 2:
                     self.assertEqual(values['BEFORE'], 21)
 
+    def test_task_handoff_follows_function_results_into_branch_preparation(self):
+        cases = (
+            ('if', False, 'IF (request_number(slot)+1=3) AND (slot=2) THEN wanted=2 '
+                          'ELSE wanted=unused ENDIF'),
+            ('if-else', False, 'IF (request_number(slot)=1) AND (unused=0) THEN wanted=unused '
+                               'ELSE wanted=2 ENDIF'),
+            ('fixed-select', False, 'SELECT request_number(slot) OF CASE(2): wanted=2 '
+                                    'CASE(7): wanted=unused ENDSELECT'),
+            ('select-else', False, 'SELECT request_number(slot) OF CASE(1,7): wanted=unused '
+                                   'ELSE: wanted=2 ENDSELECT'),
+            ('linked-select', True, 'SELECT request_number(slot)+1 OF CASE(label+slot): wanted=slot+1 '
+                                    'CASE(label+slot+1): wanted=unused ENDSELECT'),
+            ('matched-before-label', True, 'SELECT slot OF CASE(1,7): wanted=3 '
+                                           'CASE(request_number(slot)): wanted=unused '
+                                           'CASE(slot+7): wanted=unused ENDSELECT'),
+            ('match-returned-label', False, 'SELECT 2 OF CASE(9): wanted=unused '
+                                            'CASE((request_number(slot)+1)-1): wanted=2 '
+                                            'CASE(2): wanted=unused ENDSELECT'),
+        )
+        for label, linked, control in cases:
+            with self.subTest(label=label):
+                number = 3 if linked else 2
+                request = ("CONT_TASK('CHILD',status)" if linked
+                           else "RUN_TASK('CHILD',0,FALSE,FALSE,0,status)")
+                return_value = 1 if label == 'matched-before-label' else number
+                routine = ('ROUTINE request_number(edit:INTEGER):INTEGER VAR status:INTEGER BEGIN '
+                           f'{request} edit=edit+1 RETURN {return_value} END request_number')
+                prepare = ''
+                child_prefix = ''
+                if linked:
+                    library = self.module('LIB', declarations='VAR n:INTEGER', routines=routine)
+                    routine = 'ROUTINE request_number(edit:INTEGER):INTEGER FROM LIB'
+                    prepare = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[3] before=published "
+                    child_prefix = "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                main = self.module(
+                    'MAIN', f'slot=1 label=2 {prepare}{control} WAIT FOR PAUSE PROGRAM[EVAL(wanted)] after=published '
+                            "IF after<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'VAR slot,label,wanted,before,after,published,bad,unused,s:INTEGER',
+                    routine,
+                )
+                child = self.module('CHILD', child_prefix + "SET_VAR(e,'MAIN','published',42,s) PAUSE",
+                                    'VAR e,s:INTEGER')
+                target = self.folder / f'branch-return-wait-{label}.run.json'
+                modules = [main, library, child] if linked else [main, child]
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * (2 if linked else 1))
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['WANTED'], values['AFTER']), (2, number, 42))
+                if linked:
+                    self.assertEqual(values['BEFORE'], 21)
+
+    def test_task_handoff_keeps_shared_branch_preparation_and_later_case_labels_unresolved(self):
+        cases = (
+            ('shared-branch', 'IF request_number()=2 THEN published=2 ENDIF'),
+            ('shared-suffix', 'IF (request_number()=2) AND (published=1) THEN wanted=2 ENDIF'),
+            ('shared-label-after-match', 'SELECT 2 OF CASE(2): wanted=2 CASE(request_number()): wanted=2 '
+                                         'CASE(published): wanted=2 ENDSELECT'),
+            ('failing-label-after-match', 'SELECT 2 OF CASE(2): wanted=2 CASE(request_number()): wanted=2 '
+                                          'CASE(2 DIV divisor): wanted=2 ENDSELECT'),
+            ('effectful-label-after-match', 'SELECT request_number() OF CASE(2): wanted=2 '
+                                            'CASE(next_label()): wanted=2 ENDSELECT'),
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        for label, control in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', f'published=1 wanted=2 divisor=0 {control} WAIT FOR PAUSE PROGRAM[wanted]',
+                    'VAR published,wanted,divisor,counter,s:INTEGER',
+                    "ROUTINE request_number:INTEGER BEGIN RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                    'RETURN 2 END request_number '
+                    'ROUTINE next_label:INTEGER BEGIN counter=1 RETURN 3 END next_label',
+                )
+                target = self.folder / f'unproved-branch-return-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
     def test_task_handoff_keeps_unproved_function_results_unresolved(self):
         request = "CONT_TASK('CHILD',status)"
         effect = 'ROUTINE pick:INTEGER BEGIN count=count+1 RETURN 2 END pick'

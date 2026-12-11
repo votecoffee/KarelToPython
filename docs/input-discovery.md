@@ -117,9 +117,14 @@ in each procedure's own scope and preserves writes through parameters
 backed by private scalars, array cells, or record fields. Falling through
 the end of a procedure and an explicit `RETURN` without a value are supported.
 A checked scalar function can also launch or resume the child and return
-a value that a caller assigns before waiting. Discovery retains operands
-already evaluated before the function call and checks the remaining scalar
-expression and destination subscripts in the caller after the return.
+a value for an assignment, an `IF` test, a `SELECT` selector, or a
+`CASE` label before a common pause wait. Discovery retains operands
+already evaluated before the call, including the captured `SELECT`
+selector and any earlier labels with known values. It checks the remaining
+scalar expression, destination subscripts, or later labels in the caller.
+All `CASE` labels are checked in order before the selected arm, even
+after a match. Unproved labels and unsupported actions in the selected
+arm still require review.
 A selector such as `WAIT FOR PAUSE PROGRAM[EVAL(resume_child())]` can
 synchronize a checked launch or resume from inside the capture. Discovery
 follows scalar captures in evaluation order, including nested captures,
