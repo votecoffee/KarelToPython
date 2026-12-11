@@ -63,6 +63,15 @@ def task_scalar_operand(node):
     return node if node['kind'] in ('name', 'literal', 'real_literal', 'predefined') else None
 
 
+def task_pause_wait_selector(node):
+    if node['kind'] != 'wait' or len(node['args']) != 1:
+        return None
+    condition, = node['args']
+    if condition['kind'] != 'wait_pause' or condition['args'][0] is None:
+        return None
+    return task_scalar_operand(condition['args'][0])
+
+
 def task_handoff_window(node, following, *, terminal_entry, tick):
     """Find a pause wait reached through straight-line scalar assignments."""
     args = node['args']
@@ -76,11 +85,8 @@ def task_handoff_window(node, following, *, terminal_entry, tick):
     assignments = []
     for step in following:
         tick()
-        if step['kind'] == 'wait' and len(step['args']) == 1:
-            condition = step['args'][0]
-            if condition['kind'] != 'wait_pause' or condition['args'][0] is None:
-                return None
-            selector = task_scalar_operand(condition['args'][0])
+        if step['kind'] == 'wait':
+            selector = task_pause_wait_selector(step)
             return TaskHandoff(request, step, tuple(assignments), selector) if selector is not None else None
         if step['kind'] != 'assign' or step.get('geometry_assignment') or step.get('path_assignment_type'):
             return None
@@ -1089,6 +1095,7 @@ def staged_entry_rules(plan, linked_plans, tick, *, memory_files, predefined_fil
             continue
         name = node.get('value') if node['kind'] == 'call' else None
         if (queue_task_signature(owner, node) or variable_task_signature(owner, node)
+                or task_pause_wait_selector(node) is not None
                 or memory_files and _memory_file_operation(owner, node, predefined_files)
                 or REGISTER_SERVICES.get(name, ('ports',))[0] in bank_services
                 and bank_task_plan(owner, node)):

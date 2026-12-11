@@ -47,7 +47,7 @@ from .input_task_segments import (
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
     select_case_labels, selector_path_edit, source_task_pause,
-    structured_child, task_data_storage, task_handoff_window, task_resource_storage,
+    structured_child, task_data_storage, task_handoff_window, task_pause_wait_selector, task_resource_storage,
     variable_task_signature,
 )
 from .input_teach_catalog import TEACH_CATALOG_SERVICES, TEACH_EDIT_SERVICES
@@ -5629,6 +5629,21 @@ class _Analyzer(TeachDiscovery):
         safe, number = self.task_handoff_value(handoff.selector, flow, assigned)
         return number if safe else UNKNOWN
 
+    def observe_parked_entry_wait(self, node, flow):
+        if (not self.track_tasks or len(self.task_roots) != 1 or not flow.paused_tasks
+                or flow.handlers or not self.teach_stable(flow)):
+            return False
+        selector = task_pause_wait_selector(node)
+        if selector is None:
+            return False
+        safe, number = self.task_handoff_value(selector, flow, {})
+        if (not safe or type(number) is not int or not 1 <= number <= len(self.task_numbers)
+                or flow.paused_tasks.get(self.task_numbers[number - 1], UNKNOWN) is not None):
+            return False
+        self.tick()
+        self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', node)
+        return True
+
     def matching_task_handoff(self, node, name, flow, status):
         handoff = self.task_handoff
         if (handoff is None or handoff.request is not node or not self.teach_stable(flow) or flow.handlers
@@ -5665,8 +5680,11 @@ class _Analyzer(TeachDiscovery):
         checked_request = (self.track_tasks and not flow.task_order_unknown and type(hint) is int and hint >= 0
                            and type(pause) is bool and motion is False and type(mask) is int and mask == 0)
         fresh = checked_request and name not in flow.requested_tasks
+        parked_entry = fresh and pause and plan.get('entry_checkpoint') is True
+        if self.checked_entry_segment and handoff is None and not parked_entry:
+            raise _TaskOrderUnknown()
         flow.requested_tasks.add(name)
-        if fresh and pause and plan.get('entry_checkpoint') is True:
+        if parked_entry:
             flow.paused_tasks[name] = None
             if handoff is not None and handoff.waiter is not None:
                 handoff.reached = True
@@ -7739,8 +7757,14 @@ class _Analyzer(TeachDiscovery):
     def start_task_statement(self, blocks, flow, scope, node, *, stage_select=False):
         self.tick()
         kind, args = node['kind'], node['args']
+        if kind == 'wait' and self.observe_parked_entry_wait(node, flow):
+            return
         if kind == 'call':
             builtin = args[0]
+            if (self.checked_entry_segment and builtin['kind'] == 'call' and builtin['value'] == 'RUN_TASK'
+                    and 'RUN_TASK' not in self.plan['routines']):
+                self.statement(node, flow, False)
+                return
             if self.staged_named_variable_transfers():
                 signature = variable_task_signature(self.plan, builtin)
                 if signature is not None:
@@ -12019,6 +12043,8 @@ class _Analyzer(TeachDiscovery):
             self.file_statement(node, flow, conditional)
             return
         if kind == 'wait':
+            if self.observe_parked_entry_wait(node, flow):
+                return
             captured = self.sample_condition_inputs(args[0], flow, conditional, ('wait_eval',))
             predicate = self.sample_condition_inputs(captured, flow, conditional,
                                                 ('wait_edge', 'wait_pause', 'wait_error', 'wait_lifecycle'))

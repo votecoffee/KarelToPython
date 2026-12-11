@@ -74,10 +74,12 @@ its generated Python has a checkpoint before the first source action. In
 that case, discovery examines the body when a known `CONT_TASK`, later
 `RUN_TASK`, or numbered `CONTINUE`, `RESUME`, or `UNPAUSE` can release it.
 Task numbers refer to the saved module order. A task parked at entry
-contributes no body reads until a possible continuation. Discovery combines
-branches with the same parked task only when every feasible branch reaches
-that pause. Potential reads remain visible if discovery cannot verify a
-leading checkpoint, including entries that use a label dispatcher.
+contributes no body reads until a possible continuation. When every feasible
+arm parks the same task at entry, a numbered wait after the join observes that
+pause. Repeated waits can observe the same entry pause, and a wait can observe
+an entry pause set up by a routine that has returned. Potential reads remain
+visible if discovery cannot verify a leading checkpoint, including entries
+that use a label dispatcher.
 
 Discovery can also stop at an explicit top-level `PAUSE` in a child body
 limited to private scalar assignments, simple IF blocks, WRITE and event
@@ -89,10 +91,10 @@ or continuation. The staged caller can find the wait in the same block or
 in an enclosing block after a statically selected `IF` or `SELECT` arm.
 Simple assignments to private caller scalars can run between the request and
 the wait, and a constant or known scalar can supply the task number.
-Discovery requires review if the path to the wait crosses an uncertain
-branch, exits a loop body or routine, or accesses shared storage.
-Queue value assignments and by-value routine calls after the wait use the
-published state. The wait can follow a child pause inside a statically
+For a child running toward an in-body pause, discovery requires review if the
+path to the wait crosses an uncertain branch, exits a loop body or routine,
+or accesses shared storage. Queue value assignments and by-value routine
+calls after the wait use the published state. The wait can follow a child pause inside a statically
 chosen `IF` or `SELECT` branch. A continuation resumes within
 the same arm without reevaluating its condition or selector and rejoins the
 surrounding body when that arm ends. The wait can also follow pauses in

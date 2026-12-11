@@ -411,6 +411,92 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 self.assertFalse(any(row['message'] == 'The child pause depends on scheduler admission'
                                      for row in report['unresolved']))
 
+    def test_common_wait_observes_a_parked_entry_before_queue_copy(self):
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','mailbox',payload,s) INIT_QUEUE(origin) "
+                     "APPEND_QUEUE(payload,origin,backing,key,s) SET_VAR(e,'MAIN','published',origin,s) PAUSE",
+            'VAR origin:QUEUE_TYPE backing:ARRAY[1] OF INTEGER e,s,key,payload:INTEGER',
+        )
+        launch = "RUN_TASK('CHILD',0,TRUE,FALSE,0,s) "
+        cases = (
+            ('if', f"IF choose THEN {launch}ELSE {launch}ENDIF ", ''),
+            ('select', f"SELECT TRUE OF CASE(choose): {launch}ELSE: {launch}ENDSELECT ", ''),
+            ('routine', 'park_child ', f'ROUTINE park_child BEGIN {launch}END park_child'),
+        )
+        for label, body, routines in cases:
+            main = self.module(
+                'MAIN', body + "mailbox=21 target=2 WAIT FOR PAUSE PROGRAM[target] WAIT FOR PAUSE PROGRAM[target] "
+                               "parked=UNINIT(published) CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[target] "
+                               "copied=published IF NOT parked THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                'VAR choose,parked:BOOLEAN published,copied:QUEUE_TYPE e,s,mailbox,target,bad,unused:INTEGER',
+                routines,
+            )
+            for choose in (False, True) if label != 'routine' else (True,):
+                with self.subTest(label=label, choose=choose):
+                    target = self.folder / f'common-parked-wait-{label}-{choose}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    codes = [row['code'] for row in report['unresolved']]
+                    self.assertEqual(set(codes), {'task-scheduling', 'task-wait', 'task-continuation'})
+                    self.assertEqual(codes.count('task-wait'), 3)
+                    self.assertEqual([row['path'] for row in report['inputs']], [] if label == 'routine' else ['CHOOSE'])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertTrue(values['PARKED'])
+                    self.assertEqual(values['COPIED']['entries'], [[1, 21]])
+
+    def test_common_wait_keeps_a_plain_scalar_child_dormant(self):
+        launch = "RUN_TASK('CHILD',0,TRUE,FALSE,0,s) "
+        child = self.module('CHILD', 'WRITE(dormant)', 'VAR dormant:INTEGER')
+        for delay in ('', 'DELAY 1 '):
+            with self.subTest(delay=delay):
+                main = self.module(
+                    'MAIN', f"IF choose THEN {launch}ELSE {launch}ENDIF {delay}WAIT FOR PAUSE PROGRAM[2] reached=TRUE",
+                    'VAR choose,reached:BOOLEAN s:INTEGER',
+                )
+                target = self.folder / ('parked-with-delay.run.json' if delay else 'parked.run.json')
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] * 2 + ['task-wait'] * (2 if delay else 1))
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'paused', result['error'])
+                self.assertTrue(result['programs']['MAIN']['values']['REACHED'])
+                self.assertEqual(result['programs']['CHILD']['values']['DORMANT'], {'uninitialized': True})
+
+    def test_common_wait_requires_a_proven_entry_checkpoint(self):
+        launch = "RUN_TASK('CHILD',0,TRUE,FALSE,0,s) "
+        main = self.module(
+            'MAIN', f"IF choose THEN {launch}ELSE {launch}ENDIF WAIT FOR PAUSE PROGRAM[2] reached=TRUE",
+            'VAR choose,reached:BOOLEAN s:INTEGER',
+        )
+        child = self.module('CHILD', 'start:: WRITE(dormant) GOTO done done::', 'VAR dormant:INTEGER')
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual({row['path'] for row in report['inputs']}, {'CHOOSE', 'DORMANT'})
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
+    def test_common_wait_requires_the_same_task_to_be_parked_on_every_path(self):
+        child = self.module('CHILD', 'WRITE(dormant)', 'VAR dormant:INTEGER')
+        other = self.module('OTHER', 'WRITE(dormant)', 'VAR dormant:INTEGER')
+        launch = "RUN_TASK('CHILD',0,TRUE,FALSE,0,s) "
+        for label, alternative in (('missing', ''), ('other', "ELSE RUN_TASK('OTHER',0,TRUE,FALSE,0,s) ")):
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', f"IF choose THEN {launch}{alternative}ENDIF WAIT FOR PAUSE PROGRAM[2] reached=TRUE",
+                    'VAR choose,reached:BOOLEAN s:INTEGER',
+                )
+                target = self.folder / f'unresolved-parked-wait-{label}.run.json'
+                doc = create_project_document([main, child, other], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
     def test_caller_keeps_a_conditionally_parked_entry_unresolved(self):
         main = self.module(
             'MAIN', "IF choose THEN RUN_TASK('CHILD',0,TRUE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] ENDIF "
