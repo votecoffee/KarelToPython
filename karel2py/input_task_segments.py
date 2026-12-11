@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from itertools import chain, islice
 
 from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, NUMERIC_REGISTER_SIGNATURES, RECORD_TYPES
-from .extended import OUTPUT_PORTS, PREDEFINED_FILE_NAMES
+from .extended import OUTPUT_PORTS, PREDEFINED_FILE_NAMES, signature_for
 from .file_io import FILE_HANDLE_SIGNATURES
 from .fileops import NAMED_FILE_SIGNATURES
 from .input_robot_values import POSE_CONSTRUCTORS
@@ -260,9 +260,19 @@ def queue_task_signature(plan, node):
     return None
 
 
-def path_copy_task_call(plan, node):
-    return (node['kind'] == 'call' and node['value'] == 'COPY_PATH'
-            and 'COPY_PATH' not in plan['routines'] and len(node['args']) in (5, 6))
+def path_task_signature(plan, node):
+    name = node.get('value')
+    if (node['kind'] != 'call' or name in plan['routines']
+            or name != 'COPY_PATH' and name not in PATH_TASK_EDITS):
+        return None
+    count = len(node['args'])
+    signature = signature_for(name, count)
+    if name == 'COPY_PATH' and count == len(signature) - 1:
+        # COPY_PATH contracts can include the omitted conversion flag.
+        saved = tuple(tuple(role) for role in node.get('signature', signature))
+        return signature[:-1] if saved in (signature, signature[:-1]) else None
+    fallback = signature if name == 'COPY_PATH' else ()
+    return signature if signature and signature == _task_service_signature(node, fallback) else None
 
 
 def file_task_signature(plan, node):
@@ -314,7 +324,7 @@ def _routine_calls(plan, node, tick, *, accept_file_receiver=None):
         call = args[0]
         file_procedure = file_task_signature(plan, call)
         if (file_procedure or queue_task_signature(plan, call) or bank_task_plan(plan, call)
-                or named_file_task_signature(plan, call) or path_copy_task_call(plan, call)):
+                or named_file_task_signature(plan, call) or path_task_signature(plan, call)):
             operands = call['args']
             if (file_procedure and operands and accept_file_receiver is not None
                     and accept_file_receiver(operands[0])):
@@ -646,7 +656,7 @@ def _selector_path_query(scope, call):
 
 
 def _selector_path_copy(scope, call):
-    if not path_copy_task_call(scope.plan, call):
+    if call['value'] != 'COPY_PATH' or not path_task_signature(scope.plan, call):
         return False
     source, _, _, target, status, *_ = call['args']
     return (_selector_path_value(scope, source) and _selector_path_reference(scope, target)
@@ -654,16 +664,12 @@ def _selector_path_copy(scope, call):
 
 
 def selector_path_edit(scope, call):
-    name, args = call['value'], call['args']
-    if name not in PATH_TASK_EDITS or name in scope.plan['routines']:
+    signature = path_task_signature(scope.plan, call)
+    if not signature or call['value'] not in PATH_TASK_EDITS:
         return False
-    # The compiler places the status after any seed and before the optional flag.
-    modes = tuple(spec[0] for spec in call.get('signature', ()))
-    prefix = ('r',) if name == 'APPEND_NODE' else ('r', 'i')
-    forms = (('o',),) if name == 'DELETE_NODE' else (('o',), ('i', 'o'), ('i', 'o', 'i'))
-    return (len(modes) == len(args) and modes[:len(prefix)] == prefix and modes[len(prefix):] in forms
-            and _selector_path_reference(scope, args[0])
-            and scope.reference_schema(args[modes.index('o')], staged=True) == ['INTEGER'])
+    status = signature.index(('o', 'INTEGER'))
+    return (_selector_path_reference(scope, call['args'][0])
+            and scope.reference_schema(call['args'][status], staged=True) == ['INTEGER'])
 
 
 def checked_file_index_expression(plan, linked_plans, expression, tick, *, routine=None):
@@ -754,7 +760,7 @@ def _named_file_continuation_statement(plan, node, tick, accept_file_receiver):
             call = current['args'][0]
             if (call['value'] == 'FILE_LIST' or not (
                 named_file_task_signature(plan, call) or file_task_signature(plan, call)
-                or queue_task_signature(plan, call) or path_copy_task_call(plan, call)
+                or queue_task_signature(plan, call) or path_task_signature(plan, call)
             )):
                 return False
         if any(_routine_calls(plan, current, tick, accept_file_receiver=accept_file_receiver)):
@@ -792,7 +798,7 @@ def structured_child(plan, linked_plans, tick, *, predefined_files=()):
                              or bank_task_plan(owner, node['args'][0])
                              or file_task_signature(owner, node['args'][0])
                              or named_file_task_signature(owner, node['args'][0])
-                             or path_copy_task_call(owner, node['args'][0]))
+                             or path_task_signature(owner, node['args'][0]))
                          or node['kind'] in ('file_open', 'file_read', 'file_write', 'file_close', 'file_cancel', 'read')
                          or node['kind'] == 'write_items' and owner.get('default_write_file') in predefined_files)
         pending.extend((owner, iter(body), True) for body in _branches(node) if body)

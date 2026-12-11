@@ -145,6 +145,13 @@ discovery also share the OPEN FILE operand order. A branch pause in a FILE
 array index retains the pending selection. A later pause in the access mode
 or filename keeps the selected handle and any arguments already evaluated.
 
+COPY_PATH, APPEND_NODE, INSERT_NODE, and DELETE_NODE share a staged frame
+that follows the compiler's checked operand roles. Resumed calls retain
+captured PATH values, bounds, node seeds, and status addresses in source
+order. COPY_PATH retains a raw source descriptor if a later routine replaces
+it. A PATH returned by a routine keeps its captured value while the
+destination is selected.
+
 For behavior-preserving moves, compare generated Python, diagnostics, source
 maps, and report content at a fixed version. Run the tests for the affected
 passes and the authored examples that exercise their interfaces. Runtime and

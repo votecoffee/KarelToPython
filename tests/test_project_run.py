@@ -10755,6 +10755,114 @@ class SavedProjectTests(unittest.TestCase):
         route = result['programs']['MAIN']['values']['ROUTE']
         self.assertEqual(route['nodes'], [{'VALUE': 31}, {'VALUE': 41}])
 
+    def test_linked_copy_path_resumes_branch_bounds_and_preserves_the_original_source(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', 'slot=1 statuses[1]=90 statuses[2]=91 seed.amount=19.75 APPEND_NODE(source,seed,s) '
+                     'seed.amount=25.75 APPEND_NODE(source,seed,s) seed.amount=88.0 APPEND_NODE(replacement,seed,s) '
+                     'original.amount=73 APPEND_NODE(dest,original,s) '
+                     'COPY_PATH(source,1+first_node(),1,dest,statuses[slot],allow_conversion()) '
+                     'IF (statuses[2]=0) OR (statuses[2]=3) THEN result=dest[1].amount ELSE result=unused ENDIF',
+            'TYPE source_t=STRUCTURE amount:REAL ENDSTRUCTURE target_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+            'VAR source,replacement:PATH NODEDATA=source_t dest:PATH NODEDATA=target_t '
+            'seed:source_t original:target_t s,slot,result,unused:INTEGER statuses:ARRAY[2] OF INTEGER allow:BOOLEAN',
+            'ROUTINE first_node:INTEGER BEGIN slot=2 COPY_PATH(replacement,0,0,source,s) '
+            'IF allow THEN PAUSE RETURN 1 ELSE PAUSE RETURN 0 ENDIF END first_node '
+            'ROUTINE allow_conversion:BOOLEAN BEGIN slot=1 IF allow THEN PAUSE RETURN TRUE '
+            'ELSE PAUSE RETURN FALSE ENDIF END allow_conversion',
+        )
+        for allow, amounts, code in ((True, [25, 19], 0), (False, [73], 3)):
+            with self.subTest(allow=allow):
+                target = self.folder / f'paused-copy-{allow}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='ALLOW', type='BOOLEAN', value=allow)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual([row['path'] for row in report['inputs']], ['ALLOW'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                values = outcome['programs']['CHILD']['values']
+                self.assertEqual(values['SOURCE']['nodes'], [{'AMOUNT': 88.0}])
+                self.assertEqual(values['DEST']['nodes'], [{'AMOUNT': amount} for amount in amounts])
+                self.assertEqual((values['STATUSES'], values['RESULT']), ([90, code], amounts[0]))
+
+    def test_linked_path_edits_reuse_captured_index_and_seed_after_branch_pauses(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', 'slot=1 statuses[1]=90 statuses[2]=91 '
+                     'seed.amount=7 APPEND_NODE(route,seed,s) '
+                     'INSERT_NODE(route,1+insert_offset(),new_seed(),statuses[status_cell()]) '
+                     'DELETE_NODE(route,99,s) APPEND_NODE(route,blank) '
+                     'IF (s=2) AND (blank=0) AND (statuses[2]=0) THEN result=route[1].amount ELSE result=unused ENDIF',
+            'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+            'VAR route:PATH NODEDATA=node_t seed:node_t choose:BOOLEAN statuses:ARRAY[2] OF INTEGER '
+            's,blank,slot,result,unused:INTEGER',
+            'ROUTINE insert_offset:INTEGER BEGIN IF choose THEN PAUSE RETURN 0 '
+            'ELSE PAUSE RETURN 1 ENDIF END insert_offset '
+            'ROUTINE new_seed:node_t BEGIN IF choose THEN seed.amount=17 PAUSE RETURN seed '
+            'ELSE seed.amount=23 PAUSE RETURN seed ENDIF END new_seed '
+            'ROUTINE status_cell:INTEGER BEGIN seed.amount=99 slot=2 PAUSE RETURN slot END status_cell',
+        )
+        for choose, amounts in ((True, [17, 7]), (False, [7, 23])):
+            with self.subTest(choose=choose):
+                target = self.folder / f'paused-insert-{choose}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='CHOOSE', type='BOOLEAN', value=choose)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                values = outcome['programs']['CHILD']['values']
+                self.assertEqual(values['ROUTE']['nodes'], [
+                    *({'AMOUNT': amount} for amount in amounts), {'AMOUNT': MISSING},
+                ])
+                self.assertEqual((values['STATUSES'], values['RESULT'], values['SEED']),
+                                 ([90, 0], amounts[0], {'AMOUNT': 99}))
+
+    def test_linked_copy_path_resumes_a_returned_path_and_a_path_bank_selector(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', 'seed.amount=17 APPEND_NODE(source,seed,s) seed.amount=41 APPEND_NODE(other,seed,s) '
+                     'COPY_PATH(selected_path(),0,0,bank[output_index()],s) result=bank[target][1].amount',
+            'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t '
+            'VAR first:BOOLEAN source,other:route_t bank:ARRAY[2] OF route_t seed:node_t s,target,result:INTEGER',
+            'ROUTINE selected_path:route_t BEGIN IF first THEN PAUSE RETURN source '
+            'ELSE PAUSE RETURN other ENDIF END selected_path '
+            'ROUTINE output_index:INTEGER BEGIN source[1].amount=91 other[1].amount=93 '
+            'IF first THEN target=1 PAUSE RETURN target ELSE target=2 PAUSE RETURN target ENDIF END output_index',
+        )
+        for first, target_index, amount in ((True, 1, 17), (False, 2, 41)):
+            with self.subTest(first=first):
+                target = self.folder / f'paused-copy-result-{first}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                values = outcome['programs']['CHILD']['values']
+                self.assertEqual((values['S'], values['TARGET'], values['RESULT']), (0, target_index, amount))
+                self.assertEqual(values['BANK'][target_index - 1]['nodes'], [{'AMOUNT': amount}])
+                self.assertEqual(values['BANK'][2 - target_index]['nodes'], [])
+
     def test_linked_copy_path_converts_selected_data_without_retaining_old_destination(self):
         types = ('TYPE source_t=STRUCTURE amount:REAL ENDSTRUCTURE '
                  'row_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '

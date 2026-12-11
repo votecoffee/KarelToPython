@@ -61,8 +61,10 @@ FILE handle procedures share operand capture and keep their selected
 descriptor across pauses in later inputs or outputs. The checked OPEN
 FILE plan can resume its receiver index, mode, or filename. STRING, REAL,
 and BOOLEAN arguments to the checked register and indirect port calls
-can also resume from branch pauses. Extend checked plans to additional
-service families and storage references.
+can also resume from branch pauses. COPY_PATH and node edits use one
+checked capture path for PATH operands, bounds, seeds, status references,
+and conversion flags. Extend checked plans to additional service families
+and storage references.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused
