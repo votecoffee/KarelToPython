@@ -1031,6 +1031,89 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                         self.assertEqual(values['BOXES'][picked][1]['TALLY'], {'uninitialized': True})
                         self.assertEqual(values['BOXES'][1 - picked][1]['TALLY'], 76 - int(not choose))
 
+    def routine_member_counter_handoff(self, *, linked, actual, resume, invocation='invoke()'):
+        owner = 'LIB' if linked else 'MAIN'
+        selector = 'out+1' if linked else 'out'
+        routine = ("ROUTINE handoff(out:INTEGER) BEGIN RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                   'FOR slots[1]=1 TO 2 DO out=slots[1] ENDFOR '
+                   f'WAIT FOR PAUSE PROGRAM[{selector}] before=published {resume} END handoff')
+        wrapper = f'ROUTINE invoke BEGIN handoff({actual}) END invoke'
+        entry_body = f'slots[1]=5 slots[2]=7 picks[1]=9 box.number=9 {invocation}'
+        types = 'TYPE box_t=STRUCTURE number:INTEGER ENDSTRUCTURE '
+        main_declarations = 'VAR slots:ARRAY[2] OF INTEGER number,published,before,s:INTEGER '
+        if linked:
+            main_declarations = 'VAR slots FROM LIB:ARRAY[2] OF INTEGER number:INTEGER '
+            library = self.module(
+                'LIB', declarations='VAR slots:ARRAY[2] OF INTEGER published,before,s:INTEGER', routines=routine,
+            )
+            routine = 'ROUTINE handoff(out:INTEGER) FROM LIB'
+        main = self.module(
+            'MAIN', entry_body,
+            types + main_declarations + 'picks:ARRAY[1] OF INTEGER box:box_t turn,observed,fallback:INTEGER',
+            f'{routine} {wrapper}',
+        )
+        child = self.module(
+            'CHILD', f"SET_VAR(e,'{owner}','published',21,s) PAUSE SET_VAR(e,'{owner}','published',42,s)",
+            'VAR e,s:INTEGER',
+        )
+        return [main, library, child] if linked else [main, child]
+
+    def test_terminal_routine_task_resume_uses_prepared_writable_parameter(self):
+        cases = (
+            (False, 'number', "CONT_TASK('CHILD',s)"),
+            (False, 'picks[1]', 'CONTINUE PROGRAM[out]'),
+            (True, 'number', 'RESUME PROGRAM[out+1]'),
+            (True, 'box.number', 'UNPAUSE PROGRAM[out+1]'),
+        )
+        for linked, actual, resume in cases:
+            with self.subTest(linked=linked, actual=actual):
+                modules = self.routine_member_counter_handoff(linked=linked, actual=actual, resume=resume)
+                target = self.folder / f'terminal-routine-{linked}-{actual}.run.json'
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                owner = result['programs']['LIB' if linked else 'MAIN']['values']
+                self.assertEqual((owner['BEFORE'], owner['PUBLISHED']), (21, 42))
+                self.assertEqual(owner['SLOTS'], [{'uninitialized': True}, 7])
+                values = result['programs']['MAIN']['values']
+                outputs = {'picks[1]': values['PICKS'][0], 'box.number': values['BOX']['NUMBER'],
+                           'number': values['NUMBER']}
+                self.assertEqual(outputs[actual], 2)
+
+    def test_routine_task_resume_does_not_assume_terminal_when_caller_has_work(self):
+        invocations = (
+            'invoke() IF published=42 THEN observed=fallback ENDIF',
+            'FOR turn=1 TO 2 DO invoke() IF published=42 THEN observed=fallback ENDIF ENDFOR',
+        )
+        for index, invocation in enumerate(invocations):
+            with self.subTest(invocation=invocation):
+                modules = self.routine_member_counter_handoff(
+                    linked=False, actual='number', resume="CONT_TASK('CHILD',s)", invocation=invocation,
+                )
+                target = self.folder / f'nonterminal-routine-{index}.run.json'
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                self.assertIn(('FALLBACK', 'conditional'), [(row['path'], row['certainty']) for row in report['inputs']])
+
+    def test_routine_task_resume_keeps_overlapping_formals_unresolved(self):
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                modules = self.routine_member_counter_handoff(linked=linked, actual='slots[2]',
+                                                              resume="CONT_TASK('CHILD',s)")
+                target = self.folder / f'overlapping-routine-{linked}.run.json'
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'failed')
+                self.assertIn('FOR root overlaps writable parameter OUT', result['error']['message'])
+                self.assertEqual(result['programs']['MAIN']['values']['SLOTS'], [5, 7])
+
     def test_task_handoffs_keep_unsafe_member_for_counters_unresolved(self):
         child = self.module(
             'CHILD', "SET_VAR(e,'MAIN','slots[2]',4,s) SET_VAR(e,'MAIN','shared_no',1,s) PAUSE",

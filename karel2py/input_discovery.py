@@ -5582,7 +5582,9 @@ class _Analyzer(TeachDiscovery):
         frame = self.frames[-1] if self.frames else None
         if frame is not None and name in frame['slots']:
             loc = frame['slots'][name]
-            if loc.kind not in ('variable', 'local') or loc.parts or loc.path_slot is not None:
+            if loc.kind not in ('variable', 'local') or loc.path_slot is not None or loc.retains_path_record:
+                return None
+            if loc.parts and (loc.named_data or not task_data_storage(loc.root_spec)):
                 return None
             if loc.kind == 'variable' and loc.owner not in (self.program, self.task_roots[-1]):
                 return None
@@ -6311,17 +6313,36 @@ class _Analyzer(TeachDiscovery):
             for position in range(index, len(body)):
                 yield depth, body, position
 
+    def staged_entry_at_end(self, blocks):
+        # A tail procedure return only unwinds local bindings. Other frames can
+        # still run caller statements, evaluate a result, or clean up a loop.
+        for frame in reversed(blocks):
+            self.tick()
+            if isinstance(frame, tuple):
+                body, index = frame
+                if index != len(body):
+                    return False
+            elif (not isinstance(frame, _TaskRoutine) or frame.consumer is not None
+                  or frame.return_cases is not None or frame.frame['result'] is not None):
+                return False
+        return True
+
     def run_staged_entry_handoff(self, blocks, flow, body, index, *, stop_depth):
-        terminal_entry = not self.frames and body is self.plan['body']
+        node = body[index]
+        if node['kind'] == 'call':
+            call = node['args'][0]
+            if call['kind'] == 'call' and call['value'] in self.plan['routines']:
+                return False
+        terminal_entry = index + 1 == len(body) and not stop_depth and self.staged_entry_at_end(blocks)
         preview, continuation = tee(self.staged_handoff_steps(blocks, stop_depth))
         following = (pending[position] for _, pending, position in preview)
-        handoff = task_handoff_window(body[index], following, terminal_entry=terminal_entry, tick=self.tick)
+        handoff = task_handoff_window(node, following, terminal_entry=terminal_entry, tick=self.tick)
         if handoff is None:
             return False
         previous = self.task_handoff
         self.task_handoff = handoff
         try:
-            self.statement(body[index], flow, False)
+            self.statement(node, flow, False)
         finally:
             self.task_handoff = previous
         if flow.opaque or flow.task_order_unknown:

@@ -110,8 +110,14 @@ activation, including samples used in subscripts. Aggregate captures, shared
 reads, and captures whose value or effects cannot be proved keep the handoff
 unresolved.
 For a child running toward an in-body pause, shared accesses, unsupported
-actions, or a request and wait separated by a loop or routine exit require review. Queue value assignments and by-value routine
-calls after the wait use the published state. Later waits can observe the
+actions, or a request and wait separated by a loop or routine exit require
+review. Within a checked local or linked procedure, preparation can write
+the wait number through a parameter backed by a private scalar, array cell,
+or record field. A final resume inside nested procedures can follow a
+checked child to completion when the remaining caller frames only return.
+With caller work still pending, an unsynchronized resume requires review.
+Queue value assignments and by-value routine calls after the wait use the
+published state. Later waits can observe the
 same synchronized in-body pause without advancing the continuation or its
 FILE cursor. A later numbered wait can use finite scalar choices or a checked
 expression, including arithmetic, array lookups, and read-only local or

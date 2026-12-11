@@ -125,8 +125,10 @@ evaluating the bounds and clears that cell even when the loop has no
 iterations. REPEAT evaluates checked scalar EVAL captures after the first
 body and retains them for that activation. Aggregate or unproved captures,
 shared storage accesses, and loops beyond the iteration budget still require
-review. Caller-side FOR preparation inside local and linked routines still
-needs coverage when the wait number comes from a writable parameter.
+review. Preparation inside checked local and linked procedures can set the
+wait number through a writable parameter bound to ordinary private storage.
+A terminal resume can complete through nested procedure returns. A resume
+followed by caller statements still needs a checked synchronization boundary.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.
