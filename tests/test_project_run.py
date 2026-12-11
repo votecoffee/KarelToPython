@@ -12229,6 +12229,71 @@ class SavedProjectTests(unittest.TestCase):
                 copied = result['programs']['CHILD']['values']['PICKED']
                 self.assertEqual([item['entries'][0][0] for item in copied], [1, 2])
 
+    def test_linked_named_path_result_is_captured_before_paused_status(self):
+        types = 'TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t '
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "before=PATH_LEN(received) CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "during=PATH_LEN(received) CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','codes[1]',code,s) "
+                    "IF (before=0) AND (during=0) AND (PATH_LEN(received)=1) "
+                    "AND (received[1].amount=23) AND (code=0) "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            types + 'VAR received:route_t before,during,e,code,s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "seed.amount=23 APPEND_NODE(source,seed,s) codes[1]=91 "
+                     "SET_VAR(e,'MAIN','received',build(),codes[status_slot()]) PAUSE",
+            types + 'VAR source:route_t seed:node_t codes:ARRAY[1] OF INTEGER e,s:INTEGER',
+            'ROUTINE build:route_t BEGIN PAUSE RETURN source END build '
+            'ROUTINE status_slot:INTEGER BEGIN PAUSE source[1].amount=99 RETURN 1 END status_slot',
+        )
+        doc = self.create(main, child, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+        self.assertFalse(report['inputs'])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        main_values = outcome['programs']['MAIN']['values']
+        child_values = outcome['programs']['CHILD']['values']
+        self.assertTrue(main_values['OK'])
+        self.assertEqual(main_values['RECEIVED']['nodes'], [{'AMOUNT': 23}])
+        self.assertEqual(child_values['SOURCE']['nodes'], [{'AMOUNT': 99}])
+        self.assertEqual(child_values['CODES'], [0])
+
+    def test_linked_named_queue_from_a_selected_routine_result(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','sent',code,s) GET_VAR(e,'','received',mirror,m) "
+                    "IF (s=0) AND (m=0) AND (code=0) "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR received,mirror:QUEUE_TYPE e,s,m,code,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        signature = 'ROUTINE make_queues:bank_t'
+        types = 'TYPE bank_t=ARRAY[2] OF QUEUE_TYPE'
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','received',make_queues()[2],sent) PAUSE",
+            types + ' VAR e,sent:INTEGER', signature + ' FROM LIB',
+        )
+        library = self.module(
+            'LIB', declarations=types,
+            routines=signature + ' VAR rows:bank_t backing:ARRAY[1] OF INTEGER key,s:INTEGER '
+                     'BEGIN INIT_QUEUE(rows[2]) APPEND_QUEUE(41,rows[2],backing,key,s) RETURN rows END make_queues',
+        )
+        doc = self.create(main, child, library, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertFalse(report['inputs'])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        main_values = outcome['programs']['MAIN']['values']
+        self.assertTrue(main_values['OK'])
+        self.assertEqual(main_values['RECEIVED']['entries'], [[1, 41]])
+        self.assertEqual(main_values['MIRROR'], main_values['RECEIVED'])
+        self.assertEqual(outcome['programs']['CHILD']['values']['SENT'], 0)
+
     def test_linked_named_path_fields_keep_their_bank_cell_and_status(self):
         types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
                  'head_t=STRUCTURE total:INTEGER ENDSTRUCTURE '

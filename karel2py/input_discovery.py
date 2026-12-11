@@ -3419,6 +3419,8 @@ class _Analyzer(TeachDiscovery):
 
     @staticmethod
     def variable_expression_source(value, expression):
+        if isinstance(value, _TaskQueueValue):
+            return _VariableSource(_Value(spec=value.spec), queue=value)
         while expression['kind'] == 'group':
             expression = expression['args'][0]
         if value.spec is None and expression['kind'] in ('literal', 'real_literal', 'unary', 'binary'):
@@ -8525,8 +8527,9 @@ class _Analyzer(TeachDiscovery):
         if scope.reference_schema(reference, staged=True) is not None:
             self.start_task_selection(blocks, flow, reference, pending)
             return
-        if scope.data_routine_call(operand) is not None or (
-                reference['kind'] in ('index', 'field') and self.selects_routine_result(reference)):
+        if (scope.path_routine_call(reference) is not None or scope.queue_routine_call(reference) is not None
+                or scope.data_routine_call(operand) is not None
+                or reference['kind'] in ('index', 'field') and self.selects_routine_result(reference)):
             value = self.task_data_operand(operand, flow, scope, blocks, pending)
             if value is not None:
                 self.consume_task_value(blocks, flow, pending, value)
@@ -10769,7 +10772,9 @@ class _Analyzer(TeachDiscovery):
             index = len(consumer.actuals)
             if consumer.call['value'] == 'SET_VAR' and consumer.signature[index] == ('i', 'VARIABLE'):
                 value = self.variable_expression_source(value, consumer.call['args'][index])
-                if not task_data_storage(value.value.spec):
+                spec = value.value.spec
+                if not (task_data_storage(spec) or value.queue is not None
+                        or path_task_storage(spec) and self.has_path_snapshot(value.value)):
                     raise _TaskOrderUnknown()
             blocks[-1] = replace(consumer, actuals=(*consumer.actuals, value))
         elif isinstance(consumer, _TaskPortAccess):

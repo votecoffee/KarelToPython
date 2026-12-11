@@ -83,7 +83,10 @@ uninitialized fields. Replacing a layout during a suspended record borrow
 leaves resume unresolved. Named QUEUE_TYPE values, fixed queue arrays, and
 bounded prefixes carry entry IDs and initialization state across synchronized
 pauses. A prefix copy checks the containing bank and releases backing array
-associations only for the selected receiver cells.
+associations only for the selected receiver cells. SET_VAR captures checked
+PATH and queue routine results, including cells selected from returned
+collection arrays. The call holds the captured value while later status
+selectors run or pause.
 Extend handoff tracking to model-backed conversions and additional
 resource-backed aggregates.
 Continue extracting service
