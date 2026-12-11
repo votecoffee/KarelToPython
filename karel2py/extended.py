@@ -13,6 +13,7 @@ from .file_io import (
     FILE_READ_TIMEOUT_STATUS, FILE_TIMEOUT_ATTRIBUTE, MAX_FILE_TIMEOUT_MS, FileHandle,
     binary_format, binary_read_fields, file_piece, file_read, set_file_attribute,
 )
+from .fileops import NAMED_FILE_SIGNATURES
 from .queue_operations import QUEUE_EDIT_INPUTS, QUEUE_SIGNATURES, plan_queue_copy, plan_queue_edit
 from .teach import TPE_NAMES
 from .vision import VISION_PROCEDURES,VISION_FUNCTIONS
@@ -156,10 +157,7 @@ PROCEDURES = {
     'DELETE_NODE': (arg('PATH','r'),I,OI),
     'COPY_PATH': (arg('PATH'),I,I,arg('PATH','r'),OI,B),
     'INTSCT_VL_PL': (arg('VIEW_LINES'),arg('POSE'),arg('POINT_PATH','r'),OI),
-    'COPY_FILE': (S,S,B,B,OI), 'DELETE_FILE': (S,B,OI), 'RENAME_FILE': (S,S,B,OI),
-    'CHECK_NAME': (S,OI), 'MOVE_FILE': (S,OI),
-    'COMPARE_FILE': (S,S,arg('FILE'),B,OI,OI), 'PRINT_FILE': (S,B,OI),
-    'FILE_LIST': (S,I,I,arg('STRING_ARRAY','r'),OI,OI),
+    **NAMED_FILE_SIGNATURES,
     **QUEUE_SIGNATURES,
     'SET_FILE_POS': (arg('FILE'),I,OI), 'BYTES_AHEAD': (arg('FILE'),OI,OI),
     'SET_FILE_ATR': (arg('FILE'),I,I), 'CLR_IO_STAT': (arg('FILE'),),

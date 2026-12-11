@@ -9952,6 +9952,102 @@ class SavedProjectTests(unittest.TestCase):
                     names = set(results['context']['files'])
                     self.assertEqual(names, ({source, target} if keeps_source else {target}) if choose else set())
 
+    def test_linked_wildcard_copy_keeps_sampled_source_through_paused_destination(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', "source='src/*.bin' COPY_FILE(source,destination(),FALSE,FALSE,s) "
+                     "IF s=0 THEN OPEN FILE f('RB','out/a.bin') ELSE OPEN FILE f('RB','busy/b.bin') ENDIF "
+                     'READ f(result) CLOSE FILE f',
+            'VAR source:STRING[20] conflict:BOOLEAN f:FILE s,result:INTEGER',
+            "ROUTINE destination:STRING[20] BEGIN source='absent/*.bin' "
+            "IF conflict THEN PAUSE RETURN 'busy/*.bin' ELSE PAUSE RETURN 'out/*.bin' ENDIF END destination",
+        )
+        files = {'src/a.bin': {'hex': '0b000000'}, 'src/b.bin': {'hex': '16000000'},
+                 'busy/b.bin': {'hex': '4d000000'}}
+        for conflict, expected in ((False, (0, 11)), (True, (2, 77))):
+            with self.subTest(conflict=conflict):
+                target = self.folder / f'paused-copy-file-{conflict}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'files': files, 'variables': [
+                        dict(program='CHILD', path='CONFLICT', type='BOOLEAN', value=conflict),
+                    ],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['CONFLICT'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['S'], values['RESULT']), expected)
+                output = files if conflict else files | {'out/a.bin': files['src/a.bin'], 'out/b.bin': files['src/b.bin']}
+                self.assertEqual(result['context']['files'], output)
+
+    def test_linked_file_list_resumes_nested_skip_before_selecting_count_output(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', "pattern='*.bin' slot=1 counts[1]=97 names[2]='prior' "
+                     'FILE_LIST(pattern,(1+skip_count())-1,0,names,counts[slot],s)',
+            'VAR pattern:STRING[20] slot,s:INTEGER counts:ARRAY[2] OF INTEGER '
+            'names:ARRAY[2] OF STRING[20] first:BOOLEAN',
+            "ROUTINE skip_count:INTEGER BEGIN pattern='*.out' slot=2 "
+            'IF first THEN PAUSE RETURN 0 ELSE PAUSE RETURN 1 ENDIF END skip_count',
+        )
+        files = {'a.bin': '', 'b.bin': '', 'z.out': ''}
+        for first, names, count in ((True, ['a.bin', 'b.bin'], 2), (False, ['b.bin', 'prior'], 1)):
+            with self.subTest(first=first):
+                target = self.folder / f'paused-list-{first}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'files': files, 'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['NAMES'], values['COUNTS'], values['S']), (names, [97, count], 0))
+
+    def test_linked_compare_file_keeps_handle_during_paused_boolean_argument(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module(
+            'CHILD', "OPEN FILE seed('WO','source') WRITE seed('AX',CR) CLOSE FILE seed "
+                     "OPEN FILE reports[1]('WO','left') OPEN FILE reports[2]('WO','right') slot=1 "
+                     "COMPARE_FILE('source','source',reports[slot],style(),n,s) "
+                     'left_pos=GET_FILE_POS(reports[1]) right_pos=GET_FILE_POS(reports[2]) '
+                     'CLOSE FILE reports[1] CLOSE FILE reports[2]',
+            'VAR seed:FILE reports:ARRAY[2] OF FILE use_ascii:BOOLEAN slot,n,s,left_pos,right_pos:INTEGER',
+            'ROUTINE style:BOOLEAN BEGIN slot=2 '
+            'IF use_ascii THEN PAUSE RETURN TRUE ELSE PAUSE RETURN FALSE ENDIF END style',
+        )
+        for ascii_flag in (True, False):
+            with self.subTest(ascii_flag=ascii_flag):
+                target = self.folder / f'paused-compare-{ascii_flag}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'files': {}, 'variables': [
+                        dict(program='CHILD', path='USE_ASCII', type='BOOLEAN', value=ascii_flag),
+                    ],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['USE_ASCII'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['CHILD']['values']
+                files = result['context']['files']
+                self.assertEqual((values['SLOT'], values['S'], values['N'], values['RIGHT_POS']), (2, 0, 0, 0))
+                self.assertGreater(values['LEFT_POS'], 0)
+                self.assertEqual(values['LEFT_POS'], len(bytes.fromhex(files['left']['hex'])))
+                self.assertEqual(files['right'], {'hex': ''})
+
     def test_linked_optional_wildcard_collision_keeps_the_batch_atomic(self):
         main = self.module(
             'MAIN', "OPEN FILE seed('WB','src/a.bin') WRITE seed(11) CLOSE FILE seed "

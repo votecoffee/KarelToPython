@@ -54,10 +54,11 @@ Pending READ and WRITE operands carry direct integral function results
 through branch pauses. Typed register and indirect port calls now share
 their checked input and output roles with discovery. Synchronized child
 slices exchange numeric and string register state with the parent.
-Queue and bank calls share staged argument capture. Checked pauses can
-resume integral calls nested in expressions and ordinary service output
-subscripts. Extend checked service plans to other families and broaden
-continuation support for additional operand types and storage references.
+Queue, bank, and named FILE calls share staged argument capture. Checked
+pauses can resume integral calls nested in expressions and ordinary service
+output subscripts, and STRING or BOOLEAN arguments to named FILE services.
+Extend checked plans to other service families and broaden continuation
+support for additional operand types and storage references.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused

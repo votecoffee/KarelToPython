@@ -18,7 +18,7 @@ from .extended import (
     ZERO_BASED_PORTS, ProgramAttributes, _parse_system_variable_path, path_conversion_layout, path_node_size, port_value,
 )
 from .file_io import MAX_PATH_IO_FIELDS, expand_read_breaks, path_io_field_count, path_io_indexes
-from .fileops import check_name
+from .fileops import NAMED_FILE_SIGNATURES, check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_guards import (
@@ -37,7 +37,7 @@ from .input_task_segments import (
     bank_call_plan, bank_task_plan, bind_repeat_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_selector_result, file_task_procedure, file_task_storage,
-    named_file_continuation_end, named_file_task_procedure,
+    named_file_continuation_end, named_file_task_signature,
     path_copy_task_call, path_task_storage,
     queue_task_signature, queue_task_storage, staged_entry_rules,
     repeat_capture_parts, resolve_routine,
@@ -288,7 +288,7 @@ class _TaskServiceCall:
     call: dict
     signature: tuple[tuple[str, str], ...]
     bank_inputs: int | None = None
-    actuals: tuple[_Location | _Value, ...] = ()
+    actuals: tuple[_Location | _Value | FileKey, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -374,12 +374,6 @@ class _TaskFile:
 @dataclass(frozen=True)
 class _TaskFileTransfer:
     result_cases: list
-
-
-@dataclass(frozen=True)
-class _TaskNamedFile:
-    node: dict
-    values: tuple[object, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -490,7 +484,7 @@ _TaskValueConsumer = (dict | _TaskSelect | _TaskFixedSelect | _TaskForHeader | _
                       _TaskArguments | _TaskCallResults | _TaskAssignment | _TaskSelection | _TaskResultSelection |
                       _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | _TaskServiceCall | _TaskPortAccess |
                       _TaskCollectionWrite |
-                      _TaskFile | _TaskNamedFile | _TaskRead | _TaskPathRead | _TaskPathCopy | _TaskPathEdit |
+                      _TaskFile | _TaskRead | _TaskPathRead | _TaskPathCopy | _TaskPathEdit |
                       _TaskPathAssignment | _TaskPathQuery |
                       _TaskQueueAssignment | _TaskQueueUninit | _TaskDataUninit | _TaskUsing)
 
@@ -528,7 +522,7 @@ class _PausedTaskPath:
 class _Suspension:
     blocks: tuple[tuple[list, int] | _TaskLoop | _TaskRoutine | _TaskSelect |
                   _TaskForHeader | _TaskExpression | _TaskArguments | _TaskSelection | _TaskWrite |
-                  _TaskServiceCall | _TaskPortAccess | _TaskCollectionWrite | _TaskFile | _TaskNamedFile | _TaskRead |
+                  _TaskServiceCall | _TaskPortAccess | _TaskCollectionWrite | _TaskFile | _TaskRead |
                   _TaskPathRead | _TaskPathCopy | _TaskPathEdit |
                   _TaskUsing, ...]
     flow: '_Flow'
@@ -5647,11 +5641,6 @@ class _Analyzer(TeachDiscovery):
                 blocks.pop()
                 self.collect_task_predicate_value(frame.result_cases, None, None, child)
                 continue
-            if isinstance(frame, _TaskNamedFile):
-                result = self.next_task_named_file(blocks, child, rules, scope, frame)
-                if result is not None:
-                    return result
-                continue
             if isinstance(frame, _TaskCollectionWrite):
                 self.next_task_collection_write(blocks, child, scope, frame)
                 continue
@@ -5668,7 +5657,9 @@ class _Analyzer(TeachDiscovery):
                 self.next_task_argument(blocks, child, scope, frame)
                 continue
             if isinstance(frame, _TaskServiceCall):
-                self.next_task_service_call(blocks, child, scope, frame)
+                result = self.next_task_service_call(blocks, child, rules, scope, frame)
+                if result is not None:
+                    return result
                 continue
             if isinstance(frame, _TaskPortAccess):
                 value = self.task_operand(frame.index, child, scope, blocks, frame)
@@ -6948,7 +6939,7 @@ class _Analyzer(TeachDiscovery):
                                                _TaskPathRead, _TaskRead, _TaskCollectionWrite, _TaskAssignment,
                                                _TaskUsing)))
                     file_selection = file_task_storage(location.spec) and isinstance(
-                        selection_target, (_TaskArguments, _TaskArrayLength, _TaskNamedFile))
+                        selection_target, (_TaskArguments, _TaskArrayLength, _TaskServiceCall))
                     if (not file_only or location.path_slot is not None or location.retains_path_record
                             or not (task_data_storage(location.root_spec) or queue_selection
                                     or path_selection or file_selection)):
@@ -6997,7 +6988,7 @@ class _Analyzer(TeachDiscovery):
             or isinstance(consumer, (_TaskUsing, _TaskLoop, _TaskForHeader, _TaskFixedSelect,
                                      _TaskAssignment, _TaskRepeatCapture, _TaskPathEdit, _TaskPathCopy,
                                      _TaskPathAssignment, _TaskPathQuery, _TaskServiceCall, _TaskQueueAssignment,
-                                     _TaskNamedFile, _TaskPathRead, _TaskCollectionWrite, _TaskPortAccess))
+                                     _TaskPathRead, _TaskCollectionWrite, _TaskPortAccess))
             or isinstance(consumer, (_TaskRead, _TaskWrite)) and consumer.file_key is not None)
         if index_arithmetic and not (file_receiver or checked_storage or selector_step):
             return None
@@ -7189,8 +7180,9 @@ class _Analyzer(TeachDiscovery):
             if file_task_procedure(self.plan, builtin):
                 self.start_task_file(blocks, flow, scope, builtin)
                 return
-            if named_file_task_procedure(self.plan, builtin):
-                blocks.append(_TaskNamedFile(builtin))
+            file_signature = named_file_task_signature(self.plan, builtin)
+            if file_signature is not None:
+                blocks.append(_TaskServiceCall(builtin, file_signature))
                 return
             call = scope.procedure_call(builtin)
             if call is None:
@@ -7429,31 +7421,13 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             self.consume_task_value(blocks, flow, pending.consumer, _merged_value(results.values, ['INTEGER']))
 
-    def next_task_named_file(self, blocks, flow, rules, scope, pending):
-        self.tick()
-        node, values = pending.node, pending.values
-        args = node['args']
-        index = len(values)
-        if index < len(args):
-            mode, kind = node['signature'][index]
-            if kind == 'FILE':
-                alias = scope.predefined_file_alias(args[index])
-                if alias is None:
-                    self.start_task_selection(blocks, flow, args[index], pending)
-                else:
-                    flow.task_file_outputs = self.capture_task_file(flow, alias, args[index])
-                    blocks[-1] = replace(pending, values=(*values, alias))
-            elif mode in ('r', 'o'):
-                self.start_task_selection(blocks, flow, args[index], pending)
-            else:
-                value = self.task_operand(args[index], flow, scope, blocks, pending)
-                if value is not None:
-                    self.consume_task_value(blocks, flow, pending, value)
-            return
-
-        *operands, status = values
+    def apply_task_named_file(self, blocks, flow, rules, node, actuals):
+        *operands, status = actuals
+        name = node['value']
+        if name in ('CHECK_NAME', 'COMPARE_FILE'):
+            operands = [value.constant if isinstance(value, _Value) else value for value in operands]
         try:
-            if node['value'] == 'CHECK_NAME':
+            if name == 'CHECK_NAME':
                 if type(operands[0]) is not str:
                     raise _TaskOrderUnknown()
                 code = check_name(operands[0], node.get('line'))
@@ -7462,18 +7436,15 @@ class _Analyzer(TeachDiscovery):
                 if outputs is None:
                     raise _TaskOrderUnknown()
                 backend = getattr(self.saved_bindings, 'memory_files', None)
-                if node['value'] == 'FILE_LIST':
-                    blocks.pop()
+                if name == 'FILE_LIST':
                     return self.apply_task_file_list(blocks, rules, node, operands, status, flow, backend, outputs)
-                elif node['value'] == 'COMPARE_FILE':
+                elif name == 'COMPARE_FILE':
                     code = self.apply_task_file_comparison(node, operands, status, flow, backend, outputs)
                 else:
-                    blocks.pop()
                     return self.apply_task_file_management(blocks, rules, node, operands, status, flow, backend, outputs)
         except (rt.KarelRuntimeError, ValueError):
             raise _TaskOrderUnknown() from None
         self.write(status, code if isinstance(code, _Value) else _Value(code, spec=['INTEGER']), flow, node)
-        blocks.pop()
 
     def bounded_task_operand_cases(self, controls):
         alternatives, combinations = [], 1
@@ -7656,17 +7627,21 @@ class _Analyzer(TeachDiscovery):
                 result, consumer = block.frame['result'], block.consumer
                 if result is None and consumer is None:
                     continue
-                if result and result[0] in INTEGRAL_TYPES and self.resumable_task_operand(consumer):
+                if result and self.resumable_task_operand(consumer, result_kind=result[0]):
                     continue
             return False
         return True
 
-    def resumable_task_operand(self, consumer):
+    def resumable_task_operand(self, consumer, *, result_kind=None):
         while isinstance(consumer, _TaskExpression):
             self.tick()
             if consumer.result_cases is not None:
                 return False
             consumer = consumer.consumer
+        if result_kind in ('STRING', 'BOOLEAN'):
+            return isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_FILE_SIGNATURES
+        if result_kind is not None and result_kind not in INTEGRAL_TYPES:
+            return False
         if isinstance(consumer, _TaskSelection):
             location = consumer.location
             return (isinstance(consumer.consumer, _TaskServiceCall) and not consumer.reading
@@ -8172,12 +8147,15 @@ class _Analyzer(TeachDiscovery):
         blocks[-1] = replace(write, index=write.index + 1, values=(), aggregate=None,
                              rendered_pieces=count, rendered_length=length, file_pieces=retained)
 
-    def next_task_service_call(self, blocks, flow, scope, pending):
+    def next_task_service_call(self, blocks, flow, rules, scope, pending):
         self.tick()
         call, actuals = pending.call, pending.actuals
+        named_file = call['value'] in NAMED_FILE_SIGNATURES
         index = len(actuals)
         if index == len(pending.signature):
             blocks.pop()
+            if named_file:
+                return self.apply_task_named_file(blocks, flow, rules, call, actuals)
             count = pending.bank_inputs
             if count is None:
                 self.apply_task_queue_call(call, actuals, flow)
@@ -8188,12 +8166,19 @@ class _Analyzer(TeachDiscovery):
             return
         operand = call['args'][index]
         passing, kind = pending.signature[index]
-        if passing == 'i':
+        if kind == 'FILE':
+            alias = scope.predefined_file_alias(operand)
+            if alias is None:
+                self.start_task_selection(blocks, flow, operand, pending)
+            else:
+                flow.task_file_outputs = self.capture_task_file(flow, alias, operand)
+                self.consume_task_value(blocks, flow, pending, alias)
+        elif passing == 'i':
             value = self.task_operand(operand, flow, scope, blocks, pending)
             if value is not None:
                 self.consume_task_value(blocks, flow, pending, value)
         else:
-            if pending.bank_inputs is None:
+            if pending.bank_inputs is None and not named_file:
                 schema = scope.reference_schema(operand, staged=True)
                 expected = 'ARRAY' if kind == 'INT_ARRAY' else kind
                 if not schema or schema[0] != expected:
@@ -9723,6 +9708,14 @@ class _Analyzer(TeachDiscovery):
         elif isinstance(consumer, _TaskUsing):
             loc = self.capture_task_using_reference(loc, selection.node, flow)
             blocks[-1] = replace(consumer, bindings=(*consumer.bindings, loc))
+        elif isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_FILE_SIGNATURES:
+            _, kind = consumer.signature[len(consumer.actuals)]
+            if kind == 'STRING_ARRAY':
+                if self.catalog_buffer(loc) is None:
+                    raise _TaskOrderUnknown()
+            elif loc.spec != [kind]:
+                raise _TaskOrderUnknown()
+            self.consume_task_value(blocks, flow, consumer, loc.key if kind == 'FILE' else loc)
         elif isinstance(consumer, (_TaskArguments, _TaskServiceCall)):
             if isinstance(consumer, _TaskArguments):
                 if path_task_storage(loc.root_spec):
@@ -9771,16 +9764,6 @@ class _Analyzer(TeachDiscovery):
                 blocks[-1] = replace(consumer, values=(*consumer.values, loc))
             else:
                 raise _TaskOrderUnknown()
-        elif isinstance(consumer, _TaskNamedFile):
-            position = len(consumer.values)
-            _, kind = consumer.node['signature'][position]
-            if kind == 'STRING_ARRAY':
-                if self.catalog_buffer(loc) is None:
-                    raise _TaskOrderUnknown()
-            elif loc.spec != [kind]:
-                raise _TaskOrderUnknown()
-            captured = loc.key if kind == 'FILE' else loc
-            blocks[-1] = replace(consumer, values=(*consumer.values, captured))
         elif isinstance(consumer, _TaskRead):
             _, root = _array_dimensions(loc.root_spec)
             _, terminal = _array_dimensions(loc.spec)
@@ -10342,9 +10325,7 @@ class _Analyzer(TeachDiscovery):
             if not isinstance(pending, _TaskFile) or pending.node is not consumer.node:
                 raise _TaskOrderUnknown()
             blocks[-1] = replace(pending, key=key)
-        elif isinstance(consumer, _TaskNamedFile) and consumer.node['value'] not in ('CHECK_NAME', 'COMPARE_FILE'):
-            blocks[-1] = replace(consumer, values=(*consumer.values, value))
-        elif isinstance(consumer, (_TaskPathRead, _TaskFile, _TaskNamedFile)):
+        elif isinstance(consumer, (_TaskPathRead, _TaskFile)):
             blocks[-1] = replace(consumer, values=(*consumer.values, value.constant))
         elif isinstance(consumer, _TaskRead):
             blocks[-1] = replace(consumer, formats=(*consumer.formats, value.constant))

@@ -5,6 +5,7 @@ from itertools import chain, islice
 
 from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, NUMERIC_REGISTER_SIGNATURES, RECORD_TYPES
 from .extended import OUTPUT_PORTS, PREDEFINED_FILE_NAMES
+from .fileops import NAMED_FILE_SIGNATURES
 from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
 from .input_value_conversions import SCALARS, Value, array_dimensions
@@ -30,8 +31,6 @@ REGISTER_SERVICES = {
 BANK_TASK_CALLS = REGISTER_SERVICES.keys() | {
     'GET_PORT_VAL', 'SET_PORT_VAL', 'GET_PORT_SIM', 'SET_PORT_SIM', 'CLR_PORT_SIM',
 }
-NAMED_FILE_TASK_PROCEDURES = {'CHECK_NAME': 2, 'COPY_FILE': 5, 'DELETE_FILE': 3, 'RENAME_FILE': 4,
-                              'FILE_LIST': 6, 'MOVE_FILE': 2, 'PRINT_FILE': 3, 'COMPARE_FILE': 6}
 _NAMED_FILE_CONTINUATION_LIMIT = 8
 _FILE_RECEIVER_STATEMENTS = frozenset(('file_open', 'file_read', 'file_write', 'file_close', 'file_cancel'))
 _NAMED_FILE_CONTINUATION_STEPS = STRUCTURED_LOOPS | _FILE_RECEIVER_STATEMENTS | {
@@ -274,10 +273,13 @@ def file_task_procedure(plan, node):
     return len(signature) == arity or node['value'] == 'SET_FILE_ATR' and arity == 2 and len(signature) == 3
 
 
-def named_file_task_procedure(plan, node):
-    if node['kind'] != 'call' or node['value'] in plan['routines']:
-        return False
-    return len(node['args']) == len(node.get('signature', ())) == NAMED_FILE_TASK_PROCEDURES.get(node['value'])
+def named_file_task_signature(plan, node):
+    name = node.get('value')
+    if node['kind'] == 'call' and name in NAMED_FILE_SIGNATURES and name not in plan['routines']:
+        signature = NAMED_FILE_SIGNATURES[name]
+        if signature == _task_service_signature(node):
+            return signature
+    return None
 
 
 def bank_task_plan(plan, node):
@@ -308,7 +310,7 @@ def _routine_calls(plan, node, tick, *, accept_file_receiver=None):
         call = args[0]
         file_procedure = file_task_procedure(plan, call)
         if (file_procedure or queue_task_signature(plan, call) or bank_task_plan(plan, call)
-                or named_file_task_procedure(plan, call) or path_copy_task_call(plan, call)):
+                or named_file_task_signature(plan, call) or path_copy_task_call(plan, call)):
             operands = call['args']
             if (file_procedure and operands and accept_file_receiver is not None
                     and accept_file_receiver(operands[0])):
@@ -543,9 +545,10 @@ def _selector_file_procedure(scope, call):
 
 
 def _selector_named_file_procedure(scope, call):
-    if not named_file_task_procedure(scope.plan, call):
+    signature = named_file_task_signature(scope.plan, call)
+    if signature is None:
         return False
-    for operand, (mode, kind) in zip(call['args'], call['signature'], strict=True):
+    for operand, (mode, kind) in zip(call['args'], signature, strict=True):
         if kind == 'FILE':
             if not _selector_file_reference(scope, operand):
                 return False
@@ -745,7 +748,7 @@ def _named_file_continuation_statement(plan, node, tick, accept_file_receiver):
         if kind == 'call':
             call = current['args'][0]
             if (call['value'] == 'FILE_LIST' or not (
-                named_file_task_procedure(plan, call) or file_task_procedure(plan, call)
+                named_file_task_signature(plan, call) or file_task_procedure(plan, call)
                 or queue_task_signature(plan, call) or path_copy_task_call(plan, call)
             )):
                 return False
@@ -783,7 +786,7 @@ def structured_child(plan, linked_plans, tick, *, predefined_files=()):
                              queue_task_signature(owner, node['args'][0])
                              or bank_task_plan(owner, node['args'][0])
                              or file_task_procedure(owner, node['args'][0])
-                             or named_file_task_procedure(owner, node['args'][0])
+                             or named_file_task_signature(owner, node['args'][0])
                              or path_copy_task_call(owner, node['args'][0]))
                          or node['kind'] in ('file_open', 'file_read', 'file_write', 'file_close', 'file_cancel', 'read')
                          or node['kind'] == 'write_items' and owner.get('default_write_file') in predefined_files)
@@ -1034,7 +1037,7 @@ def _memory_file_operation(plan, node, predefined_files):
     if name is None or name in plan['routines']:
         return False
     return (
-        name in FILE_TASK_QUERIES or file_task_procedure(plan, node) or named_file_task_procedure(plan, node)
+        name in FILE_TASK_QUERIES or file_task_procedure(plan, node) or named_file_task_signature(plan, node) is not None
     )
 
 

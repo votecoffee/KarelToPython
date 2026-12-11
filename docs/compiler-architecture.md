@@ -128,6 +128,12 @@ continuations retain already sampled values and references when an integral
 function pauses inside an expression or an ordinary service output subscript.
 The resumed call checks the selected storage before publishing its effects.
 
+Named FILE calls use the same capture loop and a shared checked signature
+table. A STRING or BOOLEAN argument routine can pause across a handoff
+while the call retains earlier file names, patterns, and handles. File
+operations validate the completed arguments before publishing a directory
+page, comparison report, or batch mutation.
+
 For behavior-preserving moves, compare generated Python, diagnostics, source
 maps, and report content at a fixed version. Run the tests for the affected
 passes and the authored examples that exercise their interfaces. Runtime and

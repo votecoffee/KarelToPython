@@ -10,6 +10,23 @@ import re
 import stat
 
 
+_NAME = ('i', 'STRING')
+_FLAG = ('i', 'BOOLEAN')
+_NUMBER = ('i', 'INTEGER')
+_STATUS = ('o', 'INTEGER')
+
+NAMED_FILE_SIGNATURES = {
+    'COPY_FILE': (_NAME, _NAME, _FLAG, _FLAG, _STATUS),
+    'DELETE_FILE': (_NAME, _FLAG, _STATUS),
+    'RENAME_FILE': (_NAME, _NAME, _FLAG, _STATUS),
+    'CHECK_NAME': (_NAME, _STATUS),
+    'MOVE_FILE': (_NAME, _STATUS),
+    'COMPARE_FILE': (_NAME, _NAME, ('i', 'FILE'), _FLAG, _STATUS, _STATUS),
+    'PRINT_FILE': (_NAME, _FLAG, _STATUS),
+    'FILE_LIST': (_NAME, _NUMBER, _NUMBER, ('r', 'STRING_ARRAY'), _STATUS, _STATUS),
+}
+
+
 def rt():
     from . import runtime
     return runtime
