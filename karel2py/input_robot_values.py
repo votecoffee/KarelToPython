@@ -1,6 +1,6 @@
 """Bounded, read-only evaluation of offline robot data and geometry."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import product
 
 from . import runtime as rt
@@ -151,6 +151,124 @@ def _evaluate_pose_cases(name, arguments, line, *, tick):
     return merge_geometry_results(results)
 
 
+_IDENTITY_ROTATION = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
+_EXTERNAL_FIELDS = frozenset(('EXT1', 'EXT2', 'EXT3'))
+
+
+def _translation_paths(spec):
+    location = (('field', 'LOCATION'),) if spec[0] == 'POSITION' else ()
+    return tuple(location + (('field', field),) for field in ('X', 'Y', 'Z'))
+
+
+@dataclass(frozen=True)
+class _FrameSample:
+    raw: rt.Structure
+    translation: tuple[Value, ...]
+    config: dict
+    axes: dict
+
+
+def _prepare_frame_sample(value, line, *, tick):
+    """Use neutral values for editable fields that do not affect rotation."""
+    if not value.complete or value.facts is None or not value.spec:
+        return None
+    paths = _translation_paths(value.spec)
+    if value.spec == ['VECTOR']:
+        coordinates = tuple(
+            _constructor_component(value.facts[path], None, line) if path in value.facts else None
+            for path in paths
+        )
+        if any(fact is None for fact in coordinates):
+            return None
+        config, axes = {}, {}
+    else:
+        value = checked_cartesian_facts(value, tick=tick)
+        if value is None:
+            return None
+        coordinates = tuple(value.facts[path] for path in paths)
+        config = {path: fact for path, fact in value.facts.items() if path[0] == ('field', 'CONFIG_DATA')}
+        axes = {path: fact for path, fact in value.facts.items() if path[0][1] in _EXTERNAL_FIELDS}
+
+    sample = value.facts.copy()
+    editable = dict(zip(paths, coordinates, strict=True)) | config | axes
+    for path, fact in editable.items():
+        if fact.constant is UNKNOWN:
+            sample[path] = Value(False if fact.spec == ['BOOLEAN'] else 0, spec=fact.spec)
+    raw = materialized_value(replace(value, facts=sample))
+    return None if raw is UNKNOWN else _FrameSample(raw, coordinates, config, axes)
+
+
+def _affine_translation_facts(rotation, offset, coordinates):
+    """An unrestricted REAL can contribute only a single exact signed term."""
+    projected = []
+    for row, bias in zip(rotation, offset, strict=True):
+        terms = [(factor, fact) for factor, fact in zip(row, coordinates, strict=True)
+                 if factor != 0. and fact.constant != 0.]
+        if bias.constant != 0.:
+            terms.append((1., bias))
+        if all(fact.constant is not UNKNOWN for _, fact in terms):
+            projected.append(None)
+            continue
+        if len(terms) != 1 or abs(terms[0][0]) != 1.:
+            return None
+        factor, fact = terms[0]
+        choices = tuple(factor * item for item in fact.scalar_choices)
+        projected.append(Value(spec=['REAL'], scalar_choices=choices))
+    return projected
+
+
+def _project_frame_sample(raw, translation, config, axes):
+    result = detached_facts(raw)
+    for path, fact in zip(_translation_paths(result.spec), translation, strict=True):
+        if fact is not None:
+            result.facts[path] = fact
+    if result.spec != ['VECTOR']:
+        result.facts.update(config)
+    if result.spec == ['XYZWPREXT']:
+        result.facts.update(axes)
+    return result
+
+
+def _inverse_editable_pose(value, line, *, tick):
+    sample = _prepare_frame_sample(value, line, tick=tick)
+    if sample is None:
+        return None
+    rotation, _, _ = rt._frame_parts(sample.raw, line)
+    inverse = tuple(tuple(-item for item in column) for column in zip(*rotation, strict=True))
+    zero_offset = (Value(0., spec=['REAL']),) * 3
+    translation = _affine_translation_facts(inverse, zero_offset, sample.translation)
+    if translation is None:
+        return None
+    result = _evaluate_pose('INV', (sample.raw,), line)
+    return _project_frame_sample(result, translation, sample.config, sample.axes)
+
+
+def _compose_editable_frames(arguments, line, *, tick):
+    left, right = (_prepare_frame_sample(value, line, tick=tick) for value in arguments)
+    if left is None or right is None:
+        return None
+    rotation = _IDENTITY_ROTATION if left.raw.spec == ('VECTOR',) else rt._frame_parts(left.raw, line)[0]
+    translation = _affine_translation_facts(rotation, left.translation, right.translation)
+    if translation is None:
+        return None
+    result = _evaluate_pose(':', (left.raw, right.raw), line)
+    axes = right.axes if right.raw.spec == ('XYZWPREXT',) else left.axes
+    return _project_frame_sample(result, translation, right.config, axes)
+
+
+def _frame_with_editable_origin(arguments, values, line, *, tick):
+    if len(arguments) not in (4, 5) or arguments[3].spec == ['CONFIG']:
+        return None
+    defining = (*values[:3], *values[4:])
+    if any(item is UNKNOWN for item in defining):
+        return None
+    origin = _prepare_frame_sample(arguments[3], line, tick=tick)
+    if origin is None:
+        return None
+    result = _evaluate_pose('FRAME', (*values[:3], origin.raw, *values[4:]), line)
+    return _project_frame_sample(result, origin.translation, origin.config, origin.axes)
+
+
 def construct_pose(name, arguments, line, *, tick):
     values = [materialized_value(value) for value in arguments]
     with rt._numeric_scope('pythonic'):
@@ -162,7 +280,16 @@ def construct_pose(name, arguments, line, *, tick):
             return _project_pose_axis(name, arguments[0], tick=tick)
         if name == 'INV' and len(arguments) == 1 and arguments[0].spec == ['VECTOR']:
             return _invert_editable_vector(arguments[0], line)
-        return _evaluate_pose_cases(name, arguments, line, tick=tick)
+        result = _evaluate_pose_cases(name, arguments, line, tick=tick)
+        if result is not None:
+            return result
+        if name == 'INV' and len(arguments) == 1:
+            return _inverse_editable_pose(arguments[0], line, tick=tick)
+        if name == ':' and len(arguments) == 2:
+            return _compose_editable_frames(arguments, line, tick=tick)
+        if name == 'FRAME':
+            return _frame_with_editable_origin(arguments, values, line, tick=tick)
+        return None
 
 
 def capture_geometry_value(value, operation, line):

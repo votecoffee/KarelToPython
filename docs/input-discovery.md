@@ -169,8 +169,11 @@ evaluate small combinations of complete candidate operands. Discovery keeps a
 validated POSITION basis together and carries common or finite result fields
 forward only when every checked combination succeeds. A possible overflow or
 degenerate frame requires review. `INV` on a VECTOR can also negate editable
-components without enumerating them. A checked PATH result can supply its
-header or a selected node, including from a returned PATH array.
+components without enumerating them. Pose inversion and composition can carry
+an editable coordinate when its only contribution is a copy or sign change
+under a known rotation. `FRAME` preserves an editable explicit origin when
+the defining points are known. A checked PATH result can supply its header or
+a selected node, including from a returned PATH array.
 A builder can edit local PATH storage and convert compatible layouts
 without a robot model. Discovery retains unchanged fields and checks
 changed fields using known values, finite choices, or bounded integer

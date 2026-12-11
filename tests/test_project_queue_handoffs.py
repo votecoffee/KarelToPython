@@ -3295,6 +3295,105 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
         values = result['programs']['MAIN']['values']
         self.assertEqual((values['SEEN'], values['SAVED']), (42, 2.5))
 
+    def test_pause_wait_projects_safe_editable_pose_translations(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('inverse', 'XYZWPREXT',
+             'first=POS(1,2,3,0,0,90,cfg,supplied,0,0) first.x=supplied seed.point=INV(first)',
+             'point.x=-2.0', 'point.y', 'point.ext1', True),
+            ('compose', 'XYZWPREXT',
+             'first=POS(0,0,0,0,0,90,cfg,0,0,0) second=POS(0,2,3,0,0,0,cfg,supplied,0,0) '
+             'second.x=supplied seed.point=first:second',
+             'point.x=-2.0', 'point.y', 'point.ext1', True),
+            ('vector-frame', 'XYZWPREXT',
+             'offset=VEC(supplied,0,0) second=POS(0,2,3,0,0,0,cfg,supplied,0,0) '
+             'seed.point=offset:second',
+             'point.y=2.0', 'point.x', 'point.ext1', True),
+            ('position-and-vector', 'VECTOR',
+             'first=POS(0,0,0,0,0,90,cfg,0,0,0) basis=first offset=VEC(supplied,2,3) '
+             'seed.point=basis:offset',
+             'point.x=-2.0', 'point.y', 'point.y', True),
+            ('possible-addition-overflow', 'XYZWPREXT',
+             'first=POS(0,0,0,0,0,90,cfg,0,0,0) first.y=1.0E+308 '
+             'second=POS(0,2,3,0,0,0,cfg,supplied,0,0) second.x=supplied seed.point=first:second',
+             'point.x=-2.0', 'point.y', 'point.ext1', False),
+            ('possible-inverse-overflow', 'XYZWPREXT',
+             'first=POS(1,2,3,0,0,45,cfg,supplied,0,0) first.x=supplied first.y=supplied '
+             'seed.point=INV(first)',
+             'point.z=-3.0', 'point.y', 'point.ext1', False),
+        )
+        for label, schema, build, guard, sample, axis, safe in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {guard} THEN task=tally ELSE task=unused ENDIF '
+                            f'WAIT FOR PAUSE PROGRAM[task] seen=published saved={sample} saved_axis={axis} ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    f'TYPE row_t=STRUCTURE point:{schema} tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+                    'VAR cfg:CONFIG supplied,saved,saved_axis:REAL task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:route_t VAR first,second:XYZWPREXT basis:POSITION offset:VECTOR '
+                    'seed:row_t out:route_t st:INTEGER '
+                    f'BEGIN {build} seed.tally=2 APPEND_NODE(out,seed,st) RETURN out END build',
+                )
+                target = self.folder / f'editable-translation-{label}.run.json'
+                supplied = 1.7976931348623157e308 if safe else 5.5
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='REAL', value=supplied)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED'], values['SAVED_AXIS']),
+                                 (42, supplied, supplied))
+
+    def test_pause_wait_preserves_an_editable_explicit_frame_origin(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('vector-origin', 'XYZWPR', 'origin=VEC(supplied,4,5)', 'origin,cfg', True),
+            ('extended-origin', 'XYZWPREXT', 'origin_pose=POS(0,4,5,0,0,0,cfg,supplied,0,0) origin_pose.x=supplied',
+             'origin_pose', True),
+            ('degenerate-frame', 'XYZWPR', 'second=VEC(1,0,0) origin=VEC(supplied,4,5)', 'origin,cfg', False),
+        )
+        for label, schema, prepare, arguments, safe in cases:
+            with self.subTest(label=label):
+                read_axis = 'saved_axis=point.ext1 ' if schema == 'XYZWPREXT' else ''
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            'USING build()[1] DO IF (point.y=4.0) AND (point.r=0.0) '
+                            'THEN task=tally ELSE task=unused ENDIF '
+                            f'WAIT FOR PAUSE PROGRAM[task] seen=published saved=point.x {read_axis}ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    f'TYPE row_t=STRUCTURE point:{schema} tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+                    'VAR cfg:CONFIG supplied,saved,saved_axis:REAL task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:route_t VAR first,second,third,origin:VECTOR origin_pose:XYZWPREXT '
+                    'seed:row_t out:route_t st:INTEGER BEGIN '
+                    f'first=VEC(0,0,0) second=VEC(20,0,0) third=VEC(0,20,0) {prepare} '
+                    f'seed.point=FRAME(first,second,third,{arguments}) seed.tally=2 '
+                    'APPEND_NODE(out,seed,st) RETURN out END build',
+                )
+                target = self.folder / f'editable-frame-origin-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='REAL', value=-6.25)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, -6.25))
+                if schema == 'XYZWPREXT':
+                    self.assertEqual(values['SAVED_AXIS'], -6.25)
+
     def test_pause_wait_converts_only_in_range_config_word_fields(self):
         child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
         cases = (
