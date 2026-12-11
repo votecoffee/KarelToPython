@@ -179,8 +179,13 @@ Local data conversions inside the builder share these checks. Assignments,
 by-value arguments, and returns can convert records and compatible numeric,
 STRING, and positional arrays. Wildcard dimensions use the captured array's
 shape. Conversions preserve the receiver's component layout and require the
-same logical dimensions. Validation of the enclosing record or array
-checks the range of each initialized CONFIG turn, including unchanged fields.
+same logical dimensions. Conversions between user-defined and built-in
+records match fields by name and preserve independent editable fields.
+Building a POSITION from a user record requires a complete value and a
+valid basis for every checked combination. Copying the basis into a
+writable user record requires validation again on conversion to POSITION.
+Validation also checks each initialized CONFIG turn when copying it into
+or out of a user record.
 Decoding a CONFIG word in 0–65535 preserves fixed components, finite choices, and
 turn ranges. Encoding can target INTEGER, BYTE, or SHORT when the packed
 word fits, with SHORT limited to 32766 to preserve initialization. An IF

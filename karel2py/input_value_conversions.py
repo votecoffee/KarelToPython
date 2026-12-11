@@ -6,6 +6,7 @@ import math
 
 from . import runtime as rt
 from .extended import _variable_compatible
+from .record_schemas import _record_pair
 from .storage import list_spec, tuple_spec
 
 
@@ -596,6 +597,12 @@ def _convert_pose_angle_cases(expected, path, pose, editable_angles, output, *, 
     _project_pose_samples(expected, path, poses(), output, tick=tick)
 
 
+def _set_position_basis(pose, basis):
+    components = iter(basis)
+    for name in rt.POSITION_READ_ONLY_FIELDS:
+        pose.values[name].values.update(zip(('X', 'Y', 'Z'), components))
+
+
 def _convert_position_basis_cases(expected, path, pose, bases, output, *, tick):
     if not bases:
         _project_pose_without_orientation(expected, path, pose, output)
@@ -603,12 +610,35 @@ def _convert_position_basis_cases(expected, path, pose, bases, output, *, tick):
 
     def poses():
         for basis in bases:
-            components = iter(basis)
-            for name in rt.POSITION_READ_ONLY_FIELDS:
-                pose.values[name].values.update((axis, next(components)) for axis in ('X', 'Y', 'Z'))
+            _set_position_basis(pose, basis)
             yield pose
 
     _project_pose_samples(expected, path, poses(), output, tick=tick)
+
+
+def _validate_projected_position(path, output, *, tick):
+    if any(not output[address].complete or output[address].uninitialized
+           for address, _ in _leaf_specs(('POSITION',), path)):
+        return False
+    addresses = position_basis_paths(path)
+    choices = [scalar_options(output[address], real=True) for address in addresses]
+    if not 0 < math.prod(map(len, choices)) <= MAX_SERVICE_CASES:
+        return False
+    if any(type(item) is not float or not math.isfinite(item) for options in choices for item in options):
+        return False
+
+    # Validate every possible basis. XYZ and CONFIG were checked by the
+    # field projection and can still contain editable values.
+    pose = rt.Structure(('POSITION',))
+    bases = []
+    for basis in product(*choices):
+        tick(len(addresses))
+        _set_position_basis(pose, basis)
+        rt._position_rotation(pose)
+        bases.append(basis)
+    anchor = addresses[0]
+    output[anchor] = replace(output[anchor], position_bases=tuple(bases))
+    return True
 
 
 def _project_cartesian_facts(expected, actual, path, fact_at, output, *, tick):
@@ -762,8 +792,12 @@ def convert_value_facts(target, value, *, tick, require_safe=False):
             fact.position_bases = source.position_bases
         return fact
 
-    def copy_exact(spec, path):
+    def check_config_turn(turn):
         nonlocal unproven
+        if not turn.uninitialized and _config_turn_bounds(turn) is None:
+            unproven = True
+
+    def copy_exact(spec, path):
         if spec[0] in SCALARS:
             tick()
             output[path] = cast(spec, spec, path)
@@ -771,19 +805,37 @@ def convert_value_facts(target, value, *, tick, require_safe=False):
         for part, _, child in _children(spec):
             address = path + part
             if require_safe and spec == ('CONFIG',) and child == rt.INTEGER:
-                turn = fact_at(address, child)
-                if not turn.uninitialized and _config_turn_bounds(turn) is None:
-                    unproven = True
+                check_config_turn(fact_at(address, child))
             copy_exact(child, address)
+
+    def project_record(expected, actual, path):
+        nonlocal unproven
+        fields = dict(rt.record_fields(actual))
+        targets = dict(rt.record_fields(expected))
+        if fields.keys() != targets.keys():
+            raise rt.KarelRuntimeError('Record conversion requires matching fields')
+        for name, target_field in targets.items():
+            address = path + (('field', name),)
+            source_field = fields[name]
+            if actual == ('CONFIG',) and source_field == rt.INTEGER:
+                check_config_turn(fact_at(address, source_field))
+            project(target_field, source_field, address)
+            if expected == ('CONFIG',) and target_field == rt.INTEGER:
+                check_config_turn(output[address])
+
+        if expected == ('POSITION',):
+            unproven |= not _validate_projected_position(path, output, tick=tick)
+        elif actual == ('POSITION',):
+            # An ordinary record exposes writable basis components.
+            anchor = position_basis_paths(path)[0]
+            output[anchor] = replace(output[anchor], position_bases=None)
 
     def project(expected, actual, path):
         tick()
         if expected == actual:
             copy_exact(expected, path)
-        elif expected[0] == actual[0] == 'STRUCTURE':
-            fields = dict(rt.record_fields(actual))
-            for name, field in rt.record_fields(expected):
-                project(field, fields[name], path + (('field', name),))
+        elif expected[0] == actual[0] == 'STRUCTURE' or (require_safe and _record_pair(expected, actual)):
+            project_record(expected, actual, path)
         elif expected[0] == actual[0] == 'ARRAY':
             target_leaf, source_leaf = rt.array_leaf_spec(expected), rt.array_leaf_spec(actual)
             for address in _indices(rt.array_dimensions(expected)):

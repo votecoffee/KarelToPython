@@ -163,6 +163,9 @@ validated bases across branches and round-trip through PATH records.
 Local record and array assignments, by-value arguments, and returns share
 the PATH conversion checks. They preserve the receiver layout when the
 logical dimensions agree and retain proof for independent editable fields.
+User-defined records can convert to and from compatible built-in records.
+POSITION destinations require complete data and a validated basis, and
+CONFIG checks initialized turns in both directions.
 CONFIG word decoding carries proven
 flags and turn choices through wait guards. Encoding carries editable data
 to INTEGER, BYTE, and SHORT when bounds guarantee initialized storage.
