@@ -3720,6 +3720,133 @@ END CHILD
         self.assertEqual(result['programs']['CHILD']['values']['RESULT'],
                          {'AMOUNT':7.0,'NOTE':{'uninitialized':True}})
 
+    def test_editable_aggregate_conversions_keep_checked_fields_across_pauses(self):
+        main = """PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        argument = """PROGRAM CHILD
+VAR supplied,unused,saved:INTEGER
+ROUTINE advance(value:INTEGER):INTEGER
+BEGIN
+  value=99
+  PAUSE
+  RETURN 5
+END advance
+ROUTINE take(snapshot:ARRAY OF REAL; step:INTEGER)
+BEGIN
+  snapshot[1]=snapshot[1]+step
+  PAUSE
+  IF (snapshot[1]>=6.0) AND (snapshot[1]<=261.0) AND UNINIT(snapshot[2]) THEN
+    saved=snapshot[1]
+    WRITE('ready')
+  ELSE WRITE(unused) ENDIF
+END take
+ROUTINE start
+VAR source:ARRAY[2] OF INTEGER
+BEGIN
+  source[1]=(supplied AND 255)+1
+  take(source,advance(source[1]))
+END start
+BEGIN
+  start()
+END CHILD
+"""
+        records = """PROGRAM CHILD
+TYPE source_t=STRUCTURE amount:REAL title:STRING[8] note:STRING[8] ENDSTRUCTURE
+     target_t=STRUCTURE amount:SHORT title:STRING[4] note:STRING[4] ENDSTRUCTURE
+VAR result:target_t supplied,unused,saved:INTEGER caption:STRING[8]
+ROUTINE make:target_t
+VAR local:source_t
+BEGIN
+  local.amount=(supplied AND 255)+0.75
+  local.title=caption
+  PAUSE
+  RETURN local
+END make
+BEGIN
+  result=make()
+  PAUSE
+  IF (result.amount>=0) AND (result.amount<=255) AND UNINIT(result.note) AND NOT UNINIT(result.title) THEN
+    saved=result.amount
+    WRITE('ready')
+  ELSE WRITE(unused) ENDIF
+END CHILD
+"""
+        receiver = """PROGRAM CHILD
+{declarations}
+VAR source:ARRAY[2] OF REAL supplied,unused,saved:INTEGER
+ROUTINE make:ARRAY OF REAL
+BEGIN
+  PAUSE
+  RETURN source
+END make
+ROUTINE pick:INTEGER
+BEGIN
+  source[1]=99.0
+  PAUSE
+  RETURN {row}
+END pick
+BEGIN
+  source[1]=7.0
+  source[2]={editable}
+  {selection}=make()
+  IF {first}=7 THEN
+    saved={second}
+    WRITE('ready')
+  ELSE WRITE(unused) ENDIF
+END CHILD
+"""
+        boxed = dict(declarations='TYPE box_t=STRUCTURE cells:ARRAY[2] OF BYTE ENDSTRUCTURE\n'
+                     'VAR boxes:ARRAY[1] OF box_t', row=1,
+                     selection='boxes[pick()].cells', first='boxes[1].cells[1]', second='boxes[1].cells[2]')
+        prefix = dict(declarations='VAR grid:ARRAY[2,2] OF BYTE', row=2,
+                      selection='grid[pick()]', first='grid[2,1]', second='grid[2,2]')
+        editable = '(supplied AND 255)+0.75'
+        cases = (
+            ('argument', argument, 24, True),
+            ('return', records, 18, True),
+            ('overlapping-guard', records.replace('result.amount<=255', 'result.amount<=100'), 18, None),
+            ('receiver', receiver.format(**boxed, editable=editable), 18, True),
+            ('prefix', receiver.format(**prefix, editable=editable), 18, True),
+            ('possible-overflow', receiver.format(**boxed, editable='(supplied AND 1)+255.75'), 255, False),
+        )
+        for label, child, expected, safe in cases:
+            with self.subTest(label=label):
+                context = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=18)]
+                inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional')]
+                if label in ('return', 'overlapping-guard'):
+                    context.append(dict(program='CHILD', path='CAPTION', type=['STRING', 8], value='apple'))
+                    inputs.append(('variable', 'CHILD', 'CAPTION', 'conditional'))
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=context)
+                if safe is True:
+                    self.assert_inputs(report, inputs)
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation',
+                                                  'task-wait', 'task-continuation'])
+                elif safe is None:
+                    self.assert_inputs(report, [*inputs, ('variable', 'CHILD', 'UNUSED', 'conditional')])
+                else:
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['text_output'], 'ready')
+                values = result['programs']['CHILD']['values']
+                self.assertEqual(values['SAVED'], expected)
+                if label == 'return':
+                    self.assertEqual(values['RESULT']['NOTE'], {'uninitialized': True})
+                    self.assertEqual(values['RESULT']['TITLE'], 'appl')
+                if label in ('receiver', 'possible-overflow'):
+                    self.assertEqual(values['SOURCE'][0], 99.0)
+                    self.assertEqual(values['BOXES'][0]['CELLS'], [7, expected])
+                if label == 'prefix':
+                    self.assertEqual(values['SOURCE'][0], 99.0)
+                    self.assertEqual(values['GRID'][1], [7, expected])
+
     def test_nested_value_argument_resumes_before_entering_its_callee_and_procedure(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

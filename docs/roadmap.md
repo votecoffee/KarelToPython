@@ -169,6 +169,10 @@ that feed private PATH data and pause guards.
 Checked scalar returns also carry bounds from local and linked launch or resume
 routines through caller assignments, branches, loops, and EVAL. The wait must
 still resolve to the same pause site and task on all checked paths.
+Staged aggregate arguments, returns, and assignments can preserve checked
+editable fields through child pauses. Numeric narrowing uses the captured
+range, STRING conversion keeps the receiver capacity, and known missing fields
+remain missing when the conversion permits them.
 Joint conversions preserve editable axes and require known zero for dropped
 axes. Cartesian conversions carry editable translation, checked CONFIG, and
 Euler angles from XYZWPR and XYZWPREXT. Small sets of Euler choices carry

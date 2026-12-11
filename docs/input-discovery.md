@@ -283,8 +283,12 @@ conversions run before a destination selector or later argument. An ARRAY
 prefix or generic ARRAY assignment uses the concrete receiver schema after
 selection. A converted return is checked before frame cleanup. Discovery uses
 the generated conversion metadata and the same checked helpers as execution
-for known values and proven missing fields. Re-translate older modules to add
-that metadata. Console `WRITE` retains each scalar value while width, base, precision,
+for known values and proven missing fields. When a source includes editable
+fields, discovery can also retain bounded numeric fields, compatible STRING
+fields, and known missing leaves if every checked conversion can succeed.
+Numeric guards use the resulting bounds to settle a branch or keep both paths.
+A conversion whose bounds admit an overflow stays unresolved. Re-translate
+older modules to add the conversion metadata. Console `WRITE` retains each scalar value while width, base, precision,
 or alignment expressions run. For ordinary arrays, data records, and joint
 positions, discovery captures known scalar leaves after any supported
 subscripts finish and before evaluating formats. This also covers checked

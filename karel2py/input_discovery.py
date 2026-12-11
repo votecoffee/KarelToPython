@@ -11911,21 +11911,9 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         operands = tuple(value.constant for value in values)
         if any(value is UNKNOWN for value in operands):
-            operator = node['value']
-            bounded = bounded_operator_result(operator, values)
-            if bounded is not None:
-                return bounded
-            if operator in REVERSED_COMPARISONS:
-                left, right = values
-                if type(left.constant) is int:
-                    left, right = right, left
-                    operator = REVERSED_COMPARISONS[operator]
-                bounds = integer_value_bounds(left)
-                if bounds is not None and type(right.constant) is int:
-                    feasible = {selected for selected, _ in comparison_paths(bounds, operator, right.constant)}
-                    if len(feasible) == 1:
-                        return _Value(feasible.pop(), spec=['BOOLEAN'])
-            return _Value(complete=all(value.complete for value in values))
+            return bounded_operator_result(node['value'], values) or _Value(
+                complete=all(value.complete for value in values),
+            )
         if any(type(value) not in (bool, int, float, str) for value in operands):
             raise _TaskOrderUnknown()
         operation = rt.unary if node['kind'] == 'unary' else rt.binary
@@ -12369,9 +12357,12 @@ class _Analyzer(TeachDiscovery):
                         and rt._array_conversion_spec(expected, source) == source):
                     return value
                 self.tick(len(value.facts))
-                if self.private_record_owners is not None and value.complete:
+                captured = UNKNOWN
+                if self.private_record_owners is None or not value.complete:
+                    captured = materialized_value(value, allow_missing=True)
+                if captured is UNKNOWN:
                     kind = pythonic_schema_conversion(expected, source, array_conversion=rt.array_schema_compatible)
-                    if conversion != kind:
+                    if conversion != kind or (conversion == 'positional_array' and not value.complete):
                         raise _TaskOrderUnknown()
                     concrete = rt._array_conversion_spec(expected, source) if expected[0] == 'ARRAY' else expected
                     schema = list_spec(concrete)
@@ -12380,9 +12371,6 @@ class _Analyzer(TeachDiscovery):
                     if unproven:
                         raise _TaskOrderUnknown()
                     return projected
-                captured = materialized_value(value, allow_missing=True)
-                if captured is UNKNOWN:
-                    raise _TaskOrderUnknown()
                 line = node.get('line')
                 if conversion == 'record_schema':
                     converted = converter(expected, captured, line, source_spec=declaration)

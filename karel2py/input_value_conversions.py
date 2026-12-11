@@ -182,8 +182,9 @@ def _real_integral_storage_facts(spec, value):
     return Value(spec=spec, scalar_choices=choices, integer_bounds=(low, high))
 
 
-def _real_comparison_result(operator, values):
-    limits = [real_value_bounds(value) for value in values]
+def _bounded_comparison_result(operator, values, *, real):
+    bounds = real_value_bounds if real else integer_value_bounds
+    limits = [bounds(value) for value in values]
     if None in limits:
         return None
     (left_low, left_high), (right_low, right_high) = limits
@@ -302,8 +303,8 @@ def bounded_operator_result(operator, values):
         bounds = (min(choices), max(choices)) if integer else None
         return Value(spec=spec, scalar_choices=choices, integer_bounds=bounds)
     real = any(value.spec == ['REAL'] or type(value.constant) is float for value in values)
-    if real and operator in INTEGER_COMPARISONS:
-        return _real_comparison_result(operator, values)
+    if operator in INTEGER_COMPARISONS:
+        return _bounded_comparison_result(operator, values, real=real)
     if (real or operator == '/') and operator in ('+', '-', '*', '/', 'ABS'):
         return _real_operator_bounds(operator, values)
     if operator in ('MOD', 'AND', '+', '-', 'ABS'):
