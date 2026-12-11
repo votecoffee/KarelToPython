@@ -214,6 +214,30 @@ def _leaf_specs(spec, path):
         yield from _leaf_specs(child, path + parts)
 
 
+def ordinary_scalar_addresses(spec, *, limit, tick):
+    """Enumerate a bounded storage region of user records, arrays and scalars."""
+    schema = tuple_spec(spec)
+    pending = [schema]
+    while pending:
+        tick()
+        current = pending.pop()
+        kind = current[0]
+        if kind == 'ARRAY':
+            pending.append(current[2])
+        elif kind == 'STRUCTURE':
+            pending.extend(field for _, field in rt.record_fields(current))
+        elif kind not in SCALARS:
+            return None
+    try:
+        count = rt.scalar_leaf_count(schema, limit=limit)
+    except rt.KarelRuntimeError:
+        return None
+    if not 0 < count <= limit:
+        return None
+    tick(count)
+    return tuple(address for address, _ in _leaf_specs(schema, ()))
+
+
 def _ordinary_write_schema(spec):
     kind = spec[0]
     if kind == 'ARRAY':

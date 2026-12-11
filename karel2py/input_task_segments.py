@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from itertools import chain, islice
 
+from . import runtime as rt
 from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, NUMERIC_REGISTER_SIGNATURES, RECORD_TYPES
 from .dynamic import NAMED_GLOBAL_ROOT, named_path_step
 from .extended import OUTPUT_PORTS, PREDEFINED_FILE_NAMES, signature_for
@@ -10,7 +11,8 @@ from .file_io import FILE_HANDLE_SIGNATURES
 from .fileops import NAMED_FILE_SIGNATURES
 from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
-from .input_value_conversions import SCALARS, Value, array_dimensions
+from .input_value_conversions import SCALARS, Value, array_dimensions, ordinary_scalar_addresses
+from .storage import tuple_spec
 from .queue_operations import QUEUE_SIGNATURES
 from .io_plan import contract_read_plan, contract_write_plan
 from .teach import TPE_NAMES
@@ -303,8 +305,11 @@ def _task_named_text(operand, constants, tick):
     return None
 
 
-def _task_named_scalar_parts(spec, rest, tick):
-    """Walk ordinary fixed arrays and user records to a scalar storage leaf."""
+def _task_named_data_selection(spec, rest, tick):
+    """Resolve ordinary record fields and bounded ARRAY suffixes."""
+    if spec is None:
+        return None
+    spec = tuple_spec(spec)
     parts = []
     while rest and spec:
         tick()
@@ -317,20 +322,23 @@ def _task_named_scalar_parts(spec, rest, tick):
             spec = dict(spec[2]).get(selector)
             parts.append(('field', selector))
         elif kind == 'indexes' and spec[0] == 'ARRAY':
-            dimensions, element = array_dimensions(spec)
-            if len(selector) != len(dimensions) or any(
-                    type(size) is not int or not 1 <= index <= size
-                    for index, size in zip(selector, dimensions, strict=True)):
+            dimensions = rt.array_dimensions(spec)
+            if len(selector) > len(dimensions) or any(
+                    type(size) is not int or not 1 <= index <= size for index, size in zip(selector, dimensions)):
                 return None
-            spec = element
+            try:
+                prefix = rt.array_prefix_type(spec, len(selector)) if not rest else None
+                spec = prefix or rt.indexed_type(spec, len(selector))
+            except rt.KarelRuntimeError:
+                return None
             parts.extend(('index', index) for index in selector)
         else:
             return None
-    return tuple(parts) if spec and spec[0] in SCALARS else None
+    return (tuple(parts), spec) if spec else None
 
 
-def task_named_scalar_addresses(linked_plans, tick):
-    """Resolve constant names to owned global scalar cells."""
+def task_named_storage_addresses(linked_plans, tick, *, limit):
+    """Return shared scalar cells and named aggregate views in the checked contract."""
     imported = {name: {local for local, _, _ in plan.get('imports', ())}
                 for name, plan in linked_plans.items()}
     pending = []
@@ -345,7 +353,7 @@ def task_named_scalar_addresses(linked_plans, tick):
             variables = global_variables | routine['types'].keys() | {name for name, _ in routine['parameters']}
             local = {name: value for name, value in (constants | routine['constants']).items() if name not in variables}
             pending.append((plan, local, routine['body']))
-    addresses = set()
+    selections = {}
     while pending:
         plan, constants, node = pending.pop()
         tick()
@@ -362,11 +370,27 @@ def task_named_scalar_addresses(linked_plans, tick):
                 if root is not None and program in imported and root[0] not in imported[program]:
                     target = linked_plans[program]
                     spec = target.get('types', {}).get(root[0]) if target.get('status') == 'available' else None
-                    parts = _task_named_scalar_parts(spec, name[root.end():], tick)
-                    if parts is not None:
-                        addresses.add((program, root[0], parts))
+                    selection = _task_named_data_selection(spec, name[root.end():], tick)
+                    if selection is not None:
+                        parts, selected = selection
+                        selections[program, root[0], parts] = selected
         pending.extend((plan, constants, node[field]) for field in ('args', 'body', 'alternate') if node.get(field))
-    return frozenset(addresses)
+
+    cells = {key for key, spec in selections.items() if spec[0] in SCALARS}
+    if len(cells) > limit:
+        return frozenset(), frozenset()
+    aggregates = set()
+    for (program, root, parts), spec in selections.items():
+        if spec[0] not in ('ARRAY', 'STRUCTURE'):
+            continue
+        footprint = ordinary_scalar_addresses(spec, limit=limit, tick=tick)
+        if footprint is None:
+            continue
+        members = {(program, root, parts + address) for address in footprint}
+        if len(cells) + len(members - cells) <= limit:
+            cells.update(members)
+            aggregates.add((program, root, parts))
+    return frozenset(cells), frozenset(aggregates)
 
 
 def file_task_signature(plan, node):

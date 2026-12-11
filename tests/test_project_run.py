@@ -6895,12 +6895,105 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual(values['PARCEL'], {'MESSAGE': 'queued', 'TAG': 'keep'})
                 self.assertEqual(outcome['programs']['CHILD']['values']['STATUS'], statuses)
 
+    def test_linked_named_whole_record_keeps_its_snapshot_through_paused_status(self):
+        record = 'TYPE row_t=STRUCTURE amount:INTEGER tag:STRING[8] ENDSTRUCTURE '
+        main = self.module(
+            'MAIN', "parcel.amount=11 parcel.tag='start' "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "before=parcel.amount parcel.amount=52 parcel.tag='changed' "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "after=parcel.amount IF (before=11) AND (after=21) AND (parcel.tag='start') "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            record + 'VAR parcel:row_t before,after,s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "codes[1]=91 codes[2]=93 GET_VAR(e,'MAIN','parcel',payload,s) "
+                     "payload.amount=payload.amount+10 "
+                     "SET_VAR(e,'MAIN','parcel',payload,codes[status_slot()]) PAUSE",
+            record + 'VAR payload:row_t codes:ARRAY[2] OF INTEGER e,s:INTEGER early:BOOLEAN',
+            "ROUTINE status_slot:INTEGER BEGIN IF early THEN PAUSE payload.amount=88 RETURN 1 "
+            "ELSE PAUSE payload.tag='late' RETURN 2 ENDIF END status_slot",
+        )
+        for early, codes in ((True, [0, 93]), (False, [91, 0])):
+            with self.subTest(early=early):
+                target = self.folder / f'whole-record-handoff-{early}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual([row['path'] for row in report['inputs']], ['EARLY'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                values = outcome['programs']['MAIN']['values']
+                self.assertEqual((values['BEFORE'], values['AFTER'], values['OK']), (11, 21, True))
+                self.assertEqual(values['PARCEL'], {'AMOUNT': 21, 'TAG': 'start'})
+                values = outcome['programs']['CHILD']['values']
+                self.assertEqual((values['E'], values['CODES']), (1, codes))
+
+    def test_linked_named_array_prefix_exchanges_the_row_and_keeps_its_unused_tail(self):
+        main = self.module(
+            'MAIN', "bank[1,1]=88 bank[2,1]=7 bank[2,2]=8 bank[2,3]=91 "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "first=bank[2,1] bank[2,2]=52 CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','fetched',received,s) "
+                    "IF (first=31) AND (bank[1,1]=88) AND (bank[2,3]=91) AND (s=0) "
+                    "AND (received[1]=31) AND (received[2]=52) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR bank:ARRAY[2,3] OF INTEGER received:ARRAY[2] OF INTEGER first,e,s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "source[1]=31 source[2]=41 SET_VAR(e,'MAIN','bank[2]',source,s) PAUSE "
+                     "GET_VAR(e,'MAIN','bank[2]',fetched,s) PAUSE",
+            'VAR source,fetched:ARRAY[2] OF INTEGER e,s:INTEGER',
+        )
+        doc = self.create(main, child, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+        self.assertEqual(report['inputs'], [])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        values = outcome['programs']['MAIN']['values']
+        self.assertTrue(values['OK'])
+        self.assertEqual(values['BANK'], [[88, MISSING, MISSING], [31, 52, 91]])
+        self.assertEqual((values['RECEIVED'], values['E']), ([31, 52], 2))
+        self.assertEqual(outcome['programs']['CHILD']['values']['E'], 1)
+
+    def test_linked_named_whole_record_preserves_a_missing_field_and_transfer_status(self):
+        record = 'TYPE row_t=STRUCTURE amount:INTEGER tag:STRING[8] ENDSTRUCTURE '
+        main = self.module(
+            'MAIN', "parcel.amount=11 parcel.tag='start' "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','written_status',outcome,s) "
+                    "IF (s=0) AND (outcome=12311) AND (parcel.amount=21) AND UNINIT(parcel.tag) "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            record + 'VAR parcel:row_t s,e,outcome,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', 'publish PAUSE',
+            record + 'VAR written_status:INTEGER',
+            "ROUTINE publish VAR payload:row_t e:INTEGER BEGIN payload.amount=21 "
+            "SET_VAR(e,'MAIN','parcel',payload,written_status) END publish",
+        )
+        doc = self.create(main, child, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual(report['inputs'], [])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        values = outcome['programs']['MAIN']['values']
+        self.assertTrue(values['OK'])
+        self.assertEqual(values['PARCEL'], {'AMOUNT': 21, 'TAG': MISSING})
+        self.assertEqual(values['OUTCOME'], 12311)
+
     def test_linked_named_member_handoff_keeps_untracked_sibling_writes_unresolved(self):
         row = 'TYPE row_t=STRUCTURE counter:INTEGER other:INTEGER ENDSTRUCTURE '
         main = self.module(
-            'MAIN', "seed.counter=11 seed.other=73 SET_VAR(e,'CHILD','parcel',seed,s) "
+            'MAIN', "seed.counter=11 seed.other=73 selected='parcel' SET_VAR(e,'CHILD',selected,seed,s) "
                     "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
-            row + 'VAR seed:row_t e,s:INTEGER',
+            row + 'VAR seed:row_t e,s:INTEGER selected:STRING[8]',
         )
         child = self.module(
             'CHILD', "GET_VAR(e,'','parcel.counter',observed,s) neighbor=parcel.other PAUSE",

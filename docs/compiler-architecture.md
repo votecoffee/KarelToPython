@@ -158,12 +158,14 @@ paths use the same named lookup, overlap checks, conversion, and status
 publication. SET_VAR captures source data before evaluating the status
 reference. Array prefix transfers read the required cells from that
 snapshot and retain the unused destination tail. Checked child pauses
-also exchange declared scalar globals and selected members of fixed arrays
-and user records. The analyzer resolves literal names and constant string
-expressions to storage keys. Equivalent index spellings share cell facts
-while the variable-entry cache keeps the program's requested spelling.
-A shared access between the request and its pause wait leaves the ordering
-unresolved, as does a parent write to an untracked child member.
+exchange declared scalar globals and bounded regions of fixed arrays and
+user records. A region can be a scalar member, a whole ordinary aggregate,
+or an array prefix. Its scalar footprint must fit the shared-storage
+analysis budget. The analyzer copies checked container facts with their
+cells. Equivalent index spellings share cell facts while the variable-entry
+cache keeps the program's requested spelling. A shared access between the
+request and its pause wait leaves the ordering unresolved, as does a parent
+write to an untracked child member.
 
 For behavior-preserving moves, compare generated Python, diagnostics, source
 maps, and report content at a fixed version. Run the tests for the affected
