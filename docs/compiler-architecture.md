@@ -178,7 +178,11 @@ Each array prefix shares only its selected cells. The transfer uses the
 same layout validation, numeric conversion, and status logic, including
 for uninitialized fields. Changing a layout while its record is borrowed
 leaves the resume unresolved.
-Field-only handoffs still require stable positions and tracked writes.
+Field-only PATH handoffs still require stable positions and tracked writes.
+Named QUEUE_TYPE copies and fixed queue arrays share logical queue facts.
+The transfer snapshots entries and sequence state, then publishes a fresh
+receiver without a backing array association. When replacement branches
+disagree on a queue, discovery keeps that queue unresolved across the pause.
 Equivalent index spellings share cell facts while the variable-entry cache
 keeps the program's requested spelling. A shared access between the
 request and its pause wait leaves the ordering unresolved, as does a parent

@@ -294,6 +294,7 @@ class _VariableSource:
     value: _Value
     array: tuple[_Location, '_Flow'] | None = None
     shaped_record: bool = False
+    queue: '_TaskQueueValue | None' = None
 
 
 @dataclass(frozen=True)
@@ -304,10 +305,11 @@ class _SharedNamedStorage:
     paths: frozenset
     whole_paths: frozenset
     whole_depths: dict
+    queues: frozenset
 
     @property
     def active(self):
-        return bool(self.cells or self.whole_paths)
+        return bool(self.cells or self.whole_paths or self.queues)
 
     def whole_path_member(self, key):
         if key is None:
@@ -316,7 +318,7 @@ class _SharedNamedStorage:
         return depth is not None and (*key[:3], key[3][:depth]) in self.whole_paths
 
     def shares_cell(self, key):
-        return key in self.cells or self.whole_path_member(key)
+        return key in self.cells or key in self.queues or self.whole_path_member(key)
 
 
 @dataclass(frozen=True)
@@ -1065,7 +1067,8 @@ class _Analyzer(TeachDiscovery):
             key = ('variable', owner, root, ())
             # Named transfers check the shared region after descending the root.
             if key not in shared.cells and not (named_transfer and
-                                                (key in shared.containers or key in shared.whole_paths)):
+                                                (key in shared.containers or key in shared.whole_paths
+                                                 or key in shared.queues)):
                 raise _TaskOrderUnknown()
         spec = plan['types'][name]
         visited = set()
@@ -3314,6 +3317,23 @@ class _Analyzer(TeachDiscovery):
         self.write_variable_entry(entry, key, node, flow)
         self.write(status, _Value(result, spec=['INTEGER']), flow, node)
 
+    def variable_queue_copy(self, target, source, entry, status, node, flow, *, entry_key):
+        if source is None:
+            return False
+        try:
+            captured = self.capture_named_queue(source, node, flow) if isinstance(source, _Location) else source
+            if tuple_spec(target.spec) != tuple_spec(captured.spec):
+                self.write(status, _Value(3, spec=['INTEGER']), flow, node)
+                return True
+            # Validate the receiver before replacing any of its cells.
+            self.capture_named_queue(target, node, flow)
+        except _TaskOrderUnknown:
+            return False
+        self.publish_task_queue_value(target, captured, flow)
+        result = 12311 if any(queue is None for _, queue in captured.cells) else 0
+        self.publish_variable_result(entry, status, result, entry_key, node, flow)
+        return True
+
     def variable_path_copy(self, target, value, entry, status, node, flow, conditional, *, layout, entry_key):
         """Follow a whole PATH or bank transfer using its captured data."""
         if not self.can_publish_path(target, flow, conditional):
@@ -3412,6 +3432,14 @@ class _Analyzer(TeachDiscovery):
         return _VariableSource(value)
 
     def capture_variable_storage(self, location, expression, flow, conditional):
+        if queue_task_storage(location.spec):
+            snapshot = None
+            if not (flow.opaque or flow.task_order_unknown):
+                try:
+                    snapshot = self.capture_named_queue(location, expression, flow)
+                except _TaskOrderUnknown:
+                    pass
+            return _VariableSource(_Value(spec=location.spec), queue=snapshot)
         whole_record = self.whole_path_record(location)
         storage = self.variable_path_storage(location, flow, conditional)
         if storage is False:
@@ -3703,7 +3731,7 @@ class _Analyzer(TeachDiscovery):
         cases = operand_cases((owner, path), (0, 1)) if self.teach_stable(flow) else ()
         if not cases:
             return transfer((owner.constant, path.constant), flow, conditional)
-        self.apply_service_cases(flow, cases, lambda case, branch: transfer(case, branch, True))
+        self.apply_service_cases(flow, cases, lambda case, branch: transfer(case, branch, True), merge_queues=True)
         return _Value()
 
     def apply_variable_transfer(self, node, flow, conditional, *, owner, path, entry, status, target, target_storage, source):
@@ -3756,6 +3784,16 @@ class _Analyzer(TeachDiscovery):
         source_spec = (named.spec if named is not None else None) if getting else value.spec
         if source_spec and destination is not None:
             target_spec = destination.spec
+            if queue_task_storage(source_spec) and queue_task_storage(target_spec):
+                queue_source = named if getting else source.queue
+                if (overlap is False and not (flow.opaque or flow.task_order_unknown)
+                        and (not conditional or self.checked_entry_segment or self.checked_child_segment)
+                        and self.variable_queue_copy(destination, queue_source, entry, status, node, flow,
+                                                     entry_key=entry_key)):
+                    return _Value()
+                self.unresolved_at('queue-topology', name+' queue source or receiver effects require review', node)
+                self.opaque(flow)
+                return _Value()
             source_path = source_spec[0] == 'PATH' or _path_array_cell_type(source_spec)
             target_path = target_spec[0] == 'PATH' or _path_array_cell_type(target_spec)
             ordinary = target_spec if source_path else source_spec
@@ -4508,7 +4546,7 @@ class _Analyzer(TeachDiscovery):
 
         return self.apply_service_cases(flow, cases, evaluate, merge_results=result)
 
-    def apply_service_cases(self, flow, cases, evaluate, *, merge_results=False):
+    def apply_service_cases(self, flow, cases, evaluate, *, merge_results=False, merge_queues=False):
         """Apply alternative service outcomes without carrying unbounded snapshots."""
         combined = None
         values = []
@@ -4522,7 +4560,13 @@ class _Analyzer(TeachDiscovery):
                     first = value
                 if not branch.stopped:
                     values.append(value)
-            combined = branch if combined is None else _merge([combined, branch])
+            if combined is None:
+                combined = branch
+            else:
+                joined = _merge([combined, branch])
+                if merge_queues:
+                    self.merge_task_branch_queues((combined, branch), joined)
+                combined = joined
         flow.take(combined)
         if merge_results:
             return _merged_value(values) if values else first
@@ -5602,7 +5646,7 @@ class _Analyzer(TeachDiscovery):
                 synchronized = rules is not None
         named = self.shared_named_storage() if segment else None
         if synchronized or (segment and not nested and self.bounded_task_segment(plan) == 'scalar'
-                            and not any(key[1] == name for key in chain(named.cells, named.whole_paths))):
+                            and not any(key[1] == name for key in chain(named.cells, named.whole_paths, named.queues))):
             caller = flow if synchronized else None
             cursor, child = self.scheduled_body(plan, segment=True, suspension=suspension, shared=caller, rules=rules)
             if synchronized:
@@ -5689,7 +5733,9 @@ class _Analyzer(TeachDiscovery):
             # The child can see parent writes only to the admitted cells.
             owner = self.task_roots[-1]
             self.tick(len(shared.maybe) + len(shared.path_orders) + len(shared.record_storage))
-            changed = chain(shared.maybe, shared.path_orders,
+            changed_queues = shared.task_queues if named.queues else ()
+            self.tick(len(changed_queues))
+            changed = chain(shared.maybe, shared.path_orders, changed_queues,
                             (key for key in shared.record_storage if key not in named.containers))
             if (shared.path_shape_unknown or any(
                     key is not None and key[:2] == ('variable', owner) and not named.shares_cell(key)
@@ -5704,18 +5750,20 @@ class _Analyzer(TeachDiscovery):
 
     def shared_named_storage(self):
         if self.task_named_storage is None:
-            addresses, regions, paths, whole = (
+            addresses, regions, paths, whole, queue_cells = (
                 task_named_storage_addresses(self.linked_plans or {}, self.tick, limit=MAX_FACTS)
-                if self.track_tasks else ((), (), (), ())
+                if self.track_tasks else ((), (), (), (), ())
             )
             cells = frozenset(('variable', *address) for address in addresses)
             aggregates = frozenset(('variable', *region) for region in regions)
             whole_paths = frozenset(('variable', *path) for path in whole)
-            containers = frozenset((*key[:3], key[3][:depth]) for key in chain(cells, whole_paths)
+            queues = frozenset(('variable', *key) for key in queue_cells)
+            containers = frozenset((*key[:3], key[3][:depth]) for key in chain(cells, whole_paths, queues)
                                    for depth in range(len(key[3])))
             paths = frozenset(('variable', *path) for path in paths) - whole_paths
             depths = {key[:3]: len(key[3]) for key in whole_paths}
-            self.task_named_storage = _SharedNamedStorage(cells, aggregates, containers, paths, whole_paths, depths)
+            self.task_named_storage = _SharedNamedStorage(cells, aggregates, containers, paths, whole_paths,
+                                                           depths, queues)
         return self.task_named_storage
 
     def copy_task_named_storage(self, source, destination):
@@ -5733,6 +5781,12 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
         if shared.whole_paths:
             self.copy_task_whole_paths(source, destination, shared)
+        self.tick(len(shared.queues))
+        for key in shared.queues:
+            if key in source.task_queues:
+                destination.task_queues[key] = source.task_queues[key]
+            else:
+                destination.task_queues.pop(key, None)
         for key in containers:
             if key in source.record_storage:
                 destination.record_storage[key] = True
@@ -8865,7 +8919,8 @@ class _Analyzer(TeachDiscovery):
             return queue
         if loc.kind == 'local':
             topology = None
-        elif loc.kind == 'variable' and load is not None and (loc.owner == self.task_roots[-1] or linked_entry):
+        elif loc.kind == 'variable' and load is not None and (
+                loc.owner == self.task_roots[-1] or linked_entry or self.shared_task_queue(loc, flow)):
             topology = load(loc.owner, loc.root, loc.root_spec, loc.parts, tick=self.tick)
             if topology is not None:
                 self.binding_storage[loc.owner, loc.root] = loc.root_spec
@@ -8882,6 +8937,11 @@ class _Analyzer(TeachDiscovery):
             self.entry_initial_queues[loc.key] = queue
         flow.task_queues[loc.key] = queue
         return queue
+
+    def shared_task_queue(self, loc, flow):
+        return (not (flow.opaque or flow.task_order_unknown) and self.track_tasks
+                and (self.checked_child_segment or loc.owner in flow.requested_tasks)
+                and loc.key in self.shared_named_storage().queues)
 
     def task_queue_cells(self, loc, node, flow, *, allow_uninitialized=False):
         self.tick()
@@ -8918,6 +8978,17 @@ class _Analyzer(TeachDiscovery):
         if not fields:
             raise _TaskOrderUnknown()
         return tuple(fields)
+
+    def capture_named_queue(self, loc, node, flow):
+        if loc.spec[0] == 'ARRAY':
+            # An incomplete array prefix also requires the containing bank's storage proof.
+            if self.path_array_prefix_owner(loc) is not loc:
+                raise _TaskOrderUnknown()
+            try:
+                collection_array_cost(tuple_spec(loc.spec))
+            except ValueError:
+                raise _TaskOrderUnknown() from None
+        return self.capture_task_queue_value(loc, node, flow)
 
     def capture_task_queue_value(self, loc, node, flow):
         source = tuple_spec(loc.spec)
@@ -10039,12 +10110,14 @@ class _Analyzer(TeachDiscovery):
             passing, kind = consumer.signature[len(consumer.actuals)]
             whole_path = (kind == 'VARIABLE' and path_task_storage(loc.spec) and path_task_storage(loc.root_spec)
                           and loc.path_slot is None and not loc.retains_path_record)
-            if (not (whole_path or task_data_storage(loc.root_spec) and task_data_storage(loc.spec))
+            queue = kind == 'VARIABLE' and queue_task_storage(loc.root_spec) and queue_task_storage(loc.spec)
+            if (not (whole_path or queue or task_data_storage(loc.root_spec) and task_data_storage(loc.spec))
                     or not self.ordinary_variable_output(loc, selection.node, alias=passing == 'o')
                     or kind == 'INTEGER' and loc.spec != ['INTEGER']):
                 raise _TaskOrderUnknown()
             actual = self.capture_variable_storage(loc, selection.node, flow, False) if passing == 'i' else loc
-            if whole_path and passing == 'i' and not self.has_path_snapshot(actual.value):
+            if passing == 'i' and (whole_path and not self.has_path_snapshot(actual.value)
+                                   or queue and actual.queue is None):
                 raise _TaskOrderUnknown()
             blocks[-1] = replace(consumer, actuals=(*consumer.actuals, actual))
         elif isinstance(consumer, (_TaskArguments, _TaskServiceCall)):

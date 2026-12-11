@@ -283,7 +283,7 @@ def _task_named_data_selection(spec, rest, tick):
     return (tuple(parts), spec, path_cell) if spec else None
 
 
-def _path_array_offsets(spec, tick, limit):
+def _collection_array_offsets(spec, tick, limit):
     try:
         units = collection_array_cost(spec)
     except ValueError:
@@ -299,7 +299,7 @@ def _path_array_offsets(spec, tick, limit):
 
 
 def task_named_storage_addresses(linked_plans, tick, *, limit):
-    """Return shared scalars, aggregate views, PATH records and whole PATH cells."""
+    """Return shared scalars, aggregate views, PATH records, and collection cells."""
     imported = {name: {local for local, _, _ in plan.get('imports', ())}
                 for name, plan in linked_plans.items()}
     cells, transfers = _candidate_expressions(linked_plans, tick)
@@ -325,29 +325,32 @@ def task_named_storage_addresses(linked_plans, tick, *, limit):
 
     cells = {key for key, (spec, _) in selections.items() if spec[0] in SCALARS}
     whole_paths = {key for key, (spec, _) in selections.items() if spec[0] == 'PATH'}
-    if len(cells) + len(whole_paths) > limit:
-        return frozenset(), frozenset(), frozenset(), frozenset()
+    queues = {key for key, (spec, _) in selections.items() if spec[0] == 'QUEUE_TYPE'}
+    if len(cells) + len(whole_paths) + len(queues) > limit:
+        return frozenset(), frozenset(), frozenset(), frozenset(), frozenset()
     paths = {(*key[:2], path_cell) for key, (spec, path_cell) in selections.items()
              if spec[0] in SCALARS and path_cell is not None}
     aggregates = set()
     for (program, root, parts), (spec, path_cell) in selections.items():
         if spec[0] not in ('ARRAY', 'STRUCTURE'):
             continue
-        if spec[0] == 'ARRAY' and rt.array_leaf_spec(spec)[0] == 'PATH':
-            offsets = _path_array_offsets(spec, tick, limit)
+        if spec[0] == 'ARRAY' and rt.collection_array_type(spec):
+            offsets = _collection_array_offsets(spec, tick, limit)
             if offsets is not None:
                 members = {(program, root, parts + offset) for offset in offsets}
-                if len(cells) + len(whole_paths) + len(members - whole_paths) <= limit:
-                    whole_paths.update(members)
+                collection = whole_paths if rt.array_leaf_spec(spec)[0] == 'PATH' else queues
+                used = len(cells) + len(whole_paths) + len(queues)
+                if used + len(members - collection) <= limit:
+                    collection.update(members)
                     aggregates.add((program, root, parts))
             continue
         footprint = ordinary_scalar_addresses(spec, limit=limit, tick=tick)
         if footprint is None:
             continue
         members = {(program, root, parts + address) for address in footprint}
-        if len(cells) + len(whole_paths) + len(members - cells) <= limit:
+        if len(cells) + len(whole_paths) + len(queues) + len(members - cells) <= limit:
             cells.update(members)
             aggregates.add((program, root, parts))
             if path_cell is not None:
                 paths.add((program, root, path_cell))
-    return frozenset(cells), frozenset(aggregates), frozenset(paths), frozenset(whole_paths)
+    return frozenset(cells), frozenset(aggregates), frozenset(paths), frozenset(whole_paths), frozenset(queues)

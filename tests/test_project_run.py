@@ -11988,6 +11988,128 @@ class SavedProjectTests(unittest.TestCase):
             dict(nodes=[{'AMOUNT': 7}, {'AMOUNT': 12}], data=None),
         ])
 
+    def test_linked_named_queues_keep_entries_and_release_the_previous_backing(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','copied_count',count,s) GET_VAR(e,'','published',mirror,ms) "
+                    "IF (s=0) AND (ms=0) AND (count=2) THEN first_ready=TRUE ELSE bad=unused ENDIF "
+                    "SET_VAR(e,'CHILD','copied',replacement,s) "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','observed_id',after,s) "
+                    "IF (s=0) AND (after=11) THEN second_ready=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR incoming,replacement,published,mirror:QUEUE_TYPE '
+            'e,s,ms,count,after,bad,unused:INTEGER first_ready,second_ready:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','incoming',copied,s) "
+                     "COPY_QUEUE(copied,backing,0,0,output,copied_count,s) "
+                     "SET_VAR(e,'MAIN','published',copied,s) PAUSE "
+                     "GET_QUEUE(copied,replacement_backing,observed,observed_id,s) PAUSE",
+            'VAR copied:QUEUE_TYPE backing,output,replacement_backing:ARRAY[3] OF INTEGER '
+            'e,s,copied_count,observed,observed_id:INTEGER',
+        )
+        context = {'variables': [
+            dict(program='MAIN', path='INCOMING', type=['QUEUE_TYPE'],
+                 value=dict(initialized=True, sequence=7, entries=[[4, 19], [7, 31]])),
+            dict(program='MAIN', path='REPLACEMENT', type=['QUEUE_TYPE'],
+                 value=dict(initialized=True, sequence=11, entries=[[11, 61]])),
+        ]}
+        doc = self.create(main, child, context=context, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation', 'task-wait', 'task-continuation'])
+        self.assertFalse(report['inputs'])
+        self.assertTrue({('MAIN', 'INCOMING'), ('MAIN', 'REPLACEMENT')}.issubset(
+            {(row['program'], row['path']) for row in report['binding_storage']}))
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        main_values = result['programs']['MAIN']['values']
+        self.assertTrue(main_values['FIRST_READY'] and main_values['SECOND_READY'])
+        self.assertEqual(main_values['PUBLISHED'], main_values['MIRROR'])
+        self.assertEqual(main_values['MIRROR']['entries'], [[4, 19], [7, 31]])
+        child_values = result['programs']['CHILD']['values']
+        self.assertEqual((child_values['OBSERVED'], child_values['OBSERVED_ID']), (61, 11))
+        self.assertEqual(child_values['BACKING'][:2], [19, 31])
+        self.assertEqual(child_values['COPIED']['entries'], [])
+
+    def test_linked_named_queue_banks_preserve_partial_copies_and_reject_shape_mismatch(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','copy_status',code,s) "
+                    "GET_VAR(e,'CHILD','set_status',written,ws) "
+                    "GET_VAR(e,'CHILD','wrong_status',wrong,rs) "
+                    "GET_VAR(e,'CHILD','copied',mirrored,ms) "
+                    "IF (s=0) AND (ws=0) AND (rs=0) AND (ms=12311) AND (code=12311) AND (written=12311) "
+                    "AND (wrong=3) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR source,published,mirrored:ARRAY[2] OF QUEUE_TYPE e,s,ws,rs,ms,code,written,wrong,bad,unused:INTEGER '
+            'ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','source',copied,copy_status) "
+                     "SET_VAR(e,'MAIN','published',copied,set_status) "
+                     "GET_VAR(e,'MAIN','source',wrong_bank,wrong_status) PAUSE",
+            'VAR copied:ARRAY[2] OF QUEUE_TYPE wrong_bank:ARRAY[1] OF QUEUE_TYPE '
+            'e,copy_status,set_status,wrong_status:INTEGER',
+        )
+        schema = ['ARRAY', 2, ['QUEUE_TYPE']]
+        payload = [dict(initialized=True, sequence=9, entries=[[5, 17], [9, 28]]),
+                   dict(initialized=False, sequence=0, entries=[])]
+        seed = {'variables': [
+            dict(program='MAIN', path='SOURCE', type=schema, value=payload),
+            dict(program='CHILD', path='WRONG_BANK', type=['ARRAY', 1, ['QUEUE_TYPE']],
+                 value=[dict(initialized=True, sequence=6, entries=[[6, 91]])]),
+        ]}
+        doc = self.create(main, child, context=seed, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertFalse(report['inputs'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertTrue(values['OK'])
+        self.assertEqual(values['PUBLISHED'], values['MIRRORED'])
+        self.assertEqual(values['MIRRORED'], [dict(initialized=row['initialized'], entries=row['entries'])
+                                             for row in payload])
+        self.assertEqual(result['programs']['CHILD']['values']['WRONG_BANK'],
+                         [dict(initialized=True, entries=[[6, 91]])])
+
+    def test_linked_queue_handoff_keeps_bounded_replacement_outcomes_unresolved(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','observed_id',seen,s) "
+                    "IF s=0 THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR left_q,right_q:QUEUE_TYPE e,s,seen,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "IF earlier THEN target_name='left_q' ELSE target_name='right_q' ENDIF "
+                     "SET_VAR(e,'MAIN',target_name,donor,s) PAUSE "
+                     "GET_VAR(e,'MAIN','left_q',local_copy,s) "
+                     "GET_QUEUE(local_copy,backing,observed,observed_id,s) PAUSE",
+            'VAR earlier:BOOLEAN target_name:STRING[8] donor,local_copy:QUEUE_TYPE '
+            'backing:ARRAY[2] OF INTEGER e,s,observed,observed_id:INTEGER',
+        )
+        context = [
+            dict(program='MAIN', path='LEFT_Q', type=['QUEUE_TYPE'],
+                 value=dict(initialized=True, sequence=4, entries=[[4, 19]])),
+            dict(program='MAIN', path='RIGHT_Q', type=['QUEUE_TYPE'],
+                 value=dict(initialized=True, sequence=7, entries=[[7, 31]])),
+            dict(program='CHILD', path='DONOR', type=['QUEUE_TYPE'],
+                 value=dict(initialized=True, sequence=11, entries=[[11, 61]])),
+        ]
+        for earlier, chosen_id in ((True, 11), (False, 4)):
+            with self.subTest(earlier=earlier):
+                target = self.folder / f'queue-replacement-join-{earlier}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [*context, dict(program='CHILD', path='EARLIER', type='BOOLEAN', value=earlier)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['SEEN'], chosen_id)
+
     def test_linked_named_path_fields_keep_their_bank_cell_and_status(self):
         types = ('TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
                  'head_t=STRUCTURE total:INTEGER ENDSTRUCTURE '
