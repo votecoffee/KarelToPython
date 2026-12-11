@@ -152,6 +152,13 @@ order. COPY_PATH retains a raw source descriptor if a later routine replaces
 it. A PATH returned by a routine keeps its captured value while the
 destination is selected.
 
+GET_VAR and SET_VAR use the service capture loop in a synchronous entry
+task, including pinned routines called by FILE selectors. Both discovery
+paths use the same named lookup, overlap checks, conversion, and status
+publication. SET_VAR captures source data before evaluating the status
+reference. Array prefix transfers read the required cells from that
+snapshot and retain the unused destination tail.
+
 For behavior-preserving moves, compare generated Python, diagnostics, source
 maps, and report content at a fixed version. Run the tests for the affected
 passes and the authored examples that exercise their interfaces. Runtime and

@@ -63,8 +63,10 @@ FILE plan can resume its receiver index, mode, or filename. STRING, REAL,
 and BOOLEAN arguments to the checked register and indirect port calls
 can also resume from branch pauses. COPY_PATH and node edits use one
 checked capture path for PATH operands, bounds, seeds, status references,
-and conversion flags. Extend checked plans to additional service families
-and storage references.
+and conversion flags. GET_VAR and SET_VAR use checked operand capture in
+synchronous entry flow and linked FILE selector routines. Extend checked
+plans to additional service families and model named storage shared
+across task handoffs.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused

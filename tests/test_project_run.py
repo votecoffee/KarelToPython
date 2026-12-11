@@ -6813,6 +6813,76 @@ class SavedProjectTests(unittest.TestCase):
                     values = result['programs']['MAIN']['values']
                     self.assertEqual((values['VISITS'], values['POSITION_AFTER'], values['RESULT']), (3, 4, expected))
 
+    def test_linked_file_index_uses_named_scalar_transfers_in_a_loop(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    'READ bank[pick_file(early)](result) CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR bank:ARRAY[2] OF FILE early:BOOLEAN result:INTEGER',
+            'ROUTINE pick_file(early:BOOLEAN):INTEGER FROM LIB',
+        )
+        lib = self.module(
+            'LIB', declarations='VAR named_slot:INTEGER',
+            routines='ROUTINE change_cell(seed,cursor:INTEGER):INTEGER '
+                     'BEGIN seed=99 cursor=2 RETURN cursor END change_cell '
+                     'ROUTINE pick_file(early:BOOLEAN):INTEGER '
+                     'VAR entries,statuses:ARRAY[2] OF INTEGER seed,cursor,code,chosen,probe,repeat_index:INTEGER '
+                     'BEGIN entries[2]=93 statuses[1]=91 cursor=1 '
+                     'IF early THEN seed=1 ELSE seed=2 ENDIF '
+                     'repeat_index=1 WHILE repeat_index=1 DO '
+                     "SET_VAR(entries[cursor],'','named_slot',seed,statuses[change_cell(seed,cursor)]) "
+                     "GET_VAR(probe,'LIB','named_slot',chosen,code) repeat_index=2 ENDWHILE "
+                     'IF (code=0) AND (entries[1]=probe) AND (entries[2]=93) AND (statuses[1]=91) '
+                     'AND (statuses[2]=0) AND (seed=99) THEN RETURN chosen ENDIF RETURN 0 END pick_file',
+        )
+        for early, expected in ((True, 41), (False, 83)):
+            with self.subTest(early=early):
+                target = self.folder / f'named-scalar-in-selector-{early}.run.json'
+                doc = create_project_document([main, lib], target, entry='MAIN', discover=True, context={
+                    'files': {'data-a': {'hex': '29000000'}, 'data-z': {'hex': '53000000'}},
+                    'variables': [dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('EARLY', 'required')])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                self.assertEqual(outcome['programs']['MAIN']['values']['RESULT'], expected)
+                self.assertEqual(outcome['programs']['LIB']['values']['NAMED_SLOT'], 1 if early else 2)
+
+    def test_linked_file_index_uses_a_captured_named_array_prefix(self):
+        main = self.module(
+            'MAIN', "OPEN FILE bank[1]('RB','data-a') OPEN FILE bank[2]('RB','data-z') "
+                    'READ bank[pick_file(early)](result) CLOSE FILE bank[1] CLOSE FILE bank[2]',
+            'VAR bank:ARRAY[2] OF FILE early:BOOLEAN result:INTEGER',
+            'ROUTINE pick_file(early:BOOLEAN):INTEGER FROM LIB',
+        )
+        lib = self.module(
+            'LIB', declarations='VAR stored:ARRAY[3] OF REAL',
+            routines='ROUTINE erase_first(cell:INTEGER):INTEGER BEGIN cell=99 RETURN 1 END erase_first '
+                     'ROUTINE pick_file(early:BOOLEAN):INTEGER '
+                     'VAR seed,received:ARRAY[2] OF INTEGER entries,statuses:ARRAY[1] OF INTEGER '
+                     'code,probe:INTEGER '
+                     'BEGIN stored[3]=77.25 seed[2]=31 IF early THEN seed[1]=1 ELSE seed[1]=2 ENDIF '
+                     "SET_VAR(entries[1],'','stored',seed,statuses[erase_first(seed[1])]) "
+                     "GET_VAR(probe,'LIB','stored',received,code) "
+                     'IF (code=0) AND (statuses[1]=0) AND (entries[1]=probe) AND (seed[1]=99) '
+                     'AND (received[2]=31) AND (stored[3]=77.25) THEN RETURN received[1] ENDIF RETURN 0 END pick_file',
+        )
+        for early, expected in ((True, 41), (False, 83)):
+            with self.subTest(early=early):
+                target = self.folder / f'named-array-in-selector-{early}.run.json'
+                doc = create_project_document([main, lib], target, entry='MAIN', discover=True, context={
+                    'files': {'data-a': {'hex': '29000000'}, 'data-z': {'hex': '53000000'}},
+                    'variables': [dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertTrue(report['complete'], report['unresolved'])
+                self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']], [('EARLY', 'required')])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                self.assertEqual(outcome['programs']['MAIN']['values']['RESULT'], expected)
+                self.assertEqual(outcome['programs']['LIB']['values']['STORED'], [1.0 if early else 2.0, 31.0, 77.25])
+
     def test_linked_file_index_keeps_saved_string_register_editable(self):
         signature = 'ROUTINE slot_for:INTEGER'
         main = self.module(
@@ -10931,6 +11001,34 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['text_output'], ' 12\n')
         self.assertEqual(result['programs']['LIB']['values']['STORED'], [11.0, 12.0, 99.0])
+
+    def test_linked_named_transfer_captures_a_record_result_and_rejects_a_mismatched_get(self):
+        types = ('TYPE payload_t=STRUCTURE amount:INTEGER ENDSTRUCTURE '
+                 'target_t=STRUCTURE amount:REAL ENDSTRUCTURE ')
+        main = self.module(
+            'MAIN',
+            "seed.amount=17 cursor=1 statuses[1]=91 entries[2]=93 bad=TRUE "
+            "SET_VAR(entries[cursor],'LIB','remote',payload(),statuses[move_status()]) "
+            "GET_VAR(probe,'LIB','remote',received,s) "
+            "GET_VAR(other_entry,'LIB','remote',bad,rejected) "
+            "IF (s=0) AND (entries[1]=probe) AND (statuses[2]=0) AND (rejected=3) AND bad "
+            "THEN result=TRUNC(received.amount) ELSE result=unused ENDIF",
+            types + 'VAR seed:payload_t received:target_t bad:BOOLEAN '
+                    'statuses,entries:ARRAY[2] OF INTEGER cursor,s,probe,rejected,other_entry,result,unused:INTEGER',
+            'ROUTINE payload:payload_t BEGIN RETURN seed END payload '
+            'ROUTINE move_status:INTEGER BEGIN seed.amount=99 cursor=2 RETURN cursor END move_status',
+        )
+        lib = self.module('LIB', declarations=types + 'VAR remote:target_t')
+        doc = self.create(main, lib, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertTrue(report['complete'], report['unresolved'])
+        self.assertEqual(report['inputs'], [])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        values = outcome['programs']['MAIN']['values']
+        self.assertEqual((values['STATUSES'], values['ENTRIES'], values['RESULT']), ([91, 0], [1, 93], 17))
+        self.assertEqual((values['REJECTED'], values['OTHER_ENTRY'], values['BAD']), (3, MISSING, True))
+        self.assertEqual(outcome['programs']['LIB']['values']['REMOTE'], {'AMOUNT': 17.0})
 
     def test_linked_record_variable_transfers_publish_known_values_and_status(self):
         types = ('TYPE local_t=STRUCTURE amount:REAL ENDSTRUCTURE '

@@ -21,6 +21,7 @@ SCALAR_BINARY_OPERATORS = frozenset(('+', '-', '*', '/', 'DIV', 'MOD', '=', '<>'
 DATA_UNINIT_TYPES = frozenset(('INTEGER', 'SHORT', 'BOOLEAN', 'REAL', 'STRING', 'JOINTPOS', *DATA_RECORD_TYPES))
 TASK_DATA_AGGREGATES = frozenset(('ARRAY', 'JOINTPOS', *RECORD_TYPES))
 TASK_ROUTINE_VALUES = frozenset(SCALARS) | TASK_DATA_AGGREGATES
+NAMED_VARIABLE_CALLS = frozenset(('GET_VAR', 'SET_VAR'))
 PATH_TASK_EDITS = frozenset(('APPEND_NODE', 'INSERT_NODE', 'DELETE_NODE'))
 FILE_TASK_QUERIES = frozenset(('GET_FILE_POS', 'BYTES_LEFT', 'IO_STATUS'))
 _FILE_RECEIVER_QUERIES = FILE_TASK_QUERIES | {'UNINIT'}
@@ -273,6 +274,15 @@ def path_task_signature(plan, node):
         return signature[:-1] if saved in (signature, signature[:-1]) else None
     fallback = signature if name == 'COPY_PATH' else ()
     return signature if signature and signature == _task_service_signature(node, fallback) else None
+
+
+def variable_task_signature(plan, node):
+    name = node.get('value')
+    if node['kind'] == 'call' and name in NAMED_VARIABLE_CALLS and name not in plan['routines']:
+        checked = signature_for(name, len(node['args']))
+        if checked == _task_service_signature(node):
+            return checked
+    return None
 
 
 def file_task_signature(plan, node):
@@ -672,7 +682,16 @@ def selector_path_edit(scope, call):
             and scope.reference_schema(call['args'][status], staged=True) == ['INTEGER'])
 
 
-def checked_file_index_expression(plan, linked_plans, expression, tick, *, routine=None):
+def _selector_variable_call(scope, call):
+    signature = variable_task_signature(scope.plan, call)
+    return bool(signature and all(
+        task_data_storage(scope.reference_schema(argument, staged=True))
+        and task_data_storage(_selector_storage_schema(scope, argument))
+        for argument, (passing, _) in zip(call['args'], signature, strict=True) if passing == 'o'
+    ))
+
+
+def checked_file_index_expression(plan, linked_plans, expression, tick, *, routine=None, named_variables=False):
     entry = _SegmentRules(plan, tick, structured=True, routine=routine)
     pending = [(entry, expression, False, frozenset())]
     while pending:
@@ -702,7 +721,8 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
             if procedure:
                 if not (_selector_queue_call(scope, node) or selector_path_edit(scope, node)
                         or _selector_path_copy(scope, node) or _selector_file_procedure(scope, node)
-                        or _selector_named_file_procedure(scope, node) or _selector_bank_call(scope, node)):
+                        or _selector_named_file_procedure(scope, node) or _selector_bank_call(scope, node)
+                        or named_variables and _selector_variable_call(scope, node)):
                     return False
             elif not (name in CONSTANT_BUILTINS or (name == 'ARRAY_LEN' and len(node['args']) in (1, 2))
                       or _selector_file_query(scope, node) or _selector_uninit(scope, node)
@@ -1053,20 +1073,8 @@ def _memory_file_operation(plan, node, predefined_files):
     )
 
 
-def _has_queue_storage(linked_plans, tick):
-    for plan in linked_plans.values():
-        for scope in (plan, *plan.get('routines', {}).values()):
-            declarations = scope.get('types', {})
-            tick(1 + len(declarations))
-            if any(queue_task_storage(spec) for spec in declarations.values()):
-                return True
-    return False
-
-
 def staged_entry_rules(plan, linked_plans, tick, *, memory_files, predefined_files=(), bank_services=()):
-    """Select the staged entry model for reachable collections, files or saved banks."""
-    if not memory_files and not bank_services and not _has_queue_storage(linked_plans, tick):
-        return None
+    """Find reachable operations that use staged entry execution."""
     pending = [(plan, plan['body'])]
     visited_routines = set()
     while pending:
@@ -1078,7 +1086,7 @@ def staged_entry_rules(plan, linked_plans, tick, *, memory_files, predefined_fil
         if type(node) is not dict or 'kind' not in node:
             continue
         name = node.get('value') if node['kind'] == 'call' else None
-        if (queue_task_signature(owner, node)
+        if (queue_task_signature(owner, node) or variable_task_signature(owner, node)
                 or memory_files and _memory_file_operation(owner, node, predefined_files)
                 or REGISTER_SERVICES.get(name, ('ports',))[0] in bank_services
                 and bank_task_plan(owner, node)):

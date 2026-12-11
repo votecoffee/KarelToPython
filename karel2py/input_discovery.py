@@ -35,7 +35,7 @@ from .input_position_values import (
     checked_position_facts, merge_positions, position_register_result,
 )
 from .input_task_segments import (
-    BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, REGISTER_SERVICES,
+    BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, NAMED_VARIABLE_CALLS, REGISTER_SERVICES,
     STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
     bank_call_plan, bank_task_plan, bind_repeat_samples, bounded_child,
     checked_file_index_expression,
@@ -46,7 +46,7 @@ from .input_task_segments import (
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
     select_case_labels, selector_path_edit, source_task_pause,
-    structured_child, task_data_storage, task_handoff_window, task_resource_storage,
+    structured_child, task_data_storage, task_handoff_window, task_resource_storage, variable_task_signature,
 )
 from .input_teach_catalog import TEACH_CATALOG_SERVICES, TEACH_EDIT_SERVICES
 from .input_teach_discovery import (
@@ -287,11 +287,18 @@ class _TaskCallResults:
 
 
 @dataclass(frozen=True)
+class _VariableSource:
+    value: _Value
+    array: tuple[_Location, '_Flow'] | None = None
+    shaped_record: bool = False
+
+
+@dataclass(frozen=True)
 class _TaskServiceCall:
     call: dict
     signature: tuple[tuple[str, str], ...]
     bank_inputs: int | None = None
-    actuals: tuple[_Location | _Value | FileKey, ...] = ()
+    actuals: tuple[_Location | _Value | _VariableSource | FileKey, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -3342,31 +3349,40 @@ class _Analyzer(TeachDiscovery):
         if kind in ('name', 'field', 'index') and not robot_value and not self.selects_routine_result(expression):
             location = self.locate(expression, flow, conditional)
             if location is not None:
-                whole_record = self.whole_path_record(location)
-                storage = self.variable_path_storage(location, flow, conditional)
-                if storage is False:
-                    self.unresolved_at('path-topology', 'SET_VAR operand has missing PATH storage: '+location.path, expression)
-                    flow.stopped = True
-                    return _Value(complete=False), None, False
-                if storage is None and (not whole_record or flow.record_storage.get(location.key) is False):
-                    self.unresolved_at('path-topology', 'SET_VAR operand requires proven PATH storage: '+location.path, expression)
-                    value = self.read(location, expression, flow, conditional, partial=True, raw_scalar=True)
-                    return replace(value, spec=None), None, False
-                _, element = _array_dimensions(location.spec)
-                if (location.spec[0] == 'ARRAY' and location.kind in ('variable', 'local', 'created-variable')
-                        and element[0] in (*SCALARS, *rt.RECORD_TYPES, 'JOINTPOS')):
-                    return _Value(spec=location.spec), (location, flow.copy()), False
-                value = self.read_variable_data(location, expression, flow, conditional, storage)
-                shaped = whole_record and storage is True or flow.record_storage.get(location.key) is True
-                return value, None, shaped
+                return self.capture_variable_storage(location, expression, flow, conditional)
             if kind != 'name':
                 self.unresolved_at('selection', 'Computed or dynamic data read is unresolved', expression)
-                return _Value(complete=False), None, False
+                return _VariableSource(_Value(complete=False))
         value = self.expr(expression, flow, conditional, partial=True, raw_scalar=True)
-        if value.spec is None and kind in ('literal', 'real_literal'):
+        return self.variable_expression_source(value, expression)
+
+    @staticmethod
+    def variable_expression_source(value, expression):
+        while expression['kind'] == 'group':
+            expression = expression['args'][0]
+        if value.spec is None and expression['kind'] in ('literal', 'real_literal'):
             schemas = {bool: ['BOOLEAN'], int: ['INTEGER'], float: ['REAL'], str: ['STRING', 254]}
             value = replace(value, spec=schemas.get(type(value.constant)))
-        return value, None, False
+        return _VariableSource(value)
+
+    def capture_variable_storage(self, location, expression, flow, conditional):
+        whole_record = self.whole_path_record(location)
+        storage = self.variable_path_storage(location, flow, conditional)
+        if storage is False:
+            self.unresolved_at('path-topology', 'SET_VAR operand has missing PATH storage: '+location.path, expression)
+            flow.stopped = True
+            return _VariableSource(_Value(complete=False))
+        if storage is None and (not whole_record or flow.record_storage.get(location.key) is False):
+            self.unresolved_at('path-topology', 'SET_VAR operand requires proven PATH storage: '+location.path, expression)
+            value = self.read(location, expression, flow, conditional, partial=True, raw_scalar=True)
+            return _VariableSource(replace(value, spec=None))
+        _, element = _array_dimensions(location.spec)
+        if (location.spec[0] == 'ARRAY' and location.kind in ('variable', 'local', 'created-variable')
+                and element[0] in (*SCALARS, *rt.RECORD_TYPES, 'JOINTPOS')):
+            return _VariableSource(_Value(spec=location.spec), array=(location, flow.copy()))
+        value = self.read_variable_data(location, expression, flow, conditional, storage)
+        shaped = whole_record and storage is True or flow.record_storage.get(location.key) is True
+        return _VariableSource(value, shaped_record=shaped)
 
     def clear_record_destination(self, loc, flow, conditional):
         """Give a cleared PATH slot a new record identity if old fields are still borrowed."""
@@ -3612,15 +3628,24 @@ class _Analyzer(TeachDiscovery):
                 return _Value(complete=False)
             if getting:
                 pending.append(target)
-            value, captured_array, shaped_source_record = (
-                (None, None, False) if getting else self.capture_variable_operand(args[3], flow, conditional)
-            )
+            source = None if getting else self.capture_variable_operand(args[3], flow, conditional)
             if flow.stopped and not flow.opaque:
                 return _Value(complete=False)
             status = self.locate(args[4], flow, conditional,
-                                 selector_path_edits=receiver is not None if getting else value.spec is not None)
+                                 selector_path_edits=receiver is not None if getting else source.value.spec is not None)
         if flow.stopped and not flow.opaque:
             return _Value(complete=False)
+        return self.apply_variable_transfer(
+            node, flow, conditional, owner=owner, path=path, entry=entry, status=status,
+            target=target, target_storage=target_storage, source=source,
+        )
+
+    def apply_variable_transfer(self, node, flow, conditional, *, owner, path, entry, status, target, target_storage, source):
+        name, args = node['value'], node['args']
+        getting = name == 'GET_VAR'
+        value = source.value if source is not None else None
+        captured_array = source.array if source is not None else None
+        shaped_source_record = source.shaped_record if source is not None else False
         outputs = entry, status
         if entry is not None and status is not None and entry.key == status.key and not flow.opaque:
             return self.reject_service_overlap(node, flow)
@@ -7155,6 +7180,11 @@ class _Analyzer(TeachDiscovery):
         kind, args = node['kind'], node['args']
         if kind == 'call':
             builtin = args[0]
+            if self.staged_named_variable_transfers():
+                signature = variable_task_signature(self.plan, builtin)
+                if signature is not None:
+                    blocks.append(_TaskServiceCall(builtin, signature))
+                    return
             path_signature = path_task_signature(self.plan, builtin)
             if path_signature is not None and (builtin['value'] == 'COPY_PATH' or selector_path_edit(scope, builtin)):
                 blocks.append(_TaskPathService(builtin, path_signature))
@@ -8160,11 +8190,15 @@ class _Analyzer(TeachDiscovery):
         self.tick()
         call, actuals = pending.call, pending.actuals
         named_file = call['value'] in NAMED_FILE_SIGNATURES
+        named_variable = call['value'] in NAMED_VARIABLE_CALLS
         index = len(actuals)
         if index == len(pending.signature):
             blocks.pop()
             if named_file:
                 return self.apply_task_named_file(blocks, flow, rules, call, actuals)
+            if named_variable:
+                self.apply_task_variable_transfer(call, actuals, flow)
+                return
             count = pending.bank_inputs
             if count is None:
                 self.apply_task_queue_call(call, actuals, flow)
@@ -8175,7 +8209,9 @@ class _Analyzer(TeachDiscovery):
             return
         operand = call['args'][index]
         passing, kind = pending.signature[index]
-        if kind == 'FILE':
+        if named_variable and kind == 'VARIABLE' and passing == 'i':
+            self.capture_task_variable_source(blocks, flow, scope, pending, operand)
+        elif kind == 'FILE':
             alias = scope.predefined_file_alias(operand)
             if alias is None:
                 self.start_task_selection(blocks, flow, operand, pending)
@@ -8183,7 +8219,7 @@ class _Analyzer(TeachDiscovery):
                 flow.task_file_outputs = self.capture_task_file(flow, alias, operand)
                 self.consume_task_value(blocks, flow, pending, alias)
         else:
-            if passing != 'i' and pending.bank_inputs is None and not named_file:
+            if passing != 'i' and pending.bank_inputs is None and not (named_file or named_variable):
                 schema = scope.reference_schema(operand, staged=True)
                 expected = 'ARRAY' if kind == 'INT_ARRAY' else kind
                 if not schema or schema[0] != expected:
@@ -8197,6 +8233,35 @@ class _Analyzer(TeachDiscovery):
         value = self.task_operand(operand, flow, scope, blocks, pending)
         if value is not None:
             self.consume_task_value(blocks, flow, pending, value)
+
+    def capture_task_variable_source(self, blocks, flow, scope, pending, operand):
+        reference = operand
+        while reference['kind'] == 'group':
+            reference = reference['args'][0]
+        if scope.reference_schema(reference, staged=True) is not None:
+            self.start_task_selection(blocks, flow, reference, pending)
+            return
+        if scope.data_routine_call(operand) is not None or (
+                reference['kind'] in ('index', 'field') and self.selects_routine_result(reference)):
+            value = self.task_data_operand(operand, flow, scope, blocks, pending)
+            if value is not None:
+                self.consume_task_value(blocks, flow, pending, value)
+            return
+        self.capture_task_service_operand(blocks, flow, scope, pending, operand, 'i')
+
+    def apply_task_variable_transfer(self, call, actuals, flow):
+        entry, owner, path, operand, status = actuals
+        owner, path = owner.constant, path.constant
+        if not all(type(name) is str and name.isascii() for name in (owner, path)):
+            raise _TaskOrderUnknown()
+        getting = call['value'] == 'GET_VAR'
+        self.apply_variable_transfer(
+            call, flow, False, owner=owner, path=path, entry=entry, status=status,
+            target=operand if getting else None, target_storage=True if getting else None,
+            source=None if getting else operand,
+        )
+        if flow.opaque or flow.stopped or flow.task_order_unknown:
+            raise _TaskOrderUnknown()
 
     def task_queue_array_capacity(self, loc):
         shape, member = _array_dimensions(loc.spec)
@@ -9506,9 +9571,17 @@ class _Analyzer(TeachDiscovery):
         self.task_data_schema(loc.spec, max_leaves=1024 if writing else MAX_FACTS)
         return self.read(loc, node, flow, conditional, partial=not writing)
 
+    def staged_named_variable_transfers(self):
+        # Named storage can cross program boundaries. Staged transfers share
+        # one flow only while executing synchronously within the entry task.
+        return self.checked_entry_segment and len(self.task_roots) == 1
+
     def checked_task_file_index_expression(self, node):
         routine = self.plan['routines'][self.frames[-1]['name']] if self.frames else None
-        return checked_file_index_expression(self.plan, self.linked_plans, node, self.tick, routine=routine)
+        return checked_file_index_expression(
+            self.plan, self.linked_plans, node, self.tick, routine=routine,
+            named_variables=self.staged_named_variable_transfers(),
+        )
 
     def start_task_selection(self, blocks, flow, node, consumer, *, reading=False, assignment=None):
         root, selectors = node, []
@@ -9729,6 +9802,14 @@ class _Analyzer(TeachDiscovery):
             elif loc.spec != [kind]:
                 raise _TaskOrderUnknown()
             self.consume_task_value(blocks, flow, consumer, loc.key if kind == 'FILE' else loc)
+        elif isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_VARIABLE_CALLS:
+            passing, kind = consumer.signature[len(consumer.actuals)]
+            if (not task_data_storage(loc.root_spec) or not task_data_storage(loc.spec)
+                    or not self.ordinary_variable_output(loc, selection.node, alias=passing == 'o')
+                    or kind == 'INTEGER' and loc.spec != ['INTEGER']):
+                raise _TaskOrderUnknown()
+            actual = self.capture_variable_storage(loc, selection.node, flow, False) if passing == 'i' else loc
+            blocks[-1] = replace(consumer, actuals=(*consumer.actuals, actual))
         elif isinstance(consumer, (_TaskArguments, _TaskServiceCall)):
             if isinstance(consumer, _TaskArguments):
                 if path_task_storage(loc.root_spec):
@@ -10372,6 +10453,11 @@ class _Analyzer(TeachDiscovery):
             uninitialized = queue.cells[0][1] is None
             self.consume_task_value(blocks, flow, consumer.consumer, _Value(uninitialized, spec=['BOOLEAN']))
         elif isinstance(consumer, _TaskServiceCall):
+            index = len(consumer.actuals)
+            if consumer.call['value'] == 'SET_VAR' and consumer.signature[index] == ('i', 'VARIABLE'):
+                value = self.variable_expression_source(value, consumer.call['args'][index])
+                if not task_data_storage(value.value.spec):
+                    raise _TaskOrderUnknown()
             blocks[-1] = replace(consumer, actuals=(*consumer.actuals, value))
         elif isinstance(consumer, _TaskPortAccess):
             self.finish_task_port_access(blocks, flow, consumer, value)
