@@ -6734,6 +6734,90 @@ class SavedProjectTests(unittest.TestCase):
                 self.assertEqual((values['TEXT'], values['REAL_VALUE'], values['ENABLED']), expected)
                 self.assertEqual(outcome['context']['strings']['values']['2'], 'keep')
 
+    def test_linked_named_scalars_and_entry_numbers_follow_synchronized_task_handoffs(self):
+        main = self.module(
+            'MAIN', "payload=11 mailbox=4 GET_VAR(initial_entry,'','payload',observed,s) "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "first=mailbox GET_VAR(report_entry,'CHILD','counter',reported,s) "
+                    "SET_VAR(updated_entry,'CHILD','counter',19,s) "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "second=mailbox GET_VAR(final_entry,'MAIN','mailbox',final_value,s) "
+                    "IF (initial_entry=1) AND (report_entry=3) AND (updated_entry=3) AND (final_entry=2) "
+                    "AND (first=12) AND (reported=11) AND (second=20) AND (final_value=20) "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR payload,mailbox,initial_entry,observed,s,first,report_entry,reported,updated_entry,'
+            'second,final_entry,final_value,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(parent_entry,'MAIN','payload',counter,s) "
+                     "SET_VAR(mail_entry,'MAIN','mailbox',counter+1,s) PAUSE "
+                     "SET_VAR(mail_entry,'MAIN','mailbox',counter+1,s) PAUSE",
+            'VAR parent_entry,mail_entry,counter,s:INTEGER',
+        )
+        doc = self.create(main, child, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+        self.assertEqual(report['inputs'], [])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        values = outcome['programs']['MAIN']['values']
+        self.assertEqual((values['FIRST'], values['REPORTED'], values['SECOND'], values['OK']), (12, 11, 20, True))
+        self.assertEqual((values['INITIAL_ENTRY'], values['UPDATED_ENTRY'], values['FINAL_ENTRY']), (1, 3, 2))
+        values = outcome['programs']['CHILD']['values']
+        self.assertEqual((values['PARENT_ENTRY'], values['MAIL_ENTRY'], values['COUNTER']), (1, 2, 19))
+
+    def test_linked_named_write_publishes_only_after_its_paused_status_selector(self):
+        main = self.module(
+            'MAIN', "mailbox=4 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "before=mailbox mailbox=99 CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "after=mailbox IF (before=4) AND (after=7) THEN ok=TRUE ELSE bad=unused ENDIF "
+                    "CONT_TASK('CHILD',s)",
+            'VAR mailbox,s,before,after,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "entries[2]=93 statuses[1]=91 statuses[2]=92 slot=1 payload=7 "
+                     "SET_VAR(entries[slot],'MAIN','mailbox',payload,statuses[status_slot()]) PAUSE",
+            'VAR first:BOOLEAN slot,payload:INTEGER entries,statuses:ARRAY[2] OF INTEGER',
+            'ROUTINE status_slot:INTEGER BEGIN slot=2 '
+            'IF first THEN PAUSE payload=81 RETURN 1 ELSE PAUSE payload=89 RETURN 2 ENDIF END status_slot',
+        )
+        for first, expected_statuses, payload in ((True, [0, 92], 81), (False, [91, 0], 89)):
+            with self.subTest(first=first):
+                target = self.folder / f'paused-named-write-{first}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                values = outcome['programs']['MAIN']['values']
+                self.assertEqual((values['BEFORE'], values['AFTER'], values['OK']), (4, 7, True))
+                values = outcome['programs']['CHILD']['values']
+                self.assertEqual((values['ENTRIES'], values['STATUSES'], values['PAYLOAD']),
+                                 ([1, 93], expected_statuses, payload))
+
+    def test_linked_named_handoff_leaves_a_shared_write_before_wait_unresolved(self):
+        main = self.module(
+            'MAIN', "mailbox=4 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) mailbox=99 WAIT FOR PAUSE PROGRAM[2] "
+                    "result=mailbox CONT_TASK('CHILD',s)",
+            'VAR mailbox,s,result:INTEGER',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','mailbox',observed,s) PAUSE",
+            'VAR e,observed,s:INTEGER',
+        )
+        doc = self.create(main, child, discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        outcome = runner.run_document(self.document)['results']
+        self.assertEqual(outcome['status'], 'completed', outcome['error'])
+        self.assertEqual(outcome['programs']['MAIN']['values']['RESULT'], 99)
+        self.assertIn(outcome['programs']['CHILD']['values']['OBSERVED'], (4, 99))
+
     def test_linked_file_index_uses_offline_register_and_port_banks(self):
         signature = 'ROUTINE slot_for(early:BOOLEAN; visits:INTEGER):INTEGER'
         pick = 'ROUTINE pick(early:BOOLEAN):INTEGER BEGIN IF early THEN RETURN 1 ENDIF RETURN 2 END pick '

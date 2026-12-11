@@ -190,6 +190,8 @@ def bind_repeat_samples(node, samples, tick):
 
 def task_data_storage(spec):
     """Check whether a task type contains only ordinary data."""
+    if not spec:
+        return False
     kind = spec[0]
     if kind == 'ARRAY':
         return task_data_storage(spec[2])
@@ -285,6 +287,34 @@ def variable_task_signature(plan, node):
     return None
 
 
+def task_named_scalar_addresses(linked_plans, tick):
+    """Resolve literal named-transfer operands to owned global scalar slots."""
+    imported = {name: {local for local, _, _ in plan.get('imports', ())}
+                for name, plan in linked_plans.items()}
+    pending = [(plan, body) for plan in linked_plans.values() if plan.get('status') == 'available'
+               for body in (plan['body'], *(routine['body'] for routine in plan['routines'].values()))]
+    addresses = set()
+    while pending:
+        plan, node = pending.pop()
+        tick()
+        if type(node) is list:
+            pending.extend((plan, item) for item in node)
+            continue
+        if type(node) is not dict or 'kind' not in node:
+            continue
+        if variable_task_signature(plan, node):
+            owner, name = (_ungroup(operand) for operand in node['args'][1:3])
+            if all(arg['kind'] == 'literal' and type(arg['value']) is str and arg['value'].isascii()
+                   for arg in (owner, name)):
+                program, root = owner['value'].upper() or plan['program'], name['value'].upper()
+                target = linked_plans.get(program, {})
+                spec = target.get('types', {}).get(root)
+                if spec and spec[0] in SCALARS and root not in imported[program]:
+                    addresses.add((program, root))
+        pending.extend((plan, node[field]) for field in ('args', 'body', 'alternate') if node.get(field))
+    return frozenset(addresses)
+
+
 def file_task_signature(plan, node):
     name = node.get('value')
     if node['kind'] != 'call' or name not in FILE_HANDLE_SIGNATURES or name in plan['routines']:
@@ -334,7 +364,8 @@ def _routine_calls(plan, node, tick, *, accept_file_receiver=None):
         call = args[0]
         file_procedure = file_task_signature(plan, call)
         if (file_procedure or queue_task_signature(plan, call) or bank_task_plan(plan, call)
-                or named_file_task_signature(plan, call) or path_task_signature(plan, call)):
+                or named_file_task_signature(plan, call) or path_task_signature(plan, call)
+                or variable_task_signature(plan, call)):
             operands = call['args']
             if (file_procedure and operands and accept_file_receiver is not None
                     and accept_file_receiver(operands[0])):
@@ -818,7 +849,8 @@ def structured_child(plan, linked_plans, tick, *, predefined_files=()):
                              or bank_task_plan(owner, node['args'][0])
                              or file_task_signature(owner, node['args'][0])
                              or named_file_task_signature(owner, node['args'][0])
-                             or path_task_signature(owner, node['args'][0]))
+                             or path_task_signature(owner, node['args'][0])
+                             or variable_task_signature(owner, node['args'][0]))
                          or node['kind'] in ('file_open', 'file_read', 'file_write', 'file_close', 'file_cancel', 'read')
                          or node['kind'] == 'write_items' and owner.get('default_write_file') in predefined_files)
         pending.extend((owner, iter(body), True) for body in _branches(node) if body)

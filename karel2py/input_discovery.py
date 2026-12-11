@@ -46,7 +46,8 @@ from .input_task_segments import (
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
     select_case_labels, selector_path_edit, source_task_pause,
-    structured_child, task_data_storage, task_handoff_window, task_resource_storage, variable_task_signature,
+    structured_child, task_data_storage, task_handoff_window, task_named_scalar_addresses, task_resource_storage,
+    variable_task_signature,
 )
 from .input_teach_catalog import TEACH_CATALOG_SERVICES, TEACH_EDIT_SERVICES
 from .input_teach_discovery import (
@@ -932,6 +933,7 @@ class _Analyzer(TeachDiscovery):
         self.task_blocks = ()
         self.task_branch_depth = 0
         self.task_handoff_generation = 0
+        self.named_task_scalar_keys = None
         self.entry_initial_queues = {}
         self.capture_values = {}
         self.track_handlers = track_handlers
@@ -1033,9 +1035,9 @@ class _Analyzer(TeachDiscovery):
         plan = self.plan if owner == self.program else (self.linked_plans or {}).get(owner, {})
         if plan.get('status') != 'available' or name not in plan['types']:
             return None
-        if self.checked_child_segment and owner != self.task_roots[-1]:
-            # A linked module's globals can be shared with another invocation.
-            # The child slice only retains its own globals and captured slots.
+        if (self.checked_child_segment and owner != self.task_roots[-1]
+                and ('variable', owner, root, ()) not in self.shared_named_scalar_keys()):
+            # Linked routines can access the scalar slots exchanged at a handoff.
             raise _TaskOrderUnknown()
         spec = plan['types'][name]
         visited = set()
@@ -1944,17 +1946,7 @@ class _Analyzer(TeachDiscovery):
                     raise _Limit('Analysis storage limit reached')
         stored=self.stored(loc,value,leaves,node)
         if flow.string_relations or flow.string_orders or flow.select_sources:
-            written = {leaf.key for leaf in leaves}
-            for capture, source in tuple(flow.select_sources.items()):
-                if isinstance(source, _Location) and source.key in written:
-                    key = source.key
-                    flow.select_sources[capture] = _SelectSnapshot(
-                        source.owner, flow.constants.get(key, UNKNOWN), flow.scalar_choices.get(key, ()),
-                        flow.integer_bounds.get(key), flow.string_exclusions.get(key, frozenset()),
-                        flow.string_ranges.get(key),
-                    )
-            if flow.string_relations or flow.string_orders:
-                self.detach_string_facts(flow, written)
+            self.retire_scalar_facts(flow, {leaf.key for leaf in leaves})
         for leaf in leaves:
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
@@ -1978,6 +1970,18 @@ class _Analyzer(TeachDiscovery):
                     if fact.complete and fact.integer_bounds is not None:
                         flow.integer_bounds[key] = fact.integer_bounds
         if len(flow.maybe)>MAX_FACTS:raise _Limit('Analysis storage limit reached')
+
+    def retire_scalar_facts(self, flow, written):
+        for capture, source in tuple(flow.select_sources.items()):
+            if isinstance(source, _Location) and source.key in written:
+                key = source.key
+                flow.select_sources[capture] = _SelectSnapshot(
+                    source.owner, flow.constants.get(key, UNKNOWN), flow.scalar_choices.get(key, ()),
+                    flow.integer_bounds.get(key), flow.string_exclusions.get(key, frozenset()),
+                    flow.string_ranges.get(key),
+                )
+        if flow.string_relations or flow.string_orders:
+            self.detach_string_facts(flow, written)
 
     def detach_string_facts(self, flow, retired):
         # Sample the old component while it still contains the retiring cells.
@@ -3360,7 +3364,7 @@ class _Analyzer(TeachDiscovery):
     def variable_expression_source(value, expression):
         while expression['kind'] == 'group':
             expression = expression['args'][0]
-        if value.spec is None and expression['kind'] in ('literal', 'real_literal'):
+        if value.spec is None and expression['kind'] in ('literal', 'real_literal', 'unary', 'binary'):
             schemas = {bool: ['BOOLEAN'], int: ['INTEGER'], float: ['REAL'], str: ['STRING', 254]}
             value = replace(value, spec=schemas.get(type(value.constant)))
         return _VariableSource(value)
@@ -3659,6 +3663,10 @@ class _Analyzer(TeachDiscovery):
         if overlap is True:
             return self.reject_service_overlap(node, flow)
         named, rejected = self.named_variable_location(owner, path, node, flow, conditional)
+        selected_owner = (owner.upper() or self.program) if type(owner) is str else None
+        if (self.checked_child_segment or self.track_tasks and selected_owner in flow.requested_tasks) and not rejected:
+            if named is None or named.key not in self.shared_named_scalar_keys():
+                raise _TaskOrderUnknown()
         named_storage = (self.variable_path_storage(named, flow, conditional, named_lookup=True)
                          if named is not None else None)
         if (rejected or named_storage is False) and status is not None and not flow.opaque:
@@ -5428,6 +5436,15 @@ class _Analyzer(TeachDiscovery):
                 or node['kind'] == 'call' and (status is None or status.path_slot is not None
                                                or status.kind not in ('variable', 'local', 'created-variable'))):
             return None
+        scalar_keys = self.shared_named_scalar_keys()
+        if scalar_keys:
+            if status is not None and status.key in scalar_keys:
+                return None
+            for assignment in handoff.assignments:
+                self.tick()
+                if any(loc is not None and loc.key in scalar_keys
+                       for loc in map(self.task_handoff_slot, assignment)):
+                    return None
         if handoff.waiter is None:
             return handoff
         number = self.task_handoff_number(handoff, flow, status)
@@ -5514,7 +5531,8 @@ class _Analyzer(TeachDiscovery):
                 rules = structured_child(
                     plan, self.linked_plans, self.tick, predefined_files=getattr(self.saved_bindings, 'predefined_files', ()))
                 synchronized = rules is not None
-        if synchronized or segment and not nested and self.bounded_task_segment(plan) == 'scalar':
+        if synchronized or (segment and not nested and self.bounded_task_segment(plan) == 'scalar'
+                            and not any(key[1] == name for key in self.shared_named_scalar_keys())):
             caller = flow if synchronized else None
             cursor, child = self.scheduled_body(plan, segment=True, suspension=suspension, shared=caller, rules=rules)
             if synchronized:
@@ -5527,6 +5545,7 @@ class _Analyzer(TeachDiscovery):
                 flow.program_attributes = child.program_attributes
                 flow.task_file_outputs = child.task_file_outputs
                 self.copy_task_registers(child, flow)
+                self.copy_task_named_scalars(child, flow)
                 if cursor is None:
                     self.tick(len(flow.teach.handles or ()))
                     flow.teach.release_owner(name)
@@ -5583,28 +5602,56 @@ class _Analyzer(TeachDiscovery):
         child.requested_tasks = shared.requested_tasks.copy()
         child.task_file_outputs = shared.task_file_outputs
         self.copy_task_registers(shared, child)
+        scalar_keys = self.shared_named_scalar_keys()
+        if scalar_keys:
+            # Slots outside the exchange cannot be initialized by the parent
+            # and then read under the child's isolated-storage assumptions.
+            owner = self.task_roots[-1]
+            self.tick(len(shared.maybe) + len(shared.path_orders) + len(shared.record_storage))
+            if (shared.path_shape_unknown or any(
+                    key is not None and key[:2] == ('variable', owner) and key not in scalar_keys
+                    for key in chain(shared.maybe, shared.path_orders, shared.record_storage))):
+                raise _TaskOrderUnknown()
+            self.copy_task_named_scalars(shared, child)
         if resumed:
             # Another task can change a live port during the pause. Booleans
             # already stored in the child's variables keep their own values.
             self.invalidate_bank_constants('port', child)
             child.port_simulation = {None: UNKNOWN}
 
+    def shared_named_scalar_keys(self):
+        if self.named_task_scalar_keys is None:
+            addresses = task_named_scalar_addresses(self.linked_plans or {}, self.tick) if self.track_tasks else ()
+            self.named_task_scalar_keys = frozenset(('variable', owner, name, ()) for owner, name in addresses)
+        return self.named_task_scalar_keys
+
+    def copy_task_named_scalars(self, source, destination):
+        keys = self.shared_named_scalar_keys()
+        if not keys:
+            return
+        self.retire_scalar_facts(destination, keys)
+        self.copy_task_scalar_facts(source, destination, lambda key: key in keys)
+        self.tick(len(source.variable_entries))
+        destination.variable_entries = source.variable_entries.copy()
+        destination.next_variable_entry = source.next_variable_entry
+
     def copy_task_registers(self, source, destination):
         """Refresh shared bank facts while preserving task-local variables."""
         if not any(getattr(self.saved_bindings, bank, None) is not None for bank in ('numeric', 'strings')):
             return
-        registers = ('numeric_register', 'string_register')
+        self.copy_task_scalar_facts(source, destination, lambda key: key[0] in ('numeric_register', 'string_register'))
+        destination.numeric_kinds = source.numeric_kinds.copy()
+
+    def copy_task_scalar_facts(self, source, destination, shared):
         for field in ('defined', 'assigned', 'maybe', 'uninitialized'):
             old, current = getattr(destination, field), getattr(source, field)
             self.tick(len(old) + len(current))
-            setattr(destination, field, {key for key in old if key[0] not in registers}
-                    | {key for key in current if key[0] in registers})
+            setattr(destination, field, {key for key in old if not shared(key)} | {key for key in current if shared(key)})
         for field in ('constants', 'scalar_choices', 'integer_bounds', 'string_exclusions', 'string_ranges'):
             old, current = getattr(destination, field), getattr(source, field)
             self.tick(len(old) + len(current))
-            setattr(destination, field, {key: value for key, value in old.items() if key[0] not in registers}
-                    | {key: value for key, value in current.items() if key[0] in registers})
-        destination.numeric_kinds = source.numeric_kinds.copy()
+            setattr(destination, field, {key: value for key, value in old.items() if not shared(key)}
+                    | {key: value for key, value in current.items() if shared(key)})
 
     def discover_staged_entry(self, flow, rules):
         """Attempt a synchronous entry with checked collection operations."""
@@ -9572,8 +9619,8 @@ class _Analyzer(TeachDiscovery):
         return self.read(loc, node, flow, conditional, partial=not writing)
 
     def staged_named_variable_transfers(self):
-        # Named storage can cross program boundaries. Staged transfers share
-        # one flow only while executing synchronously within the entry task.
+        if self.checked_child_segment:
+            return bool(self.shared_named_scalar_keys())
         return self.checked_entry_segment and len(self.task_roots) == 1
 
     def checked_task_file_index_expression(self, node):
