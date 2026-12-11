@@ -151,10 +151,12 @@ Discovery can enter or leave a USING scope over a borrowed record or
 private computed copy before a pause wait. Borrowed captures include live
 private PATH headers and nodes. Computed captures include checked record
 builders, VEC and POS values, and headers or selected nodes from private
-PATH results. Builders can edit their own PATH storage, copy matching
-layouts, and convert compatible records without a robot model when
-source values are known. These conversions also work at checked
-assignment, by-value argument, and return boundaries. A wait inside the
+PATH results. Builders can edit their own PATH storage and convert
+compatible layouts without a robot model. Unchanged fields can remain
+editable. Changed fields can use known values, finite choices, bounded
+integer ranges, and initialized STRING data with a different capacity.
+The same conversion checks apply at assignment, by-value argument, and
+return boundaries. A wait inside the
 scope retains its binding for the rest of the block. Early returns
 restore enclosing bindings. Writes to caller storage, model-backed
 conversions, unproved source values, detached records, shared or

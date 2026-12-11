@@ -1,6 +1,6 @@
 """Bounded storage and record conversion facts for generated input discovery."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice, product
 import math
 
@@ -397,6 +397,57 @@ def _cast_scalar(expected, actual, source):
     return Value(value, spec=schema)
 
 
+def _proven_scalar_cast(expected, actual, source, *, tick):
+    """Convert a field only when the captured facts rule out a failing cast."""
+    if expected == actual:
+        return replace(source, spec=list(expected))
+    if source.uninitialized:
+        return _cast_scalar(expected, actual, source)
+    if not source.complete:
+        return None
+    if source.constant is not UNKNOWN:
+        return _cast_scalar(expected, actual, source)
+
+    spec = list(expected)
+    choices = scalar_options(source)
+    if choices:
+        tick(len(choices))
+        converted = [_cast_scalar(expected, actual, replace(source, constant=choice)) for choice in choices]
+        if any(fact.uninitialized for fact in converted):
+            return None
+        values = merge_scalar_choices((fact.constant,) for fact in converted)
+        if len(values) == 1:
+            return converted[0]
+        bounds = None
+        if expected[0] in INTEGER_DOMAINS:
+            integers = [fact.constant for fact in converted]
+            bounds = min(integers), max(integers)
+        return Value(spec=spec, scalar_choices=values, integer_bounds=bounds)
+
+    if expected[0] == actual[0] == 'STRING':
+        # Initialized STRING storage is ASCII. A capacity change can truncate it.
+        return Value(spec=spec)
+    if actual[0] not in INTEGER_DOMAINS or (expected[0] not in INTEGER_DOMAINS and expected[0] != 'REAL'):
+        return None
+    bounds = integer_value_bounds(source)
+    if bounds is None:
+        return None
+    low, high = bounds
+    if actual == ('INTEGER',) and source.integer_bounds is None:
+        high = min(high, INTEGER_DOMAINS['INTEGER'][1] - 1)  # Stored INTEGER excludes MAXINT.
+    try:
+        endpoints = [_cast_scalar(expected, actual, replace(source, constant=item)) for item in (low, high)]
+    except rt.KarelRuntimeError:
+        return None
+    if any(item.uninitialized for item in endpoints):
+        return None
+    if endpoints[0].constant == endpoints[1].constant:
+        return endpoints[0]
+    if expected[0] in INTEGER_DOMAINS:
+        return Value(spec=spec, integer_bounds=tuple(item.constant for item in endpoints))
+    return Value(spec=spec)
+
+
 def variable_transfer_policy(target, source):
     """Classify checked ordinary transfers without querying contextual services."""
     expected, actual = tuple_spec(target), tuple_spec(source)
@@ -452,7 +503,7 @@ def array_prefix_values(value, count, *, tick):
             yield Value(complete=all(fact.complete for fact in members.values()), spec=element, facts=members)
 
 
-def convert_value_facts(target, value, *, tick):
+def convert_value_facts(target, value, *, tick, require_safe=False):
     """Convert detached data, retaining proof for independent fields."""
     if target == value.spec:
         return value, False
@@ -463,13 +514,22 @@ def convert_value_facts(target, value, *, tick):
     def fact_at(path, schema):
         return source_facts.get(path, Value(complete=value.complete, spec=list(schema)))
 
-    def project(expected, actual, path):
+    def cast(expected, actual, path):
         nonlocal unproven
+        source = fact_at(path, actual)
+        if require_safe:
+            fact = _proven_scalar_cast(expected, actual, source, tick=tick)
+            if fact is not None:
+                return fact
+            unproven = True
+        return _cast_scalar(expected, actual, source)
+
+    def project(expected, actual, path):
         tick()
         if expected == actual:
             for address, schema in _leaf_specs(expected, path):
                 tick()
-                output[address] = _cast_scalar(schema, schema, fact_at(address, schema))
+                output[address] = cast(schema, schema, address)
         elif expected[0] == actual[0] == 'STRUCTURE':
             fields = dict(rt.record_fields(actual))
             for name, field in rt.record_fields(expected):
@@ -479,7 +539,7 @@ def convert_value_facts(target, value, *, tick):
             for address in _indices(rt.array_dimensions(expected)):
                 project(target_leaf, source_leaf, path + address)
         elif expected[0] in SCALARS and actual[0] in SCALARS:
-            output[path] = _cast_scalar(expected, actual, fact_at(path, actual))
+            output[path] = cast(expected, actual, path)
         else:
             convert_component(expected, actual, path)
 
@@ -501,7 +561,7 @@ def convert_value_facts(target, value, *, tick):
             if any(fact.complete and fact.constant is not UNKNOWN and fact.constant != 0.
                    for fact in leaves[expected[1]:]):
                 raise rt.KarelRuntimeError('Joint width narrowing requires zero discarded axes')
-            unproven |= not available
+            unproven |= require_safe or not available
             for axis in range(expected[1]):
                 fact = leaves[axis] if axis < len(leaves) else Value(
                     0. if available else UNKNOWN, available, ['REAL'],
@@ -522,7 +582,7 @@ def convert_value_facts(target, value, *, tick):
 
         # Unknown data can still prove compatible fields elsewhere in the record.
         requires_complete = positional == 'cartesian' or expected == ('POSITION',)
-        unproven |= requires_complete and not available
+        unproven |= require_safe or (requires_complete and not available)
         for address, schema in _leaf_specs(expected, path):
             # CONFIG data casts preserve missing input, and an encoded SHORT
             # can introduce the missing sentinel even with complete input.

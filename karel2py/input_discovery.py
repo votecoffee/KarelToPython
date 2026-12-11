@@ -2544,6 +2544,10 @@ class _Analyzer(TeachDiscovery):
 
     def complete_path_record(self, value):
         """A successful capture has complete leaves, including supplied inputs."""
+        if self.private_record_owners is not None:
+            if not value.complete:
+                raise _TaskOrderUnknown()
+            return value
         facts = (
             {key: _Value(fact.constant, spec=fact.spec) for key, fact in value.facts.items()}
             if value.facts is not None else None
@@ -3017,10 +3021,8 @@ class _Analyzer(TeachDiscovery):
         return True
 
     def convert_path_record(self, target, value, node):
-        if (self.private_record_owners is not None and target != value.spec
-                and materialized_value(value, allow_missing=True) is UNKNOWN):
-            raise _TaskOrderUnknown()
-        converted, unproven = convert_value_facts(target, value, tick=self.tick)
+        converted, unproven = convert_value_facts(target, value, tick=self.tick,
+                                                  require_safe=self.private_record_owners is not None)
         if unproven:
             if self.private_record_owners is not None:
                 raise _TaskOrderUnknown()

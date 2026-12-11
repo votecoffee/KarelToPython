@@ -2369,6 +2369,106 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 self.assertEqual(values['ORIGIN']['nodes'], [{'TALLY': 2.25, 'MARK': 11}, {'TALLY': 2.75, 'MARK': 13}])
                 self.assertEqual(values['BANK'][1]['data'], {'TALLY': 2.5, 'MARK': 19})
 
+    def test_pause_wait_preserves_editable_fields_through_proven_path_casts(self):
+        cases = (
+            ('unchanged-field', 'tally:REAL spare:INTEGER', 'tally:INTEGER spare:INTEGER',
+             'VAR supplied:INTEGER', 'supplied', 'INTEGER', 19,
+             'seed.tally=2.5 seed.spare=supplied', 'tally', 'saved=spare', 19),
+            ('integer-widening', 'tally:SHORT', 'tally:INTEGER',
+             'VAR supplied:SHORT', 'supplied', 'SHORT', -170,
+             'seed.tally=supplied', '2', 'saved=tally', -170),
+            ('bounded-narrowing', 'tally:INTEGER', 'tally:SHORT',
+             'VAR supplied:INTEGER', 'supplied', 'INTEGER', 71,
+             'IF supplied<0 THEN seed.tally=0 ELSE IF supplied>100 THEN seed.tally=100 '
+             'ELSE seed.tally=supplied ENDIF ENDIF', '2', 'saved=tally', 71),
+            ('finite-string-cast', 'tag:STRING[5]', 'tag:STRING[2]',
+             'VAR supplied:BOOLEAN', 'supplied', 'BOOLEAN', False,
+             "IF supplied THEN seed.tag='GOabc' ELSE seed.tag='GOxyz' ENDIF",
+             "wanted", 'saved=STR_LEN(tag)', 2),
+            ('unchanged-choices', 'tally:INTEGER spare:REAL', 'tally:INTEGER spare:INTEGER',
+             'VAR supplied:BOOLEAN', 'supplied', 'BOOLEAN', False,
+             'seed.spare=7.5 IF supplied THEN seed.tally=2 ELSE seed.tally=4 ENDIF',
+             '(tally MOD 2)+2', 'saved=spare', 7),
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        for label, src_fields, dst_fields, declaration, name, kind, supplied, seed, selector, post, expected in cases:
+            with self.subTest(label=label):
+                types = (f'TYPE src_row=STRUCTURE {src_fields} ENDSTRUCTURE '
+                         f'dst_row=STRUCTURE {dst_fields} ENDSTRUCTURE dst_t=PATH NODEDATA=dst_row ')
+                prepare = "IF tag='GO' THEN wanted=2 ELSE wanted=1 ENDIF " if label == 'finite-string-cast' else ''
+                main = self.module(
+                    'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO {prepare}WAIT FOR PAUSE PROGRAM[EVAL({selector})] '
+                            f"{post} seen=published ENDUSING "
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    types + declaration + ' saved,seen,wanted,published,bad,unused,s:INTEGER',
+                    f'ROUTINE build:dst_t VAR made:dst_t seed:src_row st:INTEGER BEGIN '
+                    f'{seed} APPEND_NODE(made,seed,st,TRUE) RETURN made END build',
+                )
+                target = self.folder / f'bounded-path-cast-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path=name.upper(), type=kind, value=supplied)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], [name.upper()])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, expected))
+
+    def test_pause_wait_allows_editable_string_truncation_in_copy_path(self):
+        main = self.module(
+            'MAIN', 'APPEND_NODE(origin,s) origin[1].tally=2.75 origin[1].note=supplied '
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                    'USING build()[1] DO WAIT FOR PAUSE PROGRAM[tally] saved=note seen=published ENDUSING '
+                    "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE src_row=STRUCTURE tally:REAL note:STRING[12] ENDSTRUCTURE '
+            'dst_row=STRUCTURE tally:INTEGER note:STRING[5] ENDSTRUCTURE '
+            'src_t=PATH NODEDATA=src_row dst_t=PATH NODEDATA=dst_row '
+            'VAR origin:src_t supplied:STRING[12] saved:STRING[5] seen,published,bad,unused,s:INTEGER',
+            'ROUTINE build:dst_t VAR copy:dst_t st:INTEGER BEGIN '
+            'COPY_PATH(origin,0,0,copy,st,TRUE) RETURN copy END build',
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        context = {'variables': [dict(program='MAIN', path='SUPPLIED', type=['STRING', 12], value='sequence9')]}
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True, context=context)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['SEEN'], values['SAVED'], values['ORIGIN']['nodes']),
+                         (42, 'seque', [{'TALLY': 2.75, 'NOTE': 'sequence9'}]))
+
+    def test_pause_wait_keeps_possible_narrowing_errors_and_partial_seeds_unresolved(self):
+        cases = (
+            ('interval-includes-sentinel', 'tally:INTEGER', 'tally:SHORT',
+             'IF supplied<0 THEN seed.tally=0 ELSE IF supplied>32767 THEN seed.tally=32767 '
+             'ELSE seed.tally=supplied ENDIF ENDIF'),
+            ('finite-choice-overflow', 'tally:INTEGER', 'tally:SHORT',
+             'IF choose THEN seed.tally=2 ELSE seed.tally=40000 ENDIF'),
+            ('partial-seed', 'tally:REAL other:BYTE', 'tally:INTEGER other:BYTE', 'seed.tally=2.5'),
+        )
+        child = self.module('CHILD', 'PAUSE', 'VAR s:INTEGER')
+        for label, src_fields, dst_fields, seed in cases:
+            with self.subTest(label=label):
+                types = (f'TYPE src_row=STRUCTURE {src_fields} ENDSTRUCTURE '
+                         f'dst_row=STRUCTURE {dst_fields} ENDSTRUCTURE dst_t=PATH NODEDATA=dst_row ')
+                main = self.module(
+                    'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            'USING build()[1] DO WAIT FOR PAUSE PROGRAM[2] ENDUSING',
+                    types + 'VAR supplied,s:INTEGER choose:BOOLEAN',
+                    f'ROUTINE build:dst_t VAR made:dst_t seed:src_row st:INTEGER BEGIN '
+                    f'{seed} APPEND_NODE(made,seed,st,TRUE) RETURN made END build',
+                )
+                target = self.folder / f'unproved-bounded-path-cast-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
     def test_pause_wait_keeps_unsafe_path_conversions_unresolved_in_a_computed_capture(self):
         numeric_types = ('TYPE original=STRUCTURE tally:REAL ENDSTRUCTURE narrowed=STRUCTURE tally:SHORT ENDSTRUCTURE '
                          'src_t=PATH NODEDATA=original dst_t=PATH NODEDATA=narrowed ')

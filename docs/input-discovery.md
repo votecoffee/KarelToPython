@@ -159,11 +159,13 @@ values along those paths. Checked record-returning routines can build
 the copy using private inputs and their own local storage. `VEC` and `POS`
 constructors can also supply the copy. A checked PATH result can supply
 its header or a selected node, including from a returned PATH array.
-A builder can edit local PATH storage and copy records with matching
-layouts. It can also convert compatible layouts when the source data is
-known and the conversion needs no robot model. That applies to node
-seeds, `COPY_PATH`, and PATH or PATH ARRAY assignments, by-value arguments,
-and returns inside the builder. Discovery restores enclosing bindings and
+A builder can edit local PATH storage and convert compatible layouts
+without a robot model. Discovery retains unchanged fields and checks
+changed fields using known values, finite choices, or bounded integer
+ranges. Initialized STRING data can be resized with ordinary truncation.
+That applies to node seeds, `COPY_PATH`, and PATH or PATH ARRAY
+assignments, by-value arguments, and returns inside the builder.
+Appending or inserting a node still requires an initialized seed. Discovery restores enclosing bindings and
 discards temporary records at scope exit, including on an early `RETURN`.
 It retains a live borrowed PATH node if its position shifts.
 Shared topology or other shared accesses while the child runs, writes
