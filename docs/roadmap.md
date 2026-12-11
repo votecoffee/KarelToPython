@@ -117,9 +117,10 @@ a task for a later wait when every result identifies a proven current pause.
 An initial computed wait uses the caller's status and assignment effects
 before the wait, and requires one stable result matching the requested task.
 Checked assignments to private scalars, array cells, and record fields carry
-correlated values through the wait. Exact destination checks permit writes
-beside shared cells or fields. Shared reads in subscripts and writes to the
-shared cells themselves still require review.
+correlated values through the wait. Private IF and SELECT branches can prepare
+the number when all reachable assignments agree on the requested child.
+Shared reads in predicates, CASE labels, or subscripts and writes to shared
+cells still require review.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.

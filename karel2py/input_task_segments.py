@@ -46,14 +46,14 @@ _REPEAT_SAMPLE = object()
 class TaskHandoff:
     request: dict
     waiter: dict | None = None
-    assignments: tuple = ()
+    preparation: tuple = ()
     selector: dict | None = None
     reached: bool = False
 
     @property
-    def computed_assignments(self):
-        return any(target['kind'] != 'name' or task_scalar_operand(source) is None
-                   for target, source in (step['args'] for step in self.assignments))
+    def computed_preparation(self):
+        return any(step['kind'] != 'assign' or step['args'][0]['kind'] != 'name'
+                   or task_scalar_operand(step['args'][1]) is None for step in self.preparation)
 
 
 def _ungroup(node):
@@ -76,7 +76,7 @@ def task_pause_wait_target(node):
 
 
 def task_handoff_window(node, following, *, terminal_entry, tick):
-    """Find a pause wait reached through straight-line scalar assignments."""
+    """Find an enclosing pause wait after candidate caller preparation."""
     args = node['args']
     if node['kind'] == 'call' and args[0]['kind'] == 'call' and args[0]['value'] in ('RUN_TASK', 'CONT_TASK'):
         request = args[0]
@@ -85,18 +85,21 @@ def task_handoff_window(node, following, *, terminal_entry, tick):
     else:
         return None
 
-    assignments = []
+    preparation = []
     for step in following:
         tick()
-        if step['kind'] == 'wait':
+        kind = step['kind']
+        if kind == 'wait':
             selector = task_pause_wait_target(step)
-            return TaskHandoff(request, step, tuple(assignments), selector) if selector is not None else None
-        if step['kind'] != 'assign' or step.get('geometry_assignment') or step.get('path_assignment_type'):
+            return TaskHandoff(request, step, tuple(preparation), selector) if selector is not None else None
+        if kind == 'assign':
+            if (step.get('geometry_assignment') or step.get('path_assignment_type')
+                    or step['args'][0]['kind'] not in ('name', 'field', 'index', 'group')):
+                return None
+        elif kind not in ('if', 'select'):
             return None
-        if step['args'][0]['kind'] not in ('name', 'field', 'index', 'group'):
-            return None
-        assignments.append(step)
-    return TaskHandoff(request) if terminal_entry and not assignments else None
+        preparation.append(step)
+    return TaskHandoff(request) if terminal_entry and not preparation else None
 
 
 def explicit_pause(node):

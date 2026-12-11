@@ -847,6 +847,66 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 codes = [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']]
                 self.assertIn('condition-source', codes)
 
+    def test_task_handoffs_follow_private_branches_before_the_wait(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        cases = (
+            ('if', '', 'IF choose THEN offset=1 ELSE offset=2 ENDIF number=offset-offset+2 '),
+            ('select', '', 'SELECT TRUE OF CASE(choose): number=1+1 ELSE: number=2 ENDSELECT '),
+            ('nested', '', 'IF choose THEN slot=1 ELSE slot=2 ENDIF '
+             'SELECT slot OF CASE(1): IF choose THEN row[1]=2 ELSE row[1]=3 ENDIF '
+             'CASE(2): row[2]=2 ENDSELECT number=row[slot] '),
+            ('unreached-action', '', 'IF TRUE THEN number=2 ELSE DELAY 1 ENDIF '),
+        )
+        for label, setup, preparation in cases:
+            for choose in (False, True) if label != 'unreached-action' else (False,):
+                with self.subTest(label=label, choose=choose):
+                    main = self.module(
+                        'MAIN', f"{setup}RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                                f"{preparation}WAIT FOR PAUSE PROGRAM[number] before=published "
+                                f"CONT_TASK('CHILD',s) {preparation}WAIT FOR PAUSE PROGRAM[number] after=published "
+                                "IF (before<>21) OR (after<>42) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                        'VAR row:ARRAY[2] OF INTEGER choose:BOOLEAN '
+                        'offset,slot,number,published,before,after,bad,unused,s:INTEGER',
+                    )
+                    target = self.folder / f'branch-handoff-{label}-{choose}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([item['code'] for item in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual([item['path'] for item in report['inputs']],
+                                     [] if label == 'unreached-action' else ['CHOOSE'])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['BEFORE'], values['AFTER'], values['NUMBER']), (21, 42, 2))
+
+    def test_task_handoffs_leave_unproved_preparation_branches_unresolved(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','shared_choice',4,s) PAUSE", 'VAR e,s:INTEGER',
+        )
+        cases = (
+            ('shared-guard', 'IF shared_choice=1 THEN number=2 ELSE number=3 ENDIF '),
+            ('later-shared-case', 'SELECT 1 OF CASE(1): number=2 CASE(shared_choice): number=3 ELSE: number=2 ENDSELECT '),
+            ('different-task', 'IF choose THEN number=2 ELSE number=3 ENDIF '),
+            ('reached-action', 'IF choose THEN number=2 ELSE DELAY 1 ENDIF '),
+        )
+        for label, preparation in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "shared_choice=1 number=2 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f"{preparation}WAIT FOR PAUSE PROGRAM[number]",
+                    'VAR choose:BOOLEAN shared_choice,number,s:INTEGER',
+                )
+                target = self.folder / f'unsafe-branch-handoff-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                codes = [item['code'] for item in doc['inputs']['template']['discovery']['unresolved']]
+                self.assertIn('condition-source', codes)
+
     def test_repeat_wait_preserves_the_observed_pause_in_the_fallback_scan(self):
         main = self.module(
             'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "

@@ -94,9 +94,11 @@ run between the request and the wait. Discovery evaluates the source before
 the destination subscripts and keeps related values together so it can prove
 which task the wait selects. A child can update a neighboring cell or field
 when the selected destination and the expressions used to reach it are private.
-For a child running toward an in-body pause, discovery requires review if the
-path to the wait crosses an uncertain branch, exits a loop body or routine,
-or accesses shared storage. Queue value assignments and by-value routine
+Checked `IF` and `SELECT` blocks can also prepare the wait. Discovery
+checks the predicates, selector, and every CASE label, then follows the
+reachable assignments until every path identifies the requested child.
+For a child running toward an in-body pause, a path with shared accesses,
+unsupported actions, or a loop or routine exit requires review. Queue value assignments and by-value routine
 calls after the wait use the published state. Later waits can observe the
 same synchronized in-body pause without advancing the continuation or its
 FILE cursor. A later numbered wait can use finite scalar choices or a checked

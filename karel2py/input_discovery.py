@@ -5614,8 +5614,8 @@ class _Analyzer(TeachDiscovery):
 
     def task_handoff_number(self, handoff, flow, status, *, parked_entry):
         selector = task_scalar_operand(handoff.selector)
-        computed_assignments = handoff.computed_assignments
-        computed = selector is None or computed_assignments
+        computed_preparation = handoff.computed_preparation
+        computed = selector is None or computed_preparation
         if computed and not self.checked_entry_segment:
             return UNKNOWN
         # Preview the status write and straight-line assignments on a copy.
@@ -5623,11 +5623,11 @@ class _Analyzer(TeachDiscovery):
         assigned = {status.key: UNKNOWN} if status is not None else {}
         if projected is not None and status is not None:
             self.write(status, _Value(), projected, handoff.request)
-        if computed_assignments:
-            cases = self.task_handoff_assignment_cases(handoff.assignments, projected)
+        if computed_preparation:
+            cases = self.task_handoff_preparation_cases(handoff.preparation, [(projected, set())])
             numbers = self.computed_task_numbers(handoff.selector, cases, private_reads=not parked_entry)
             return next(iter(numbers)) if len(numbers) == 1 else UNKNOWN
-        for step in handoff.assignments:
+        for step in handoff.preparation:
             self.tick()
             target, source = step['args']
             output = self.task_handoff_slot(target)
@@ -5651,49 +5651,79 @@ class _Analyzer(TeachDiscovery):
         safe, number = self.task_handoff_value(selector, flow, assigned)
         return number if safe else UNKNOWN
 
-    def task_handoff_assignment_cases(self, assignments, flow):
-        cases = [(flow.copy(), set())]
-        shared = self.shared_named_storage()
-        for step in assignments:
-            target, source = step['args']
-            while target['kind'] == 'group':
-                target = target['args'][0]
-            dest = self.task_handoff_slot(target) if target['kind'] == 'name' else None
-            receiver = self.task_guard_indices((target,)) if target['kind'] in ('field', 'index') else None
-            checked = self.task_guard_indices((source,))
-            if checked is None or dest is None and receiver is None:
+    def task_handoff_preparation_cases(self, steps, cases, *, depth=0):
+        if depth >= MAX_CALL_DEPTH:
+            raise _TaskOrderUnknown()
+        for step in steps:
+            self.tick()
+            if step['kind'] == 'assign':
+                paths = self.task_handoff_assignment_paths(step, cases)
+            elif step['kind'] in ('if', 'select'):
+                paths = self.task_handoff_branch_paths(step, cases, depth)
+            else:
                 raise _TaskOrderUnknown()
-            plan, calls, projections = checked
-            next_cases = []
-            for branch, required in cases:
-                paths = self.task_guard_expression_paths((source,), plan, calls, projections, branch, required,
-                                                         private_reads=True)
-                for (value,), candidate, observed in paths:
-                    if not value.complete:
-                        raise _TaskOrderUnknown()
-                    # KAREL evaluates the source before the destination subscripts.
-                    if receiver is None:
-                        destinations = ((dest, candidate, observed),)
-                    else:
-                        _, receiver_calls, receiver_projections = receiver
-                        destinations = self.task_guard_projected_paths(
-                            receiver_projections[id(target)], target, receiver_calls, receiver_projections,
-                            candidate, observed, private_reads=True)
-                    for location, selected, inputs in destinations:
-                        if (selected.stopped or selected.opaque or selected.task_order_unknown
-                                or not location.spec or location.spec[0] not in SCALARS
-                                or shared.shares_cell(location.key)):
-                            raise _TaskOrderUnknown()
-                        stored = self.checked_task_scalar(location.spec, value, step)
-                        target_flow = selected.copy()
-                        self.write(location, stored, target_flow, step)
-                        next_cases.append((target_flow, inputs))
-                        if len(next_cases) > MAX_SERVICE_CASES:
-                            raise _TaskOrderUnknown()
-            if not next_cases:
+            cases = list(islice(paths, MAX_SERVICE_CASES + 1))
+            if not cases or len(cases) > MAX_SERVICE_CASES:
                 raise _TaskOrderUnknown()
-            cases = next_cases
         return cases
+
+    def task_handoff_assignment_paths(self, step, cases):
+        target, source = step['args']
+        while target['kind'] == 'group':
+            target = target['args'][0]
+        dest = self.task_handoff_slot(target) if target['kind'] == 'name' else None
+        receiver = self.task_guard_indices((target,)) if target['kind'] in ('field', 'index') else None
+        checked = self.task_guard_indices((source,))
+        if checked is None or dest is None and receiver is None:
+            raise _TaskOrderUnknown()
+        plan, calls, projections = checked
+        shared = self.shared_named_storage()
+        for branch, required in cases:
+            paths = self.task_guard_expression_paths((source,), plan, calls, projections, branch, required,
+                                                     private_reads=True)
+            for (value,), candidate, observed in paths:
+                if not value.complete:
+                    raise _TaskOrderUnknown()
+                # KAREL evaluates the source before the destination subscripts.
+                if receiver is None:
+                    destinations = ((dest, candidate, observed),)
+                else:
+                    _, receiver_calls, receiver_projections = receiver
+                    destinations = self.task_guard_projected_paths(
+                        receiver_projections[id(target)], target, receiver_calls, receiver_projections,
+                        candidate, observed, private_reads=True)
+                for location, selected, inputs in destinations:
+                    if (selected.stopped or selected.opaque or selected.task_order_unknown
+                            or not location.spec or location.spec[0] not in SCALARS
+                            or shared.shares_cell(location.key)):
+                        raise _TaskOrderUnknown()
+                    stored = self.checked_task_scalar(location.spec, value, step)
+                    target_flow = selected.copy()
+                    self.write(location, stored, target_flow, step)
+                    yield target_flow, inputs
+
+    def task_handoff_branch_paths(self, step, cases, depth):
+        selecting = step['kind'] == 'select'
+        labels = tuple(label for _, label in select_case_labels(step)) if selecting else ()
+        expressions = (step['args'][0], *labels)
+        checked = self.task_guard_indices(expressions)
+        if checked is None:
+            raise _TaskOrderUnknown()
+        plan, calls, projections = checked
+        for branch, required in cases:
+            paths = self.task_guard_expression_paths(expressions, plan, calls, projections, branch, required,
+                                                     private_reads=True)
+            for (value, *label_values), candidate, observed in paths:
+                if (candidate.stopped or candidate.opaque or candidate.task_order_unknown
+                        or any(not fact.complete or fact.uninitialized for fact in (value, *label_values))):
+                    raise _TaskOrderUnknown()
+                if selecting:
+                    body = self.checked_task_select_body(step, value, iter(label_values))
+                else:
+                    if type(value.constant) is not bool:
+                        raise _TaskOrderUnknown()
+                    body = step['body'] if value.constant else step['alternate']
+                yield from self.task_handoff_preparation_cases(body, [(candidate, observed)], depth=depth + 1)
 
     def observe_current_task_wait(self, node, flow):
         if (not self.track_tasks or len(self.task_roots) != 1 or not flow.paused_tasks
@@ -5762,8 +5792,10 @@ class _Analyzer(TeachDiscovery):
         if shared.active:
             if status is not None and shared.shares_cell(status.key):
                 return None
-            for step in handoff.assignments:
+            for step in handoff.preparation:
                 self.tick()
+                if step['kind'] != 'assign':
+                    continue
                 target, source = step['args']
                 operand = task_scalar_operand(source)
                 for cell in (target, operand):
@@ -6167,9 +6199,9 @@ class _Analyzer(TeachDiscovery):
             return True
         if not handoff.reached:
             raise _TaskOrderUnknown()
-        computed_assignments = handoff.computed_assignments
-        if computed_assignments:
-            cases = self.task_handoff_assignment_cases(handoff.assignments, flow)
+        computed_preparation = handoff.computed_preparation
+        if computed_preparation:
+            cases = self.task_handoff_preparation_cases(handoff.preparation, [(flow.copy(), set())])
             self.require_task_branch_inputs(set.intersection(*(required for _, required in cases)))
             flow.take(_merge([branch for branch, _ in cases]))
         for depth, pending, position in continuation:
@@ -6179,7 +6211,7 @@ class _Analyzer(TeachDiscovery):
                 self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', step)
                 blocks[depth:] = [(pending, position + 1)]
                 return True
-            if not computed_assignments:
+            if not computed_preparation:
                 self.statement(step, flow, False)
                 if flow.opaque or flow.stopped or flow.task_order_unknown:
                     raise _TaskOrderUnknown()
@@ -6806,7 +6838,9 @@ class _Analyzer(TeachDiscovery):
                 bindings[local] = self.checked_task_scalar(routine.local_types[local], value, statement)
                 continue
             if kind == 'select':
-                branch = self.task_guard_routine_select(statement, value, bindings, calls)
+                labels = (self.task_guard_index_value(label, bindings, calls)
+                          for _, label in select_case_labels(statement))
+                branch = self.checked_task_select_body(statement, value, labels)
             else:
                 if type(value.constant) is not bool:
                     raise _TaskOrderUnknown()
@@ -6869,7 +6903,7 @@ class _Analyzer(TeachDiscovery):
         del bindings[name]
         return None
 
-    def task_guard_routine_select(self, node, value, bindings, calls):
+    def checked_task_select_body(self, node, value, label_values):
         source, clauses = node['args']
         kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
@@ -6877,7 +6911,7 @@ class _Analyzer(TeachDiscovery):
         cases = []
         for _, labels, _ in clauses:
             values = tuple(
-                self.checked_select_value(self.task_guard_index_value(label, bindings, calls).constant, category, label)
+                self.checked_select_value(next(label_values).constant, category, label)
                 for label in labels
             )
             cases.append(values)
