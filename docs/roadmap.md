@@ -116,9 +116,10 @@ child. Bounded arithmetic, array lookups, and read-only routines can select
 a task for a later wait when every result identifies a proven current pause.
 An initial computed wait uses the caller's status and assignment effects
 before the wait, and requires one stable result matching the requested task.
-Checked assignments to private scalar variables carry correlated values from
-arithmetic, array reads, and read-only routines through the wait. Reads or
-writes of shared storage in those assignments still require review.
+Checked assignments to private scalars, array cells, and record fields carry
+correlated values through the wait. Exact destination checks permit writes
+beside shared cells or fields. Shared reads in subscripts and writes to the
+shared cells themselves still require review.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.

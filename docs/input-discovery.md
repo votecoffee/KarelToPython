@@ -89,10 +89,11 @@ Several such pauses can be tracked. For supported TP operations,
 `WAIT FOR PAUSE PROGRAM[n]` can establish the child boundary after a launch
 or continuation. The staged caller can find the wait in the same block or
 in an enclosing block after a statically selected `IF` or `SELECT` arm.
-Assignments to private caller scalars can run between the request and the
-wait. Their values can come from checked arithmetic, array reads, or read-only
-routines. Discovery keeps related values together across assignments so it
-can prove which task the wait selects.
+Assignments to private caller scalars, array cells, and record fields can
+run between the request and the wait. Discovery evaluates the source before
+the destination subscripts and keeps related values together so it can prove
+which task the wait selects. A child can update a neighboring cell or field
+when the selected destination and the expressions used to reach it are private.
 For a child running toward an in-body pause, discovery requires review if the
 path to the wait crosses an uncertain branch, exits a loop body or routine,
 or accesses shared storage. Queue value assignments and by-value routine

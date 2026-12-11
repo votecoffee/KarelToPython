@@ -5653,11 +5653,15 @@ class _Analyzer(TeachDiscovery):
 
     def task_handoff_assignment_cases(self, assignments, flow):
         cases = [(flow.copy(), set())]
+        shared = self.shared_named_storage()
         for step in assignments:
             target, source = step['args']
-            dest = self.task_handoff_slot(target)
+            while target['kind'] == 'group':
+                target = target['args'][0]
+            dest = self.task_handoff_slot(target) if target['kind'] == 'name' else None
+            receiver = self.task_guard_indices((target,)) if target['kind'] in ('field', 'index') else None
             checked = self.task_guard_indices((source,))
-            if dest is None or checked is None:
+            if checked is None or dest is None and receiver is None:
                 raise _TaskOrderUnknown()
             plan, calls, projections = checked
             next_cases = []
@@ -5665,14 +5669,27 @@ class _Analyzer(TeachDiscovery):
                 paths = self.task_guard_expression_paths((source,), plan, calls, projections, branch, required,
                                                          private_reads=True)
                 for (value,), candidate, observed in paths:
-                    if candidate.stopped or candidate.opaque or candidate.task_order_unknown or not value.complete:
+                    if not value.complete:
                         raise _TaskOrderUnknown()
-                    stored = self.checked_task_scalar(dest.spec, value, step)
-                    target_flow = candidate.copy()
-                    self.write(dest, stored, target_flow, step)
-                    next_cases.append((target_flow, observed))
-                    if len(next_cases) > MAX_SERVICE_CASES:
-                        raise _TaskOrderUnknown()
+                    # KAREL evaluates the source before the destination subscripts.
+                    if receiver is None:
+                        destinations = ((dest, candidate, observed),)
+                    else:
+                        _, receiver_calls, receiver_projections = receiver
+                        destinations = self.task_guard_projected_paths(
+                            receiver_projections[id(target)], target, receiver_calls, receiver_projections,
+                            candidate, observed, private_reads=True)
+                    for location, selected, inputs in destinations:
+                        if (selected.stopped or selected.opaque or selected.task_order_unknown
+                                or not location.spec or location.spec[0] not in SCALARS
+                                or shared.shares_cell(location.key)):
+                            raise _TaskOrderUnknown()
+                        stored = self.checked_task_scalar(location.spec, value, step)
+                        target_flow = selected.copy()
+                        self.write(location, stored, target_flow, step)
+                        next_cases.append((target_flow, inputs))
+                        if len(next_cases) > MAX_SERVICE_CASES:
+                            raise _TaskOrderUnknown()
             if not next_cases:
                 raise _TaskOrderUnknown()
             cases = next_cases
@@ -5750,7 +5767,7 @@ class _Analyzer(TeachDiscovery):
                 target, source = step['args']
                 operand = task_scalar_operand(source)
                 for cell in (target, operand):
-                    location = self.task_handoff_slot(cell) if cell is not None else None
+                    location = self.task_handoff_slot(cell) if cell is not None and cell['kind'] == 'name' else None
                     if location is not None and shared.shares_cell(location.key):
                         return None
         if handoff.waiter is None:

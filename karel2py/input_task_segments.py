@@ -52,7 +52,8 @@ class TaskHandoff:
 
     @property
     def computed_assignments(self):
-        return any(task_scalar_operand(step['args'][1]) is None for step in self.assignments)
+        return any(target['kind'] != 'name' or task_scalar_operand(source) is None
+                   for target, source in (step['args'] for step in self.assignments))
 
 
 def _ungroup(node):
@@ -92,7 +93,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick):
             return TaskHandoff(request, step, tuple(assignments), selector) if selector is not None else None
         if step['kind'] != 'assign' or step.get('geometry_assignment') or step.get('path_assignment_type'):
             return None
-        if step['args'][0]['kind'] != 'name':
+        if step['args'][0]['kind'] not in ('name', 'field', 'index', 'group'):
             return None
         assignments.append(step)
     return TaskHandoff(request) if terminal_entry and not assignments else None

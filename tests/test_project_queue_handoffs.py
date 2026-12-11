@@ -773,6 +773,80 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 report = doc['inputs']['template']['discovery']
                 self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
 
+    def test_task_handoffs_use_private_array_cells_and_record_fields(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','box.marker',7,s) SET_VAR(e,'MAIN','boxes[1].marker',8,s) "
+                     "SET_VAR(e,'MAIN','slots[1]',11,s) SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                     "SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        schema = ('TYPE box_t=STRUCTURE task_no:INTEGER marker:INTEGER ENDSTRUCTURE '
+                  'VAR box:box_t boxes:ARRAY[2] OF box_t slots:ARRAY[2] OF INTEGER '
+                  'slot,published,before,after,bad,unused,s:INTEGER choose:BOOLEAN')
+        cases = (
+            ('array', '', 'slots[2]=2 ', 'slots[2]'),
+            ('computed-subscript', 'slot=1 ', 'slots[slot+1]=2 ', 'slots[2]'),
+            ('field', '', 'box.task_no=1+1 ', 'box.task_no'),
+            ('indexed-field', 'IF choose THEN slot=1 ELSE slot=2 ENDIF ',
+             'boxes[slot].task_no=slot-slot+2 ', 'boxes[slot].task_no'),
+        )
+        for label, setup, assignment, selector in cases:
+            for choose in (False, True) if label == 'indexed-field' else (False,):
+                with self.subTest(label=label, choose=choose):
+                    main = self.module(
+                        'MAIN', f"box.marker=0 boxes[1].marker=0 slots[1]=0 {setup}RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                                f"{assignment}WAIT FOR PAUSE PROGRAM[{selector}] before=published "
+                                f"CONT_TASK('CHILD',s) {assignment}WAIT FOR PAUSE PROGRAM[{selector}] "
+                                "after=published IF (before<>21) OR (after<>42) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                        schema,
+                    )
+                    target = self.folder / f'private-destination-{label}-{choose}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'] if label == 'indexed-field' else [])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['BEFORE'], values['AFTER']), (21, 42))
+                    self.assertEqual(values['BOX']['MARKER'], 7)
+                    self.assertEqual(values['BOXES'][0]['MARKER'], 8)
+                    self.assertEqual(values['SLOTS'][0], 11)
+                    if label in ('array', 'computed-subscript'):
+                        self.assertEqual(values['SLOTS'][1], 2)
+                    elif label == 'field':
+                        self.assertEqual(values['BOX']['TASK_NO'], 2)
+                    else:
+                        self.assertEqual(values['BOXES'][0 if choose else 1]['TASK_NO'], 2)
+
+    def test_task_handoffs_leave_unsafe_array_destinations_unresolved(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','slots[1]',1,s) SET_VAR(e,'MAIN','slot',2,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        effect = 'ROUTINE target_slot:INTEGER BEGIN calls=calls+1 RETURN 1 END target_slot'
+        cases = (
+            ('shared-cell', 'slots[1]=2 ', '2', ''),
+            ('shared-subscript', 'private_slots[slot]=2 ', '2', ''),
+            ('out-of-bounds', 'private_slots[3]=2 ', '2', ''),
+            ('effectful-subscript', 'private_slots[target_slot()]=2 ', 'private_slots[1]', effect),
+        )
+        for label, assignment, selector, routines in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "slots[1]=7 slot=1 calls=0 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f"{assignment}WAIT FOR PAUSE PROGRAM[{selector}]",
+                    'VAR slots,private_slots:ARRAY[2] OF INTEGER slot,calls,s:INTEGER',
+                    routines,
+                )
+                target = self.folder / f'unsafe-destination-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                codes = [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']]
+                self.assertIn('condition-source', codes)
+
     def test_repeat_wait_preserves_the_observed_pause_in_the_fallback_scan(self):
         main = self.module(
             'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
