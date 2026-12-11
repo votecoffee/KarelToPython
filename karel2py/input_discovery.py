@@ -302,6 +302,21 @@ class _SharedNamedStorage:
     aggregates: frozenset
     containers: frozenset
     paths: frozenset
+    whole_paths: frozenset
+    whole_depths: dict
+
+    @property
+    def active(self):
+        return bool(self.cells or self.whole_paths)
+
+    def whole_path_member(self, key):
+        if key is None:
+            return False
+        depth = self.whole_depths.get(key[:3])
+        return depth is not None and (*key[:3], key[3][:depth]) in self.whole_paths
+
+    def shares_cell(self, key):
+        return key in self.cells or self.whole_path_member(key)
 
 
 @dataclass(frozen=True)
@@ -1049,7 +1064,8 @@ class _Analyzer(TeachDiscovery):
             shared = self.shared_named_storage()
             key = ('variable', owner, root, ())
             # Named transfers check the shared region after descending the root.
-            if key not in shared.cells and not (named_transfer and key in shared.containers):
+            if key not in shared.cells and not (named_transfer and
+                                                (key in shared.containers or key in shared.whole_paths)):
                 raise _TaskOrderUnknown()
         spec = plan['types'][name]
         visited = set()
@@ -3710,7 +3726,7 @@ class _Analyzer(TeachDiscovery):
         )
         if synchronized_transfer and not rejected:
             shared = self.shared_named_storage()
-            if named is None or (named.key not in shared.cells and named.key not in shared.aggregates):
+            if named is None or not (shared.shares_cell(named.key) or named.key in shared.aggregates):
                 raise _TaskOrderUnknown()
         named_storage = (self.variable_path_storage(named, flow, conditional, named_lookup=True,
                                                      shared_layout=synchronized_transfer)
@@ -3741,6 +3757,9 @@ class _Analyzer(TeachDiscovery):
             if (source_path or target_path) and (
                     source_path and target_path or variable_transfer_policy(ordinary, ordinary) is not None):
                 layout = self.variable_path_layout(target_spec, source_spec) if source_path and target_path else None
+                if synchronized_transfer and layout is not None and (
+                        source_spec[0] != 'PATH' or target_spec[0] != 'PATH' or 'kinematic' in layout):
+                    raise _TaskOrderUnknown()
                 if getting and layout is None:
                     captured = (self.variable_path_source_known(named, node, flow, conditional) if source_path
                                 else named_storage in (True, MISSING_PATH_RECORD))
@@ -5484,13 +5503,13 @@ class _Analyzer(TeachDiscovery):
                 or node['kind'] == 'call' and (status is None or status.path_slot is not None
                                                or status.kind not in ('variable', 'local', 'created-variable'))):
             return None
-        scalar_keys = self.shared_named_storage().cells
-        if scalar_keys:
-            if status is not None and status.key in scalar_keys:
+        shared = self.shared_named_storage()
+        if shared.active:
+            if status is not None and shared.shares_cell(status.key):
                 return None
             for assignment in handoff.assignments:
                 self.tick()
-                if any(loc is not None and loc.key in scalar_keys
+                if any(loc is not None and shared.shares_cell(loc.key)
                        for loc in map(self.task_handoff_slot, assignment)):
                     return None
         if handoff.waiter is None:
@@ -5579,8 +5598,9 @@ class _Analyzer(TeachDiscovery):
                 rules = structured_child(
                     plan, self.linked_plans, self.tick, predefined_files=getattr(self.saved_bindings, 'predefined_files', ()))
                 synchronized = rules is not None
+        named = self.shared_named_storage() if segment else None
         if synchronized or (segment and not nested and self.bounded_task_segment(plan) == 'scalar'
-                            and not any(key[1] == name for key in self.shared_named_storage().cells)):
+                            and not any(key[1] == name for key in chain(named.cells, named.whole_paths))):
             caller = flow if synchronized else None
             cursor, child = self.scheduled_body(plan, segment=True, suspension=suspension, shared=caller, rules=rules)
             if synchronized:
@@ -5628,6 +5648,8 @@ class _Analyzer(TeachDiscovery):
                 return None, None
             child = suspension.flow.copy() if suspension is not None else _Flow()
             if shared is not None:
+                if suspension is not None:
+                    self.check_task_path_resume(suspension, shared)
                 self.refresh_task_shared(child, shared, resumed=suspension is not None)
             blocks = list(suspension.blocks) if suspension is not None else [(plan['body'], 0)]
             self.task_blocks = blocks
@@ -5644,6 +5666,16 @@ class _Analyzer(TeachDiscovery):
             self.frames, self.exits, self.capture_values = caller_frames, caller_exits, caller_values
             self.checked_child_segment, self.task_blocks = caller_checked_segment, caller_blocks
 
+    def check_task_path_resume(self, suspension, shared):
+        # A replaced descriptor can leave an earlier operand pointing at a
+        # detached record. Resume this layout only at a statement boundary.
+        paths = self.shared_named_storage().whole_paths
+        self.tick(len(paths))
+        if any(shared.path_orders.get(key) != suspension.flow.path_orders.get(key) for key in paths):
+            captures = chain(suspension.blocks, *(item.continuation for item in suspension.path_outcomes))
+            if any(not isinstance(frame, tuple) for frame in captures):
+                raise _TaskOrderUnknown()
+
     def refresh_task_shared(self, child, shared, *, resumed):
         child.teach = shared.teach.copy()
         child.program_attributes = shared.program_attributes.copy()
@@ -5651,14 +5683,15 @@ class _Analyzer(TeachDiscovery):
         child.task_file_outputs = shared.task_file_outputs
         self.copy_task_registers(shared, child)
         named = self.shared_named_storage()
-        if named.cells:
+        if named.active:
             # The child can see parent writes only to the admitted cells.
             owner = self.task_roots[-1]
             self.tick(len(shared.maybe) + len(shared.path_orders) + len(shared.record_storage))
             changed = chain(shared.maybe, shared.path_orders,
                             (key for key in shared.record_storage if key not in named.containers))
             if (shared.path_shape_unknown or any(
-                    key is not None and key[:2] == ('variable', owner) and key not in named.cells for key in changed)):
+                    key is not None and key[:2] == ('variable', owner) and not named.shares_cell(key)
+                    for key in changed)):
                 raise _TaskOrderUnknown()
             self.copy_task_named_storage(shared, child)
         if resumed:
@@ -5669,41 +5702,85 @@ class _Analyzer(TeachDiscovery):
 
     def shared_named_storage(self):
         if self.task_named_storage is None:
-            addresses, regions, paths = (task_named_storage_addresses(self.linked_plans or {}, self.tick, limit=MAX_FACTS)
-                                         if self.track_tasks else ((), (), ()))
+            addresses, regions, paths, whole = (
+                task_named_storage_addresses(self.linked_plans or {}, self.tick, limit=MAX_FACTS)
+                if self.track_tasks else ((), (), (), ())
+            )
             cells = frozenset(('variable', *address) for address in addresses)
             aggregates = frozenset(('variable', *region) for region in regions)
-            containers = frozenset((*key[:3], key[3][:depth]) for key in cells for depth in range(len(key[3])))
-            paths = frozenset(('variable', *path) for path in paths)
-            self.task_named_storage = _SharedNamedStorage(cells, aggregates, containers, paths)
+            whole_paths = frozenset(('variable', *path) for path in whole)
+            containers = frozenset((*key[:3], key[3][:depth]) for key in chain(cells, whole_paths)
+                                   for depth in range(len(key[3])))
+            paths = frozenset(('variable', *path) for path in paths) - whole_paths
+            depths = {key[:3]: len(key[3]) for key in whole_paths}
+            self.task_named_storage = _SharedNamedStorage(cells, aggregates, containers, paths, whole_paths, depths)
         return self.task_named_storage
 
     def copy_task_named_storage(self, source, destination):
         shared = self.shared_named_storage()
-        if not shared.cells:
+        if not shared.active:
             return
         if shared.paths:
             self.check_task_named_path_layout(source, shared)
             self.check_task_named_path_layout(destination, shared)
         # A whole-record replacement can make a captured member address invalid.
         self.tick(len(shared.containers))
-        for key in shared.containers:
+        containers = [key for key in shared.containers if not shared.whole_path_member(key)]
+        for key in containers:
             if source.record_storage.get(key, True) is not True or destination.record_storage.get(key, True) is not True:
                 raise _TaskOrderUnknown()
-        for key in shared.containers:
+        if shared.whole_paths:
+            self.copy_task_whole_paths(source, destination, shared)
+        for key in containers:
             if key in source.record_storage:
                 destination.record_storage[key] = True
             else:
                 destination.record_storage.pop(key, None)
         self.retire_scalar_facts(destination, shared.cells)
-        self.copy_task_scalar_facts(source, destination, lambda key: key in shared.cells)
+        self.copy_task_scalar_facts(source, destination, shared.shares_cell)
         self.tick(len(source.variable_entries))
         destination.variable_entries = source.variable_entries.copy()
         destination.next_variable_entry = source.next_variable_entry
 
+    def copy_task_whole_paths(self, source, destination, shared):
+        """Refresh layout and record metadata for complete shared PATH cells."""
+        for flow in (source, destination):
+            self.tick(len(shared.whole_paths) + len(flow.retired_paths))
+            if (flow.path_shape_unknown or None in flow.path_orders
+                    or any(shared.whole_path_member(key) for key, _ in flow.retired_paths)):
+                raise _TaskOrderUnknown()
+            for key in shared.whole_paths.intersection(flow.path_orders):
+                order = flow.path_orders[key]
+                if order is None or order.detached or order.retired_slots:
+                    raise _TaskOrderUnknown()
+                self.tick(len(order.nodes))
+        for key in shared.whole_paths:
+            if source.path_orders.get(key) != destination.path_orders.get(key):
+                if any(True for _ in self.active_path_borrows(_Location(*key))):
+                    raise _TaskOrderUnknown()
+        # A shared PATH can have different physical record identities after a copy.
+        comparisons = chain.from_iterable(chain(destination.string_relations, destination.string_orders))
+        captured = (loc.key for loc in destination.select_sources.values() if isinstance(loc, _Location))
+        self.retire_scalar_facts(destination, {key for key in chain(comparisons, captured)
+                                               if shared.whole_path_member(key)})
+        for key in shared.whole_paths:
+            if key in source.path_orders:
+                destination.path_orders[key] = source.path_orders[key]
+            else:
+                destination.path_orders.pop(key, None)
+        self.tick(len(source.record_storage) + len(destination.record_storage))
+        destination.record_storage = {
+            key: value for key, value in destination.record_storage.items() if not shared.whole_path_member(key)
+        } | {key: value for key, value in source.record_storage.items() if shared.whole_path_member(key)}
+        self.tick(len(source.changed_path_aggregates) + len(destination.changed_path_aggregates))
+        destination.changed_path_aggregates = {
+            key for key in destination.changed_path_aggregates if not shared.whole_path_member(key)
+        } | {key for key in source.changed_path_aggregates if shared.whole_path_member(key)}
+
     def shared_saved_path(self, location, flow):
         return (not (flow.opaque or flow.path_shape_unknown or flow.task_order_unknown)
-                and location.key in self.shared_named_storage().paths
+                and (location.key in self.shared_named_storage().paths
+                     or location.key in self.shared_named_storage().whole_paths)
                 and location.key not in flow.path_orders and None not in flow.path_orders)
 
     def check_task_named_path_layout(self, flow, shared):
@@ -9724,7 +9801,7 @@ class _Analyzer(TeachDiscovery):
 
     def staged_named_variable_transfers(self):
         if self.checked_child_segment:
-            return bool(self.shared_named_storage().cells)
+            return self.shared_named_storage().active
         return self.checked_entry_segment and len(self.task_roots) == 1
 
     def checked_task_file_index_expression(self, node):
@@ -9750,7 +9827,10 @@ class _Analyzer(TeachDiscovery):
             loc = self.retain_task_path_record(loc, root, flow)
         _, root_type = _array_dimensions(loc.root_spec)
         capturing_counter = isinstance(consumer, dict) and consumer['kind'] == 'for'
-        if (root_type and root_type[0] == 'PATH' and not reading and assignment is None and not capturing_counter
+        variable_data = (isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_VARIABLE_CALLS
+                         and consumer.signature[len(consumer.actuals)][1] == 'VARIABLE')
+        if (root_type and root_type[0] == 'PATH' and not reading and assignment is None
+                and not (capturing_counter or variable_data)
                 and not isinstance(consumer, (_TaskArguments, _TaskCollectionWrite, _TaskRead, _TaskPathRead,
                                               _TaskPathQuery, _TaskPathAssignment, _TaskPathService,
                                               _TaskCollectionValue,
@@ -9955,11 +10035,15 @@ class _Analyzer(TeachDiscovery):
             self.consume_task_value(blocks, flow, consumer, loc.key if kind == 'FILE' else loc)
         elif isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_VARIABLE_CALLS:
             passing, kind = consumer.signature[len(consumer.actuals)]
-            if (not task_data_storage(loc.root_spec) or not task_data_storage(loc.spec)
+            whole_path = (kind == 'VARIABLE' and loc.spec[0] == 'PATH' and path_task_storage(loc.root_spec)
+                          and loc.path_slot is None and not loc.retains_path_record)
+            if (not (whole_path or task_data_storage(loc.root_spec) and task_data_storage(loc.spec))
                     or not self.ordinary_variable_output(loc, selection.node, alias=passing == 'o')
                     or kind == 'INTEGER' and loc.spec != ['INTEGER']):
                 raise _TaskOrderUnknown()
             actual = self.capture_variable_storage(loc, selection.node, flow, False) if passing == 'i' else loc
+            if whole_path and passing == 'i' and actual.value.path_records is None:
+                raise _TaskOrderUnknown()
             blocks[-1] = replace(consumer, actuals=(*consumer.actuals, actual))
         elif isinstance(consumer, (_TaskArguments, _TaskServiceCall)):
             if isinstance(consumer, _TaskArguments):

@@ -284,7 +284,7 @@ def _task_named_data_selection(spec, rest, tick):
 
 
 def task_named_storage_addresses(linked_plans, tick, *, limit):
-    """Return shared scalar cells and named aggregate views in the checked contract."""
+    """Return shared scalars, aggregate views, PATH records and whole PATH cells."""
     imported = {name: {local for local, _, _ in plan.get('imports', ())}
                 for name, plan in linked_plans.items()}
     cells, transfers = _candidate_expressions(linked_plans, tick)
@@ -310,7 +310,7 @@ def task_named_storage_addresses(linked_plans, tick, *, limit):
 
     cells = {key for key, (spec, _) in selections.items() if spec[0] in SCALARS}
     if len(cells) > limit:
-        return frozenset(), frozenset(), frozenset()
+        return frozenset(), frozenset(), frozenset(), frozenset()
     paths = {(*key[:2], path_cell) for key, (spec, path_cell) in selections.items()
              if spec[0] in SCALARS and path_cell is not None}
     aggregates = set()
@@ -326,4 +326,5 @@ def task_named_storage_addresses(linked_plans, tick, *, limit):
             aggregates.add((program, root, parts))
             if path_cell is not None:
                 paths.add((program, root, path_cell))
-    return frozenset(cells), frozenset(aggregates), frozenset(paths)
+    whole_paths = {key for key, (spec, _) in selections.items() if spec[0] == 'PATH'}
+    return frozenset(cells), frozenset(aggregates), frozenset(paths), frozenset(whole_paths)

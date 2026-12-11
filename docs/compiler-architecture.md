@@ -171,10 +171,14 @@ before a named transfer, including results returned from a linked routine.
 A named service can finish separately on each checked return path,
 keeping the selected address and effects together.
 Unrestricted values remain unresolved. Named PATH headers and nodes
-exchange their proven record and field facts when saved positions are
-stable. Handoffs leave changed topology or untracked writes in those PATH
-cells unresolved. Equivalent index spellings share cell facts while the
-variable-entry cache keeps the program's requested spelling. A shared access between the
+exchange proven record and field facts when saved positions are stable.
+Whole named PATH copies share the complete layout and record facts of
+a standalone PATH or a single cell in a fixed PATH array. The same transfer
+logic carries uninitialized fields and the corresponding status. Changing
+a layout while its record is borrowed leaves the resume unresolved.
+Field-only handoffs still require stable positions and tracked writes.
+Equivalent index spellings share cell facts while the variable-entry cache
+keeps the program's requested spelling. A shared access between the
 request and its pause wait leaves the ordering unresolved, as does a parent
 write to an untracked child member.
 
