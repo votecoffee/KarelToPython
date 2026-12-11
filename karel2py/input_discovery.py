@@ -93,7 +93,7 @@ from .input_value_conversions import (
     array_dimensions as _array_dimensions,
     array_prefix_addresses, array_prefix_values, bounded_operator_result, convert_value_facts, detached_facts,
     bounded_text_builtin_choices, editable_aggregate_fields, evaluated_scalar_builtin,
-    integer_operator_result, integer_value_bounds, materialized_value, merge_scalar_choices, operand_cases,
+    integer_value_bounds, materialized_value, merge_scalar_choices, operand_cases,
     scalar_options, stored_value as _stored_value,
     variable_array_prefix_size, variable_transfer_policy,
 )
@@ -2320,7 +2320,7 @@ class _Analyzer(TeachDiscovery):
             return _Value(complete=False)
         has_unknown = any(value is UNKNOWN for value in known)
         if name == 'ABS' and has_unknown:
-            return integer_operator_result(name, values) or _Value()
+            return bounded_operator_result(name, values) or _Value()
         try:
             if has_unknown:
                 choices = bounded_text_builtin_choices(name, tuple(scalar_options(value) for value in values),
@@ -7005,7 +7005,7 @@ class _Analyzer(TeachDiscovery):
                     if call is not None:
                         return call
                     break
-        integral = False
+        integral = integer_in_text = False
         for depth in range(len(blocks) - 2, 0, -1):
             invocation = blocks[depth]
             if not isinstance(invocation, _TaskRoutine):
@@ -7014,17 +7014,21 @@ class _Analyzer(TeachDiscovery):
             if file_only and result is None and invocation.consumer is None:
                 # A procedure can write the value used later by its enclosing selector.
                 continue
-            string_result = bool(result and result[0] == 'STRING' and self.staged_named_variable_transfers())
+            named_kind = (result[0] if result and (result[0] == 'STRING' or result[0] in INTEGRAL_TYPES)
+                          and self.staged_named_variable_transfers() else None)
             if result is None or not (
-                    result[0] in INTEGRAL_TYPES or result == ['BOOLEAN'] or string_result
+                    result[0] in INTEGRAL_TYPES or result == ['BOOLEAN'] or named_kind == 'STRING'
                     or file_only and file_selector_result(result)):
                 return None
             integral = integral or result[0] in INTEGRAL_TYPES
             destination = self.task_predicate_destination(blocks, depth, invocation.consumer, file_only=file_only,
-                                                          string_result=string_result)
+                                                          named_kind=named_kind)
             if destination is None:
                 return None
             base, consumer = destination
+            integer_in_text = integer_in_text or named_kind is not None and any(
+                isinstance(frame, _TaskExpression) and frame.node['kind'] == 'call'
+                and frame.node['value'] in BOUNDED_TEXT_BUILTINS for frame in blocks[base:depth])
             if isinstance(consumer, dict) and consumer['kind'] == 'return':
                 # A forwarding RETURN can unwind to a caller beyond this routine.
                 continue
@@ -7032,11 +7036,15 @@ class _Analyzer(TeachDiscovery):
                 # An inner FILE query or service can change facts used by the outer selector.
                 continue
             if integral and not any(isinstance(frame, _TaskFile) for frame in blocks[base:depth]):
-                return None
+                text_destination = (isinstance(consumer, _TaskServiceCall)
+                                    and consumer.call['value'] in NAMED_VARIABLE_CALLS
+                                    or isinstance(consumer, _TaskAssignment) and consumer.spec[0] == 'STRING')
+                if not (integer_in_text and text_destination):
+                    return None
             return depth, base, consumer
         return None
 
-    def task_predicate_destination(self, blocks, depth, consumer, *, file_only=False, string_result=False):
+    def task_predicate_destination(self, blocks, depth, consumer, *, file_only=False, named_kind=None):
         call_argument = file_receiver = index_arithmetic = checked_storage = False
         argument_mode = 'value'
         while isinstance(consumer, (_TaskExpression, _TaskArguments, _TaskSelection, _TaskFile,
@@ -7109,7 +7117,8 @@ class _Analyzer(TeachDiscovery):
                 comparison = ((file_only or file_receiver) and kind == 'binary'
                               and operator in REVERSED_COMPARISONS)
                 scalar_builtin = (kind == 'call' and operator not in self.plan['routines']
-                                  and (file_only or string_result and operator in BOUNDED_TEXT_BUILTINS)
+                                  and (file_only or named_kind is not None and
+                                       (operator in BOUNDED_TEXT_BUILTINS or operator == 'ABS'))
                                   and SCALAR_PURE.get(operator) == len(node['args']))
                 if not (kind == 'group' or negate or logical or arithmetic or comparison or scalar_builtin):
                     return None
@@ -7123,13 +7132,14 @@ class _Analyzer(TeachDiscovery):
                                      _TaskPathAssignment, _TaskPathQuery, _TaskServiceCall, _TaskQueueAssignment,
                                      _TaskPathRead, _TaskCollectionWrite, _TaskPortAccess))
             or isinstance(consumer, (_TaskRead, _TaskWrite)) and consumer.file_key is not None)
-        named_string = (string_result and isinstance(consumer, _TaskServiceCall)
+        named_string = (named_kind is not None and isinstance(consumer, _TaskServiceCall)
                         and consumer.call['value'] in NAMED_VARIABLE_CALLS
                         and len(consumer.actuals) in (1, 2))
-        string_assignment = string_result and isinstance(consumer, _TaskAssignment) and consumer.spec[0] == 'STRING'
-        forwarding_string = string_result and branch and consumer['kind'] == 'return'
+        string_assignment = (named_kind is not None and isinstance(consumer, _TaskAssignment)
+                             and consumer.spec[0] == 'STRING')
+        forwarding_string = named_kind is not None and branch and consumer['kind'] == 'return'
         string_destination = named_string or string_assignment or forwarding_string
-        if string_result and not (file_only or string_destination):
+        if named_kind == 'STRING' and not (file_only or string_destination):
             return None
         if index_arithmetic and not (file_receiver or checked_storage or selector_step or string_destination):
             return None

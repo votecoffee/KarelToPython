@@ -7232,6 +7232,68 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['MAIN']['values']['LABEL_A'], 41)
 
+    def test_linked_named_array_subscripts_from_checked_integer_operations(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','slot_status',slot_ack,s) "
+                    "GET_VAR(e,'CHILD','label_status',label_ack,other_status) "
+                    "IF (s=0) AND (other_status=0) AND (slot_ack=0) AND (label_ack=0) "
+                    "THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR slots:ARRAY[2] OF INTEGER label_b,label_c,e,s,slot_ack,label_ack,other_status,bad,unused:INTEGER '
+            'ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "IF early THEN raw=22 ELSE raw=35 ENDIF "
+                     "label_code=64+((raw MOD 4) AND 3) "
+                     "SET_VAR(e,'MAIN','label_'+CHR(label_code),37,label_status) "
+                     "SET_VAR(e,'MAIN','slots['+CHR(ORD('0',1)+(ABS(index_base(early)) DIV 6))+']',31,slot_status) "
+                     "PAUSE",
+            'VAR early:BOOLEAN raw,label_code,e,slot_status,label_status:INTEGER',
+            'ROUTINE index_base(early:BOOLEAN):INTEGER FROM LIB',
+        )
+        lib = self.module(
+            'LIB', routines='ROUTINE index_base(early:BOOLEAN):INTEGER BEGIN '
+                            'IF early THEN RETURN -6 ELSE RETURN -12 ENDIF END index_base',
+        )
+        for early, label, expected in ((True, 'LABEL_B', [31, MISSING]), (False, 'LABEL_C', [MISSING, 31])):
+            with self.subTest(early=early):
+                target = self.folder / f'arithmetic-name-{early}.run.json'
+                doc = create_project_document([main, child, lib], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['EARLY'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertTrue(values['OK'])
+                self.assertEqual(values['SLOTS'], expected)
+                self.assertEqual(values[label], 37)
+
+    def test_linked_named_address_division_keeps_a_possible_fault_unresolved(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,'CHILD','written_status',ack,s) "
+                    "IF (s=0) AND (ack=0) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR label_b,e,ack,s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "IF early THEN divisor=1 ELSE divisor=0 ENDIF "
+                     "SET_VAR(e,'MAIN','label_'+CHR(64+(2 DIV divisor)),41,written_status) PAUSE",
+            'VAR early:BOOLEAN divisor,e,written_status:INTEGER',
+        )
+        target = self.folder / 'fault-in-name-arithmetic.run.json'
+        doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+            'variables': [dict(program='CHILD', path='EARLY', type='BOOLEAN', value=True)],
+        })
+        report = doc['inputs']['template']['discovery']
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        result = runner.run_document(target)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['LABEL_B'], 41)
+
     def test_linked_named_member_handoff_keeps_untracked_sibling_writes_unresolved(self):
         row = 'TYPE row_t=STRUCTURE counter:INTEGER other:INTEGER ENDSTRUCTURE '
         main = self.module(

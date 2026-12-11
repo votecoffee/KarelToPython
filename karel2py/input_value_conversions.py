@@ -13,6 +13,8 @@ UNKNOWN = object()
 SCALARS = {'INTEGER', 'BYTE', 'SHORT', 'REAL', 'BOOLEAN', 'STRING', 'NUMERIC'}
 MAX_SCALAR_CHOICES = 8
 MAX_SERVICE_CASES = 24
+BOUNDED_INTEGER_UNARY = frozenset(('+', '-', 'NOT'))
+BOUNDED_INTEGER_BINARY = frozenset(('+', '-', '*', 'DIV', 'MOD', 'AND', 'OR'))
 BOUNDED_TEXT_BUILTINS = frozenset(('SUB_STR', 'STR_LEN', 'INDEX', 'CHR', 'ORD'))
 INTEGER_DOMAINS = {'BYTE': (0, 255), 'SHORT': (-32768, 32766), 'INTEGER': (-2147483648, 2147483647)}
 
@@ -96,8 +98,8 @@ def integer_value_bounds(value):
     return bounds if lower <= bounds[0] <= bounds[1] <= upper else None
 
 
-def integer_operator_result(operator, values):
-    """Retain bounds and small exact choice sets for checked integer operations."""
+def _integer_operator_bounds(operator, values):
+    """Retain safe intervals when exact integer choices are unavailable."""
     limits = [integer_value_bounds(value) for value in values]
     if any(limit is None for limit in limits):
         return None
@@ -129,30 +131,48 @@ def integer_operator_result(operator, values):
         return None
     if lo == hi:
         return Value(lo, spec=['INTEGER'])
-    choices = ()
-    if operator in ('+', '-') and hi < upper:
-        # A set containing MAXINT cannot be carried through INTEGER storage.
-        options = [scalar_options(value) for value in values]
-        if 1 <= math.prod(map(len, options)) <= MAX_SERVICE_CASES:
-            sign = 1 if operator == '+' else -1
-            if len(options) == 1:
-                results = (sign * value for value in options[0])
-            else:
-                results = (left + sign * right for left, right in product(*options))
-            choices = merge_scalar_choices((result,) for result in results)
-    return Value(spec=['INTEGER'], scalar_choices=choices, integer_bounds=(lo, hi))
+    return Value(spec=['INTEGER'], integer_bounds=(lo, hi))
+
+
+def bounded_operator_choices(operator, operands):
+    """Fold finite concatenation or INTEGER choices using Pythonic runtime operations."""
+    arity = len(operands)
+    if operator == '+' and arity == 2:
+        strings = bounded_string_concat(*operands)
+        if strings:
+            return strings
+    if not ((arity == 1 and (operator in BOUNDED_INTEGER_UNARY or operator == 'ABS'))
+            or (arity == 2 and operator in BOUNDED_INTEGER_BINARY)):
+        return ()
+    if not 1 <= math.prod(map(len, operands)) <= MAX_SERVICE_CASES:
+        return ()
+    if any(type(value) is not int for options in operands for value in options):
+        return ()
+    operation = rt.unary if arity == 1 else rt.binary
+    with rt._numeric_scope('pythonic'):
+        if operator == 'ABS':
+            results = merge_scalar_choices((rt.builtin(operator, case),) for case in product(*operands))
+        else:
+            results = merge_scalar_choices((operation(operator, *case),) for case in product(*operands))
+    # MAXINT is reserved in INTEGER cells. Only carry storable exact choices.
+    return () if INTEGER_DOMAINS['INTEGER'][1] in results else results
 
 
 def bounded_operator_result(operator, values):
     """Evaluate supported finite scalar alternatives in either discovery path."""
-    if operator == '+' and len(values) == 2:
-        strings = bounded_string_concat(*(scalar_options(value) for value in values))
-        if len(strings) == 1:
-            return Value(strings[0], spec=['STRING', 254])
-        if strings:
-            return Value(spec=['STRING', 254], scalar_choices=strings)
-    if operator in ('MOD', 'AND', '+', '-'):
-        return integer_operator_result(operator, values)
+    try:
+        choices = bounded_operator_choices(operator, tuple(scalar_options(value) for value in values))
+    except rt.KarelRuntimeError:
+        return None
+    if choices:
+        integer = type(choices[0]) is int
+        spec = ['INTEGER'] if integer else ['STRING', 254]
+        if len(choices) == 1:
+            return Value(choices[0], spec=spec)
+        bounds = (min(choices), max(choices)) if integer else None
+        return Value(spec=spec, scalar_choices=choices, integer_bounds=bounds)
+    if operator in ('MOD', 'AND', '+', '-', 'ABS'):
+        return _integer_operator_bounds(operator, values)
     return None
 
 

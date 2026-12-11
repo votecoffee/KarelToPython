@@ -9,7 +9,8 @@ from .compiler_language import BUILTIN_SIGNATURES, INTEGRAL_TYPES
 from .dynamic import NAMED_GLOBAL_ROOT, named_path_step
 from .input_task_segments import _ungroup, resolve_routine, variable_task_signature
 from .input_value_conversions import (
-    BOUNDED_TEXT_BUILTINS, MAX_SERVICE_CASES, SCALARS, bounded_string_concat, bounded_text_builtin_choices,
+    BOUNDED_INTEGER_BINARY, BOUNDED_INTEGER_UNARY, BOUNDED_TEXT_BUILTINS, MAX_SERVICE_CASES, SCALARS,
+    bounded_operator_choices, bounded_text_builtin_choices,
     merge_scalar_choices, ordinary_scalar_addresses,
 )
 from .storage import tuple_spec
@@ -29,7 +30,7 @@ class _OperandRoutine:
 
 
 @dataclass(frozen=True)
-class _BuiltinOperand:
+class _ScalarOperation:
     name: str
     arguments: tuple
 
@@ -91,25 +92,24 @@ def _operand_expression(operand, bindings, routines, tick):
         if value in routines:
             routine = _operand_routine(operand, routines)
             return routine.result if routine is not None else None
-        if value in BOUNDED_TEXT_BUILTINS and len(operand['args']) == len(BUILTIN_SIGNATURES[value][0]):
-            arguments = tuple(_operand_expression(arg, bindings, routines, tick) for arg in operand['args'])
-            if all(argument is not None for argument in arguments):
-                return _BuiltinOperand(value, arguments)
-    if kind == 'binary' and value == '+':
-        left, right = (_operand_expression(arg, bindings, routines, tick) for arg in operand['args'])
-        if left is not None and right is not None:
-            return left, right
+        if value not in BOUNDED_TEXT_BUILTINS and value != 'ABS':
+            return None
+        if len(operand['args']) != len(BUILTIN_SIGNATURES[value][0]):
+            return None
+    elif not (kind == 'binary' and value in BOUNDED_INTEGER_BINARY
+              or kind == 'unary' and value in BOUNDED_INTEGER_UNARY):
+        return None
+    arguments = tuple(_operand_expression(arg, bindings, routines, tick) for arg in operand['args'])
+    if all(argument is not None for argument in arguments):
+        return _ScalarOperation(value, arguments)
     return None
 
 
 def _expression_cells(expression):
     if isinstance(expression, _OperandCell):
         yield expression
-    elif isinstance(expression, _BuiltinOperand):
+    elif isinstance(expression, _ScalarOperation):
         for operand in expression.arguments:
-            yield from _expression_cells(operand)
-    elif type(expression) is tuple:
-        for operand in expression:
             yield from _expression_cells(operand)
 
 
@@ -119,14 +119,14 @@ def _operand_choices(expression, cells, tick):
         return cells.get(expression, ())
     if type(expression) in (int, str):
         return (expression,)
-    if isinstance(expression, _BuiltinOperand):
+    if isinstance(expression, _ScalarOperation):
         arguments = tuple(_operand_choices(arg, cells, tick) for arg in expression.arguments)
         try:
-            return bounded_text_builtin_choices(expression.name, arguments)
+            if expression.name in BOUNDED_TEXT_BUILTINS:
+                return bounded_text_builtin_choices(expression.name, arguments)
+            return bounded_operator_choices(expression.name, arguments)
         except (rt.KarelRuntimeError, ArithmeticError, ValueError, TypeError):
             return ()
-    if type(expression) is tuple:
-        return bounded_string_concat(*(_operand_choices(operand, cells, tick) for operand in expression))
     return ()
 
 
