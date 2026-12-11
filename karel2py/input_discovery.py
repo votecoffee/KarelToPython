@@ -37,7 +37,8 @@ from .input_position_values import (
 from .input_named_task_values import collection_prefix_container, task_named_storage_addresses
 from .input_task_segments import (
     BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, NAMED_VARIABLE_CALLS, REGISTER_SERVICES,
-    STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, TaskHandoffForExit, TaskHandoffReturn, TaskPauseCapture,
+    STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
+    TaskHandoffForExit, TaskHandoffLoopTest, TaskHandoffReturn, TaskPauseCapture,
     bank_call_plan, bank_task_plan, bind_condition_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_selector_result, file_task_signature, file_task_storage,
@@ -5809,7 +5810,9 @@ class _Analyzer(TeachDiscovery):
                 for branch, _ in cases:
                     self.task_handoff_clear_counter(step, branch)
                 continue
-            if step['kind'] == 'assign':
+            if isinstance(step, TaskHandoffLoopTest):
+                paths = self.task_handoff_last_test_paths(step, cases)
+            elif step['kind'] == 'assign':
                 paths = self.task_handoff_assignment_paths(step, cases)
             elif step['kind'] in ('if', 'select'):
                 paths = self.task_handoff_branch_paths(step, cases, depth)
@@ -5987,6 +5990,17 @@ class _Analyzer(TeachDiscovery):
         for samples, branch, required in sampled:
             yield bind_condition_samples(live, samples, self.tick), [(branch, required)]
 
+    def task_handoff_last_test_paths(self, step, cases):
+        tests = (self.task_handoff_repeat_tests(step.predicate, cases) if step.capture_pending
+                 else ((step.predicate, cases),))
+        for predicate, paths in tests:
+            expression = (predicate,)
+            checked = self.task_guard_indices(expression, allow_samples=step.exit_value)
+            for (value,), branch, required in self.task_handoff_expression_paths(expression, checked, paths):
+                if value.constant is not step.exit_value:
+                    raise _TaskOrderUnknown()
+                yield branch, required
+
     def task_handoff_loop_test_paths(self, node, predicate, cases, depth, *, repeat):
         expression = (predicate,)
         checked = self.task_guard_indices(expression, allow_samples=repeat)
@@ -6118,7 +6132,8 @@ class _Analyzer(TeachDiscovery):
         parked_entry = fresh and pause and plan.get('entry_checkpoint') is True
         pending = self.task_handoff
         if (parked_entry and pending is not None and pending.request is node
-                and (pending.binding_depths or any(isinstance(step, TaskHandoffForExit) for step in pending.preparation))):
+                and (pending.binding_depths or any(isinstance(step, (TaskHandoffForExit, TaskHandoffLoopTest))
+                                                   for step in pending.preparation))):
             # Let ordinary caller execution unwind frames and reach the wait.
             # The parked child cannot observe these intervening writes.
             pending.parked_at_entry = True
@@ -6502,6 +6517,12 @@ class _Analyzer(TeachDiscovery):
                 if (frame.counter is not None and frame.values is not None
                         and frame.iterations == len(frame.values)):
                     yield depth, None, bindings, TaskHandoffForExit(frame.node, frame.counter)
+                    continue
+                if frame.iterations and frame.node['kind'] in ('while', 'repeat'):
+                    repeat = frame.node['kind'] == 'repeat'
+                    predicate = frame.repeat_predicate or frame.node['args'][0]
+                    first_capture = repeat and frame.iterations == 1 and frame.repeat_predicate is None
+                    yield depth, None, bindings, TaskHandoffLoopTest(predicate, repeat, first_capture)
                     continue
                 return
             # Other pending operands and cleanup frames can still do work.
@@ -7163,6 +7184,8 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             return binding
         if kind == 'wait_sample':
+            if not isinstance(value, _Value):
+                raise _TaskOrderUnknown()
             return value
         if kind == 'repeat_eval':
             if samples is None or id(node) not in samples:

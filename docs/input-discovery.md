@@ -132,8 +132,12 @@ leave active `FOR`, `WHILE`, and `REPEAT` loops before a caller waits.
 Discovery evaluates a scalar return value before clearing the private
 counters captured by active `FOR` loops. It can also clear those counters
 after the final known iteration of a `FOR` and observe a wait beyond the
-loop. Remaining iterations, shared counter cleanup while the child runs,
-unchecked result consumers, and `USING` cleanup still stop the proof.
+loop. A `WHILE` or `REPEAT` can finish normally when the next checked
+test exits on every feasible path. A first `REPEAT` test evaluates its
+scalar `EVAL` captures in order. Later tests reuse the samples from
+that activation. Possible additional iterations, shared reads or counter
+cleanup while the child runs, unchecked result consumers, and `USING`
+cleanup still stop the proof.
 A child launched already paused stays parked while the caller completes
 the call or loop and prepares the wait.
 A final resume inside nested procedures can follow a checked child to

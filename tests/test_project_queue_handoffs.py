@@ -1078,14 +1078,19 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
              'FOR count=1 TO 1 DO number=box.selected+offset ENDFOR '),
             ('resume-linked-captured', True, 'CONTINUE PROGRAM[offset+1]', 'box.selected',
              'number=box.selected+offset '),
+            ('resume-linked-loop-exit', True, 'CONTINUE PROGRAM[offset+1]', 'box.selected',
+             'number=box.selected+offset '),
             ('launch-linked', True, "RUN_TASK('CHILD',0,FALSE,FALSE,0,st)", 'box.selected',
              'IF choose THEN number=box.selected+offset ELSE number=2+offset ENDIF '),
         )
         for label, linked, request, actual, preparation in cases:
             for choose in (False, True) if label == 'launch-linked' else (False,):
                 with self.subTest(label=label, choose=choose):
-                    release = (f'offset=1 IF TRUE THEN {request} out=offset RETURN ENDIF published=0 '
-                               if label == 'resume-return' else None)
+                    releases = {
+                        'resume-return': f'offset=1 IF TRUE THEN {request} out=offset RETURN ENDIF published=0 ',
+                        'resume-linked-loop-exit': f'offset=2 WHILE offset=2 DO {request} out=offset offset=3 ENDWHILE ',
+                    }
+                    release = releases.get(label)
                     selectors = {'resume-direct': '2', 'resume-linked-captured': 'EVAL(EVAL(number))'}
                     modules = self.procedure_return_handoff(
                         linked=linked, request=request, actual=actual, preparation=preparation,
@@ -1264,6 +1269,101 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
         self.assertEqual(result['status'], 'completed', result['error'])
         values = result['programs']['MAIN']['values']
         self.assertEqual((values['CLEARED'], values['PUBLISHED']), (True, 9))
+
+    def test_pause_wait_follows_proven_while_and_repeat_exits(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','limit_no',7,s) SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                     "SET_VAR(e,'MAIN','limit_no',8,s) SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        cases = (
+            ('while', 'step_no=0 WHILE step_no<2 DO step_no=step_no+1 '
+                      'IF step_no=2 THEN {request} wanted=step_no ENDIF ENDWHILE '),
+            ('repeat-first', 'step_no=0 REPEAT step_no=step_no+1 {request} '
+                             'wanted=step_no+1 UNTIL wanted=EVAL(EVAL(step_no)+1) '),
+            ('repeat-retained', 'step_no=0 limit_no=2 REPEAT step_no=step_no+1 '
+                                'IF step_no=2 THEN limit_no=0 {request} wanted=step_no ENDIF '
+                                'UNTIL step_no=EVAL(limit_no) '),
+            ('nested-exits', 'step_no=0 WHILE step_no<1 DO REPEAT {request} '
+                             'wanted=2 step_no=step_no+1 UNTIL step_no=1 ENDWHILE '),
+            ('repeat-correlated', 'REPEAT {request} IF choose THEN step_no=1 goal_no=1 '
+                                  'ELSE step_no=3 goal_no=3 ENDIF wanted=2 UNTIL step_no=EVAL(goal_no) '),
+        )
+        for label, loop in cases:
+            choices = (False, True) if label == 'repeat-correlated' else (False,)
+            for choose in choices:
+                with self.subTest(label=label, choose=choose):
+                    launch = loop.format(request="RUN_TASK('CHILD',0,FALSE,FALSE,0,s)")
+                    resume = loop.format(request='CONTINUE PROGRAM[2]')
+                    main = self.module(
+                        'MAIN', f'{launch}WAIT FOR PAUSE PROGRAM[EVAL(wanted)] before=published '
+                                f'{resume}WAIT FOR PAUSE PROGRAM[EVAL(wanted)] after=published '
+                                "IF (before<>21) OR (after<>42) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                        'VAR choose:BOOLEAN step_no,limit_no,goal_no,wanted,published,before,after,bad,unused,s:INTEGER',
+                    )
+                    target = self.folder / f'predicate-exit-wait-{label}-{choose}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('CHOOSE', 'required')] if label == 'repeat-correlated' else [])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['BEFORE'], values['AFTER'], values['WANTED']), (21, 42, 2))
+                    self.assertEqual(values['LIMIT_NO'], 8)
+
+    def test_parked_child_waits_after_shared_loop_predicate(self):
+        main = self.module(
+            'MAIN', "shared_no=2 step_no=0 WHILE (step_no=0) OR (shared_no<>2) DO "
+                    "step_no=1 RUN_TASK('CHILD',0,TRUE,FALSE,0,s) ENDWHILE "
+                    "WAIT FOR PAUSE PROGRAM[EVAL(2)] shared_no=9 "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "IF published<>9 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR shared_no,step_no,published,bad,unused,s:INTEGER',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','shared_no',sample,s) SET_VAR(e,'MAIN','published',sample,s) PAUSE",
+            'VAR e,s,sample:INTEGER',
+        )
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['PUBLISHED'], 9)
+
+    def test_pause_wait_keeps_unproved_loop_predicate_exits_unresolved(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','shared_no',4,s) SET_VAR(e,'MAIN','shared_no',2,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        request = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)"
+        cases = (
+            ('while-continues', f'WHILE TRUE DO {request} ENDWHILE '),
+            ('repeat-continues', f'REPEAT {request} UNTIL FALSE '),
+            ('possible-continuation', f'REPEAT {request} UNTIL choose '),
+            ('shared-test', f'WHILE (step_no=0) OR (shared_no<>2) DO step_no=1 {request} ENDWHILE '),
+            ('eager-shared-sample', f'REPEAT {request} UNTIL TRUE OR EVAL(shared_no=2) '),
+            ('eager-domain-error', f'REPEAT {request} UNTIL TRUE OR EVAL((1 DIV count)=1) '),
+            ('effectful-test', f'REPEAT {request} UNTIL ready() '),
+        )
+        for label, loop in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', f'count=0 step_no=0 shared_no=2 {loop}WAIT FOR PAUSE PROGRAM[2]',
+                    'VAR choose:BOOLEAN count,step_no,shared_no,s:INTEGER',
+                    'ROUTINE ready:BOOLEAN BEGIN count=count+1 RETURN TRUE END ready',
+                )
+                target = self.folder / f'unproved-predicate-exit-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
 
     def test_pause_wait_does_not_use_unsafe_loop_return_cleanup(self):
         cases = (
