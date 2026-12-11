@@ -973,6 +973,92 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 codes = [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']]
                 self.assertIn('condition-source', codes)
 
+    def test_task_handoffs_follow_private_member_for_counters(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','slots[2]',11,s) SET_VAR(e,'MAIN','box.marker',7,s) "
+                     "SET_VAR(e,'MAIN','boxes[1,2].marker',8,s) SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                     "SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        schema = ('TYPE box_t=STRUCTURE tally:SHORT byte_ix:BYTE marker:INTEGER ENDSTRUCTURE '
+                  'VAR box:box_t boxes:ARRAY[2,2] OF box_t slots:ARRAY[2] OF INTEGER '
+                  'slot,active,number,published,before,after,bad,unused,s:INTEGER choose:BOOLEAN')
+        cases = (
+            ('array', 'slot=1 number=0 FOR slots[slot]=1 TO slots[slot]+1 DO '
+                      'number=slots[1] slot=2 ENDFOR '),
+            ('byte-field', 'number=0 FOR box.byte_ix=255 DOWNTO 254 DO number=number+1 ENDFOR '),
+            ('indexed-short', 'IF choose THEN slot=1 ELSE slot=2 ENDIF active=slot number=0 '
+                              'FOR boxes[pick(slot),2].tally=-32767 DOWNTO -32768 DO '
+                              'IF boxes[active,2].tally=-32767 THEN number=1 ELSE number=number+1 ENDIF '
+                              'slot=3-slot ENDFOR '),
+            ('zero-iterations', 'number=2 FOR slots[1]=3 TO 1 DO number=unused ENDFOR '),
+        )
+        for label, preparation in cases:
+            for choose in (False, True) if label == 'indexed-short' else (False,):
+                with self.subTest(label=label, choose=choose):
+                    main = self.module(
+                        'MAIN', "slots[1]=5 slots[2]=0 box.byte_ix=17 box.marker=0 "
+                                "boxes[1,2].tally=75 boxes[2,2].tally=76 boxes[1,2].marker=0 "
+                                "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                                f"{preparation}WAIT FOR PAUSE PROGRAM[number] before=published "
+                                f"CONT_TASK('CHILD',s) {preparation}WAIT FOR PAUSE PROGRAM[number] "
+                                "after=published IF (before<>21) OR (after<>42) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                        schema,
+                        'ROUTINE pick(n:INTEGER):INTEGER BEGIN RETURN n END pick',
+                    )
+                    target = self.folder / f'member-counter-handoff-{label}-{choose}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual([(row['path'], row['certainty']) for row in report['inputs']],
+                                     [('CHOOSE', 'required')] if label == 'indexed-short' else [])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['BEFORE'], values['AFTER'], values['NUMBER']), (21, 42, 2))
+                    self.assertEqual(values['SLOTS'][1], 11)
+                    self.assertEqual(values['BOX']['MARKER'], 7)
+                    self.assertEqual(values['BOXES'][0][1]['MARKER'], 8)
+                    if label in ('array', 'zero-iterations'):
+                        self.assertEqual(values['SLOTS'][0], {'uninitialized': True})
+                    elif label == 'byte-field':
+                        self.assertEqual(values['BOX']['BYTE_IX'], {'unknown_byte': True})
+                    else:
+                        picked = 0 if choose else 1
+                        self.assertEqual(values['BOXES'][picked][1]['TALLY'], {'uninitialized': True})
+                        self.assertEqual(values['BOXES'][1 - picked][1]['TALLY'], 76 - int(not choose))
+
+    def test_task_handoffs_keep_unsafe_member_for_counters_unresolved(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','slots[2]',4,s) SET_VAR(e,'MAIN','shared_no',1,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        effect = 'ROUTINE pick:INTEGER BEGIN calls=calls+1 RETURN 1 END pick'
+        cases = (
+            ('shared-counter', 'FOR slots[2]=1 TO 2 DO number=2 ENDFOR ', ''),
+            ('shared-subscript', 'FOR slots[shared_no]=1 TO 2 DO number=2 ENDFOR ', ''),
+            ('shared-bound', 'FOR slots[1]=shared_no TO 2 DO number=2 ENDFOR ', ''),
+            ('effectful-subscript', 'FOR slots[pick()]=1 TO 2 DO number=2 ENDFOR ', effect),
+            ('out-of-bounds', 'FOR slots[3]=1 TO 2 DO number=2 ENDFOR ', ''),
+            ('over-budget', 'FOR slots[1]=1 TO 33 DO number=2 ENDFOR ', ''),
+            ('after-cleanup', 'FOR slots[1]=1 TO 2 DO number=2 ENDFOR number=slots[1] ', ''),
+        )
+        for label, preparation, routine in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "slots[1]=7 slots[2]=8 shared_no=1 calls=0 number=2 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f"{preparation}WAIT FOR PAUSE PROGRAM[number]",
+                    'VAR slots:ARRAY[2] OF INTEGER shared_no,calls,number,s:INTEGER',
+                    routine,
+                )
+                target = self.folder / f'unsafe-member-counter-handoff-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                codes = [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']]
+                self.assertIn('condition-source', codes)
+
     def test_repeat_captures_prepare_a_task_wait_once_per_activation(self):
         child = self.module(
             'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE SET_VAR(e,'MAIN','published',42,s) PAUSE",

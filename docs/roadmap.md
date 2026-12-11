@@ -120,11 +120,13 @@ Checked assignments to private scalars, array cells, and record fields carry
 correlated values through the wait. Private IF and SELECT branches can prepare
 the number when all reachable assignments agree on the requested child.
 Bounded private FOR, WHILE, and REPEAT loops can also prepare the wait.
-FOR cleanup clears its ordinary scalar counter even when the loop has no
+FOR captures a private integral scalar, array cell, or record field before
+evaluating the bounds and clears that cell even when the loop has no
 iterations. REPEAT evaluates checked scalar EVAL captures after the first
 body and retains them for that activation. Aggregate or unproved captures,
 shared storage accesses, and loops beyond the iteration budget still require
-review.
+review. Caller-side FOR preparation inside local and linked routines still
+needs coverage when the wait number comes from a writable parameter.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.

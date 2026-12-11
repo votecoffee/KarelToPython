@@ -5671,17 +5671,41 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
         return cases
 
-    def task_handoff_assignment_paths(self, step, cases):
-        target, source = step['args']
+    def task_handoff_destination(self, target):
         while target['kind'] == 'group':
             target = target['args'][0]
-        dest = self.task_handoff_slot(target) if target['kind'] == 'name' else None
-        receiver = self.task_guard_indices((target,)) if target['kind'] in ('field', 'index') else None
+        if target['kind'] == 'name':
+            location = self.task_handoff_slot(target)
+            if location is not None:
+                return target, location, None
+        elif target['kind'] in ('field', 'index'):
+            checked = self.task_guard_indices((target,))
+            if checked is not None:
+                return target, None, checked
+        raise _TaskOrderUnknown()
+
+    def task_handoff_destination_paths(self, destination, branch, required):
+        target, direct, checked = destination
+        if checked is None:
+            paths = ((direct, branch, required),)
+        else:
+            _, calls, projections = checked
+            paths = self.task_guard_projected_paths(projections[id(target)], target, calls, projections,
+                                                    branch, required, private_reads=True)
+        shared = self.shared_named_storage()
+        for location, selected, inputs in paths:
+            if (selected.stopped or selected.opaque or selected.task_order_unknown
+                    or not location.spec or location.spec[0] not in SCALARS or shared.shares_cell(location.key)):
+                raise _TaskOrderUnknown()
+            yield location, selected, inputs
+
+    def task_handoff_assignment_paths(self, step, cases):
+        target, source = step['args']
+        destination = self.task_handoff_destination(target)
         checked = self.task_guard_indices((source,))
-        if checked is None or dest is None and receiver is None:
+        if checked is None:
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
-        shared = self.shared_named_storage()
         for branch, required in cases:
             paths = self.task_guard_expression_paths((source,), plan, calls, projections, branch, required,
                                                      private_reads=True)
@@ -5689,18 +5713,7 @@ class _Analyzer(TeachDiscovery):
                 if not value.complete:
                     raise _TaskOrderUnknown()
                 # KAREL evaluates the source before the destination subscripts.
-                if receiver is None:
-                    destinations = ((dest, candidate, observed),)
-                else:
-                    _, receiver_calls, receiver_projections = receiver
-                    destinations = self.task_guard_projected_paths(
-                        receiver_projections[id(target)], target, receiver_calls, receiver_projections,
-                        candidate, observed, private_reads=True)
-                for location, selected, inputs in destinations:
-                    if (selected.stopped or selected.opaque or selected.task_order_unknown
-                            or not location.spec or location.spec[0] not in SCALARS
-                            or shared.shares_cell(location.key)):
-                        raise _TaskOrderUnknown()
+                for location, selected, inputs in self.task_handoff_destination_paths(destination, candidate, observed):
                     stored = self.checked_task_scalar(location.spec, value, step)
                     target_flow = selected.copy()
                     self.write(location, stored, target_flow, step)
@@ -5734,13 +5747,7 @@ class _Analyzer(TeachDiscovery):
             yield from self.task_handoff_preparation_cases(body, [(candidate, observed)], depth=depth + 1)
 
     def task_handoff_for_paths(self, node, cases, depth):
-        counter_node, initial, final, _ = node['args']
-        counter = self.task_handoff_slot(counter_node) if counter_node['kind'] == 'name' else None
-        if (counter is None or counter.spec[0] not in INTEGRAL_TYPES or node.get('for_guard') is not None
-                or self.shared_named_storage().shares_cell(counter.key)):
-            raise _TaskOrderUnknown()
-        bounds = self.task_handoff_for_bounds(node, cases, counter, initial, final)
-        for values, candidate, observed in bounds:
+        for counter, values, candidate, observed in self.task_handoff_for_bounds(node, cases):
             paths = [(candidate, observed)]
             for number in values:
                 self.tick(len(paths))
@@ -5751,23 +5758,41 @@ class _Analyzer(TeachDiscovery):
                 self.clear_task_counter(counter, node, branch)
                 yield branch, required
 
-    def task_handoff_for_bounds(self, node, cases, counter, initial, final):
+    def task_handoff_for_counters(self, node, cases):
+        target = node['args'][0]
+        destination = self.task_handoff_destination(target)
+        guarded = node.get('for_guard') is not None
+        for branch, required in cases:
+            if guarded and not self.check_entry_for_guard(node, branch):
+                raise _TaskOrderUnknown()
+            for counter, selected, observed in self.task_handoff_destination_paths(destination, branch, required):
+                if counter.spec[0] not in INTEGRAL_TYPES or (counter.parts and 'for_guard' not in node):
+                    raise _TaskOrderUnknown()
+                if guarded and not self.check_entry_for_guard(node, selected, selected=counter):
+                    raise _TaskOrderUnknown()
+                yield counter, selected, observed
+
+    def task_handoff_for_bounds(self, node, cases):
+        _, initial, final, _ = node['args']
         first = (initial,)
         last = (final,)
+        first_plan = self.task_guard_indices(first)
         last_plan = self.task_guard_indices(last)
-        beginnings = self.task_handoff_expression_paths(first, self.task_guard_indices(first), cases)
         try:
-            for (value,), candidate, observed in beginnings:
-                start = rt.for_bound(tuple_spec(counter.spec), value.constant, initial.get('line'))
-                initialized = candidate.copy()
-                self.write(counter, _Value(start, spec=counter.spec), initialized, node)
-                endings = self.task_handoff_expression_paths(last, last_plan, [(initialized, observed)])
-                for (bound,), branch, required in endings:
-                    stop = rt.for_bound(tuple_spec(counter.spec), bound.constant, final.get('line'))
-                    start, step, count = self.for_range_bounds(node, branch, counter, stop)
-                    if count is None or count > MAX_LOOP_ITERATIONS:
-                        raise _TaskOrderUnknown()
-                    yield range(start, start + step * count, step), branch.copy(), required
+            # Resolve the counter reference before either bound and keep it through cleanup.
+            for counter, selected, inputs in self.task_handoff_for_counters(node, cases):
+                beginnings = self.task_handoff_expression_paths(first, first_plan, [(selected, inputs)])
+                for (value,), candidate, observed in beginnings:
+                    start = rt.for_bound(tuple_spec(counter.spec), value.constant, initial.get('line'))
+                    initialized = candidate.copy()
+                    self.write(counter, _Value(start, spec=counter.spec), initialized, node)
+                    endings = self.task_handoff_expression_paths(last, last_plan, [(initialized, observed)])
+                    for (bound,), branch, required in endings:
+                        stop = rt.for_bound(tuple_spec(counter.spec), bound.constant, final.get('line'))
+                        start, step, count = self.for_range_bounds(node, branch, counter, stop)
+                        if count is None or count > MAX_LOOP_ITERATIONS:
+                            raise _TaskOrderUnknown()
+                        yield counter, range(start, start + step * count, step), branch.copy(), required
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
 
