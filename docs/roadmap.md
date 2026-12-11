@@ -155,13 +155,14 @@ PATH results. Editable constructor inputs can carry proven component ranges,
 CONFIG turns, and external axes. APPROACH and ORIENT project checked pose
 axes, and UNPOS can extract a captured pose into disjoint private outputs.
 INV, FRAME, MIRROR, and pose composition carry common results from checked
-finite combinations. Inversion and composition preserve editable coordinates
-when each varying result is an exact copy or negation. FRAME preserves an
-editable explicit origin with known defining points.
+finite combinations. Inversion and composition also preserve editable
+coordinates through a fixed rotation and offset when each affected
+coordinate is a signed copy or its bounds prove the arithmetic finite. FRAME
+preserves an editable explicit origin with known defining points.
 Builders can edit their own PATH storage and convert compatible layouts without
 a robot model. Unchanged fields can remain
 editable. Changed fields can use known values, finite choices, bounded
-integer ranges, and initialized STRING data with a different capacity.
+integer or REAL ranges, and initialized STRING data with a different capacity.
 Joint conversions preserve editable axes and require known zero for dropped
 axes. Cartesian conversions carry editable translation, checked CONFIG, and
 Euler angles from XYZWPR and XYZWPREXT. Small sets of Euler choices carry

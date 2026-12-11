@@ -97,7 +97,7 @@ from .input_value_conversions import (
     array_prefix_addresses, array_prefix_values, bounded_operator_result, convert_value_facts, detached_facts,
     bounded_text_builtin_choices, editable_aggregate_fields, evaluated_scalar_builtin,
     integer_value_bounds, materialized_value, merge_position_bases, merge_scalar_choices, operand_cases,
-    position_basis_paths,
+    position_basis_paths, real_value_bounds,
     scalar_options, stored_value as _stored_value,
     variable_array_prefix_size, variable_transfer_policy,
 )
@@ -243,6 +243,7 @@ class _SelectSnapshot:
     integer_bounds: tuple[int, int] | None
     string_exclusions: frozenset[str]
     string_range: tuple[str, str] | None
+    real_bounds: tuple[float, float] | None
 
 
 @dataclass(frozen=True)
@@ -694,6 +695,7 @@ class _Flow:
     joined_paths: dict[tuple, _JoinedPath] = field(default_factory=dict)
     # Each matrix is stored once, at the NORMAL.X address of its POSITION.
     position_bases: dict = field(default_factory=dict)
+    real_bounds: dict = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -708,7 +710,8 @@ class _Flow:
                      self.teach.copy(), self.scalar_choices.copy(), self.task_queues.copy(), self.task_file_outputs,
                      self.integer_bounds.copy(), self.string_exclusions.copy(), self.string_relations.copy(),
                      self.string_ranges.copy(), self.string_orders.copy(), self.string_order_widths.copy(),
-                     self.select_sources.copy(), self.joined_paths.copy(), self.position_bases.copy())
+                     self.select_sources.copy(), self.joined_paths.copy(), self.position_bases.copy(),
+                     self.real_bounds.copy())
 
     def take(self, other):
         self.handlers = other.handlers
@@ -717,6 +720,7 @@ class _Flow:
         self.path_shape_unknown, self.path_orders = other.path_shape_unknown, other.path_orders
         self.joined_paths = other.joined_paths
         self.position_bases = other.position_bases
+        self.real_bounds = other.real_bounds
         self.defined,self.assigned,self.maybe,self.constants = other.defined,other.assigned,other.maybe,other.constants
         self.stopped,self.opaque = other.stopped,other.opaque
         self.uninitialized = other.uninitialized
@@ -823,6 +827,18 @@ def _merge(flows):
             limits.append(bound)
         else:
             bounds[key] = (min(lower for lower, _ in limits), max(upper for _, upper in limits))
+    real_bounds = {}
+    for key in set().union(*(flow.real_bounds for flow in live)) - constants.keys():
+        limits = []
+        for flow in live:
+            fact = _Value(flow.constants.get(key, UNKNOWN), key in flow.defined, ['REAL'],
+                          scalar_choices=flow.scalar_choices.get(key, ()), real_bounds=flow.real_bounds.get(key))
+            bound = real_value_bounds(fact)
+            if bound is None:
+                break
+            limits.append(bound)
+        else:
+            real_bounds[key] = (min(lower for lower, _ in limits), max(upper for _, upper in limits))
     handlers = {}
     for flow in live:
         for key, definitions in flow.handlers.items():
@@ -926,7 +942,8 @@ def _merge(flows):
                   if key in path_orders and all(flow.joined_paths.get(key) is joined
                                                and flow.path_orders.get(key) == path_orders[key] for flow in live)},
                  {key: bases for key in first.position_bases
-                  if (bases := merge_position_bases(flow.position_bases.get(key) for flow in live)) is not None})
+                  if (bases := merge_position_bases(flow.position_bases.get(key) for flow in live)) is not None},
+                 real_bounds)
 
 
 def _path_record_identity(part):
@@ -991,10 +1008,15 @@ def _merged_value(values,spec=None):
         limits = [integer_value_bounds(item) for item in values]
         if all(limit is not None for limit in limits):
             bounds = (min(lower for lower, _ in limits), max(upper for _, upper in limits))
+    real_bounds = None
+    if constant is UNKNOWN and schema == ['REAL']:
+        limits = [real_value_bounds(item) for item in values]
+        if all(limit is not None for limit in limits):
+            real_bounds = (min(lower for lower, _ in limits), max(upper for _, upper in limits))
     return _Value(constant, all(item.complete for item in values), schema, facts, path_records,
                   uninitialized=all(item.uninitialized for item in values), scalar_choices=choices, integer_bounds=bounds,
                   position_bases=merge_position_bases(item.position_bases for item in values)
-                  if schema == ['REAL'] else None)
+                  if schema == ['REAL'] else None, real_bounds=real_bounds)
 
 
 class _Analyzer(TeachDiscovery):
@@ -1079,6 +1101,7 @@ class _Analyzer(TeachDiscovery):
         flow.opaque=True;flow.defined.clear();flow.assigned.clear();flow.constants.clear()
         flow.scalar_choices.clear()
         flow.integer_bounds.clear()
+        flow.real_bounds.clear()
         flow.string_exclusions.clear()
         flow.string_relations.clear()
         flow.string_orders.clear()
@@ -1970,7 +1993,8 @@ class _Analyzer(TeachDiscovery):
                       complete, loc.spec, uninitialized=uninitialized,
                       scalar_choices=flow.scalar_choices.get(key, ()) if defined else (),
                       integer_bounds=flow.integer_bounds.get(key) if defined else None,
-                      position_bases=flow.position_bases.get(key) if include_basis and defined and complete else None)
+                      position_bases=flow.position_bases.get(key) if include_basis and defined and complete else None,
+                      real_bounds=flow.real_bounds.get(key) if defined else None)
         if (defined and complete and not uninitialized and loc.spec[0] == 'STRING'
                 and (flow.string_relations or flow.string_orders or key in flow.string_ranges)):
             values, _, _, _ = self.task_string_constraints(loc, fact, flow)
@@ -2012,6 +2036,7 @@ class _Analyzer(TeachDiscovery):
                 fact.constant = UNKNOWN
                 fact.scalar_choices = ()
                 fact.integer_bounds = None
+                fact.real_bounds = None
             facts[key]=fact
         return _Value(stored.constant,all(fact.complete for fact in facts.values()),loc.spec,facts)
 
@@ -2106,6 +2131,7 @@ class _Analyzer(TeachDiscovery):
             key=leaf.key;flow.maybe.add(key);flow.constants.pop(key,None)
             flow.scalar_choices.pop(key, None)
             flow.integer_bounds.pop(key, None)
+            flow.real_bounds.pop(key, None)
             flow.string_exclusions.pop(key, None)
             flow.string_ranges.pop(key, None)
             fact=stored.facts.get(leaf.parts[len(loc.parts):],_Value(complete=False)) if stored.facts is not None else stored
@@ -2124,6 +2150,8 @@ class _Analyzer(TeachDiscovery):
                         flow.scalar_choices[key] = fact.scalar_choices
                     if fact.complete and fact.integer_bounds is not None:
                         flow.integer_bounds[key] = fact.integer_bounds
+                    if fact.complete and fact.real_bounds is not None:
+                        flow.real_bounds[key] = fact.real_bounds
                     if fact.complete and fact.position_bases is not None:
                         flow.position_bases[key] = fact.position_bases
         if len(flow.maybe)>MAX_FACTS:raise _Limit('Analysis storage limit reached')
@@ -2135,7 +2163,7 @@ class _Analyzer(TeachDiscovery):
                 flow.select_sources[capture] = _SelectSnapshot(
                     source.owner, flow.constants.get(key, UNKNOWN), flow.scalar_choices.get(key, ()),
                     flow.integer_bounds.get(key), flow.string_exclusions.get(key, frozenset()),
-                    flow.string_ranges.get(key),
+                    flow.string_ranges.get(key), flow.real_bounds.get(key),
                 )
         if flow.string_relations or flow.string_orders:
             self.detach_string_facts(flow, written)
@@ -4812,10 +4840,11 @@ class _Analyzer(TeachDiscovery):
         self.bank_status(status, code, flow, node)
 
     def invalidate_bank_constants(self, kind, flow):
-        self.tick(len(flow.constants) + len(flow.scalar_choices) + len(flow.integer_bounds))
+        self.tick(len(flow.constants) + len(flow.scalar_choices) + len(flow.integer_bounds) + len(flow.real_bounds))
         flow.constants = {key: value for key, value in flow.constants.items() if key[0] != kind}
         flow.scalar_choices = {key: values for key, values in flow.scalar_choices.items() if key[0] != kind}
         flow.integer_bounds = {key: bounds for key, bounds in flow.integer_bounds.items() if key[0] != kind}
+        flow.real_bounds = {key: bounds for key, bounds in flow.real_bounds.items() if key[0] != kind}
 
     def register_transfer(self, operation, inputs, outputs, node, flow, conditional, stable):
         service, kind = REGISTER_SERVICES[operation]
@@ -6008,14 +6037,14 @@ class _Analyzer(TeachDiscovery):
             yield target_flow, inputs
 
     def task_handoff_expression_paths(self, expressions, checked, cases, *, private_reads=True,
-                                      keep_wide_integer_bounds=False):
+                                      keep_numeric_bounds=False):
         if checked is None:
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
         for branch, required in cases:
             paths = self.task_guard_expression_paths(
                 expressions, plan, calls, projections, branch, required,
-                keep_wide_integer_bounds=keep_wide_integer_bounds, private_reads=private_reads,
+                keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads,
             )
             for values, candidate, observed in paths:
                 if (candidate.stopped or candidate.opaque or candidate.task_order_unknown
@@ -6218,7 +6247,7 @@ class _Analyzer(TeachDiscovery):
         if expressions:
             paths = self.task_handoff_expression_paths(
                 expressions, self.task_handoff_guard_indices(expressions), cases,
-                keep_wide_integer_bounds=not selecting,
+                keep_numeric_bounds=not selecting,
             )
         else:
             paths = (((), branch, required) for branch, required in cases)
@@ -6811,7 +6840,8 @@ class _Analyzer(TeachDiscovery):
             old, current = getattr(destination, field), getattr(source, field)
             self.tick(len(old) + len(current))
             setattr(destination, field, {key for key in old if not shared(key)} | {key for key in current if shared(key)})
-        for field in ('constants', 'scalar_choices', 'integer_bounds', 'string_exclusions', 'string_ranges'):
+        for field in ('constants', 'scalar_choices', 'integer_bounds', 'real_bounds', 'string_exclusions',
+                      'string_ranges'):
             old, current = getattr(destination, field), getattr(source, field)
             self.tick(len(old) + len(current))
             setattr(destination, field, {key: value for key, value in old.items() if not shared(key)}
@@ -7432,13 +7462,14 @@ class _Analyzer(TeachDiscovery):
         constant = self.constant(name)
         return _Value(constant) if type(constant) in (int, float, str, bool) else None
 
-    def task_guard_scalar_paths(self, location, source, flow, required, *, keep_wide_integer_bounds=False):
+    def task_guard_scalar_paths(self, location, source, flow, required, *, keep_numeric_bounds=False):
         if location is None or location.spec[0] not in INDEX_SCALAR_TYPES:
             raise _TaskOrderUnknown()
         fact, observed = self.task_guard_scalar_fact(location, source, flow, required)
-        if keep_wide_integer_bounds and not scalar_options(fact):
+        if keep_numeric_bounds and not scalar_options(fact):
             bounds = integer_value_bounds(fact)
-            if bounds is not None and bounds[1] - bounds[0] >= MAX_SERVICE_CASES:
+            if ((bounds is not None and bounds[1] - bounds[0] >= MAX_SERVICE_CASES)
+                    or fact.real_bounds is not None):
                 yield fact, flow, observed
                 return
         if type(fact.constant) is float and math.isfinite(fact.constant):
@@ -7458,7 +7489,7 @@ class _Analyzer(TeachDiscovery):
         if isinstance(projection, GuardPortProjection):
             addresses = self.task_guard_expression_paths(
                 (projection.index,), projection.index_plan, calls, projections, flow, required,
-                keep_wide_integer_bounds=projection.index_key is not None, private_reads=private_reads)
+                keep_numeric_bounds=projection.index_key is not None, private_reads=private_reads)
             paths = (
                 (self.task_port_location(projection.port, number), branch, observed)
                 for (value,), branch, observed in addresses
@@ -7508,7 +7539,7 @@ class _Analyzer(TeachDiscovery):
         return paths
 
     def task_guard_read_paths(self, key, source, calls, projections, flow, required, *,
-                              keep_wide_integer_bounds=False, private_reads=False):
+                              keep_numeric_bounds=False, private_reads=False):
         if key in projections:
             paths = self.task_guard_projected_paths(projections[key], source, calls, projections,
                                                     flow, required, private_reads=private_reads)
@@ -7525,17 +7556,17 @@ class _Analyzer(TeachDiscovery):
             if private_reads and self.shared_named_storage().shares_cell(location.key):
                 raise _TaskOrderUnknown()
             yield from self.task_guard_scalar_paths(
-                location, source, branch, observed, keep_wide_integer_bounds=keep_wide_integer_bounds)
+                location, source, branch, observed, keep_numeric_bounds=keep_numeric_bounds)
 
     def task_guard_binding_paths(self, reads, calls, projections, flow, required, *,
-                                 keep_wide_integer_bounds=False, private_reads=False):
+                                 keep_numeric_bounds=False, private_reads=False):
         paths = [({}, flow, required)]
         for key, source in reads.items():
             expanded = []
             for bindings, branch, observed in paths:
                 for value, candidate, inputs in self.task_guard_read_paths(
                         key, source, calls, projections, branch, observed,
-                        keep_wide_integer_bounds=keep_wide_integer_bounds, private_reads=private_reads):
+                        keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads):
                     expanded.append((bindings | {key: value}, candidate, inputs))
                     if len(expanded) > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown()
@@ -7543,12 +7574,12 @@ class _Analyzer(TeachDiscovery):
         return paths
 
     def task_guard_expression_paths(self, expressions, plan, calls, projections, flow, required, *,
-                                    keep_wide_integer_bounds=False, private_reads=False):
+                                    keep_numeric_bounds=False, private_reads=False):
         reads, short_circuit = plan
         if not short_circuit:
             for bindings, branch, observed in self.task_guard_binding_paths(
                     reads, calls, projections, flow, required,
-                    keep_wide_integer_bounds=keep_wide_integer_bounds, private_reads=private_reads):
+                    keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads):
                 values = tuple(self.task_guard_index_value(expr, bindings, calls) for expr in expressions)
                 yield values, branch, observed
             return
@@ -7567,7 +7598,7 @@ class _Analyzer(TeachDiscovery):
                 next_paths = []
                 for value, candidate, inputs in self.task_guard_read_paths(
                         missing.key, missing.source, calls, projections, branch, observed,
-                        keep_wide_integer_bounds=keep_wide_integer_bounds, private_reads=private_reads):
+                        keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads):
                     next_paths.append((bindings | {missing.key: value}, candidate, inputs))
                     if completed + len(pending) + len(next_paths) > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown() from None
@@ -8285,6 +8316,7 @@ class _Analyzer(TeachDiscovery):
         flow.constants.pop(key, None)
         flow.scalar_choices.pop(key, None)
         flow.integer_bounds.pop(key, None)
+        flow.real_bounds.pop(key, None)
         flow.string_exclusions.pop(key, None)
         if len(choices) == 1:
             flow.constants[key] = choices[0]
@@ -8691,7 +8723,7 @@ class _Analyzer(TeachDiscovery):
             keys = getattr(result, field)
             self.tick(len(keys))
             setattr(result, field, {remap(key) for key in keys})
-        for field in ('constants', 'scalar_choices', 'integer_bounds', 'string_exclusions',
+        for field in ('constants', 'scalar_choices', 'integer_bounds', 'real_bounds', 'string_exclusions',
                       'string_ranges', 'record_storage', 'position_bases'):
             facts = getattr(result, field)
             self.tick(len(facts))
@@ -9798,7 +9830,7 @@ class _Analyzer(TeachDiscovery):
             if isinstance(field, _TaskReadField):
                 # Bytes from saved input remain editable even after an overwrite.
                 if depends_on_saved:
-                    fact = replace(fact, constant=UNKNOWN, scalar_choices=(), integer_bounds=None)
+                    fact = replace(fact, constant=UNKNOWN, scalar_choices=(), integer_bounds=None, real_bounds=None)
                 fields.append((field, replace(fact, spec=field.spec)))
         for operand, members in groupby(fields, key=lambda pair: pair[0].choice_operand):
             if operand is None:
@@ -10898,7 +10930,8 @@ class _Analyzer(TeachDiscovery):
             refine = False
             value = replace(value, constant=snapshot.constant,
                             scalar_choices=snapshot.choices or value.scalar_choices,
-                            integer_bounds=snapshot.integer_bounds or value.integer_bounds)
+                            integer_bounds=snapshot.integer_bounds or value.integer_bounds,
+                            real_bounds=snapshot.real_bounds or value.real_bounds)
         if location is None and refine:
             location = self.task_select_location(source, flow)
         operand = self.task_uninit_guard_operand(source, scope) if refine else None
@@ -10908,7 +10941,8 @@ class _Analyzer(TeachDiscovery):
             key = retained_source.key
             value = replace(value, constant=flow.constants.get(key, value.constant),
                             scalar_choices=flow.scalar_choices.get(key, value.scalar_choices),
-                            integer_bounds=flow.integer_bounds.get(key, value.integer_bounds))
+                            integer_bounds=flow.integer_bounds.get(key, value.integer_bounds),
+                            real_bounds=flow.real_bounds.get(key, value.real_bounds))
         states = ((value, flow, set()),)
         if operand is not None:
             # Read-only labels leave the descriptor and checked subscripts stable.
@@ -12704,6 +12738,7 @@ class _Analyzer(TeachDiscovery):
         flow.constants={key:value for key,value in flow.constants.items() if key[1]!=owner}
         flow.scalar_choices = {key: values for key, values in flow.scalar_choices.items() if key[1] != owner}
         flow.integer_bounds = {key: bounds for key, bounds in flow.integer_bounds.items() if key[1] != owner}
+        flow.real_bounds = {key: bounds for key, bounds in flow.real_bounds.items() if key[1] != owner}
         flow.string_exclusions = {key: values for key, values in flow.string_exclusions.items() if key[1] != owner}
         flow.string_ranges = {key: bounds for key, bounds in flow.string_ranges.items() if key[1] != owner}
         flow.path_orders = {key: order for key, order in flow.path_orders.items() if key is None or key[1] != owner}
@@ -13209,6 +13244,7 @@ class _Analyzer(TeachDiscovery):
             body.position_bases.clear()
             body.scalar_choices.clear()
             body.integer_bounds.clear()
+            body.real_bounds.clear()
             body.string_exclusions.clear()
             body.string_ranges.clear()
             self.block(node['body'],body,True)
@@ -13222,6 +13258,7 @@ class _Analyzer(TeachDiscovery):
             flow.scalar_choices.clear()
             flow.position_bases.clear()
             flow.integer_bounds.clear()
+            flow.real_bounds.clear()
             flow.string_exclusions.clear()
             flow.string_ranges.clear()
             self.repeat_depth += 1
@@ -13262,6 +13299,7 @@ class _Analyzer(TeachDiscovery):
                 body.position_bases.clear()
                 body.scalar_choices.clear()
                 body.integer_bounds.clear()
+                body.real_bounds.clear()
                 body.string_exclusions.clear()
                 body.string_ranges.clear()
                 self.block(node['body'],body,True);flow.take(_merge([before,body]))

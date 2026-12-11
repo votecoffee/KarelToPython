@@ -2,13 +2,15 @@
 
 from dataclasses import dataclass, replace
 from itertools import product
+import math
+import sys
 
 from . import runtime as rt
 from .extended import mirror
 from .input_value_conversions import (
     MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, UNKNOWN, Value, checked_cartesian_facts, convert_value_facts,
     detached_facts, integer_value_bounds, materialized_geometry_cases, materialized_value,
-    merge_geometry_results, scalar_options,
+    merge_geometry_results, real_value_bounds, scalar_options,
 )
 from .kinematics import SerialRobotModel
 from .storage import tuple_spec
@@ -40,15 +42,16 @@ def _constructor_component(fact, limit, line):
         return None
     choices = (fact.constant,) if fact.constant is not UNKNOWN else scalar_options(fact)
     if not choices:
-        bounds = integer_value_bounds(fact)
+        integers = integer_value_bounds(fact)
+        bounds = real_value_bounds(fact)
         if bounds is None:
             return Value(spec=['REAL']) if limit is None and fact.spec == ['REAL'] else None
         low, high = bounds
         if limit is not None and not -limit <= low <= high <= limit:
             return None
-        if high - low >= MAX_SCALAR_CHOICES:
-            return Value(spec=['REAL'])
-        choices = range(low, high + 1)
+        if integers is None or integers[1] - integers[0] >= MAX_SCALAR_CHOICES:
+            return Value(spec=['REAL'], real_bounds=bounds)
+        choices = range(integers[0], integers[1] + 1)
     values = tuple(rt.real(choice, line) for choice in choices)
     if limit is not None and any(not -limit <= value <= limit for value in values):
         return None
@@ -122,10 +125,7 @@ def _invert_editable_vector(value, line):
         component = _constructor_component(fact, None, line) if fact is not None else None
         if component is None:
             return None
-        if component.constant is UNKNOWN:
-            facts[address] = replace(component, scalar_choices=tuple(-item for item in component.scalar_choices))
-        else:
-            facts[address] = Value(-component.constant, spec=['REAL'])
+        facts[address] = _signed_coordinate(-1., component)
     return Value(spec=['VECTOR'], facts=facts)
 
 
@@ -198,8 +198,42 @@ def _prepare_frame_sample(value, line, *, tick):
     return None if raw is UNKNOWN else _FrameSample(raw, coordinates, config, axes)
 
 
+def _signed_coordinate(factor, fact):
+    if fact.constant is not UNKNOWN:
+        return Value(factor * fact.constant, spec=['REAL'])
+    choices = tuple(factor * item for item in fact.scalar_choices)
+    bounds = real_value_bounds(fact)
+    if bounds is not None and factor < 0.:
+        bounds = (-bounds[1], -bounds[0])
+    return Value(spec=['REAL'], scalar_choices=choices, real_bounds=bounds)
+
+
+def _affine_real_bounds(terms):
+    """Enclose the rounded dot product and offset for up to four terms."""
+    products = []
+    for factor, fact in terms:
+        bounds = real_value_bounds(fact)
+        if bounds is None:
+            return None
+        products.append(sorted(factor * endpoint for endpoint in bounds))
+    if any(not math.isfinite(endpoint) for pair in products for endpoint in pair):
+        return None
+    try:
+        magnitude = math.fsum(max(abs(low), abs(high)) for low, high in products)
+    except OverflowError:
+        return None
+    # Leave room for intermediate sums, including the compensation in newer Python sum().
+    # Products are already rounded. Pad for the dot product and the separate offset addition.
+    if magnitude > sys.float_info.max / 8:
+        return None
+    error = 8 * math.ulp(magnitude)
+    lower = math.fsum(low for low, _ in products)
+    upper = math.fsum(high for _, high in products)
+    return (math.nextafter(lower - error, -math.inf), math.nextafter(upper + error, math.inf))
+
+
 def _affine_translation_facts(rotation, offset, coordinates):
-    """An unrestricted REAL can contribute only a single exact signed term."""
+    """Check each editable output coordinate over every admitted input."""
     projected = []
     for row, bias in zip(rotation, offset, strict=True):
         terms = [(factor, fact) for factor, fact in zip(row, coordinates, strict=True)
@@ -209,11 +243,13 @@ def _affine_translation_facts(rotation, offset, coordinates):
         if all(fact.constant is not UNKNOWN for _, fact in terms):
             projected.append(None)
             continue
-        if len(terms) != 1 or abs(terms[0][0]) != 1.:
+        if len(terms) == 1 and abs(terms[0][0]) == 1.:
+            projected.append(_signed_coordinate(*terms[0]))
+            continue
+        bounds = _affine_real_bounds(terms)
+        if bounds is None:
             return None
-        factor, fact = terms[0]
-        choices = tuple(factor * item for item in fact.scalar_choices)
-        projected.append(Value(spec=['REAL'], scalar_choices=choices))
+        projected.append(Value(spec=['REAL'], real_bounds=bounds))
     return projected
 
 

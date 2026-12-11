@@ -3352,6 +3352,52 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 self.assertEqual((values['SEEN'], values['SAVED'], values['SAVED_AXIS']),
                                  (42, supplied, supplied))
 
+    def test_pause_wait_uses_bounded_pose_translations_and_real_record_casts(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('rotation', 45, '', '(combined.y-2.0)*0.5', '(point.x<200.0) AND (-point.x<50.0)', 27),
+            ('inverse', 90, 'combined=INV(combined)', 'combined.y', 'point.x/2.0<0.0', -36),
+            ('joined-range', 90, '', 'combined.y', 'point.x<0.0', 13),
+            ('overlapping-guard', 45, '', 'combined.y', 'point.x<3.0', None),
+            ('possible-zero-divisor', 90, '', 'combined.y/(supplied AND 1)', 'point.x<0.0', None),
+            ('possible-product-overflow', 90, '', 'combined.y', 'point.x*1.0E+308<0.0', None),
+            ('possible-short-sentinel', 45, '', '(supplied AND 1)+32766', 'point.x<200.0', None),
+            ('possible-short-overflow', 90, '', '(supplied AND 3)+32765', 'point.x<0.0', None),
+        )
+        for label, angle, extra, sample, guard, expected in cases:
+            with self.subTest(label=label):
+                branch = 'IF (supplied AND 1)=1 THEN x_val=11.0 ENDIF ' if label == 'joined-range' else ''
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {guard} THEN task=tally ELSE task=unused ENDIF '
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published saved=sample ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE source_row=STRUCTURE point:XYZWPR sample:REAL tally:INTEGER ENDSTRUCTURE '
+                    'target_row=STRUCTURE point:XYZWPR sample:SHORT tally:INTEGER ENDSTRUCTURE '
+                    'route_t=PATH NODEDATA=target_row '
+                    'VAR cfg:CONFIG supplied,task,seen,published,saved,bad,unused,s:INTEGER',
+                    'ROUTINE build:route_t VAR left_pose,right_pose,combined:XYZWPR x_val,y_val:REAL '
+                    'seed:source_row out:route_t st:INTEGER BEGIN '
+                    f'x_val=(supplied AND 255)+5 y_val=(supplied AND 63)+2 {branch}'
+                    f'left_pose=POS(1,2,3,0,0,{angle},cfg) right_pose=POS(x_val,y_val,0,0,0,0,cfg) '
+                    f'combined=left_pose:right_pose {extra} seed.point=combined seed.sample={sample} seed.tally=2 '
+                    'APPEND_NODE(out,seed,st,TRUE) RETURN out END build',
+                )
+                target = self.folder / f'bounded-translation-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=35)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if expected is None:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, expected))
+
     def test_pause_wait_preserves_an_editable_explicit_frame_origin(self):
         child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
         cases = (

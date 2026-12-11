@@ -169,15 +169,19 @@ evaluate small combinations of complete candidate operands. Discovery keeps a
 validated POSITION basis together and carries common or finite result fields
 forward only when every checked combination succeeds. A possible overflow or
 degenerate frame requires review. `INV` on a VECTOR can also negate editable
-components without enumerating them. Pose inversion and composition can carry
-an editable coordinate when its only contribution is a copy or sign change
-under a known rotation. `FRAME` preserves an editable explicit origin when
-the defining points are known. A checked PATH result can supply its header or
+components without enumerating them. Under a known rotation, pose inversion
+and composition carry editable coordinates through copies and sign changes.
+They also carry bounded coordinates through weighted sums and offsets when
+the full input ranges prove the arithmetic finite. The resulting REAL ranges
+can settle scalar guards before a pause wait. `FRAME` preserves an editable
+explicit origin when the defining points are known. A checked PATH result can supply its header or
 a selected node, including from a returned PATH array.
 A builder can edit local PATH storage and convert compatible layouts
 without a robot model. Discovery retains unchanged fields and checks
-changed fields using known values, finite choices, or bounded integer
-ranges. Initialized STRING data can be resized with ordinary truncation.
+changed fields using known values, finite choices, or numeric ranges. A
+REAL-to-integral field conversion must fit the destination after truncation
+toward zero and avoid reserved storage values. Initialized STRING data can
+be resized with ordinary truncation.
 Joint-width conversions preserve editable axes, add zero axes when widening,
 and require every discarded axis to be known zero when narrowing. Bounded
 joint subscripts can also participate in the wait guard. Cartesian conversions

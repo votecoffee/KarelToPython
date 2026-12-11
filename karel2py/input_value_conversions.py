@@ -33,6 +33,7 @@ class Value:
     scalar_choices: tuple = ()
     integer_bounds: tuple[int, int] | None = None
     position_bases: tuple | None = None  # Empty means a validated but variable basis.
+    real_bounds: tuple[float, float] | None = None
 
 
 def scalar_options(value, *, real=False):
@@ -100,6 +101,74 @@ def integer_value_bounds(value):
         return None
     lower, upper = INTEGER_DOMAINS['INTEGER']
     return bounds if lower <= bounds[0] <= bounds[1] <= upper else None
+
+
+def real_value_bounds(value):
+    """Return the finite range of a REAL or of an exactly widenable integer."""
+    if not value.complete or value.uninitialized:
+        return None
+    integers = integer_value_bounds(value)
+    if integers is not None:
+        return tuple(map(float, integers))
+    if type(value.constant) is float:
+        bounds = (value.constant, value.constant)
+    elif value.constant is UNKNOWN and value.spec == ['REAL']:
+        choices = value.scalar_choices
+        if choices and all(type(item) is float and math.isfinite(item) for item in choices):
+            bounds = (min(choices), max(choices))
+        else:
+            bounds = value.real_bounds
+    else:
+        return None
+    if bounds is not None and all(math.isfinite(item) for item in bounds):
+        return bounds
+    return None
+
+
+def _real_comparison_result(operator, values):
+    limits = [real_value_bounds(value) for value in values]
+    if None in limits:
+        return None
+    (left_low, left_high), (right_low, right_high) = limits
+    if operator in ('>', '>='):
+        left_low, left_high, right_low, right_high = right_low, right_high, left_low, left_high
+        operator = '<' if operator == '>' else '<='
+    if operator == '<':
+        always, never = left_high < right_low, left_low >= right_high
+    elif operator == '<=':
+        always, never = left_high <= right_low, left_low > right_high
+    else:
+        always = left_low == left_high == right_low == right_high
+        never = left_high < right_low or right_high < left_low
+        if operator == '<>':
+            always, never = never, always
+    return Value(always, spec=['BOOLEAN']) if always or never else None
+
+
+def _real_operator_bounds(operator, values):
+    """Apply a Pythonic numeric operation at the extrema of its input ranges."""
+    limits = [real_value_bounds(value) for value in values]
+    if None in limits:
+        return None
+    low, high = limits[0]
+    if len(limits) == 1:
+        if operator == '+':
+            bounds = (low, high)
+        elif operator == '-':
+            bounds = (-high, -low)
+        else:  # ABS
+            bounds = (0. if low <= 0. <= high else min(abs(low), abs(high)), max(abs(low), abs(high)))
+    else:
+        right_low, right_high = limits[1]
+        if operator == '/' and right_low <= 0. <= right_high:
+            return None
+        try:
+            with rt._numeric_scope('pythonic'):
+                corners = [rt.binary(operator, *pair) for pair in product(*limits)]
+        except rt.KarelRuntimeError:
+            return None
+        bounds = (min(corners), max(corners))
+    return Value(spec=['REAL'], real_bounds=bounds)
 
 
 def _integer_operator_bounds(operator, values):
@@ -175,6 +244,11 @@ def bounded_operator_result(operator, values):
             return Value(choices[0], spec=spec)
         bounds = (min(choices), max(choices)) if integer else None
         return Value(spec=spec, scalar_choices=choices, integer_bounds=bounds)
+    real = any(value.spec == ['REAL'] or type(value.constant) is float for value in values)
+    if real and operator in INTEGER_COMPARISONS:
+        return _real_comparison_result(operator, values)
+    if (real or operator == '/') and operator in ('+', '-', '*', '/', 'ABS'):
+        return _real_operator_bounds(operator, values)
     if operator in ('MOD', 'AND', '+', '-', 'ABS'):
         return _integer_operator_bounds(operator, values)
     return None
@@ -256,8 +330,9 @@ def stored_value(spec, value):
                 type(item) is str and len(item) <= spec[1] for item in value.scalar_choices
             ):
                 choices = value.scalar_choices
+    real_bounds = real_value_bounds(value) if spec == ['REAL'] and constant is UNKNOWN else None
     return Value(constant, complete, spec, uninitialized=uninitialized, scalar_choices=choices,
-                 integer_bounds=bounds if complete and not uninitialized else None)
+                 integer_bounds=bounds if complete and not uninitialized else None, real_bounds=real_bounds)
 
 
 def _indices(shape):
@@ -489,7 +564,9 @@ def _merged_known_field(schema, facts):
     if len(choices) == 1:
         return Value(choices[0], spec=list(schema), position_bases=bases)
     bounds = (min(values), max(values)) if schema[0] in INTEGER_DOMAINS else None
-    return Value(spec=list(schema), scalar_choices=choices, integer_bounds=bounds, position_bases=bases)
+    real_bounds = (min(values), max(values)) if schema == rt.REAL else None
+    return Value(spec=list(schema), scalar_choices=choices, integer_bounds=bounds,
+                 position_bases=bases, real_bounds=real_bounds)
 
 
 def merge_geometry_results(results):
@@ -510,7 +587,7 @@ def _cast_scalar(expected, actual, source):
         return Value(complete=False, spec=schema, uninitialized=True)
     if not source.complete or source.constant is UNKNOWN:
         return stored_value(schema, Value(complete=source.complete, spec=list(actual),
-                                          integer_bounds=source.integer_bounds))
+                                          integer_bounds=source.integer_bounds, real_bounds=source.real_bounds))
     value = rt.checked(actual, source.constant)
     if expected != actual:
         if rt.real_integral_kind(expected, actual):
@@ -551,9 +628,12 @@ def _proven_scalar_cast(expected, actual, source, *, tick):
     if expected[0] == actual[0] == 'STRING':
         # Initialized STRING storage is ASCII. A capacity change can truncate it.
         return Value(spec=spec)
-    if actual[0] not in INTEGER_DOMAINS or (expected[0] not in INTEGER_DOMAINS and expected[0] != 'REAL'):
+    if actual == ('REAL',) and expected[0] in INTEGER_DOMAINS:
+        bounds = real_value_bounds(source)
+    elif actual[0] in INTEGER_DOMAINS and (expected[0] in INTEGER_DOMAINS or expected == ('REAL',)):
+        bounds = integer_value_bounds(source)
+    else:
         return None
-    bounds = integer_value_bounds(source)
     if bounds is None:
         return None
     low, high = bounds
@@ -567,9 +647,10 @@ def _proven_scalar_cast(expected, actual, source, *, tick):
         return None
     if endpoints[0].constant == endpoints[1].constant:
         return endpoints[0]
+    limits = tuple(item.constant for item in endpoints)
     if expected[0] in INTEGER_DOMAINS:
-        return Value(spec=spec, integer_bounds=tuple(item.constant for item in endpoints))
-    return Value(spec=spec)
+        return Value(spec=spec, integer_bounds=limits)
+    return Value(spec=spec, real_bounds=limits)
 
 
 def variable_transfer_policy(target, source):
