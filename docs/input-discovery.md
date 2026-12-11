@@ -120,9 +120,14 @@ A checked scalar function can also launch or resume the child and return
 a value that a caller assigns before waiting. Discovery retains operands
 already evaluated before the function call and checks the remaining scalar
 expression and destination subscripts in the caller after the return.
-Unchecked result consumers, loop iteration or cleanup, and `USING` cleanup
-still stop the proof. A child launched already paused stays parked while
-the caller completes the call and prepares the wait.
+A selector such as `WAIT FOR PAUSE PROGRAM[EVAL(resume_child())]` can
+synchronize a checked launch or resume from inside the capture. Discovery
+follows scalar captures in evaluation order, including nested captures,
+and preserves them across polling. An effectful live selector can run
+again on each poll and remains unresolved. Unchecked result consumers,
+loop iteration or cleanup, and `USING` cleanup still stop the proof.
+A child launched already paused stays parked while the caller completes
+the call and prepares the wait.
 A final resume inside nested procedures can follow a checked child to
 completion when the remaining caller frames only return. An unsynchronized
 resume with caller work still pending requires review. Queue value assignments

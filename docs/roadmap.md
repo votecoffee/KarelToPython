@@ -131,9 +131,11 @@ A caller's wait can synchronize a launch or resume in a local or linked
 procedure after implicit or explicit procedure returns. Discovery checks
 preparation on both sides of each return in its original scope. Checked
 scalar function results can feed assignments and their scalar expressions
-before a caller waits. Result consumers outside those assignments, loop
-cleanup, and USING cleanup still block that proof. A terminal resume can
-also complete through nested procedure returns.
+before a caller waits. Calls in scalar EVAL captures inside a pause-wait
+selector can launch or resume the child once per wait activation. Effectful
+live selectors, arguments to other routines, and loop or USING cleanup
+still block that proof. A terminal resume can also complete through nested
+procedure returns.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.

@@ -39,13 +39,21 @@ _FILE_RECEIVER_STATEMENTS = frozenset(('file_open', 'file_read', 'file_write', '
 _NAMED_FILE_CONTINUATION_STEPS = STRUCTURED_LOOPS | _FILE_RECEIVER_STATEMENTS | {
     'assign', 'call', 'if', 'select', 'using', 'read', 'write_items',
 }
-_REPEAT_SAMPLE = object()
+_CONDITION_SAMPLE = object()
+
+
+@dataclass(frozen=True)
+class TaskPauseCapture:
+    node: dict
+    terms: tuple[dict, ...]
+    selector: dict
+    samples: tuple[Value, ...] = ()
 
 
 @dataclass(frozen=True)
 class TaskHandoffReturn:
     statement: dict
-    assignment: dict
+    destination: dict | TaskPauseCapture
     expressions: tuple[tuple[dict, tuple[Value, ...]], ...] = ()
 
 
@@ -177,7 +185,7 @@ def aggregate_task_write(node):
         for item in contract_write_plan(node))
 
 
-def repeat_capture_parts(predicate, tick):
+def split_condition_captures(predicate, tick, *, capture_kind='repeat_eval'):
     """Split captures in evaluation order, including captures nested in others."""
     captures = []
 
@@ -186,10 +194,10 @@ def repeat_capture_parts(predicate, tick):
             return node
         tick()
         operands = [split(operand) for operand in node['args']]
-        if node['kind'] == 'repeat_eval':
+        if node['kind'] == capture_kind:
             slot = len(captures)
             captures.append(dict(node, args=operands))
-            return dict(node, kind=_REPEAT_SAMPLE, value=slot, args=[])
+            return dict(node, kind=_CONDITION_SAMPLE, value=slot, args=[])
         if any(before is not after for before, after in zip(node['args'], operands)):
             return dict(node, args=operands)
         return node
@@ -198,14 +206,14 @@ def repeat_capture_parts(predicate, tick):
     return tuple(captures), live
 
 
-def bind_repeat_samples(node, samples, tick):
+def bind_condition_samples(node, samples, tick):
     """Make a test or capture operand refer to its already sampled values."""
     if not isinstance(node, dict):
         return node
     tick()
-    if node['kind'] is _REPEAT_SAMPLE:
+    if node['kind'] is _CONDITION_SAMPLE:
         return dict(node, kind='wait_sample', value=samples[node['value']])
-    operands = [bind_repeat_samples(operand, samples, tick) for operand in node['args']]
+    operands = [bind_condition_samples(operand, samples, tick) for operand in node['args']]
     if any(before is not after for before, after in zip(node['args'], operands)):
         return dict(node, args=operands)
     return node

@@ -37,14 +37,14 @@ from .input_position_values import (
 from .input_named_task_values import collection_prefix_container, task_named_storage_addresses
 from .input_task_segments import (
     BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, NAMED_VARIABLE_CALLS, REGISTER_SERVICES,
-    STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, TaskHandoffReturn,
-    bank_call_plan, bank_task_plan, bind_repeat_samples, bounded_child,
+    STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, TaskHandoffReturn, TaskPauseCapture,
+    bank_call_plan, bank_task_plan, bind_condition_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_selector_result, file_task_signature, file_task_storage,
     named_file_continuation_end, named_file_task_signature,
     path_task_signature, path_task_storage,
     queue_task_signature, queue_task_storage, staged_entry_rules,
-    repeat_capture_parts, resolve_routine,
+    resolve_routine, split_condition_captures,
     scalar_task_operator,
     select_case_labels, selector_path_edit, source_task_pause,
     structured_child, task_data_storage, task_handoff_window, task_pause_wait_target, task_resource_storage,
@@ -559,7 +559,8 @@ class _TaskCollectionWrite:
 
 _TaskValueConsumer = (dict | _TaskSelect | _TaskFixedSelect | _TaskForHeader | _TaskLoop | _TaskExpression |
                       _TaskArguments | _TaskCallResults | _TaskAssignment | _TaskSelection | _TaskResultSelection |
-                      _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | _TaskServiceCall | _TaskPortAccess |
+                      _TaskArrayLength | _TaskWrite | _TaskRepeatCapture | TaskPauseCapture | _TaskServiceCall |
+                      _TaskPortAccess |
                       _TaskCollectionWrite |
                       _TaskFile | _TaskRead | _TaskPathRead | _TaskPathService |
                       _TaskPathAssignment | _TaskPathQuery |
@@ -5634,8 +5635,9 @@ class _Analyzer(TeachDiscovery):
             if handoff.binding_depths:
                 self.frames = frames.copy()
             try:
-                cases = self.task_handoff_prepared_cases(handoff, [(projected, set())])
-                numbers = self.computed_task_numbers(handoff.selector, cases, private_reads=not parked_entry)
+                cases, numbers = self.task_handoff_prepared_cases(handoff, [(projected, set())])
+                if numbers is None:
+                    numbers = self.computed_task_numbers(handoff.selector, cases, private_reads=not parked_entry)
                 return next(iter(numbers)) if len(numbers) == 1 else UNKNOWN
             finally:
                 self.plan, self.frames = plan, frames
@@ -5665,7 +5667,7 @@ class _Analyzer(TeachDiscovery):
 
     def task_handoff_prepared_cases(self, handoff, cases):
         if not handoff.binding_depths:
-            return self.task_handoff_preparation_cases(handoff.preparation, cases)
+            return self.task_handoff_preparation_cases(handoff.preparation, cases), None
         # The last depth belongs to the waiter, which can be in a different
         # scope even when there are no preparation statements in that scope.
         scoped = zip(handoff.binding_depths, (*handoff.preparation, None), strict=True)
@@ -5679,9 +5681,16 @@ class _Analyzer(TeachDiscovery):
             steps = [step for _, step in pending if step is not None]
             result = steps.pop() if steps and isinstance(steps[-1], TaskHandoffReturn) else None
             cases = self.task_handoff_preparation_cases(steps, cases)
-            if result is not None:
-                cases = self.task_handoff_bounded_paths(self.task_handoff_return_paths(result, cases))
-        return cases
+            if result is None:
+                continue
+            paths = self.task_handoff_return_paths(result, cases)
+            if isinstance(result.destination, TaskPauseCapture):
+                checked = self.task_handoff_bounded_paths(self.task_handoff_pause_capture_paths(result.destination, paths))
+                return [(branch, required) for _, branch, required in checked], {number for number, _, _ in checked}
+            destination = self.task_handoff_destination(result.destination['args'][0])
+            stores = self.task_handoff_result_store_paths(destination, result.destination, paths)
+            cases = self.task_handoff_bounded_paths(stores)
+        return cases, None
 
     def task_handoff_bounded_paths(self, paths):
         cases = list(islice(paths, MAX_SERVICE_CASES + 1))
@@ -5707,11 +5716,41 @@ class _Analyzer(TeachDiscovery):
             checked.append(((value,), branch, observed))
         for node, previous in result.expressions:
             checked = self.task_handoff_bounded_paths(self.task_handoff_result_expression_paths(node, previous, checked))
-        destination = self.task_handoff_destination(result.assignment['args'][0])
-        for (value,), branch, observed in checked:
+        return checked
+
+    def task_handoff_result_store_paths(self, destination, assignment, paths):
+        for (value,), branch, observed in paths:
             if value.constant is UNKNOWN:
                 raise _TaskOrderUnknown()
-            yield from self.task_handoff_store_paths(destination, value, result.assignment, branch, observed)
+            yield from self.task_handoff_store_paths(destination, value, assignment, branch, observed)
+
+    def checked_pause_capture(self, value):
+        if (not isinstance(value, _Value) or not value.complete or value.uninitialized
+                or type(value.constant) not in (int, float, str, bool)
+                or value.spec and value.spec[0] not in INDEX_SCALAR_TYPES):
+            raise _TaskOrderUnknown()
+        return value
+
+    def task_handoff_pause_capture_paths(self, capture, paths):
+        sampled = [((*capture.samples, self.checked_pause_capture(value)), branch, required)
+                   for (value,), branch, required in paths]
+        for term in capture.terms[len(capture.samples) + 1:]:
+            sampled = self.task_handoff_bounded_paths(self.task_handoff_pause_sample_paths(term, sampled))
+        for samples, branch, required in sampled:
+            expression = (bind_condition_samples(capture.selector, samples, self.tick),)
+            checked = self.task_guard_indices(expression, allow_samples=True)
+            for (value,), outcome, observed in self.task_handoff_expression_paths(expression, checked, [(branch, required)]):
+                if type(value.constant) is not int:
+                    raise _TaskOrderUnknown()
+                yield value.constant, outcome, observed
+
+    def task_handoff_pause_sample_paths(self, term, paths):
+        operand, = term['args']
+        for samples, branch, required in paths:
+            expression = (bind_condition_samples(operand, samples, self.tick),)
+            checked = self.task_guard_indices(expression, allow_samples=True)
+            for (value,), outcome, observed in self.task_handoff_expression_paths(expression, checked, [(branch, required)]):
+                yield (*samples, self.checked_pause_capture(value)), outcome, observed
 
     def task_handoff_result_expression_paths(self, node, previous, cases):
         if any(not value.complete or value.uninitialized or value.constant is UNKNOWN for value in previous):
@@ -5883,7 +5922,7 @@ class _Analyzer(TeachDiscovery):
             yield from self.task_handoff_loop_test_paths(node, test, paths, depth, repeat=repeat)
 
     def task_handoff_repeat_tests(self, predicate, cases):
-        captures, live = repeat_capture_parts(predicate, self.tick)
+        captures, live = split_condition_captures(predicate, self.tick)
         if not captures:
             yield predicate, cases
             return
@@ -5895,7 +5934,7 @@ class _Analyzer(TeachDiscovery):
             operand, = capture['args']
             next_paths = []
             for samples, branch, required in sampled:
-                expression = (bind_repeat_samples(operand, samples, self.tick),)
+                expression = (bind_condition_samples(operand, samples, self.tick),)
                 checked = self.task_guard_indices(expression, allow_samples=True)
                 for (value,), candidate, observed in self.task_handoff_expression_paths(
                         expression, checked, [(branch, required)]):
@@ -5906,7 +5945,7 @@ class _Analyzer(TeachDiscovery):
                         raise _TaskOrderUnknown()
             sampled = next_paths
         for samples, branch, required in sampled:
-            yield bind_repeat_samples(live, samples, self.tick), [(branch, required)]
+            yield bind_condition_samples(live, samples, self.tick), [(branch, required)]
 
     def task_handoff_loop_test_paths(self, node, predicate, cases, depth, *, repeat):
         expression = (predicate,)
@@ -5965,8 +6004,8 @@ class _Analyzer(TeachDiscovery):
         cursor = flow.paused_tasks.get(self.task_numbers[number - 1], UNKNOWN)
         return cursor is None or isinstance(cursor, _Suspension) and cursor.handoff_generation is not None
 
-    def computed_task_numbers(self, target, cases, *, private_reads=False):
-        checked = self.task_guard_indices((target,))
+    def computed_task_numbers(self, target, cases, *, private_reads=False, allow_samples=False):
+        checked = self.task_guard_indices((target,), allow_samples=allow_samples)
         if checked is None:
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
@@ -6386,12 +6425,17 @@ class _Analyzer(TeachDiscovery):
         bindings = len(self.frames)
         returning = None
         consumed_expressions = 0
+        waiting = None
         for depth in range(len(blocks) - 1, stop_depth - 1, -1):
             self.tick()
             if consumed_expressions:
                 consumed_expressions -= 1
                 continue
             frame = blocks[depth]
+            if waiting is not None:
+                if frame is waiting:
+                    yield depth, None, bindings, waiting.node
+                return
             if isinstance(frame, _TaskRoutine):
                 if not frame.returns_without_value:
                     result = self.staged_handoff_function_return(blocks, depth, stop_depth, frame, returning)
@@ -6399,6 +6443,8 @@ class _Analyzer(TeachDiscovery):
                         return
                     yield depth, None, bindings, result
                     consumed_expressions = len(result.expressions)
+                    if isinstance(result.destination, TaskPauseCapture):
+                        waiting = result.destination
                 bindings -= 1
                 returning = None
                 continue
@@ -6431,10 +6477,15 @@ class _Analyzer(TeachDiscovery):
                 return None
             expressions.append((pending.node, pending.values))
             consumer = pending.consumer
-        if (not isinstance(consumer, _TaskAssignment) or consumer.port is not None
-                or consumer.spec[0] not in INDEX_SCALAR_TYPES):
+        if isinstance(consumer, TaskPauseCapture):
+            if depth - 1 < stop_depth or blocks[depth - 1] is not consumer:
+                return None
+            destination = consumer
+        elif isinstance(consumer, _TaskAssignment) and consumer.port is None and consumer.spec[0] in INDEX_SCALAR_TYPES:
+            destination = consumer.node
+        else:
             return None
-        return TaskHandoffReturn(returning, consumer.node, tuple(expressions))
+        return TaskHandoffReturn(returning, destination, tuple(expressions))
 
     def staged_entry_at_end(self, blocks):
         # A tail procedure return only unwinds local bindings. Other frames can
@@ -6476,14 +6527,19 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         computed_preparation = handoff.computed_preparation
         if computed_preparation:
-            cases = self.task_handoff_prepared_cases(handoff, [(flow.copy(), set())])
+            cases, numbers = self.task_handoff_prepared_cases(handoff, [(flow.copy(), set())])
             self.require_task_branch_inputs(set.intersection(*(required for _, required in cases)))
             flow.take(_merge([branch for branch, _ in cases]))
+            if numbers is not None and not all(self.task_has_current_pause(number, flow) for number in numbers):
+                raise _TaskOrderUnknown()
         for depth, position, _, step in continuation:
             if step is handoff.waiter:
                 self.tick()
                 self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', step)
-                blocks[depth:] = [(blocks[depth][0], position + 1)]
+                if position is None:
+                    del blocks[depth:]
+                else:
+                    blocks[depth:] = [(blocks[depth][0], position + 1)]
                 return True
             if not computed_preparation:
                 self.statement(step, flow, False)
@@ -6559,6 +6615,9 @@ class _Analyzer(TeachDiscovery):
                 suspension = self.next_task_case(blocks, child, rules, scope, frame)
                 if suspension is not None:
                     return suspension
+                continue
+            if isinstance(frame, TaskPauseCapture):
+                self.next_task_pause_capture(blocks, child, scope, frame)
                 continue
             if isinstance(frame, _TaskRepeatCapture):
                 self.next_task_repeat_capture(blocks, child, scope, frame)
@@ -8193,10 +8252,38 @@ class _Analyzer(TeachDiscovery):
             entries.append((entry, old if old == new else UNKNOWN))
         return replace(first, entries=tuple(entries), buffer=first.buffer or last.buffer)
 
+    def start_task_pause_capture(self, blocks, node, flow):
+        target = task_pause_wait_target(node)
+        if target is not None and self.checked_entry_segment and len(self.task_roots) == 1:
+            terms, selector = split_condition_captures(target, self.tick, capture_kind='wait_eval')
+            if terms:
+                blocks.append(TaskPauseCapture(node, terms, selector))
+                return True
+        return self.observe_current_task_wait(node, flow)
+
+    def next_task_pause_capture(self, blocks, flow, scope, capture):
+        self.tick()
+        index = len(capture.samples)
+        if index < len(capture.terms):
+            operand, = capture.terms[index]['args']
+            operand = bind_condition_samples(operand, capture.samples, self.tick)
+            value = self.task_operand(operand, flow, scope, blocks, capture)
+            if value is not None:
+                self.consume_task_value(blocks, flow, capture, value)
+            return
+        if not self.track_tasks or flow.handlers or not self.teach_stable(flow):
+            raise _TaskOrderUnknown()
+        selector = bind_condition_samples(capture.selector, capture.samples, self.tick)
+        numbers = self.computed_task_numbers(selector, [(flow, set())], allow_samples=True)
+        if not all(self.task_has_current_pause(number, flow) for number in numbers):
+            raise _TaskOrderUnknown()
+        self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', capture.node)
+        blocks.pop()
+
     def start_task_statement(self, blocks, flow, scope, node, *, stage_select=False):
         self.tick()
         kind, args = node['kind'], node['args']
-        if kind == 'wait' and self.observe_current_task_wait(node, flow):
+        if kind == 'wait' and self.start_task_pause_capture(blocks, node, flow):
             return
         if kind == 'call':
             builtin = args[0]
@@ -11475,6 +11562,9 @@ class _Analyzer(TeachDiscovery):
             loc = _Location('local', consumer.owner, name, spec=value.spec, root_spec=value.spec)
             self.write(loc, value, flow, consumer.node, shaped_record=True)
             blocks[-1] = replace(consumer, bindings=(*consumer.bindings, loc))
+        elif isinstance(consumer, TaskPauseCapture):
+            sample = self.checked_pause_capture(value)
+            blocks[-1] = replace(consumer, samples=(*consumer.samples, sample))
         elif isinstance(consumer, _TaskRepeatCapture):
             term = consumer.terms[len(consumer.samples)]
             if consumer.require_known_scalar and (not isinstance(value, _Value) or value.constant is UNKNOWN):
@@ -11782,7 +11872,7 @@ class _Analyzer(TeachDiscovery):
 
         predicate = node['args'][0]
         if kind == 'repeat' and iterations == 1 and loop.repeat_predicate is None:
-            terms, live = repeat_capture_parts(predicate, self.tick)
+            terms, live = split_condition_captures(predicate, self.tick)
             checked_selector = bool(terms and self.task_predicate_call(blocks, file_only=True) is not None)
             if not checked_selector and scope.operand(predicate):
                 cached = self.sample_condition_inputs(predicate, flow, True, ('repeat_eval',))
@@ -11804,13 +11894,13 @@ class _Analyzer(TeachDiscovery):
         self.tick()
         index = len(capture.samples)
         if index == len(capture.terms):
-            live = bind_repeat_samples(capture.predicate, capture.samples, self.tick)
+            live = bind_condition_samples(capture.predicate, capture.samples, self.tick)
             blocks.pop()
             blocks[-1] = replace(blocks[-1], repeat_predicate=live, staged_repeat_test=True)
             return
         term = capture.terms[index]
         operand, = term['args']
-        operand = bind_repeat_samples(operand, capture.samples, self.tick)
+        operand = bind_condition_samples(operand, capture.samples, self.tick)
         capture_type = term.get('capture_type')
         if capture_type == 'FILE' or term.get('capture_file'):
             self.start_task_file_operand(blocks, flow, scope, operand, capture)

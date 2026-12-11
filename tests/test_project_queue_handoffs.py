@@ -1232,6 +1232,99 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 report = doc['inputs']['template']['discovery']
                 self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
 
+    def captured_pause_wait(self, *, linked, request, selector, result):
+        task_number = 3 if linked else 2
+        function = ('ROUTINE task_number(edit,visits:INTEGER):INTEGER VAR status:INTEGER BEGIN '
+                    f'{request} visits=visits+1 edit=edit+1 RETURN {result} END task_number')
+        side_effect = 'ROUTINE revise:INTEGER BEGIN calls=calls+1 RETURN 0 END revise'
+        if linked:
+            library = self.module('LIB', declarations='VAR n:INTEGER', routines=function)
+            function = 'ROUTINE task_number(edit,visits:INTEGER):INTEGER FROM LIB'
+        launch = '' if 'RUN_TASK' in request else (
+            f"RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[{task_number}] before=published "
+        )
+        main = self.module(
+            'MAIN', f'slot=1 calls=0 bias=1 {launch}WAIT FOR PAUSE PROGRAM[{selector}] after=published '
+                    "IF (after<>42) OR (calls<>1) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR slot,calls,bias,s,before,after,bad,unused,published:INTEGER',
+            f'{function} {side_effect}',
+        )
+        first = '' if 'RUN_TASK' in request else "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+        child = self.module(
+            'CHILD', first + "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER',
+        )
+        return [main, library, child] if linked else [main, child]
+
+    def test_eval_in_pause_wait_launches_or_resumes_once(self):
+        named_resume = "CONT_TASK('CHILD',status)"
+        cases = (
+            ('launch', False, "RUN_TASK('CHILD',0,FALSE,FALSE,0,status)", 'EVAL(task_number(slot,calls))', 2),
+            ('ordered', False, named_resume, 'EVAL(slot)+EVAL(task_number(slot,calls))-EVAL(slot)', 3),
+            ('shared-prefix', False, named_resume, 'EVAL(published)+EVAL(task_number(slot,calls))-21', 2),
+            ('nested', True, 'CONTINUE PROGRAM[3]', 'EVAL(EVAL(task_number(slot,calls))+1)', 2),
+            ('live-offset', True, named_resume, 'EVAL(task_number(slot,calls))+bias', 2),
+            ('capture-expression', False, named_resume, 'EVAL(slot+task_number(slot,calls)-slot+1)', 2),
+        )
+        for label, linked, request, selector, returned in cases:
+            with self.subTest(label=label):
+                modules = self.captured_pause_wait(linked=linked, request=request, selector=selector, result=returned)
+                target = self.folder / f'captured-wait-{label}.run.json'
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                pairs = 1 if label == 'launch' else 2
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * pairs)
+                self.assertEqual(report['inputs'], [])
+                waits = [row['location'] for row in report['unresolved'] if row['code'] == 'task-wait']
+                self.assertEqual([(site['program'], site['routine']) for site in waits], [('MAIN', None)] * pairs)
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['CALLS'], values['AFTER']), (2, 1, 42))
+                if pairs == 2:
+                    self.assertEqual(values['BEFORE'], 21)
+
+    def test_effectful_or_unproved_pause_wait_selectors_stay_unresolved(self):
+        cases = (
+            ('live-call', 'task_number(slot,calls)', 2),
+            ('wrong-number', 'EVAL(task_number(slot,calls))', 1),
+            ('shared-capture', 'EVAL(task_number(slot,calls))+EVAL(published)-21', 2),
+            ('shared-live', 'EVAL(task_number(slot,calls))+published-21', 2),
+            ('second-effect', 'EVAL(task_number(slot,calls))+EVAL(revise())', 2),
+            ('bad-capture', 'EVAL(task_number(slot,calls))+EVAL(1 DIV (bias-1))', 2),
+        )
+        for label, selector, returned in cases:
+            with self.subTest(label=label):
+                modules = self.captured_pause_wait(
+                    linked=False, request="CONT_TASK('CHILD',status)", selector=selector, result=returned,
+                )
+                target = self.folder / f'unproved-captured-wait-{label}.run.json'
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
+    def test_eval_launches_a_parked_child_before_shared_preparation(self):
+        main = self.module(
+            'MAIN', "published=0 WAIT FOR PAUSE PROGRAM[EVAL(park_child())] parked=(published=0) "
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] after=published "
+                    "IF NOT parked THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR parked:BOOLEAN published,mailbox,after,bad,unused,s:INTEGER',
+            "ROUTINE park_child:INTEGER VAR st:INTEGER BEGIN RUN_TASK('CHILD',0,TRUE,FALSE,0,st) mailbox=42 RETURN 2 END park_child",
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','mailbox',message,s) SET_VAR(e,'MAIN','published',message,s) PAUSE",
+            'VAR e,s,message:INTEGER',
+        )
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['PARKED'], values['AFTER']), (True, 42))
+
     def routine_member_counter_handoff(self, *, linked, actual, resume, invocation='invoke()'):
         owner = 'LIB' if linked else 'MAIN'
         selector = 'out+1' if linked else 'out'
