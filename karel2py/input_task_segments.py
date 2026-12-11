@@ -49,11 +49,15 @@ class TaskHandoff:
     preparation: tuple = ()
     selector: dict | None = None
     reached: bool = False
+    # Scope depth at each preparation statement and at the final wait.
+    binding_depths: tuple[int, ...] = ()
+    parked_at_entry: bool = False
 
     @property
     def computed_preparation(self):
-        return any(step['kind'] != 'assign' or step['args'][0]['kind'] != 'name'
-                   or task_scalar_operand(step['args'][1]) is None for step in self.preparation)
+        return bool(self.binding_depths) or any(
+            step['kind'] != 'assign' or step['args'][0]['kind'] != 'name'
+            or task_scalar_operand(step['args'][1]) is None for step in self.preparation)
 
 
 def _ungroup(node):
@@ -75,7 +79,7 @@ def task_pause_wait_target(node):
     return condition['args'][0] if condition['kind'] == 'wait_pause' else None
 
 
-def task_handoff_window(node, following, *, terminal_entry, tick):
+def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=0):
     """Find an enclosing pause wait after candidate caller preparation."""
     args = node['args']
     if node['kind'] == 'call' and args[0]['kind'] == 'call' and args[0]['value'] in ('RUN_TASK', 'CONT_TASK'):
@@ -85,13 +89,16 @@ def task_handoff_window(node, following, *, terminal_entry, tick):
     else:
         return None
 
-    preparation = []
-    for step in following:
+    preparation, depths = [], []
+    for step, depth in following:
         tick()
         kind = step['kind']
         if kind == 'wait':
             selector = task_pause_wait_target(step)
-            return TaskHandoff(request, step, tuple(preparation), selector) if selector is not None else None
+            if selector is None:
+                return None
+            scoped = (*depths, depth) if depth != binding_depth else ()
+            return TaskHandoff(request, step, tuple(preparation), selector, binding_depths=scoped)
         if kind == 'assign':
             if (step.get('geometry_assignment') or step.get('path_assignment_type')
                     or step['args'][0]['kind'] not in ('name', 'field', 'index', 'group')):
@@ -99,6 +106,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick):
         elif kind not in ('if', 'select') and kind not in STRUCTURED_LOOPS:
             return None
         preparation.append(step)
+        depths.append(depth)
     return TaskHandoff(request) if terminal_entry and not preparation else None
 
 

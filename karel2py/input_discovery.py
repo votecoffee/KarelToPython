@@ -587,6 +587,10 @@ class _TaskRoutine:
     result: _Value | _TaskQueueValue | None = None
     return_cases: list | None = None
 
+    @property
+    def returns_without_value(self):
+        return self.consumer is None and self.return_cases is None and self.frame['result'] is None
+
 
 @dataclass(frozen=True)
 class _PausedTaskPath:
@@ -5626,9 +5630,15 @@ class _Analyzer(TeachDiscovery):
         if projected is not None and status is not None:
             self.write(status, _Value(), projected, handoff.request)
         if computed_preparation:
-            cases = self.task_handoff_preparation_cases(handoff.preparation, [(projected, set())])
-            numbers = self.computed_task_numbers(handoff.selector, cases, private_reads=not parked_entry)
-            return next(iter(numbers)) if len(numbers) == 1 else UNKNOWN
+            plan, frames = self.plan, self.frames
+            if handoff.binding_depths:
+                self.frames = frames.copy()
+            try:
+                cases = self.task_handoff_prepared_cases(handoff, [(projected, set())])
+                numbers = self.computed_task_numbers(handoff.selector, cases, private_reads=not parked_entry)
+                return next(iter(numbers)) if len(numbers) == 1 else UNKNOWN
+            finally:
+                self.plan, self.frames = plan, frames
         for step in handoff.preparation:
             self.tick()
             target, source = step['args']
@@ -5652,6 +5662,23 @@ class _Analyzer(TeachDiscovery):
             return next(iter(numbers)) if len(numbers) == 1 else UNKNOWN
         safe, number = self.task_handoff_value(selector, flow, assigned)
         return number if safe else UNKNOWN
+
+    def task_handoff_prepared_cases(self, handoff, cases):
+        if not handoff.binding_depths:
+            return self.task_handoff_preparation_cases(handoff.preparation, cases)
+        # The last depth belongs to the waiter, which can be in a different
+        # scope even when there are no preparation statements in that scope.
+        scoped = zip(handoff.binding_depths, (*handoff.preparation, None), strict=True)
+        for depth, pending in groupby(scoped, key=lambda item: item[0]):
+            while len(self.frames) > depth:
+                owner = self.frames.pop()['owner']
+                for branch, _ in cases:
+                    self.tick()
+                    self.clear_routine_storage(branch, owner)
+            self.plan = self.task_frame_plan()
+            steps = (step for _, step in pending if step is not None)
+            cases = self.task_handoff_preparation_cases(steps, cases)
+        return cases
 
     def task_handoff_preparation_cases(self, steps, cases, *, depth=0):
         if depth >= MAX_CALL_DEPTH:
@@ -5922,9 +5949,9 @@ class _Analyzer(TeachDiscovery):
                                                or status.kind not in ('variable', 'local', 'created-variable'))):
             return None
         shared = self.shared_named_storage()
-        if shared.active:
-            if status is not None and shared.shares_cell(status.key):
-                return None
+        if status is not None and shared.shares_cell(status.key):
+            return None
+        if shared.active and not handoff.binding_depths:
             for step in handoff.preparation:
                 self.tick()
                 if step['kind'] != 'assign':
@@ -5939,7 +5966,8 @@ class _Analyzer(TeachDiscovery):
             return handoff
         # The running child can change shared storage between wait samples.
         selector = task_scalar_operand(handoff.selector)
-        if shared.active and not parked_entry and selector is not None and selector['kind'] == 'name':
+        if (shared.active and not handoff.binding_depths and not parked_entry
+                and selector is not None and selector['kind'] == 'name'):
             location = self.task_handoff_slot(selector)
             if location is not None and shared.shares_cell(location.key):
                 return None
@@ -5963,7 +5991,14 @@ class _Analyzer(TeachDiscovery):
                            and type(pause) is bool and motion is False and type(mask) is int and mask == 0)
         fresh = checked_request and name not in flow.requested_tasks
         parked_entry = fresh and pause and plan.get('entry_checkpoint') is True
-        handoff = self.matching_task_handoff(node, name, flow, status, parked_entry=parked_entry)
+        pending = self.task_handoff
+        if parked_entry and pending is not None and pending.request is node and pending.binding_depths:
+            # Let ordinary caller execution reach the wait. The parked child
+            # cannot observe shared writes while those procedures return.
+            pending.parked_at_entry = True
+            handoff = None
+        else:
+            handoff = self.matching_task_handoff(node, name, flow, status, parked_entry=parked_entry)
         if self.checked_entry_segment and handoff is None and not parked_entry:
             raise _TaskOrderUnknown()
         flow.requested_tasks.add(name)
@@ -6302,16 +6337,27 @@ class _Analyzer(TeachDiscovery):
         return self.linked_plans[owner]
 
     def staged_handoff_steps(self, blocks, stop_depth):
+        bindings = len(self.frames)
+        returning = False
         for depth in range(len(blocks) - 1, stop_depth - 1, -1):
+            self.tick()
             frame = blocks[depth]
-            # Leave loop iteration, routine return, and USING cleanup to their
-            # own frames. An alternative cannot advance its common caller.
+            if isinstance(frame, _TaskRoutine) and frame.returns_without_value:
+                bindings -= 1
+                returning = False
+                continue
+            # A loop, a function result, or USING cleanup can still do work.
             if not isinstance(frame, tuple):
                 return
-            self.tick()
+            if returning:
+                continue
             body, index = frame
             for position in range(index, len(body)):
-                yield depth, body, position
+                step = body[position]
+                if bindings and step['kind'] == 'return' and step['args'] == [None]:
+                    returning = True
+                    break
+                yield depth, body, position, bindings
 
     def staged_entry_at_end(self, blocks):
         # A tail procedure return only unwinds local bindings. Other frames can
@@ -6322,8 +6368,7 @@ class _Analyzer(TeachDiscovery):
                 body, index = frame
                 if index != len(body):
                     return False
-            elif (not isinstance(frame, _TaskRoutine) or frame.consumer is not None
-                  or frame.return_cases is not None or frame.frame['result'] is not None):
+            elif not isinstance(frame, _TaskRoutine) or not frame.returns_without_value:
                 return False
         return True
 
@@ -6335,8 +6380,9 @@ class _Analyzer(TeachDiscovery):
                 return False
         terminal_entry = index + 1 == len(body) and not stop_depth and self.staged_entry_at_end(blocks)
         preview, continuation = tee(self.staged_handoff_steps(blocks, stop_depth))
-        following = (pending[position] for _, pending, position in preview)
-        handoff = task_handoff_window(node, following, terminal_entry=terminal_entry, tick=self.tick)
+        following = ((pending[position], bindings) for _, pending, position, bindings in preview)
+        handoff = task_handoff_window(node, following, terminal_entry=terminal_entry, tick=self.tick,
+                                      binding_depth=len(self.frames))
         if handoff is None:
             return False
         previous = self.task_handoff
@@ -6347,16 +6393,16 @@ class _Analyzer(TeachDiscovery):
             self.task_handoff = previous
         if flow.opaque or flow.task_order_unknown:
             raise _TaskOrderUnknown()
-        if handoff.waiter is None:
+        if handoff.waiter is None or handoff.parked_at_entry:
             return True
         if not handoff.reached:
             raise _TaskOrderUnknown()
         computed_preparation = handoff.computed_preparation
         if computed_preparation:
-            cases = self.task_handoff_preparation_cases(handoff.preparation, [(flow.copy(), set())])
+            cases = self.task_handoff_prepared_cases(handoff, [(flow.copy(), set())])
             self.require_task_branch_inputs(set.intersection(*(required for _, required in cases)))
             flow.take(_merge([branch for branch, _ in cases]))
-        for depth, pending, position in continuation:
+        for depth, pending, position, _ in continuation:
             step = pending[position]
             if step is handoff.waiter:
                 self.tick()
@@ -12133,7 +12179,7 @@ class _Analyzer(TeachDiscovery):
             handoff = None
             if self.track_tasks and len(self.task_roots) == 1:
                 terminal_entry = not self.frames and body is self.plan['body']
-                following = (body[position] for position in range(index + 1, len(body)))
+                following = ((body[position], 0) for position in range(index + 1, len(body)))
                 handoff = task_handoff_window(node, following, terminal_entry=terminal_entry, tick=self.tick)
             guard = self.find_open_guard(body, index, flow)
             previous_handoff, previous_guard = self.task_handoff, self.open_guard

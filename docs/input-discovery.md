@@ -109,15 +109,20 @@ test would short-circuit. It retains each path's samples for the rest of that
 activation, including samples used in subscripts. Aggregate captures, shared
 reads, and captures whose value or effects cannot be proved keep the handoff
 unresolved.
-For a child running toward an in-body pause, shared accesses, unsupported
-actions, or a request and wait separated by a loop or routine exit require
-review. Within a checked local or linked procedure, preparation can write
-the wait number through a parameter backed by a private scalar, array cell,
-or record field. A final resume inside nested procedures can follow a
-checked child to completion when the remaining caller frames only return.
-With caller work still pending, an unsynchronized resume requires review.
-Queue value assignments and by-value routine calls after the wait use the
-published state. Later waits can observe the
+For a child running toward an in-body pause, shared accesses or unsupported
+actions between the request and wait require review. A launch or resume
+inside a checked local or linked procedure can synchronize with a wait
+in a caller after one or more procedure returns. Discovery checks preparation
+in each procedure's own scope and preserves writes through parameters
+backed by private scalars, array cells, or record fields. Falling through
+the end of a procedure and an explicit `RETURN` without a value are supported.
+The proof stops at any pending function result, loop iteration or cleanup, or
+`USING` cleanup before it reaches the wait. A child launched already paused
+stays parked while the procedures return and the caller prepares the wait.
+A final resume inside nested procedures can follow a checked child to
+completion when the remaining caller frames only return. An unsynchronized
+resume with caller work still pending requires review. Queue value assignments
+and by-value routine calls after the wait use the published state. Later waits can observe the
 same synchronized in-body pause without advancing the continuation or its
 FILE cursor. A later numbered wait can use finite scalar choices or a checked
 expression, including arithmetic, array lookups, and read-only local or

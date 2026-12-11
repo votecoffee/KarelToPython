@@ -391,7 +391,7 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
         cases = (
             ('editable', f'IF choose THEN {launch} ENDIF ', '', 2),
             ('loop', f'FOR i=1 TO 1 DO {launch} ENDFOR ', '', 2),
-            ('routine', 'launch_child ', f'ROUTINE launch_child BEGIN {launch} END launch_child', 2),
+            ('routine-effect', 'launch_child ', f'ROUTINE launch_child BEGIN {launch} DELAY 1 END launch_child', 2),
             ('shared-write', f'IF TRUE THEN {launch} ENDIF mailbox=9 ', '', 2),
             ('shared-read', f'IF TRUE THEN {launch} ENDIF snapshot=mailbox ', '', 2),
             ('wrong-number', f'IF TRUE THEN {launch} ENDIF ', '', 1),
@@ -418,10 +418,12 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             'VAR origin:QUEUE_TYPE backing:ARRAY[1] OF INTEGER e,s,key,payload:INTEGER',
         )
         launch = "RUN_TASK('CHILD',0,TRUE,FALSE,0,s) "
+        library = self.module('LIB', routines=f'ROUTINE park_child VAR s:INTEGER BEGIN {launch}END park_child')
         cases = (
             ('if', f"IF choose THEN {launch}ELSE {launch}ENDIF ", ''),
             ('select', f"SELECT TRUE OF CASE(choose): {launch}ELSE: {launch}ENDSELECT ", ''),
             ('routine', 'park_child ', f'ROUTINE park_child BEGIN {launch}END park_child'),
+            ('linked', 'park_child ', 'ROUTINE park_child FROM LIB'),
         )
         for label, body, routines in cases:
             main = self.module(
@@ -431,17 +433,19 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 'VAR choose,parked:BOOLEAN published,copied:QUEUE_TYPE e,s,mailbox,target,bad,unused:INTEGER',
                 routines,
             )
-            for choose in (False, True) if label != 'routine' else (True,):
+            editable = label in ('if', 'select')
+            for choose in (False, True) if editable else (True,):
                 with self.subTest(label=label, choose=choose):
                     target = self.folder / f'common-parked-wait-{label}-{choose}.run.json'
-                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    modules = [main, child, library] if label == 'linked' else [main, child]
+                    doc = create_project_document(modules, target, entry='MAIN', discover=True, context={
                         'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
                     })
                     report = doc['inputs']['template']['discovery']
                     codes = [row['code'] for row in report['unresolved']]
                     self.assertEqual(set(codes), {'task-scheduling', 'task-wait', 'task-continuation'})
                     self.assertEqual(codes.count('task-wait'), 3)
-                    self.assertEqual([row['path'] for row in report['inputs']], [] if label == 'routine' else ['CHOOSE'])
+                    self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'] if editable else [])
                     result = runner.run_document(target)['results']
                     self.assertEqual(result['status'], 'completed', result['error'])
                     values = result['programs']['MAIN']['values']
@@ -1030,6 +1034,97 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                         picked = 0 if choose else 1
                         self.assertEqual(values['BOXES'][picked][1]['TALLY'], {'uninitialized': True})
                         self.assertEqual(values['BOXES'][1 - picked][1]['TALLY'], 76 - int(not choose))
+
+    def procedure_return_handoff(self, *, linked, request, actual='pending',
+                                 preparation='number=pending+offset ', release=None, selector='number'):
+        task_number = 3 if linked else 2
+        if release is None:
+            release = f'offset={task_number - 1} {request} out=offset '
+        routine = f'ROUTINE release_child(out:INTEGER) VAR offset,st:INTEGER BEGIN {release} END release_child'
+        wrapper = ('ROUTINE relay(out:INTEGER) VAR offset:INTEGER BEGIN '
+                   'offset=7 release_child(out) out=out+offset-7 END relay')
+        prefix = '' if 'RUN_TASK' in request else (
+            f"RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[{task_number}] before=published "
+        )
+        call = f'relay({actual})'
+        body = ("offset=1 pending=11 box.selected=11 " + prefix
+                + f"{call} {preparation}WAIT FOR PAUSE PROGRAM[{selector}] after=published "
+                + "IF after<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)")
+        if linked:
+            library = self.module('LIB', declarations='VAR n:INTEGER', routines=routine)
+            routine = 'ROUTINE release_child(out:INTEGER) FROM LIB'
+        main = self.module(
+            'MAIN', body,
+            'TYPE box_t=STRUCTURE selected:INTEGER ENDSTRUCTURE '
+            'VAR box:box_t offset,pending,number,published,s,before,after,bad,unused,count:INTEGER choose:BOOLEAN',
+            f'{routine} {wrapper}',
+        )
+        first = '' if 'RUN_TASK' in request else "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+        child = self.module(
+            'CHILD', first + "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER',
+        )
+        return [main, library, child] if linked else [main, child]
+
+    def test_task_handoff_waits_after_local_and_linked_procedure_returns(self):
+        cases = (
+            ('launch-local', False, "RUN_TASK('CHILD',0,FALSE,FALSE,0,st)", 'pending', 'number=pending+offset '),
+            ('resume-local', False, "CONT_TASK('CHILD',st)", 'pending', 'number=pending+offset '),
+            ('resume-return', False, "CONT_TASK('CHILD',st)", 'pending', 'number=pending+offset '),
+            ('resume-direct', False, "CONT_TASK('CHILD',st)", 'pending', ''),
+            ('resume-linked', True, 'CONTINUE PROGRAM[offset+1]', 'box.selected',
+             'FOR count=1 TO 1 DO number=box.selected+offset ENDFOR '),
+            ('launch-linked', True, "RUN_TASK('CHILD',0,FALSE,FALSE,0,st)", 'box.selected',
+             'IF choose THEN number=box.selected+offset ELSE number=2+offset ENDIF '),
+        )
+        for label, linked, request, actual, preparation in cases:
+            for choose in (False, True) if label == 'launch-linked' else (False,):
+                with self.subTest(label=label, choose=choose):
+                    release = (f'offset=1 IF TRUE THEN {request} out=offset RETURN ENDIF published=0 '
+                               if label == 'resume-return' else None)
+                    modules = self.procedure_return_handoff(
+                        linked=linked, request=request, actual=actual, preparation=preparation,
+                        release=release, selector='2' if label == 'resume-direct' else 'number',
+                    )
+                    target = self.folder / f'caller-wait-{label}-{choose}.run.json'
+                    doc = create_project_document(modules, target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    pairs = 2 if label.startswith('resume') else 1
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * pairs)
+                    self.assertEqual([(row['program'], row['path'], row['certainty']) for row in report['inputs']],
+                                     [('MAIN', 'CHOOSE', 'required')] if label == 'launch-linked' else [])
+                    waits = [row['location'] for row in report['unresolved'] if row['code'] == 'task-wait']
+                    self.assertEqual([(site['program'], site['routine']) for site in waits], [('MAIN', None)] * pairs)
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['OFFSET'], values['AFTER']), (1, 42))
+                    if label != 'resume-direct':
+                        self.assertEqual(values['NUMBER'], 3 if linked else 2)
+                    if pairs == 2:
+                        self.assertEqual(values['BEFORE'], 21)
+
+    def test_task_handoff_keeps_unproved_procedure_return_waits_unresolved(self):
+        request = "CONT_TASK('CHILD',st)"
+        cases = (
+            ('shared-read', True, 'number=published+offset ', None),
+            ('callee-only-number', False, 'number=1 ', 'offset=2 ' + request + ' out=offset '),
+            ('request-status', True, 'number=pending+offset ', 'offset=2 ' + request + ' out=st+offset '),
+            ('shared-write', False, 'published=42 number=pending+offset ', None),
+            ('loop-return', False, 'number=pending+offset ',
+             "offset=1 FOR st=1 TO 2 DO CONT_TASK('CHILD',offset) out=1 RETURN ENDFOR "),
+        )
+        for label, linked, preparation, release in cases:
+            with self.subTest(label=label):
+                modules = self.procedure_return_handoff(
+                    linked=linked, request=request, preparation=preparation, release=release,
+                )
+                target = self.folder / f'unproved-caller-wait-{label}.run.json'
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
 
     def routine_member_counter_handoff(self, *, linked, actual, resume, invocation='invoke()'):
         owner = 'LIB' if linked else 'MAIN'

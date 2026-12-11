@@ -127,8 +127,11 @@ body and retains them for that activation. Aggregate or unproved captures,
 shared storage accesses, and loops beyond the iteration budget still require
 review. Preparation inside checked local and linked procedures can set the
 wait number through a writable parameter bound to ordinary private storage.
-A terminal resume can complete through nested procedure returns. A resume
-followed by caller statements still needs a checked synchronization boundary.
+A caller's wait can synchronize a launch or resume in a local or linked
+procedure after implicit or explicit procedure returns. Discovery checks
+preparation on both sides of each return in its original scope. Pending
+function results, loop cleanup, and USING cleanup still block that proof.
+A terminal resume can also complete through nested procedure returns.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.
