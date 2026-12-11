@@ -37,7 +37,7 @@ from .input_position_values import (
 from .input_named_task_values import collection_prefix_container, task_named_storage_addresses
 from .input_task_segments import (
     BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, NAMED_VARIABLE_CALLS, REGISTER_SERVICES,
-    STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES,
+    STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_ROUTINE_VALUES, TaskHandoffReturn,
     bank_call_plan, bank_task_plan, bind_repeat_samples, bounded_child,
     checked_file_index_expression,
     explicit_pause, file_selector_result, file_task_signature, file_task_storage,
@@ -5676,9 +5676,54 @@ class _Analyzer(TeachDiscovery):
                     self.tick()
                     self.clear_routine_storage(branch, owner)
             self.plan = self.task_frame_plan()
-            steps = (step for _, step in pending if step is not None)
+            steps = [step for _, step in pending if step is not None]
+            result = steps.pop() if steps and isinstance(steps[-1], TaskHandoffReturn) else None
             cases = self.task_handoff_preparation_cases(steps, cases)
+            if result is not None:
+                cases = self.task_handoff_bounded_paths(self.task_handoff_return_paths(result, cases))
         return cases
+
+    def task_handoff_bounded_paths(self, paths):
+        cases = list(islice(paths, MAX_SERVICE_CASES + 1))
+        if not cases or len(cases) > MAX_SERVICE_CASES:
+            raise _TaskOrderUnknown()
+        return cases
+
+    def task_handoff_return_paths(self, result, cases):
+        operand, = result.statement['args']
+        expressions = (operand,)
+        # Capture the result in the callee, then resolve the assignment target
+        # in the caller. A parameter write can change a destination subscript.
+        paths = self.task_handoff_expression_paths(expressions, self.task_guard_indices(expressions), cases)
+        captured = self.task_handoff_bounded_paths(paths)
+        frame = self.frames.pop()
+        self.plan = self.task_frame_plan()
+        checked = []
+        for (value,), branch, observed in captured:
+            if value.constant is UNKNOWN:
+                raise _TaskOrderUnknown()
+            value = self.checked_task_scalar(frame['result'], value, result.statement, result=True)
+            self.clear_routine_storage(branch, frame['owner'])
+            checked.append(((value,), branch, observed))
+        for node, previous in result.expressions:
+            checked = self.task_handoff_bounded_paths(self.task_handoff_result_expression_paths(node, previous, checked))
+        destination = self.task_handoff_destination(result.assignment['args'][0])
+        for (value,), branch, observed in checked:
+            if value.constant is UNKNOWN:
+                raise _TaskOrderUnknown()
+            yield from self.task_handoff_store_paths(destination, value, result.assignment, branch, observed)
+
+    def task_handoff_result_expression_paths(self, node, previous, cases):
+        if any(not value.complete or value.uninitialized or value.constant is UNKNOWN for value in previous):
+            raise _TaskOrderUnknown()
+        for (value,), branch, observed in cases:
+            samples = [
+                dict(operand, kind='wait_sample', value=captured, args=[])
+                for operand, captured in zip(node['args'], (*previous, value))
+            ]
+            expression = (dict(node, args=[*samples, *node['args'][len(samples):]]),)
+            checked = self.task_guard_indices(expression, allow_samples=True)
+            yield from self.task_handoff_expression_paths(expression, checked, [(branch, observed)])
 
     def task_handoff_preparation_cases(self, steps, cases, *, depth=0):
         if depth >= MAX_CALL_DEPTH:
@@ -5695,9 +5740,7 @@ class _Analyzer(TeachDiscovery):
                 paths = self.task_handoff_loop_paths(step, cases, depth)
             else:
                 raise _TaskOrderUnknown()
-            cases = list(islice(paths, MAX_SERVICE_CASES + 1))
-            if not cases or len(cases) > MAX_SERVICE_CASES:
-                raise _TaskOrderUnknown()
+            cases = self.task_handoff_bounded_paths(paths)
         return cases
 
     def task_handoff_destination(self, target):
@@ -5742,11 +5785,14 @@ class _Analyzer(TeachDiscovery):
                 if not value.complete:
                     raise _TaskOrderUnknown()
                 # KAREL evaluates the source before the destination subscripts.
-                for location, selected, inputs in self.task_handoff_destination_paths(destination, candidate, observed):
-                    stored = self.checked_task_scalar(location.spec, value, step)
-                    target_flow = selected.copy()
-                    self.write(location, stored, target_flow, step)
-                    yield target_flow, inputs
+                yield from self.task_handoff_store_paths(destination, value, step, candidate, observed)
+
+    def task_handoff_store_paths(self, destination, value, step, branch, required):
+        for location, selected, inputs in self.task_handoff_destination_paths(destination, branch, required):
+            stored = self.checked_task_scalar(location.spec, value, step)
+            target_flow = selected.copy()
+            self.write(location, stored, target_flow, step)
+            yield target_flow, inputs
 
     def task_handoff_expression_paths(self, expressions, checked, cases):
         if checked is None:
@@ -6338,26 +6384,57 @@ class _Analyzer(TeachDiscovery):
 
     def staged_handoff_steps(self, blocks, stop_depth):
         bindings = len(self.frames)
-        returning = False
+        returning = None
+        consumed_expressions = 0
         for depth in range(len(blocks) - 1, stop_depth - 1, -1):
             self.tick()
-            frame = blocks[depth]
-            if isinstance(frame, _TaskRoutine) and frame.returns_without_value:
-                bindings -= 1
-                returning = False
+            if consumed_expressions:
+                consumed_expressions -= 1
                 continue
-            # A loop, a function result, or USING cleanup can still do work.
+            frame = blocks[depth]
+            if isinstance(frame, _TaskRoutine):
+                if not frame.returns_without_value:
+                    result = self.staged_handoff_function_return(blocks, depth, stop_depth, frame, returning)
+                    if result is None:
+                        return
+                    yield depth, None, bindings, result
+                    consumed_expressions = len(result.expressions)
+                bindings -= 1
+                returning = None
+                continue
+            # Other pending operands and cleanup frames can still do work.
             if not isinstance(frame, tuple):
                 return
-            if returning:
+            if returning is not None:
                 continue
             body, index = frame
             for position in range(index, len(body)):
                 step = body[position]
-                if bindings and step['kind'] == 'return' and step['args'] == [None]:
-                    returning = True
+                if bindings and step['kind'] == 'return':
+                    returning = step
                     break
-                yield depth, body, position, bindings
+                yield depth, position, bindings, step
+
+    def staged_handoff_function_return(self, blocks, depth, stop_depth, frame, returning):
+        consumer, spec = frame.consumer, frame.frame['result']
+        if (returning is None or returning['args'] == [None] or frame.return_cases is not None
+                or not spec or spec[0] not in INDEX_SCALAR_TYPES):
+            return None
+        expressions = []
+        while isinstance(consumer, _TaskExpression):
+            depth -= 1
+            if depth < stop_depth:
+                return None
+            pending = blocks[depth]
+            if (not isinstance(pending, _TaskExpression) or pending.node is not consumer.node
+                    or pending.result_cases is not None or len(pending.values) >= len(pending.node['args'])):
+                return None
+            expressions.append((pending.node, pending.values))
+            consumer = pending.consumer
+        if (not isinstance(consumer, _TaskAssignment) or consumer.port is not None
+                or consumer.spec[0] not in INDEX_SCALAR_TYPES):
+            return None
+        return TaskHandoffReturn(returning, consumer.node, tuple(expressions))
 
     def staged_entry_at_end(self, blocks):
         # A tail procedure return only unwinds local bindings. Other frames can
@@ -6380,7 +6457,7 @@ class _Analyzer(TeachDiscovery):
                 return False
         terminal_entry = index + 1 == len(body) and not stop_depth and self.staged_entry_at_end(blocks)
         preview, continuation = tee(self.staged_handoff_steps(blocks, stop_depth))
-        following = ((pending[position], bindings) for _, pending, position, bindings in preview)
+        following = ((step, bindings) for _, _, bindings, step in preview)
         handoff = task_handoff_window(node, following, terminal_entry=terminal_entry, tick=self.tick,
                                       binding_depth=len(self.frames))
         if handoff is None:
@@ -6402,12 +6479,11 @@ class _Analyzer(TeachDiscovery):
             cases = self.task_handoff_prepared_cases(handoff, [(flow.copy(), set())])
             self.require_task_branch_inputs(set.intersection(*(required for _, required in cases)))
             flow.take(_merge([branch for branch, _ in cases]))
-        for depth, pending, position, _ in continuation:
-            step = pending[position]
+        for depth, position, _, step in continuation:
             if step is handoff.waiter:
                 self.tick()
                 self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', step)
-                blocks[depth:] = [(pending, position + 1)]
+                blocks[depth:] = [(blocks[depth][0], position + 1)]
                 return True
             if not computed_preparation:
                 self.statement(step, flow, False)

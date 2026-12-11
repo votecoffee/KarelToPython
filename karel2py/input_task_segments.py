@@ -42,6 +42,13 @@ _NAMED_FILE_CONTINUATION_STEPS = STRUCTURED_LOOPS | _FILE_RECEIVER_STATEMENTS | 
 _REPEAT_SAMPLE = object()
 
 
+@dataclass(frozen=True)
+class TaskHandoffReturn:
+    statement: dict
+    assignment: dict
+    expressions: tuple[tuple[dict, tuple[Value, ...]], ...] = ()
+
+
 @dataclass
 class TaskHandoff:
     request: dict
@@ -92,7 +99,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
     preparation, depths = [], []
     for step, depth in following:
         tick()
-        kind = step['kind']
+        kind = None if isinstance(step, TaskHandoffReturn) else step['kind']
         if kind == 'wait':
             selector = task_pause_wait_target(step)
             if selector is None:
@@ -103,7 +110,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
             if (step.get('geometry_assignment') or step.get('path_assignment_type')
                     or step['args'][0]['kind'] not in ('name', 'field', 'index', 'group')):
                 return None
-        elif kind not in ('if', 'select') and kind not in STRUCTURED_LOOPS:
+        elif kind is not None and kind not in ('if', 'select') and kind not in STRUCTURED_LOOPS:
             return None
         preparation.append(step)
         depths.append(depth)

@@ -424,10 +424,13 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
             ('select', f"SELECT TRUE OF CASE(choose): {launch}ELSE: {launch}ENDSELECT ", ''),
             ('routine', 'park_child ', f'ROUTINE park_child BEGIN {launch}END park_child'),
             ('linked', 'park_child ', 'ROUTINE park_child FROM LIB'),
+            ('function', 'target=park_child() ',
+             f'ROUTINE park_child:INTEGER BEGIN {launch}mailbox=21 RETURN 2 END park_child'),
         )
         for label, body, routines in cases:
+            preparation = '' if label == 'function' else 'mailbox=21 target=2 '
             main = self.module(
-                'MAIN', body + "mailbox=21 target=2 WAIT FOR PAUSE PROGRAM[target] WAIT FOR PAUSE PROGRAM[target] "
+                'MAIN', body + preparation + "WAIT FOR PAUSE PROGRAM[target] WAIT FOR PAUSE PROGRAM[target] "
                                "parked=UNINIT(published) CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[target] "
                                "copied=published IF NOT parked THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
                 'VAR choose,parked:BOOLEAN published,copied:QUEUE_TYPE e,s,mailbox,target,bad,unused:INTEGER',
@@ -1122,6 +1125,109 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     linked=linked, request=request, preparation=preparation, release=release,
                 )
                 target = self.folder / f'unproved-caller-wait-{label}.run.json'
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
+    def function_return_handoff(self, *, linked, request, destination='number', wrapper=False,
+                                returned=None, selector=None, local_effect='', expression='request_number(slot)'):
+        task_number = 3 if linked else 2
+        if returned is None:
+            returned = 'base+1'
+        function = ('ROUTINE request_number(edit:INTEGER):INTEGER VAR base,status:INTEGER BEGIN '
+                    f'base={task_number - 1} {request} edit=edit+1 RETURN {returned} END request_number')
+        child_first = '' if 'RUN_TASK' in request else "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+        caller_first = '' if 'RUN_TASK' in request else (
+            f"RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[{task_number}] before=published "
+        )
+        if linked:
+            lib = self.module('LIB', declarations='VAR n:INTEGER', routines=function + ' ' + local_effect)
+            function = 'ROUTINE request_number(edit:INTEGER):INTEGER FROM LIB'
+        else:
+            function += ' ' + local_effect
+        if wrapper:
+            function += ' ROUTINE relay(out,slot:INTEGER) BEGIN out=request_number(slot) END relay'
+            assignment = f'relay({destination},slot)'
+        else:
+            assignment = f'{destination}={expression}'
+        caller = (f'slot=1 divisor=0 count=0 {caller_first}{assignment} '
+                  f'WAIT FOR PAUSE PROGRAM[{selector or destination}] after=published '
+                  "IF after<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)")
+        main = self.module(
+            'MAIN', caller,
+            'TYPE task_t=STRUCTURE number:INTEGER ENDSTRUCTURE '
+            'VAR box:task_t slots:ARRAY[2] OF INTEGER number,slot,before,after,published,s,divisor,count,bad,unused:INTEGER',
+            function,
+        )
+        child = self.module(
+            'CHILD', child_first + "SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        return [main, lib, child] if linked else [main, child]
+
+    def test_task_handoff_waits_on_private_function_results(self):
+        cases = (
+            ('launch-local', False, "RUN_TASK('CHILD',0,FALSE,FALSE,0,status)", 'number', False),
+            ('resume-local', False, "CONT_TASK('CHILD',status)", 'slots[slot]', False),
+            ('resume-linked', True, 'CONTINUE PROGRAM[base+1]', 'box.number', False),
+            ('resume-nested', True, "CONT_TASK('CHILD',status)", 'box.number', True),
+            ('resume-expression', True, "CONT_TASK('CHILD',status)", 'box.number', False),
+            ('resume-shared-prefix', False, "CONT_TASK('CHILD',status)", 'number', False),
+        )
+        expressions = {
+            'resume-expression': 'slot+(request_number(slot))-slot+1',
+            'resume-shared-prefix': 'published+request_number(slot)-21',
+        }
+        for label, linked, request, destination, wrapper in cases:
+            with self.subTest(label=label):
+                expression = expressions.get(label, 'request_number(slot)')
+                modules = self.function_return_handoff(
+                    linked=linked, request=request, destination=destination, wrapper=wrapper, expression=expression,
+                )
+                target = self.folder / f'function-wait-{label}.run.json'
+                doc = create_project_document(modules, target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                pairs = 1 if label == 'launch-local' else 2
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * pairs)
+                self.assertEqual(report['inputs'], [])
+                waits = [row['location'] for row in report['unresolved'] if row['code'] == 'task-wait']
+                self.assertEqual([(site['program'], site['routine']) for site in waits], [('MAIN', None)] * pairs)
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SLOT'], values['AFTER']), (2, 42))
+                if destination == 'slots[slot]':
+                    self.assertEqual(values['SLOTS'], [{'uninitialized': True}, 2])
+                elif destination == 'box.number':
+                    self.assertEqual(values['BOX']['NUMBER'], 3)
+                else:
+                    self.assertEqual(values['NUMBER'], 2)
+                if pairs == 2:
+                    self.assertEqual(values['BEFORE'], 21)
+
+    def test_task_handoff_keeps_unproved_function_results_unresolved(self):
+        request = "CONT_TASK('CHILD',status)"
+        effect = 'ROUTINE pick:INTEGER BEGIN count=count+1 RETURN 2 END pick'
+        cases = (
+            ('wrong-task', False, 'number', '1', None, ''),
+            ('shared-return', False, 'number', 'published-published+2', None, ''),
+            ('shared-destination', False, 'published', '2', '2', ''),
+            ('unknown-status', True, 'number', 'status+base+1', None, ''),
+            ('zero-divisor', False, 'number', '1 DIV divisor', None, ''),
+            ('out-of-bounds-destination', False, 'slots[slot+1]', '2', '2', ''),
+            ('effectful-return', False, 'number', 'pick()', None, effect),
+            ('shared-suffix', False, 'number', '2', None, ''),
+        )
+        for label, linked, destination, returned, selector, routines in cases:
+            with self.subTest(label=label):
+                expression = ('request_number(slot)+published-published'
+                              if label == 'shared-suffix' else 'request_number(slot)')
+                modules = self.function_return_handoff(
+                    linked=linked, request=request, destination=destination,
+                    returned=returned, selector=selector, local_effect=routines, expression=expression,
+                )
+                target = self.folder / f'unproved-function-wait-{label}.run.json'
                 doc = create_project_document(modules, target, entry='MAIN', discover=True)
                 report = doc['inputs']['template']['discovery']
                 self.assertIn('condition-source', [row['code'] for row in report['unresolved']])

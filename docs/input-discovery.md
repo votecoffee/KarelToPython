@@ -116,9 +116,13 @@ in a caller after one or more procedure returns. Discovery checks preparation
 in each procedure's own scope and preserves writes through parameters
 backed by private scalars, array cells, or record fields. Falling through
 the end of a procedure and an explicit `RETURN` without a value are supported.
-The proof stops at any pending function result, loop iteration or cleanup, or
-`USING` cleanup before it reaches the wait. A child launched already paused
-stays parked while the procedures return and the caller prepares the wait.
+A checked scalar function can also launch or resume the child and return
+a value that a caller assigns before waiting. Discovery retains operands
+already evaluated before the function call and checks the remaining scalar
+expression and destination subscripts in the caller after the return.
+Unchecked result consumers, loop iteration or cleanup, and `USING` cleanup
+still stop the proof. A child launched already paused stays parked while
+the caller completes the call and prepares the wait.
 A final resume inside nested procedures can follow a checked child to
 completion when the remaining caller frames only return. An unsynchronized
 resume with caller work still pending requires review. Queue value assignments
