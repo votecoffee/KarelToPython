@@ -143,16 +143,18 @@ request can also synchronize with a later wait whose captures and live
 selector can be proved read-only. Explicit returns can unwind loops and
 clear private FOR counters before a caller waits. A wait can also follow
 the final known FOR iteration or a checked WHILE or REPEAT exit test.
-REPEAT retains its earlier EVAL samples when checking that exit.
+Discovery can also reach a pause wait inside a newly entered loop. It
+preserves the iteration, the captured FOR counter and bounds, and any
+REPEAT EVAL samples already taken. Ambiguous loop state before the same
+wait remains unresolved.
 Discovery can enter or leave a USING scope over a borrowed record before
 a pause wait, including nested scopes and live private PATH headers or
 nodes. A wait inside the scope retains the captured references for the
 rest of the block. Early returns restore the enclosing bindings.
 Computed captures during a new scope entry, detached records, shared or
-unresolved PATH topology, resource-bearing bindings, possible additional
-iterations, shared accesses while the child runs, and unchecked result consumers still
-block that proof. A terminal resume can also complete through nested
-procedure returns.
+unresolved PATH topology, resource-bearing bindings, shared accesses while
+the child runs, and unchecked result consumers still require review.
+A terminal resume can also complete through nested procedure returns.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.

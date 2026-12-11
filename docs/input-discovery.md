@@ -144,9 +144,13 @@ Discovery evaluates a scalar return value before clearing the private
 counters captured by active `FOR` loops. It can also clear those counters
 after the final known iteration of a `FOR` and observe a wait beyond the
 loop. A `WHILE` or `REPEAT` can finish normally when the next checked
-test exits on every feasible path. A first `REPEAT` test evaluates its
-scalar `EVAL` captures in order. Later tests reuse the samples from
-that activation. After a task request, discovery can enter a `USING`
+test exits on every feasible path. A request can also reach a pause wait
+inside a newly entered `FOR`, `WHILE`, or `REPEAT`. Discovery preserves
+the iteration and the captured `FOR` counter and bounds. A first `REPEAT`
+test evaluates its scalar `EVAL` captures in order after the first body.
+If it runs before the wait, the same samples carry through to later tests.
+Paths that reach the wait with different loop state still require review.
+After a task request, discovery can enter a `USING`
 scope over a borrowed ordinary record or a live private PATH record.
 It checks the subscripts while capturing the reference, then keeps the
 binding through an in-scope pause wait and subsequent statements.
@@ -156,10 +160,9 @@ can also follow scope exit, including an early `RETURN`. Discovery
 retains a captured live node if its position shifts and restores the
 enclosing bindings on exit. It discards private temporary records at
 scope exit. Computed captures during a new scope entry, detached PATH
-records, shared or
-unresolved PATH topology, resource-bearing bindings, possible additional
-iterations, shared accesses while the child runs, and unchecked result
-consumers still stop the proof.
+records, shared or unresolved PATH topology, and resource-bearing bindings
+remain unresolved. Shared accesses while the child runs and unchecked
+result consumers can also prevent the proof.
 A child launched already paused stays parked while the caller completes
 the call or loop and prepares the wait.
 A final resume inside nested procedures can follow a checked child to

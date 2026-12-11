@@ -23,6 +23,7 @@ from .teach import TPE_NAMES
 
 SHARED_TEACH_CALLS = TPE_NAMES | {'GET_ATTR_PRG', 'SET_ATTR_PRG', 'LOAD_STATUS'}
 STRUCTURED_LOOPS = frozenset(('for', 'while', 'repeat'))
+TASK_HANDOFF_STRUCTURES = STRUCTURED_LOOPS | {'if', 'select', 'using'}
 SCALAR_BINARY_OPERATORS = frozenset(('+', '-', '*', '/', 'DIV', 'MOD', '=', '<>', '<', '<=', '>', '>=', 'AND', 'OR'))
 DATA_UNINIT_TYPES = frozenset(('INTEGER', 'SHORT', 'BOOLEAN', 'REAL', 'STRING', 'JOINTPOS', *DATA_RECORD_TYPES))
 TASK_DATA_AGGREGATES = frozenset(('ARRAY', 'JOINTPOS', *RECORD_TYPES))
@@ -109,9 +110,19 @@ class TaskUsingFrame:
 
 
 @dataclass(frozen=True)
+class TaskLoopFrame:
+    node: dict
+    iterations: int = 0
+    counter: '_Location | None' = None
+    values: range | None = None
+    repeat_predicate: dict | None = None
+    staged_repeat_test: bool = False
+
+
+@dataclass(frozen=True)
 class TaskHandoffBranchWait:
     origin: dict | TaskHandoffReturn
-    continuation: tuple[tuple[list, int] | TaskUsingFrame, ...]
+    continuation: tuple[tuple[list, int] | TaskUsingFrame | TaskLoopFrame, ...]
     number: int | None = None
 
     @property
@@ -130,7 +141,9 @@ class TaskHandoffBranchWait:
         if isinstance(frame, TaskUsingFrame):
             # A projected USING owns no temporary storage. Compare its captured references.
             return isinstance(other, TaskUsingFrame) and frame.node is other.node and frame.bindings == other.bindings
-        if isinstance(other, TaskUsingFrame):
+        if isinstance(frame, TaskLoopFrame):
+            return isinstance(other, TaskLoopFrame) and frame.node is other.node and frame == other
+        if isinstance(other, (TaskUsingFrame, TaskLoopFrame)):
             return False
         body, position = frame
         other_body, other_position = other
@@ -181,7 +194,7 @@ def _has_branch_pause_wait(node, tick):
     while pending:
         node = pending.pop()
         tick()
-        if node['kind'] in ('if', 'select', 'using'):
+        if node['kind'] in TASK_HANDOFF_STRUCTURES:
             pending.extend(child for body in _branches(node) for child in body)
         elif task_pause_wait_target(node) is not None:
             return True
@@ -222,7 +235,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
         depths.append(depth)
         if allow_branch_waits:
             returns_value = isinstance(step, TaskHandoffReturn)
-            branch = step.branch if returns_value else step if kind in ('if', 'select', 'using') else None
+            branch = step.branch if returns_value else step if kind in TASK_HANDOFF_STRUCTURES else None
             if branch is not None and _has_branch_pause_wait(branch, tick):
                 # A returned selector moves the wait to the caller's routine scope.
                 wait_depth = depth - returns_value

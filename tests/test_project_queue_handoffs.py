@@ -2118,6 +2118,112 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 report = doc['inputs']['template']['discovery']
                 self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
 
+    def test_pause_wait_enters_new_loops_and_resumes_with_the_original_iteration_state(self):
+        cases = (
+            ('for-up', False, 'FOR counter=1 TO 3 DO trace=trace*10+counter '
+                              'IF counter=2 THEN wanted=counter {wait} seen=published ENDIF ENDFOR ', 123),
+            ('for-down-indexed', True, 'FOR counters[slot]=3 DOWNTO 1 DO slot=2 trace=trace*10+counters[1] '
+                                       'IF counters[1]=2 THEN wanted=counters[1] {wait} seen=published ENDIF ENDFOR ', 321),
+            ('while', False, 'WHILE counter<3 DO counter=counter+1 trace=trace*10+counter '
+                             'IF counter=2 THEN wanted=counter {wait} seen=published ENDIF ENDWHILE ', 123),
+            ('repeat-first-body', False, 'limit=1 REPEAT counter=counter+1 trace=trace*10+counter '
+                                         'IF counter=1 THEN {wait} seen=published limit=3 ENDIF '
+                                         'UNTIL counter>=EVAL(limit) ', 123),
+            ('repeat-captured-test', True, 'limit=3 REPEAT counter=counter+1 trace=trace*10+counter '
+                                          'IF counter=2 THEN {wait} seen=published limit=2 ENDIF '
+                                          'UNTIL counter>=EVAL(limit) ', 123),
+            ('empty-for', False, 'FOR counter=2 TO 1 DO WAIT FOR PAUSE PROGRAM[1] ENDFOR '
+                                 '{wait} seen=published ', 0),
+        )
+        for label, resumed, loop, expected in cases:
+            with self.subTest(label=label):
+                if resumed:
+                    request = ("RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] prior=published "
+                               "CONT_TASK('CHILD',s)")
+                    child_prefix = "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                else:
+                    request = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)"
+                    child_prefix = ''
+                body = loop.format(wait='WAIT FOR PAUSE PROGRAM[EVAL(wanted)]')
+                checks = ''
+                if label in ('for-up', 'empty-for'):
+                    checks = 'IF NOT UNINIT(counter) THEN bad=unused ENDIF '
+                if label == 'for-down-indexed':
+                    checks = 'IF (NOT UNINIT(counters[1])) OR (counters[2]<>88) THEN bad=unused ENDIF '
+                main = self.module(
+                    'MAIN', f'counter=0 trace=0 slot=1 counters[2]=88 wanted=2 {request} {body}{checks}'
+                            f"IF (seen<>42) OR (trace<>{expected}) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'VAR counters:ARRAY[2] OF INTEGER '
+                    'counter,trace,slot,wanted,seen,published,prior,limit,bad,unused,s:INTEGER',
+                )
+                child = self.module(
+                    'CHILD', child_prefix + "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER',
+                )
+                target = self.folder / f'enter-loop-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * (2 if resumed else 1))
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['TRACE'], values['SEEN']), (expected, 42))
+                if resumed:
+                    self.assertEqual(values['PRIOR'], 21)
+                if label == 'for-down-indexed':
+                    self.assertEqual((values['SLOT'], values['COUNTERS']),
+                                     (2, [{'uninitialized': True}, 88]))
+
+    def test_pause_wait_keeps_new_loop_and_using_frames_from_a_returned_branch(self):
+        main = self.module(
+            'MAIN', 'IF request_number()=2 THEN FOR counter=1 TO 2 DO '
+                    'USING box DO tally=tally+counter IF counter=1 THEN WAIT FOR PAUSE PROGRAM[2] '
+                    'seen=published ENDIF ENDUSING ENDFOR ENDIF '
+                    "IF (box.seen<>42) OR (box.tally<>3) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE tally:INTEGER seen:INTEGER ENDSTRUCTURE '
+            'VAR box:row_t counter,published,bad,unused,s:INTEGER',
+            "ROUTINE request_number:INTEGER BEGIN box.tally=0 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+            'RETURN 2 END request_number',
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['BOX'], {'TALLY': 3, 'SEEN': 42})
+
+    def test_pause_wait_keeps_ambiguous_or_unsafe_new_loops_unresolved(self):
+        cases = (
+            ('different-iterations', 'IF choose THEN wanted=1 ELSE wanted=2 ENDIF '
+                                     'FOR counter=1 TO 2 DO IF wanted=counter THEN '
+                                     'WAIT FOR PAUSE PROGRAM[2] ENDIF ENDFOR', ''),
+            ('different-repeat-samples', 'IF choose THEN limit=3 ELSE limit=4 ENDIF '
+                                          'REPEAT counter=counter+1 IF counter=2 THEN '
+                                          'WAIT FOR PAUSE PROGRAM[2] ENDIF UNTIL counter>=EVAL(limit)', ''),
+            ('unknown-for-bound', 'FOR counter=1 TO bound DO WAIT FOR PAUSE PROGRAM[2] ENDFOR', ''),
+            ('shared-for-counter', 'FOR counter=1 TO 2 DO WAIT FOR PAUSE PROGRAM[2] ENDFOR',
+                                   "SET_VAR(e,'MAIN','counter',1,s) "),
+            ('shared-while-test', 'WHILE published=2 DO WAIT FOR PAUSE PROGRAM[2] ENDWHILE',
+                                  "SET_VAR(e,'MAIN','published',2,s) "),
+            ('repeat-eager-error', 'REPEAT counter=counter+1 IF counter=2 THEN WAIT FOR PAUSE PROGRAM[2] '
+                                   'ENDIF UNTIL TRUE OR EVAL((1 DIV divisor)=1)', ''),
+        )
+        for label, loop, child_body in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', f"counter=0 divisor=0 published=2 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) {loop}",
+                    'VAR choose:BOOLEAN bound,counter,wanted,limit,divisor,published,s:INTEGER',
+                )
+                child = self.module('CHILD', child_body + 'PAUSE', 'VAR e,s:INTEGER')
+                target = self.folder / f'unproved-enter-loop-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
     def test_standalone_request_rejects_ambiguous_or_shared_branch_waits(self):
         cases = (
             ('split-sites', 'IF choose THEN WAIT FOR PAUSE PROGRAM[2] ELSE WAIT FOR PAUSE PROGRAM[2] ENDIF'),
