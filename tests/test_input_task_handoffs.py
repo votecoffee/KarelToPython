@@ -8219,6 +8219,153 @@ END CHILD
                     self.assertEqual(result['status'], 'completed', result['error'])
                     self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_direct_rounded_file_receivers_survive_pausing_operands(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[2] OF FILE cursor:REAL
+    supplied,result,first_pos,second_pos,status,unused:INTEGER
+ROUTINE file_slot(value:REAL):INTEGER FROM LIB
+ROUTINE take(handle:FILE; destination:INTEGER; field_size:INTEGER) FROM LIB
+ROUTINE take_paused(handle:FILE; destination:INTEGER) FROM LIB
+ROUTINE later:INTEGER
+BEGIN
+  cursor=2.75
+  PAUSE
+  RETURN {width}
+END later
+BEGIN
+  cursor=(supplied AND 255)/256.0+{offset}
+  OPEN FILE bank[1]('{mode}','first')
+  OPEN FILE bank[2]('{mode}','second')
+  {operation}
+  first_pos=GET_FILE_POS(bank[1])
+  second_pos=GET_FILE_POS(bank[2])
+  IF ((first_pos={width}) AND (second_pos=0)) OR ((first_pos=0) AND (second_pos={width})) THEN
+    CLOSE FILE bank[1]
+    CLOSE FILE bank[2]
+  ELSE
+    WRITE(unused)
+  ENDIF
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE file_slot(value:REAL):INTEGER BEGIN RETURN TRUNC(value) END file_slot
+ROUTINE take(handle:FILE; destination:INTEGER; field_size:INTEGER)
+BEGIN
+  READ handle(destination::field_size)
+END take
+ROUTINE take_paused(handle:FILE; destination:INTEGER)
+BEGIN
+  READ handle(destination)
+  PAUSE
+END take_paused
+BEGIN END LIB
+"""
+        cases = (
+            ('read', 'RB', 'READ bank[file_slot(cursor)](result::later())', 4),
+            ('write', 'WB', 'WRITE bank[file_slot(cursor)](41::later()) result=41', 4),
+            ('seek', 'RB', 'SET_FILE_POS(bank[file_slot(cursor)],later(),status) result=status', 3),
+            ('reference-callee-pause', 'RB', 'take_paused(bank[file_slot(cursor)],result) cursor=2.75', 4),
+            ('reference-argument-pause', 'RB', 'take(bank[file_slot(cursor)],result,later())', 4),
+            ('possible-out-of-range', 'RB', 'READ bank[file_slot(cursor)](result::later())', 4),
+            ('effectful-selector', 'RB', 'READ bank[file_slot(cursor)](result::later())', 4),
+        )
+        for label, mode, operation, width in cases:
+            offsets = ((0, 2, 2.5),) if label == 'possible-out-of-range' else ((64, 1, 1.5), (128, 2, 1.5))
+            for supplied, slot, offset in offsets:
+                with self.subTest(label=label, slot=slot):
+                    source = child.format(mode=mode, operation=operation, width=width, offset=offset)
+                    variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    linked = library
+                    if label == 'effectful-selector':
+                        linked = library.replace(
+                            'ROUTINE file_slot(value:REAL):INTEGER BEGIN RETURN TRUNC(value)',
+                            'VAR visits:INTEGER\nROUTINE file_slot(value:REAL):INTEGER '
+                            'BEGIN visits=visits+1 RETURN TRUNC(value)',
+                        )
+                        variables.append(dict(program='LIB', path='VISITS', type='INTEGER', value=0))
+                    report, result = self.prepare(
+                        [('MAIN', main), ('CHILD', source), ('LIB', linked)],
+                        files={'first': {'hex': '29000000'}, 'second': {'hex': '49000000'}}, variables=variables,
+                    )
+                    if label in ('possible-out-of-range', 'effectful-selector'):
+                        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                    else:
+                        self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                        self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    expected = 0 if label == 'seek' else 41 if slot == 1 or label == 'write' else 73
+                    self.assertEqual(values['RESULT'], expected)
+                    self.assertEqual(values['CURSOR'], 2.75)
+                    self.assertEqual((values['FIRST_POS'], values['SECOND_POS']), (width, 0) if slot == 1 else (0, width))
+                    if label == 'write':
+                        files = result['context']['files']
+                        self.assertEqual((files['first']['hex'], files['second']['hex']),
+                                         ('29000000', '') if slot == 1 else ('', '29000000'))
+                    if label == 'effectful-selector':
+                        self.assertEqual(result['programs']['LIB']['values']['VISITS'], 1)
+
+    def test_direct_rounded_file_open_and_query_keep_the_selected_slot(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[2] OF FILE cursor:REAL supplied,result,unused:INTEGER
+ROUTINE filename:STRING[8]
+BEGIN
+  cursor=2.75
+  PAUSE
+  RETURN 'first'
+END filename
+BEGIN
+  cursor=(supplied AND 255)/256.0+1.5
+  {body}
+END CHILD
+"""
+        open_body = """OPEN FILE bank[TRUNC(cursor)]('RB',filename())
+  IF (NOT UNINIT(bank[1])) AND UNINIT(bank[2]) THEN
+    result=1
+    CLOSE FILE bank[1]
+  ELSE
+    IF UNINIT(bank[1]) AND (NOT UNINIT(bank[2])) THEN
+      result=2
+      CLOSE FILE bank[2]
+    ELSE
+      result=unused
+    ENDIF
+  ENDIF"""
+        query_body = """OPEN FILE bank[1]('RB','first')
+  OPEN FILE bank[2]('RB','second')
+  result=BYTES_LEFT(bank[TRUNC(cursor)])
+  PAUSE
+  IF ((cursor<2.0) AND (result=4)) OR ((cursor>=2.0) AND (result=8)) THEN
+    CLOSE FILE bank[1]
+    CLOSE FILE bank[2]
+  ELSE
+    result=unused
+  ENDIF"""
+        files = {'first': {'hex': '29000000'}, 'second': {'hex': '4900000000000000'}}
+        for label, body, expected in (('open', open_body, (1, 2)), ('query', query_body, (4, 8))):
+            for supplied, value in zip((64, 128), expected, strict=True):
+                with self.subTest(label=label, supplied=supplied):
+                    variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare(
+                        [('MAIN', main), ('CHILD', child.format(body=body))], files=files, variables=variables,
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], value)
+
     def test_file_flag_retains_editable_string_comparison_through_pause(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

@@ -276,6 +276,7 @@ class _TaskArguments:
     consumer: '_TaskValueConsumer | None'
     actuals: 'tuple[_Location | _Value | _TaskQueueValue, ...]' = ()
     result_cases: list | None = None
+    file_selection_captured: bool = False
 
 
 @dataclass(frozen=True)
@@ -7124,7 +7125,11 @@ class _Analyzer(TeachDiscovery):
                 self.next_task_collection_write(blocks, child, scope, frame)
                 continue
             if isinstance(frame, _TaskSelection):
-                self.next_task_selection(blocks, child, scope, frame)
+                result = self.next_task_selection(
+                    blocks, child, scope, frame, boundary_rules=rules if stop_depth == 0 else None,
+                )
+                if result is not None:
+                    return result
                 continue
             if isinstance(frame, _TaskResultSelection):
                 self.next_task_result_selection(blocks, child, scope, frame)
@@ -7630,10 +7635,11 @@ class _Analyzer(TeachDiscovery):
                 completed += 1
                 yield values, branch, observed
 
-    def task_guard_array_paths(self, root, node, flow, required):
+    def task_guard_array_paths(self, root, node, flow, required, *, checked=None):
         indices = node['args'][1:]
         shape = self.array_selection_shape(root, len(indices), allow_aggregate=True)
-        checked = self.task_guard_indices(indices)
+        if checked is None:
+            checked = self.task_guard_indices(indices)
         if shape is None or checked is None:
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
@@ -9446,7 +9452,7 @@ class _Analyzer(TeachDiscovery):
         for block in blocks:
             if isinstance(block, (tuple, TaskLoopFrame, TaskUsingFrame, _TaskWrite, _TaskServiceCall, _TaskPathService)):
                 continue
-            if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection, _TaskFile))
+            if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection, _TaskFile, _TaskArguments))
                     and self.resumable_task_operand(block)):
                 continue
             if isinstance(block, _TaskRead):
@@ -9472,6 +9478,8 @@ class _Analyzer(TeachDiscovery):
             consumer = consumer.consumer
         result_kind = result_spec[0] if result_spec else None
         needs_value_operand = result_kind is not None and result_kind not in INTEGRAL_TYPES
+        if isinstance(consumer, _TaskArguments):
+            return (result_kind is None or result_kind in SCALARS) and self.resumable_file_arguments(consumer)
         if isinstance(consumer, _TaskResultSelection):
             target = consumer.consumer
             if (consumer.node['kind'] != 'index'
@@ -9519,6 +9527,26 @@ class _Analyzer(TeachDiscovery):
             return result_kind == ('STRUCTURE' if kind == 'PATH_NODE' else 'PATH')
         # A scalar result can feed an expression before reaching the argument.
         return result_kind in ('STRING', 'BOOLEAN', 'REAL') and (kind in SCALARS or kind == 'PORT_VALUE')
+
+    @staticmethod
+    def resumable_file_arguments(arguments):
+        if (not arguments.file_selection_captured or arguments.result_cases is not None
+                or isinstance(arguments.consumer, _TaskCallResults)):
+            return False
+        file_captured = False
+        for actual in arguments.actuals:
+            if isinstance(actual, _Location):
+                # Ordinary FILE slots and scalar references use stable storage keys.
+                if (actual.kind not in ('local', 'variable', 'predefined-file') or actual.path_slot is not None
+                        or actual.retains_path_record or actual.named_data):
+                    return False
+                if file_task_storage(actual.spec):
+                    file_captured = True
+                elif not actual.spec or actual.spec[0] not in SCALARS:
+                    return False
+            elif not (isinstance(actual, _Value) and actual.spec and actual.spec[0] in SCALARS):
+                return False
+        return file_captured
 
     def task_paths_have_pause(self, blocks, cases):
         seen = set()
@@ -11568,7 +11596,7 @@ class _Analyzer(TeachDiscovery):
         blocks.append(_TaskSelection(node, loc, tuple(reversed(selectors)), consumer,
                                      reading=reading, assignment=assignment, checked_file_receiver=checked_file_receiver))
 
-    def next_task_selection(self, blocks, flow, scope, selection):
+    def next_task_selection(self, blocks, flow, scope, selection, *, boundary_rules=None):
         self.tick()
         if not selection.selectors:
             blocks.pop()
@@ -11609,6 +11637,17 @@ class _Analyzer(TeachDiscovery):
             collection_value = isinstance(consumer, _TaskCollectionValue)
             allow_aggregate = (reading or read_target or passing_reference or file_receiver
                                or collection_query or collection_value)
+            if (boundary_rules is not None and self.checked_child_segment and not tail
+                    and any(value.constant is UNKNOWN for value in selection.indices)
+                    and (file_receiver and selection.checked_file_receiver
+                         or passing_reference and self.task_file_reference_argument(consumer))
+                    and self.resumable_task_path(blocks[:-2])):
+                # Only read-only indexes can be checked again against branch facts.
+                checked = self.task_guard_indices(operands, allow_using=True)
+                if checked is not None:
+                    return self.run_task_file_selection_paths(
+                        blocks, flow, boundary_rules, selection, node, checked,
+                    )
             if self.checked_entry_segment and len(self.task_roots) == 1 and not tail and (allow_aggregate or assigning):
                 shape = self.array_selection_shape(location, len(selection.indices), allow_aggregate=allow_aggregate)
                 if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
@@ -11670,6 +11709,31 @@ class _Analyzer(TeachDiscovery):
             location = self.retain_task_path_record(location, node, flow)
         blocks[-1] = replace(selection, location=location, selectors=tuple(tail), indices=(),
                              path_generation=None, read_record_field=record_field)
+
+    def task_file_reference_argument(self, arguments):
+        routine = self.plan['routines'][arguments.call['value']]
+        _, spec = routine['parameters'][len(arguments.actuals)]
+        return rt.file_storage_type(tuple_spec(spec))
+
+    def run_task_file_selection_paths(self, blocks, flow, rules, selection, node, checked):
+        cases = []
+        pending = blocks[-2]
+        if isinstance(pending, _TaskArguments):
+            pending = replace(pending, file_selection_captured=True)
+        paths = self.task_guard_array_paths(selection.location, node, flow, set(), checked=checked)
+        for cell, branch, required in paths:
+            captured = [pending]
+            bound = replace(selection, consumer=pending, location=cell, selectors=(), indices=())
+            self.finish_task_selection(captured, branch, bound)
+            cases.append((tuple(captured), branch, required))
+        if not cases:
+            raise _TaskOrderUnknown()
+        # Keep the selected descriptor paired with its flow before any
+        # remaining argument, format operand, or output selector runs.
+        del blocks[-2:]
+        if len(cases) == 1:
+            return self.run_task_outcomes(blocks, flow, rules, None, cases)
+        return self.run_task_paths_to_boundary(blocks, flow, rules, cases)
 
     def select_task_path_record(self, path, index, node, flow, *, archived, borrow):
         count = len(archived.nodes) if archived is not None else self.known_path_count(path, flow, False)

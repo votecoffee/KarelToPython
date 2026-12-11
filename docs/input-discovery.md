@@ -1335,6 +1335,12 @@ retain small sets of field values for later selectors and `SELECT` cases.
 A bounded FILE array selector can bind a FILE cell or row passed by reference.
 Direct memory-file operations also follow each possible FILE cell. Discovery
 captures the descriptor before evaluating later arguments or transfer operands.
+In a checked child, a read-only selector that rounds or narrows a bounded REAL
+can keep multiple descriptors on separate paths for direct file operations
+and reference arguments. Each path keeps the selected descriptor if a later
+argument, format operand, or output subscript changes the index source or pauses.
+Selectors that can have side effects continue through staged evaluation in
+source order.
 Compatible descriptor states can join with distinct file images and cursor
 positions. `GET_FILE_POS` and `BYTES_LEFT` retain finite results when each
 retained cursor or remaining length is exact. A later operation remains partial

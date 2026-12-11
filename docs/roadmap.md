@@ -353,7 +353,9 @@ Checked routines can receive bounded scalar cells, data records, and named
 ARRAY elements by reference, and capture private ARRAY prefixes passed by value.
 Discovery joins compatible scalar and data aggregate returns.
 Bounded FILE array selectors can bind reference arguments or direct memory-file
-operations. Discovery tracks compatible file effects and cursor alternatives,
+operations. Checked child operations and reference calls retain rounded REAL
+selector cases when later formats, arguments, or output selectors pause.
+Discovery tracks compatible file effects and cursor alternatives,
 keeps unrelated descriptors across diverging lifecycles, and can recover common
 format settings after closing. FILE array interfaces borrow descriptors.
 Transfers and cursor operations can follow retained alternative open endpoints

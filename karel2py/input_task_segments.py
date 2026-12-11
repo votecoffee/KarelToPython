@@ -1089,9 +1089,9 @@ class _SegmentRules:
     def reference_schema(self, node, *, staged=False, allow_result=False):
         self.tick()
         kind = node['kind']
+        if staged and kind == 'name' and self.predefined_file_alias(node) is not None:
+            return ['FILE']
         if kind == 'name' and (not allow_result or node['value'] in self.types or node['value'] in self.constants):
-            if staged and self.predefined_file_alias(node) is not None:
-                return ['FILE']
             return self.types.get(node['value'])
         if staged and allow_result and kind in ('call', 'name'):
             routine = self.plan['routines'].get(node['value'])
