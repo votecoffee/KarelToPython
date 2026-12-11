@@ -47,7 +47,8 @@ from .input_task_segments import (
     repeat_capture_parts, resolve_routine,
     scalar_task_operator,
     select_case_labels, selector_path_edit, source_task_pause,
-    structured_child, task_data_storage, task_handoff_window, task_pause_wait_selector, task_resource_storage,
+    structured_child, task_data_storage, task_handoff_window, task_pause_wait_target, task_resource_storage,
+    task_scalar_operand,
     variable_task_signature,
 )
 from .input_teach_catalog import TEACH_CATALOG_SERVICES, TEACH_EDIT_SERVICES
@@ -5634,31 +5635,57 @@ class _Analyzer(TeachDiscovery):
         if (not self.track_tasks or len(self.task_roots) != 1 or not flow.paused_tasks
                 or flow.handlers or not self.teach_stable(flow)):
             return False
-        selector = task_pause_wait_selector(node)
-        if selector is None:
+        target = task_pause_wait_target(node)
+        if target is None:
             return False
-        safe, number = self.task_handoff_value(selector, flow, {})
-        if not safe:
+        numbers = self.simple_pause_wait_numbers(target, flow)
+        if numbers:
+            if not all(self.task_has_current_pause(number, flow) for number in numbers):
+                return False
+        elif self.checked_entry_segment:
+            self.check_computed_pause_wait(target, flow)
+        else:
             return False
-        numbers = (number,)
-        if number is UNKNOWN:
-            loc = self.task_handoff_slot(selector)
-            if loc is None or loc.key not in flow.defined:
-                return False
-            numbers = flow.scalar_choices.get(loc.key, ())
-            if not numbers:
-                return False
-        for candidate in numbers:
-            self.tick()
-            if type(candidate) is not int or not 1 <= candidate <= len(self.task_numbers):
-                return False
-            cursor = flow.paused_tasks.get(self.task_numbers[candidate - 1], UNKNOWN)
-            if cursor is UNKNOWN or cursor is not None and cursor.handoff_generation is None:
-                return False
         self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', node)
         return True
 
-    def matching_task_handoff(self, node, name, flow, status):
+    def simple_pause_wait_numbers(self, target, flow):
+        selector = task_scalar_operand(target)
+        if selector is None:
+            return ()
+        safe, number = self.task_handoff_value(selector, flow, {})
+        if not safe:
+            return ()
+        if number is not UNKNOWN:
+            return (number,)
+        loc = self.task_handoff_slot(selector)
+        return flow.scalar_choices.get(loc.key, ()) if loc is not None and loc.key in flow.defined else ()
+
+    def task_has_current_pause(self, number, flow):
+        self.tick()
+        if type(number) is not int or not 1 <= number <= len(self.task_numbers):
+            return False
+        cursor = flow.paused_tasks.get(self.task_numbers[number - 1], UNKNOWN)
+        return cursor is None or isinstance(cursor, _Suspension) and cursor.handoff_generation is not None
+
+    def check_computed_pause_wait(self, target, flow):
+        checked = self.task_guard_indices((target,))
+        if checked is None:
+            raise _TaskOrderUnknown()
+        plan, calls, projections = checked
+        common = None
+        paths = self.task_guard_expression_paths((target,), plan, calls, projections, flow.copy(), set())
+        for (value,), branch, observed in paths:
+            if (branch.stopped or branch.opaque or branch.task_order_unknown
+                    or not value.complete or value.uninitialized
+                    or not self.task_has_current_pause(value.constant, branch)):
+                raise _TaskOrderUnknown()
+            common = observed if common is None else common & observed
+        if common is None:
+            raise _TaskOrderUnknown()
+        self.require_task_branch_inputs(common)
+
+    def matching_task_handoff(self, node, name, flow, status, *, parked_entry=False):
         handoff = self.task_handoff
         if (handoff is None or handoff.request is not node or not self.teach_stable(flow) or flow.handlers
                 or node['kind'] == 'call' and (status is None or status.path_slot is not None
@@ -5675,6 +5702,11 @@ class _Analyzer(TeachDiscovery):
                     return None
         if handoff.waiter is None:
             return handoff
+        # The running child can change shared storage between wait samples.
+        if shared.active and not parked_entry and handoff.selector['kind'] == 'name':
+            selector = self.task_handoff_slot(handoff.selector)
+            if selector is not None and shared.shares_cell(selector.key):
+                return None
         number = self.task_handoff_number(handoff, flow, status)
         if type(number) is int and 1 <= number <= len(self.task_numbers) and self.task_numbers[number - 1] == name:
             return handoff
@@ -5686,8 +5718,8 @@ class _Analyzer(TeachDiscovery):
             self.opaque(flow)
             return False
         name = plan['program']
-        handoff = self.matching_task_handoff(node, name, flow, status)
         if operation != 'RUN_TASK':
+            handoff = self.matching_task_handoff(node, name, flow, status)
             return self.continue_task(operation, plan, node, flow, handoff=handoff)
 
         hint, pause, motion, mask = values[1:5]
@@ -5695,6 +5727,7 @@ class _Analyzer(TeachDiscovery):
                            and type(pause) is bool and motion is False and type(mask) is int and mask == 0)
         fresh = checked_request and name not in flow.requested_tasks
         parked_entry = fresh and pause and plan.get('entry_checkpoint') is True
+        handoff = self.matching_task_handoff(node, name, flow, status, parked_entry=parked_entry)
         if self.checked_entry_segment and handoff is None and not parked_entry:
             raise _TaskOrderUnknown()
         flow.requested_tasks.add(name)

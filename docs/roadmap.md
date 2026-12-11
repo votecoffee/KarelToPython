@@ -112,9 +112,10 @@ wait stays inside that loop body or routine. A common numbered wait can
 observe a child parked at entry by every feasible arm, including a child
 launched in a routine that has returned. Repeated waits retain a synchronized
 in-body pause and its continuation, including after a handoff to another
-child. A finite choice of task numbers can use the same wait when every
-candidate has a proven current pause. A missing entry checkpoint or
-uncertain scheduling of any candidate still requires review.
+child. Bounded arithmetic, array lookups, and read-only routines can select
+a task for a later wait when every result identifies a proven current pause.
+An initial wait with a selector that the running child can change still
+requires review.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.

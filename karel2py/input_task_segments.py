@@ -60,16 +60,14 @@ def _ungroup(node):
 def task_scalar_operand(node):
     """Unwrap expressions that read one scalar or contain a literal."""
     node = _ungroup(node)
-    return node if node['kind'] in ('name', 'literal', 'real_literal', 'predefined') else None
+    return node if node is not None and node['kind'] in ('name', 'literal', 'real_literal', 'predefined') else None
 
 
-def task_pause_wait_selector(node):
+def task_pause_wait_target(node):
     if node['kind'] != 'wait' or len(node['args']) != 1:
         return None
     condition, = node['args']
-    if condition['kind'] != 'wait_pause' or condition['args'][0] is None:
-        return None
-    return task_scalar_operand(condition['args'][0])
+    return condition['args'][0] if condition['kind'] == 'wait_pause' else None
 
 
 def task_handoff_window(node, following, *, terminal_entry, tick):
@@ -86,7 +84,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick):
     for step in following:
         tick()
         if step['kind'] == 'wait':
-            selector = task_pause_wait_selector(step)
+            selector = task_scalar_operand(task_pause_wait_target(step))
             return TaskHandoff(request, step, tuple(assignments), selector) if selector is not None else None
         if step['kind'] != 'assign' or step.get('geometry_assignment') or step.get('path_assignment_type'):
             return None
@@ -1095,7 +1093,7 @@ def staged_entry_rules(plan, linked_plans, tick, *, memory_files, predefined_fil
             continue
         name = node.get('value') if node['kind'] == 'call' else None
         if (queue_task_signature(owner, node) or variable_task_signature(owner, node)
-                or task_pause_wait_selector(node) is not None
+                or task_pause_wait_target(node) is not None
                 or memory_files and _memory_file_operation(owner, node, predefined_files)
                 or REGISTER_SERVICES.get(name, ('ports',))[0] in bank_services
                 and bank_task_plan(owner, node)):

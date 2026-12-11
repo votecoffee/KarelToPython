@@ -574,6 +574,75 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     self.assertEqual(result['programs']['RIGHT']['state'], 'paused')
                     self.assertEqual(result['programs']['RIGHT']['values']['N'], {'uninitialized': True})
 
+    def test_repeat_wait_checks_bounded_computed_task_targets(self):
+        left = self.module('LEFT', 'n=11 PAUSE n=12')
+        right = self.module('RIGHT', 'n=21')
+        routine = ('ROUTINE get_target(slot_arg:INTEGER):INTEGER VAR selected:INTEGER '
+                   'BEGIN selected=slot_arg+1 RETURN selected END get_target')
+        library = self.module('LIB', '', routines=routine)
+        effect = ('ROUTINE get_target(slot_arg:INTEGER):INTEGER BEGIN evaluations=evaluations+1 '
+                  'RETURN slot_arg+1 END get_target')
+        cases = (
+            ('arithmetic', 'slot+1', '', True, 2),
+            ('array', 'targets[slot]', '', True, 2),
+            ('routine', 'get_target(slot)', routine, True, 2),
+            ('linked', 'get_target(slot)', 'ROUTINE get_target(slot_arg:INTEGER):INTEGER FROM LIB', True, 2),
+            ('missing-target', 'slot+1', '', False, 2),
+            ('out-of-bounds', 'targets[slot]', '', True, 3),
+            ('effectful-routine', 'get_target(slot)', effect, True, 2),
+        )
+        for label, expression, routines, park_right, upper in cases:
+            checked = label in ('arithmetic', 'array', 'routine', 'linked')
+            park = "RUN_TASK('RIGHT',0,TRUE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[3] " if park_right else ''
+            main = self.module(
+                'MAIN', "RUN_TASK('LEFT',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                        f"{park}targets[1]=2 targets[2]=3 evaluations=0 "
+                        f"IF choose THEN slot=1 ELSE slot={upper} ENDIF "
+                        f"WAIT FOR PAUSE PROGRAM[{expression}] CONT_TASK('LEFT',s)",
+                'VAR targets:ARRAY[2] OF INTEGER slot,s,evaluations:INTEGER choose:BOOLEAN',
+                routines,
+            )
+            for choose in (False, True) if checked else (True,):
+                with self.subTest(label=label, choose=choose):
+                    target = self.folder / f'computed-pause-{label}-{choose}.run.json'
+                    modules = [main, left, right, library] if label == 'linked' else [main, left, right]
+                    doc = create_project_document(modules, target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    codes = [row['code'] for row in report['unresolved']]
+                    if not checked:
+                        self.assertIn('condition-source', codes)
+                        continue
+                    self.assertEqual(codes, ['task-scheduling', 'task-wait'] * 2 + ['task-wait', 'task-continuation'])
+                    self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'paused', result['error'])
+                    self.assertEqual(result['programs']['LEFT']['values']['N'], 12)
+                    self.assertEqual(result['programs']['RIGHT']['state'], 'paused')
+                    self.assertEqual(result['programs']['RIGHT']['values']['N'], {'uninitialized': True})
+
+    def test_initial_pause_wait_cannot_use_a_selector_the_running_child_can_change(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','target',1,s) PAUSE", 'VAR e,s:INTEGER')
+        for paused in (False, True):
+            with self.subTest(paused=paused):
+                flag = 'TRUE' if paused else 'FALSE'
+                continuation = "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)" if paused else ''
+                main = self.module(
+                    'MAIN', f"target=2 RUN_TASK('CHILD',0,{flag},FALSE,0,s) WAIT FOR PAUSE PROGRAM[target] {continuation}",
+                    'VAR target,s:INTEGER',
+                )
+                target = self.folder / f'shared-pause-target-{paused}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                codes = [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']]
+                if not paused:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['TARGET'], 1)
+
     def test_repeat_wait_preserves_the_observed_pause_in_the_fallback_scan(self):
         main = self.module(
             'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
