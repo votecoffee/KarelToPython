@@ -33,12 +33,13 @@ class Value:
     integer_bounds: tuple[int, int] | None = None
 
 
-def scalar_options(value):
+def scalar_options(value, *, real=False):
     """Return finite literal alternatives only when every path supplies a value."""
     if not value.complete or value.uninitialized:
         return ()
-    if type(value.constant) in (bool, int, str):
-        return (value.constant,)
+    item = value.constant
+    if type(item) in (bool, int, str) or (real and type(item) is float and math.isfinite(item)):
+        return (item,)
     return value.scalar_choices
 
 
@@ -238,13 +239,21 @@ def stored_value(spec, value):
         if target == ['SHORT'] and source != target:
             complete = False
     choices = ()
-    if value.scalar_choices and value.spec and spec and value.spec[0] == spec[0]:
-        if spec[0] in ('INTEGER', 'BOOLEAN'):
-            choices = value.scalar_choices
-        elif spec[0] == 'STRING' and type(spec[1]) is int and all(
-            type(item) is str and len(item) <= spec[1] for item in value.scalar_choices
-        ):
-            choices = value.scalar_choices
+    if value.scalar_choices and value.spec and spec:
+        if spec == ['REAL']:
+            if value.spec == spec and all(type(item) is float and math.isfinite(item) for item in value.scalar_choices):
+                choices = value.scalar_choices
+            elif value.spec[0] in INTEGER_DOMAINS and all(
+                type(item) is int and -2147483648 <= item <= 2147483647 for item in value.scalar_choices
+            ):
+                choices = tuple(float(item) for item in value.scalar_choices)
+        elif value.spec[0] == spec[0]:
+            if spec[0] in ('INTEGER', 'BOOLEAN'):
+                choices = value.scalar_choices
+            elif spec[0] == 'STRING' and type(spec[1]) is int and all(
+                type(item) is str and len(item) <= spec[1] for item in value.scalar_choices
+            ):
+                choices = value.scalar_choices
     return Value(constant, complete, spec, uninitialized=uninitialized, scalar_choices=choices,
                  integer_bounds=bounds if complete and not uninitialized else None)
 
@@ -508,8 +517,43 @@ def _config_turn_bounds(fact):
     return bounds if bounds is not None and -8 <= bounds[0] <= bounds[1] <= 7 else None
 
 
-def _project_cartesian_facts(expected, actual, path, fact_at, output):
-    """Convert initialized poses with fixed orientation and validated CONFIG."""
+def _pose_orientation_specs(spec, path):
+    fields = rt.POSITION_READ_ONLY_FIELDS if spec == ('POSITION',) else ('W', 'P', 'R')
+    for name, schema in rt.record_fields(spec):
+        if name in fields:
+            yield from _leaf_specs(schema, path + (('field', name),))
+
+
+def _convert_pose_angle_cases(expected, path, pose, editable_angles, output, *, tick):
+    orientation = tuple(_pose_orientation_specs(expected, path))
+    count = math.prod(map(len, editable_angles.values()))
+    if not 0 < count <= MAX_SERVICE_CASES:
+        # Finite Euler angles always produce a rotation. A sample supplies
+        # only the independent fields when the angle choices cannot be listed.
+        _const_facts(expected, path, rt.convert_position(expected, pose), output)
+        for address, schema in orientation:
+            output[address] = Value(spec=list(schema))
+        return
+
+    names = [address[-1][1] for address in editable_angles]
+    converted = []
+    for case in product(*editable_angles.values()):
+        tick(len(orientation))
+        pose.values.update(zip(names, case))
+        facts = {}
+        _const_facts(expected, path, rt.convert_position(expected, pose), facts)
+        converted.append(facts)
+    output.update(converted[0])
+    for address, schema in orientation:
+        choices = merge_scalar_choices((facts[address].constant,) for facts in converted)
+        if len(choices) == 1:
+            output[address] = Value(choices[0], spec=list(schema))
+        else:
+            output[address] = Value(spec=list(schema), scalar_choices=choices)
+
+
+def _project_cartesian_facts(expected, actual, path, fact_at, output, *, tick):
+    """Convert initialized poses while retaining independent output facts."""
     def location(spec):
         prefix = path + ((('field', 'LOCATION'),) if spec == ('POSITION',) else ())
         return tuple(prefix + (('field', axis),) for axis in ('X', 'Y', 'Z'))
@@ -531,12 +575,23 @@ def _project_cartesian_facts(expected, actual, path, fact_at, output):
         independent[address] = fact
         config_addresses.append(address)
 
+    editable_angles = {}
+    if actual != ('POSITION',):
+        for address, schema in _pose_orientation_specs(actual, path):
+            fact = fact_at(address, schema)
+            if fact.constant is UNKNOWN:
+                choices = scalar_options(fact, real=True)
+                editable_angles[address] = choices if all(
+                    type(item) is float and math.isfinite(item) for item in choices
+                ) else ()
+
     def for_validation(address, schema):
+        if address in editable_angles:
+            return Value(0., spec=['REAL'])
         fact = independent.get(address)
         if fact is None:
             return fact_at(address, schema)
-        # The runtime validates rotation while forwarding XYZ and CONFIG.
-        # The source external axes are discarded.
+        # The runtime forwards XYZ and CONFIG and discards the source external axes.
         if fact.constant is UNKNOWN:
             return Value(False if schema == rt.BOOLEAN else 0, spec=list(schema))
         return fact
@@ -544,7 +599,10 @@ def _project_cartesian_facts(expected, actual, path, fact_at, output):
     known = _materialize(actual, path, for_validation)
     if known is UNKNOWN:
         return False
-    _const_facts(expected, path, rt.convert_position(expected, known), output)
+    if editable_angles:
+        _convert_pose_angle_cases(expected, path, known, editable_angles, output, tick=tick)
+    else:
+        _const_facts(expected, path, rt.convert_position(expected, known), output)
     for origin, target in zip((*addresses, *config_addresses), (*location(expected), *config_addresses)):
         if independent[origin].constant is UNKNOWN:
             output[target] = independent[origin]
@@ -686,7 +744,7 @@ def convert_value_facts(target, value, *, tick, require_safe=False):
             return
 
         if require_safe and available and not missing:
-            if positional == 'cartesian' and _project_cartesian_facts(expected, actual, path, fact_at, output):
+            if positional == 'cartesian' and _project_cartesian_facts(expected, actual, path, fact_at, output, tick=tick):
                 return
             if word == 'decode' and _decode_config_facts(leaves[0], path, output, tick=tick):
                 return

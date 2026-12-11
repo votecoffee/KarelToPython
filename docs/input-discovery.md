@@ -166,8 +166,12 @@ ranges. Initialized STRING data can be resized with ordinary truncation.
 Joint-width conversions preserve editable axes, add zero axes when widening,
 and require every discarded axis to be known zero when narrowing. Bounded
 joint subscripts can also participate in the wait guard. Cartesian conversions
-preserve editable translation and CONFIG when orientation is known, source
-axes and flags are initialized, and each turn fits −8 through 7. Decoding a
+preserve editable translation and CONFIG when source axes and flags are
+initialized and each turn fits −8 through 7. Conversions from XYZWPR or
+XYZWPREXT also accept editable Euler angles. Discovery evaluates small sets
+of angle choices with the runtime conversion. With wider choices, it
+retains independent fields and leaves the converted orientation unknown.
+Converting from POSITION still requires a known rotation matrix. Decoding a
 CONFIG word in 0–65535 preserves fixed components, finite choices, and
 turn ranges. Encoding can target INTEGER, BYTE, or SHORT when the packed
 word fits, with SHORT limited to 32766 to preserve initialization. An IF

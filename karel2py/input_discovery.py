@@ -798,7 +798,10 @@ def _merge(flows):
             if key not in flow.defined:
                 break
             value = flow.constants.get(key, UNKNOWN)
-            groups.append((value,) if type(value) in (bool, int, str) else flow.scalar_choices.get(key, ()))
+            if type(value) in (bool, int, str) or (type(value) is float and math.isfinite(value)):
+                groups.append((value,))
+            else:
+                groups.append(flow.scalar_choices.get(key, ()))
         else:
             merged = merge_scalar_choices(groups)
             if len(merged) > 1:
@@ -975,8 +978,8 @@ def _merged_value(values,spec=None):
     ):
         path_records = tuple(_merged_value(records) for records in zip(*(item.path_records for item in values)))
     choices = ()
-    if constant is UNKNOWN and schema and schema[0] in ('INTEGER', 'BOOLEAN', 'STRING'):
-        choices = merge_scalar_choices(scalar_options(item) for item in values)
+    if constant is UNKNOWN and schema and schema[0] in ('INTEGER', 'REAL', 'BOOLEAN', 'STRING'):
+        choices = merge_scalar_choices(scalar_options(item, real=schema[0] == 'REAL') for item in values)
     bounds = None
     if constant is UNKNOWN and any(item.integer_bounds is not None for item in values):
         limits = [integer_value_bounds(item) for item in values]

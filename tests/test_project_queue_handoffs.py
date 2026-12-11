@@ -2539,6 +2539,93 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 values = result['programs']['MAIN']['values']
                 self.assertEqual((values['SEEN'], values['SAVED']), (42, -5.75))
 
+    def test_pause_wait_converts_initialized_editable_pose_angles(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('extend-yaw', 'XYZWPR', 'XYZWPREXT', 'r', 'point.ext3=0.0', 'point.r', 450.0, 90.0),
+            ('to-basis', 'XYZWPREXT', 'POSITION', 'r', 'point.location.y=2.0', 'point.normal.y', -450.0, -1.0),
+            ('from-extended', 'XYZWPREXT', 'XYZWPR', 'p', 'point.x=1.0', 'point.p', 450.0, 90.0),
+            ('ambiguous-pitch', 'XYZWPR', 'XYZWPREXT', 'p', 'point.p=0.0', 'point.p', 450.0, None),
+            ('ambiguous-basis', 'XYZWPR', 'POSITION', 'r', 'point.normal.y=0.0', 'point.normal.y', 450.0, None),
+        )
+        for label, source_type, target_type, angle, gate, sample, supplied, expected in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) APPEND_NODE(origin,s) "
+                            'origin[1].point=POS(1,2,3,0,0,0,cfg) origin[1].tally=2 '
+                            f'origin[1].point.{angle}=supplied '
+                            "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {gate} THEN task=tally ELSE task=unused ENDIF '
+                            f'WAIT FOR PAUSE PROGRAM[task] seen=published saved={sample} ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    f'TYPE src_row=STRUCTURE point:{source_type} tally:INTEGER ENDSTRUCTURE '
+                    f'dst_row=STRUCTURE point:{target_type} tally:INTEGER ENDSTRUCTURE '
+                    'src_t=PATH NODEDATA=src_row dst_t=PATH NODEDATA=dst_row '
+                    'VAR origin:src_t cfg:CONFIG supplied,saved:REAL task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:dst_t VAR made:dst_t st:INTEGER BEGIN '
+                    'COPY_PATH(origin,0,0,made,st,TRUE) RETURN made END build',
+                )
+                target = self.folder / f'editable-pose-angle-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='REAL', value=supplied)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if expected is None:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, expected))
+
+    def test_pause_wait_projects_finite_pose_angle_choices(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('wrap', 'XYZWPREXT', '0', 'IF choose THEN seed.point.r=0.0 ELSE seed.point.r=360.0 ENDIF',
+             'point.r=0.0', 'point.r', 0.0),
+            ('basis', 'POSITION', '0', 'IF choose THEN angle=90 ELSE angle=-90 ENDIF seed.point.r=angle',
+             '(point.normal.y=1.0) OR (point.normal.y=-1.0)', 'point.normal.y', -1.0),
+            ('gimbal', 'XYZWPREXT', '90', 'IF choose THEN seed.point.r=90.0 ELSE seed.point.r=270.0 ENDIF',
+             '(point.w=0.0) AND (point.p=90.0)', 'point.r', -90.0),
+            ('varying-roll-and-yaw', 'XYZWPREXT', '0',
+             'IF choose THEN seed.point.w=90.0 seed.point.r=90.0 '
+             'ELSE seed.point.w=-90.0 seed.point.r=-90.0 ENDIF',
+             'point.p=0.0', 'point.r', -90.0),
+            ('different-yaws', 'XYZWPREXT', '0', 'IF choose THEN seed.point.r=0.0 ELSE seed.point.r=90.0 ENDIF',
+             'point.r=0.0', 'point.r', None),
+        )
+        for label, target_type, pitch, prepare, gate, sample, expected in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {gate} THEN task=tally ELSE task=unused ENDIF '
+                            f'WAIT FOR PAUSE PROGRAM[task] seen=published saved={sample} ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE src_row=STRUCTURE point:XYZWPR tally:INTEGER ENDSTRUCTURE '
+                    f'dst_row=STRUCTURE point:{target_type} tally:INTEGER ENDSTRUCTURE '
+                    'dst_t=PATH NODEDATA=dst_row VAR cfg:CONFIG choose:BOOLEAN saved:REAL '
+                    'task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:dst_t VAR made:dst_t seed:src_row st,angle:INTEGER BEGIN '
+                    f'seed.point=POS(1,2,3,0,{pitch},0,cfg) seed.tally=2 {prepare} '
+                    'APPEND_NODE(made,seed,st,TRUE) RETURN made END build',
+                )
+                target = self.folder / f'finite-pose-angle-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if expected is None:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, expected))
+
     def test_pause_wait_converts_only_in_range_config_word_fields(self):
         child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
         cases = (
