@@ -3847,6 +3847,115 @@ END CHILD
                     self.assertEqual(values['SOURCE'][0], 99.0)
                     self.assertEqual(values['GRID'][1], [7, expected])
 
+    def test_uninit_proves_editable_builtin_fields_across_pauses(self):
+        main = """PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        source = """PROGRAM CHILD
+VAR supplied,unused:INTEGER missing:BOOLEAN
+ROUTINE pick:INTEGER
+BEGIN
+  PAUSE
+  RETURN 1
+END pick
+ROUTINE inspect
+VAR vectors:ARRAY[1] OF VECTOR configs:ARRAY[1] OF CONFIG
+BEGIN
+  {prepare}
+  missing=UNINIT({selected})
+  IF {check} THEN WRITE('ready') ELSE WRITE(unused) ENDIF
+END inspect
+BEGIN
+  inspect()
+END CHILD
+"""
+        vector = 'vectors[1].x=(supplied AND 255)+0.75 vectors[1].y=9.0'
+        cases = (
+            ('editable-missing', vector, 'vectors[pick()]', True, True),
+            ('editable-complete', vector + ' vectors[1].z=0.0', 'vectors[pick()]', False, True),
+            ('config-turn', 'configs[1].cfg_turn_no1=(supplied AND 7)-4', 'configs[pick()]', True, True),
+            ('possibly-invalid-turn', 'configs[1].cfg_turn_no1=(supplied AND 7)+1', 'configs[pick()]', True, False),
+        )
+        for label, prepare, selected, missing, safe in cases:
+            with self.subTest(label=label):
+                child = source.format(prepare=prepare, selected=selected, check='missing' if missing else 'NOT missing')
+                variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=18)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=variables)
+                if safe:
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                else:
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['text_output'], 'ready')
+                self.assertEqual(result['programs']['CHILD']['values']['MISSING'], missing)
+
+    def test_uninit_keeps_missing_members_of_detached_results_across_pauses(self):
+        main = """PROGRAM MAIN
+VAR s:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR supplied,unused,marker:INTEGER missing:BOOLEAN
+ROUTINE take_rows(value:INTEGER):ARRAY OF {schema} FROM LIB
+ROUTINE pick:INTEGER
+BEGIN
+  marker=2
+  PAUSE
+  RETURN {index}
+END pick
+BEGIN
+  marker=1
+  missing=UNINIT(take_rows(supplied)[pick()]{member})
+  IF {check} AND (marker=2) THEN WRITE('ready') ELSE WRITE(unused) ENDIF
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE take_rows(value:INTEGER):ARRAY OF {schema}
+VAR rows:ARRAY[2] OF {schema}
+BEGIN
+  {prepare}
+  PAUSE
+  RETURN rows
+END take_rows
+BEGIN END LIB
+"""
+        vectors = 'rows[1].x=(value AND 255)+0.75 rows[1].y=3.0 rows[2].x=1.0 rows[2].y=2.0 rows[2].z=3.0'
+        joints = 'rows[1][1]=(value AND 255)+0.75'
+        cases = (
+            ('partial-vector', 'VECTOR', vectors, 1, '', True),
+            ('missing-vector-field', 'VECTOR', vectors, 1, '.z', True),
+            ('complete-vector', 'VECTOR', vectors, 2, '', False),
+            ('partial-joint', 'JOINTPOS2', joints, 1, '', True),
+            ('missing-joint-axis', 'JOINTPOS2', joints, 1, '[2]', True),
+        )
+        for label, schema, prepare, index, member, missing in cases:
+            with self.subTest(label=label):
+                variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=18)]
+                child_source = child.format(schema=schema, index=index, member=member,
+                                            check='missing' if missing else 'NOT missing')
+                report, result = self.prepare(
+                    [('MAIN', main), ('CHILD', child_source), ('LIB', library.format(schema=schema, prepare=prepare))],
+                    variables=variables,
+                )
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation',
+                                              'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['text_output'], 'ready')
+                self.assertEqual(result['programs']['CHILD']['values']['MISSING'], missing)
+
     def test_nested_value_argument_resumes_before_entering_its_callee_and_procedure(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
@@ -7920,6 +8029,57 @@ BEGIN END LIB
                 values = result['programs']['CHILD']['values']
                 self.assertEqual(values['FLAG'], expected == 41)
                 self.assertEqual(values['RESULT'], expected)
+
+    def test_file_guards_use_real_ranges_from_converted_records(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+TYPE source_t=STRUCTURE low:INTEGER high:INTEGER ENDSTRUCTURE
+     target_t=STRUCTURE low:REAL high:REAL ENDSTRUCTURE
+VAR source:source_t span:target_t stream:FILE flag:BOOLEAN
+    supplied,result,fallback,ceiling:INTEGER
+BEGIN
+  OPEN FILE stream('RB','payload')
+  source.low=(supplied AND 63)+4
+  source.high=(supplied AND 63)+68
+  ceiling=(supplied AND 31)+68
+  span=source
+  flag=({guard}) AND NOT UNINIT(stream)
+  PAUSE
+  IF flag THEN READ stream(result) ELSE result=fallback ENDIF
+  CLOSE FILE stream
+END CHILD
+"""
+        cases = (
+            ('literal', 'span.low>=4.0', 41, True),
+            ('ordered-fields', 'span.low<span.high', 41, True),
+            ('integer-and-real', 'ceiling>span.low', 41, True),
+            ('same-field', 'span.low=span.low', 41, True),
+            ('decisive-false', 'span.low>100.0', 17, True),
+            ('overlapping', 'span.low<10.0', 41, False),
+        )
+        for label, guard, expected, safe in cases:
+            with self.subTest(label=label):
+                variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=5),
+                             dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                report, result = self.prepare(
+                    [('MAIN', main), ('CHILD', child.format(guard=guard))],
+                    files={'payload': {'hex': '29000000'}}, variables=variables,
+                )
+                if safe:
+                    inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional')]
+                    if expected == 17:
+                        inputs.append(('variable', 'CHILD', 'FALLBACK', 'conditional'))
+                    self.assert_inputs(report, inputs)
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                else:
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
     def test_file_flag_retains_editable_string_comparison_through_pause(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN

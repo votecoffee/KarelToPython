@@ -94,7 +94,7 @@ from .input_string_relations import (
 from .input_value_conversions import (
     BOUNDED_TEXT_BUILTINS, INTEGER_DOMAINS, MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
     array_dimensions as _array_dimensions,
-    array_prefix_addresses, array_prefix_values, bounded_operator_result, convert_value_facts, detached_facts,
+    array_prefix_addresses, array_prefix_values, bounded_operator_result, convert_value_facts, data_uninit_state, detached_facts,
     bounded_numeric_builtin_result, bounded_text_builtin_choices, editable_aggregate_fields, evaluated_scalar_builtin,
     integer_value_bounds, materialized_value, merge_position_bases, merge_scalar_choices, operand_cases,
     position_basis_paths, real_value_bounds,
@@ -383,6 +383,7 @@ class _TaskArrayLength:
 @dataclass(frozen=True)
 class _TaskDataUninit:
     consumer: '_TaskValueConsumer'
+    line: int | None
 
 
 @dataclass(frozen=True)
@@ -7832,6 +7833,11 @@ class _Analyzer(TeachDiscovery):
             elif fact.spec[0] == 'STRING':
                 yield from self.task_guard_string_paths(location, fact, test.comparison, test.limit, flow, required)
             else:
+                if fact.real_bounds is not None and not scalar_options(fact, real=True):
+                    result = bounded_operator_result(test.comparison, (fact, _Value(test.limit)))
+                    if result is not None and type(result.constant) is bool:
+                        yield result.constant, flow.copy(), required
+                        return
                 comparison = dict(kind='binary', value=test.comparison, line=test.source.get('line'))
                 for choice in self.task_guard_finite_choices(fact):
                     result = self.checked_task_operator(comparison, (_Value(choice), _Value(test.limit)))
@@ -8061,13 +8067,20 @@ class _Analyzer(TeachDiscovery):
         operator = source['value']
         left_integral = left_value.spec[0] in INTEGRAL_TYPES
         right_integral = right_fact.spec[0] in INTEGRAL_TYPES
+        if left != right and any(
+                fact.real_bounds is not None and not scalar_options(fact, real=True)
+                for fact in (left_value, right_fact)):
+            result = bounded_operator_result(operator, (left_value, right_fact))
+            if result is not None and type(result.constant) is bool:
+                yield result.constant, flow.copy(), required
+                return
         if left == right:
             if left_integral:
                 if integer_value_bounds(left_value) is None:
                     raise _TaskOrderUnknown()
             elif left_value.spec[0] == 'STRING':
                 self.task_guard_string_capacity(left_value)
-            else:
+            elif left_value.spec[0] != 'REAL' or real_value_bounds(left_value) is None:
                 self.task_guard_finite_choices(left_value)
             yield operator in ('=', '<=', '>='), flow.copy(), required
         elif left_integral or right_integral:
@@ -11142,12 +11155,22 @@ class _Analyzer(TeachDiscovery):
     def task_operand(self, node, flow, scope, blocks, consumer):
         if node['kind'] == 'call' and node['value'] not in self.plan['routines']:
             name, args = node['value'], node['args']
-            uninit_schema = scope.reference_schema(args[0], staged=True) if name == 'UNINIT' and len(args) == 1 else None
+            uninit_schema = (
+                scope.reference_schema(args[0], staged=True, allow_result=True)
+                if name == 'UNINIT' and len(args) == 1 else None
+            )
             if uninit_schema == ['QUEUE_TYPE']:
                 self.start_task_selection(blocks, flow, args[0], _TaskQueueUninit(consumer))
                 return None
             if uninit_schema and uninit_schema[0] in DATA_UNINIT_TYPES:
-                self.start_task_selection(blocks, flow, args[0], _TaskDataUninit(consumer), reading=True)
+                target = args[0]
+                while target['kind'] == 'group':
+                    target = target['args'][0]
+                query = _TaskDataUninit(consumer, node.get('line'))
+                if target['kind'] in ('field', 'index') and self.selects_routine_result(target):
+                    blocks.append(_TaskResultSelection(target, query))
+                else:
+                    self.start_task_selection(blocks, flow, target, query, reading=True)
                 return None
             if name == 'UNINIT' and len(args) == 1:
                 receiver = args[0]
@@ -11551,13 +11574,6 @@ class _Analyzer(TeachDiscovery):
         leaves = self.leaves(loc)
         if leaves is None:
             raise _TaskOrderUnknown()
-        if loc.spec[0] == 'JOINTPOS':
-            # JOINTPOS queries test axis initialization without inspecting axis values.
-            if any(self.leaf_uninitialized(axis, flow) for axis in leaves):
-                return True
-            if all(axis.key in flow.defined for axis in leaves):
-                return False
-            raise _TaskOrderUnknown()
         # Collect storage facts without registering a value read. Runtime UNINIT
         # also checks the validity of initialized fields, even in a partial record.
         facts = {
@@ -11565,14 +11581,16 @@ class _Analyzer(TeachDiscovery):
                 leaf, flow, leaf.key in flow.defined, uninitialized=self.leaf_uninitialized(leaf, flow))
             for leaf in leaves
         }
+        return self.checked_data_uninit_state(_Value(spec=loc.spec, facts=facts), node.get('line'))
+
+    def checked_data_uninit_state(self, value, line):
         try:
-            with rt._numeric_scope('pythonic'):
-                value = materialized_value(_Value(spec=loc.spec, facts=facts), allow_missing=True)
-                if value is not UNKNOWN:
-                    return rt.uninit(value, node.get('line'))
+            result = data_uninit_state(value, line, tick=self.tick)
         except (rt.KarelRuntimeError, TypeError, ValueError):
             raise _TaskOrderUnknown() from None
-        raise _TaskOrderUnknown()
+        if result is UNKNOWN:
+            raise _TaskOrderUnknown()
+        return result
 
     def finish_task_selection(self, blocks, flow, selection):
         loc, consumer = selection.location, selection.consumer
@@ -11746,7 +11764,7 @@ class _Analyzer(TeachDiscovery):
                     if type(subscript.constant) is not int:
                         raise _TaskOrderUnknown()
                     value = self.checked_task_result_member(value, 'index', subscript.constant, node)
-            if value.spec[0] in SCALARS and value.uninitialized:
+            if value.spec[0] in SCALARS and value.uninitialized and not isinstance(selection.consumer, _TaskDataUninit):
                 raise _TaskOrderUnknown()
             blocks.pop()
             self.consume_task_value(blocks, flow, selection.consumer, value)
@@ -12150,7 +12168,10 @@ class _Analyzer(TeachDiscovery):
     def consume_task_value(self, blocks, flow, consumer, value):
         if flow.stopped or flow.opaque:
             raise _TaskOrderUnknown()
-        if isinstance(consumer, _TaskCallResults):
+        if isinstance(consumer, _TaskDataUninit):
+            missing = self.checked_data_uninit_state(value, consumer.line)
+            self.consume_task_value(blocks, flow, consumer.consumer, _Value(missing, spec=['BOOLEAN']))
+        elif isinstance(consumer, _TaskCallResults):
             consumer.values.append(value)
         elif isinstance(consumer, _TaskWrite):
             kind = consumer.items[consumer.index].capture.data_type

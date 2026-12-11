@@ -173,6 +173,10 @@ Staged aggregate arguments, returns, and assignments can preserve checked
 editable fields through child pauses. Numeric narrowing uses the captured
 range, STRING conversion keeps the receiver capacity, and known missing fields
 remain missing when the conversion permits them.
+Checked UNINIT queries follow selected built-in records, joints, and scalar
+fields through pauses in linked results and subscripts. File guards consume
+proven REAL ranges from converted fields when every possible comparison
+has the same outcome.
 Joint conversions preserve editable axes and require known zero for dropped
 axes. Cartesian conversions carry editable translation, checked CONFIG, and
 Euler angles from XYZWPR and XYZWPREXT. Small sets of Euler choices carry

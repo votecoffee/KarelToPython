@@ -343,10 +343,13 @@ current node and keep that field's storage when the outer slot moves to
 another record. Starting a `FOR` on a borrowed PATH field requires that the
 selected field still belong to the live owned PATH.
 
-Scalar `UNINIT` can evaluate pausing subscripts on a borrowed record, a
-`USING` field, or ordinary storage. It keeps the receiver selected before
-the subscript ran and checks initialization without loading the field's
-value. An unresolved initialization state keeps the test conservative.
+`UNINIT` can evaluate pausing subscripts on a borrowed record, a
+`USING` field, ordinary storage, or a detached routine result. It keeps
+the receiver selected before the subscript ran. A selected scalar can be
+checked without loading its value, and a built-in record can be checked
+when its editable fields have proven initialization and valid contents.
+An uncertain initialization state or a possibly invalid CONFIG turn keeps
+the query unresolved.
 
 A pausing test runs before each `WHILE` body or after each `REPEAT` body.
 At the first `REPEAT` test, scalar, ordinary aggregate, PATH, and queue `EVAL`
@@ -1482,7 +1485,10 @@ helper and fields accessed through `USING`. Discovery checks the selected
 storage without recording a value read. For a record, it checks initialized
 fields against the runtime's rules even when another field is missing.
 For `JOINTPOS`, known axis initialization states are enough even when
-the axis values are editable inputs. Discovery keeps the result with the
+the axis values are editable inputs. A checked file guard can use proven
+REAL ranges in comparisons against literals, other REAL cells, or integral
+cells. The guard stays unresolved if the range allows both outcomes and
+discovery cannot distinguish the cases. Discovery keeps the result with the
 path that selected the cell and
 follows Boolean short-circuiting. It stays partial when the address,
 initialization state, or validity of the record cannot be established.

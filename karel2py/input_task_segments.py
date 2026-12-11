@@ -16,7 +16,7 @@ from .input_robot_values import POSE_CONSTRUCTORS, unpos_output_fields
 from .input_teach_discovery import TEACH_POSITION_GETTERS
 from .input_value_conversions import SCALARS, Value, array_dimensions
 from .schema_conversion import DATA_AGGREGATE_CONVERTERS
-from .storage import tuple_spec
+from .storage import list_spec, tuple_spec
 from .queue_operations import QUEUE_SIGNATURES
 from .io_plan import contract_read_plan, contract_write_plan
 from .teach import TPE_NAMES
@@ -636,12 +636,12 @@ def _selector_routine_operands(scope, routine, tick, *, private_record=False):
     return operands
 
 
-def _selector_storage_schema(scope, target):
+def _selector_storage_schema(scope, target, *, allow_result=False):
     while target['kind'] in ('field', 'index', 'group'):
         target = target['args'][0]
     if target['kind'] == 'using_ref':
         return scope.types.get(target['value'][2], target['value'][1])
-    return scope.reference_schema(target, staged=True)
+    return scope.reference_schema(target, staged=True, allow_result=allow_result)
 
 
 def _selector_collection_value(scope, operand):
@@ -671,8 +671,10 @@ def _selector_uninit(scope, call):
     target, = call['args']
     if _selector_collection_value(scope, target) == ['QUEUE_TYPE']:
         return True
-    spec = scope.reference_schema(target, staged=True)
-    storage = _selector_storage_schema(scope, target)
+    selected = _ungroup(target)
+    allow_result = selected['kind'] in ('field', 'index')
+    spec = scope.reference_schema(target, staged=True, allow_result=allow_result)
+    storage = _selector_storage_schema(scope, target, allow_result=allow_result)
     return bool(spec and spec[0] in DATA_UNINIT_TYPES and storage
                 and (task_data_storage(storage) or path_task_storage(storage)))
 
@@ -1084,21 +1086,24 @@ class _SegmentRules:
                 return name, subscript
         return None
 
-    def reference_schema(self, node, *, staged=False):
+    def reference_schema(self, node, *, staged=False, allow_result=False):
         self.tick()
         kind = node['kind']
-        if kind == 'name':
+        if kind == 'name' and (not allow_result or node['value'] in self.types or node['value'] in self.constants):
             if staged and self.predefined_file_alias(node) is not None:
                 return ['FILE']
             return self.types.get(node['value'])
+        if staged and allow_result and kind in ('call', 'name'):
+            routine = self.plan['routines'].get(node['value'])
+            return routine['result'] if routine is not None else None
         if staged and kind == 'group':
-            return self.reference_schema(node['args'][0], staged=True)
+            return self.reference_schema(node['args'][0], staged=True, allow_result=allow_result)
         if staged and kind == 'using_ref':
             return node['value'][1]
         if not self.structured or kind not in ('field', 'index'):
             return None
         receiver, *indices = node['args']
-        schema = self.reference_schema(receiver, staged=staged)
+        schema = self.reference_schema(receiver, staged=staged, allow_result=allow_result)
         if schema is None:
             return None
         if schema[0] == 'PATH':
@@ -1110,8 +1115,13 @@ class _SegmentRules:
         if kind == 'field':
             if schema[0] == 'STRUCTURE':
                 return dict(schema[2]).get(node['value'])
-            fields = self.plan.get('record_fields', {}).get(schema[0], {})
-            return fields.get(node['value']) if staged else None
+            if not staged:
+                return None
+            fields = self.plan.get('record_fields', {}).get(schema[0])
+            if fields is not None:
+                return fields.get(node['value'])
+            fields = dict(rt.DATA_RECORD_FIELDS.get(schema[0], ()))
+            return list_spec(fields.get(node['value']))
         dimensions, element = array_dimensions(schema)
         if staged and element[0] == 'JOINTPOS' and len(indices) == len(dimensions) + 1:
             return ['REAL']

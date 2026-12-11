@@ -549,6 +549,45 @@ def detached_facts(value):
     return Value(complete=all(fact.complete for fact in facts.values()), spec=list_spec(value.spec), facts=facts)
 
 
+def data_uninit_state(value, line=None, *, tick):
+    """Check UNINIT on captured data without requiring editable leaves to be exact."""
+    spec = tuple_spec(value.spec)
+    if not spec:
+        return UNKNOWN
+    if spec[0] in SCALARS and spec[0] != 'BYTE':
+        return True if value.uninitialized else False if value.complete else UNKNOWN
+    if spec[0] not in (*rt.DATA_RECORD_TYPES, 'JOINTPOS') or value.facts is None:
+        return UNKNOWN
+    if spec[0] == 'JOINTPOS':
+        axes = [value.facts.get(parts) for parts, _, _ in _children(spec)]
+        tick(len(axes))
+        if any(axis is not None and axis.uninitialized for axis in axes):
+            return True
+        return False if all(axis is not None and axis.complete for axis in axes) else UNKNOWN
+
+    def query(schema, address, *, config_turn=False):
+        tick()
+        if schema[0] in SCALARS:
+            fact = value.facts.get(address)
+            if fact is None or tuple_spec(fact.spec) != schema:
+                return UNKNOWN
+            if fact.uninitialized:
+                return True
+            if not fact.complete or (config_turn and _config_turn_bounds(fact) is None):
+                return UNKNOWN
+            if fact.constant is not UNKNOWN:
+                rt.require(rt.checked(schema, fact.constant, line), line)
+            return False
+        states = [
+            query(child, address + parts, config_turn=schema == ('CONFIG',) and child == rt.INTEGER)
+            for parts, _, child in _children(schema)
+        ]
+        return UNKNOWN if UNKNOWN in states else any(states)
+
+    with rt._numeric_scope('pythonic'):
+        return query(spec, ())
+
+
 def _bounded_scalar_samples(fact, limit):
     if not fact.complete or fact.uninitialized:
         return ()
