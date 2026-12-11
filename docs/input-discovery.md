@@ -123,11 +123,14 @@ already evaluated before the call, including the captured `SELECT`
 selector and any earlier labels with known values. It checks the remaining
 scalar expression, destination subscripts, or later labels in the caller.
 All `CASE` labels are checked in order before the selected arm, even
-after a match. Discovery can follow the return to a wait inside the
-selected arm, including a nested `IF` or `SELECT`. All feasible paths
-must reach the same wait for the same child. The caller then resumes
-after that wait inside the arm. Unproved labels, shared accesses while
-the child runs, and an earlier unsupported wait still require review.
+after a match. Discovery can reach a pause wait inside a selected
+`IF` or `SELECT` arm after either a function result or a standalone
+launch or resume. This includes a nested arm and a caller's arm reached
+after a checked procedure returns. All feasible paths must reach the same
+wait for the same child. Discovery continues at the next statement in
+that arm, where the caller can read the child's published values.
+Unproved labels, shared accesses before synchronization while the child
+runs, and an earlier unsupported wait still require review.
 A selector such as `WAIT FOR PAUSE PROGRAM[EVAL(resume_child())]` can
 synchronize a checked launch or resume from inside the capture. Discovery
 follows scalar captures in evaluation order, including nested captures,

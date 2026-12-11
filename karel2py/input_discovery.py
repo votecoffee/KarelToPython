@@ -5690,17 +5690,20 @@ class _Analyzer(TeachDiscovery):
         return {number for number, _, _ in checked}
 
     def task_handoff_prepared_cases(self, handoff, cases):
-        if not handoff.binding_depths:
-            return self.task_handoff_preparation_cases(handoff.preparation, cases), None, None
-        # The last depth belongs to the waiter, which can be in a different
-        # scope even when there are no preparation statements in that scope.
-        scoped = zip(handoff.binding_depths, (*handoff.preparation, None), strict=True)
-        for depth, pending in groupby(scoped, key=lambda item: item[0]):
+        if handoff.binding_depths:
+            # The waiter may have a scope of its own with no preparation statements.
+            scoped = zip(handoff.binding_depths, (*handoff.preparation, None), strict=True)
+            groups = ((depth, [step for _, step in pending if step is not None])
+                      for depth, pending in groupby(scoped, key=lambda item: item[0]))
+        else:
+            groups = ((len(self.frames), list(handoff.preparation)),)
+        for depth, steps in groups:
             while len(self.frames) > depth:
                 self.task_handoff_leave_routine(branch for branch, _ in cases)
-            steps = [step for _, step in pending if step is not None]
             result = steps.pop() if steps and isinstance(steps[-1], TaskHandoffReturn) else None
-            cases = self.task_handoff_preparation_cases(steps, cases)
+            cases, branch_wait = self.task_handoff_preparation_window(steps, cases, handoff.check_branch_waits)
+            if branch_wait is not None:
+                break
             if result is None:
                 continue
             consumer = result.destination
@@ -5713,15 +5716,33 @@ class _Analyzer(TeachDiscovery):
                 numbers = {number for number, _, _ in checked}
                 return [(branch, required) for _, branch, required in checked], numbers, None
             if result.branch is not None:
-                cases, branch_wait = self.task_handoff_result_branch_cases(result, paths, handoff.check_branch_waits)
+                arms = self.task_handoff_result_branch_arms(result, paths)
+                cases, branch_wait = self.task_handoff_branch_cases(result, arms, handoff.check_branch_waits)
                 if branch_wait is not None:
-                    target = task_pause_wait_target(branch_wait.waiter)
-                    return cases, self.task_handoff_selector_numbers(target, cases, private_reads=True), branch_wait
+                    break
                 continue
             destination = self.task_handoff_destination(consumer['args'][0])
             stores = self.task_handoff_result_store_paths(destination, consumer, paths)
             cases = self.task_handoff_bounded_paths(stores)
-        return cases, None, None
+        else:
+            return cases, None, None
+        target = task_pause_wait_target(branch_wait.waiter)
+        numbers = self.task_handoff_selector_numbers(target, cases, private_reads=True)
+        return cases, numbers, branch_wait
+
+    def task_handoff_preparation_window(self, steps, cases, check_waits):
+        if not check_waits:
+            return self.task_handoff_preparation_cases(steps, cases), None
+        for step in steps:
+            if isinstance(step, dict) and step['kind'] in ('if', 'select'):
+                self.tick()
+                arms = self.task_handoff_branch_arms(step, cases)
+                cases, branch_wait = self.task_handoff_branch_cases(step, arms, check_waits=True)
+                if branch_wait is not None:
+                    return cases, branch_wait
+            else:
+                cases = self.task_handoff_preparation_cases((step,), cases)
+        return cases, None
 
     def task_handoff_pop_scope(self, match):
         # Trim the projected stack. The executable stack stays intact until the
@@ -5943,8 +5964,7 @@ class _Analyzer(TeachDiscovery):
         for (value,), branch, required in paths:
             yield from self.task_handoff_branch_arms(result.branch, [(branch, required)], captured=(*prefix, value))
 
-    def task_handoff_result_branch_cases(self, result, paths, check_waits):
-        arms = self.task_handoff_result_branch_arms(result, paths)
+    def task_handoff_branch_cases(self, origin, arms, check_waits):
         if not check_waits:
             cases = (outcome for body, branch, observed in arms
                      for outcome in self.task_handoff_preparation_cases(body, [(branch, observed)], depth=1))
@@ -5953,9 +5973,9 @@ class _Analyzer(TeachDiscovery):
             outcome for body, branch, observed in arms
             for outcome in self.task_handoff_arm_wait_paths(body, [(branch, observed)], depth=1))
         continuation = outcomes[0][2]
-        wait = TaskHandoffBranchWait(result, continuation) if continuation else None
+        wait = TaskHandoffBranchWait(origin, continuation) if continuation else None
         for _, _, position in outcomes[1:]:
-            other = TaskHandoffBranchWait(result, position) if position else None
+            other = TaskHandoffBranchWait(origin, position) if position else None
             if (wait is None and other is not None) or (wait is not None and not wait.same_site(other)):
                 raise _TaskOrderUnknown()
         return [(branch, observed) for branch, observed, _ in outcomes], wait
@@ -6197,7 +6217,8 @@ class _Analyzer(TeachDiscovery):
         shared = self.shared_named_storage()
         if status is not None and shared.shares_cell(status.key):
             return None
-        if shared.active and not handoff.binding_depths:
+        simple_window = not (handoff.binding_depths or handoff.check_branch_waits)
+        if shared.active and simple_window:
             for step in handoff.preparation:
                 self.tick()
                 if not isinstance(step, dict) or step['kind'] != 'assign':
@@ -6212,7 +6233,7 @@ class _Analyzer(TeachDiscovery):
             return handoff
         # The running child can change shared storage between wait samples.
         selector = task_scalar_operand(handoff.selector)
-        if (shared.active and not handoff.binding_depths and not parked_entry
+        if (shared.active and simple_window and not parked_entry
                 and selector is not None and selector['kind'] == 'name'):
             location = self.task_handoff_slot(selector)
             if location is not None and shared.shares_cell(location.key):
@@ -6240,8 +6261,9 @@ class _Analyzer(TeachDiscovery):
         pending = self.task_handoff
         unwind = (TaskHandoffForExit, TaskHandoffLoopTest, TaskHandoffUsingExit)
         if (parked_entry and pending is not None and pending.request is node
-                and (pending.binding_depths or any(isinstance(step, unwind) for step in pending.preparation))):
-            # Let ordinary caller execution unwind frames and reach the wait.
+                and (pending.binding_depths or pending.check_branch_waits
+                     or any(isinstance(step, unwind) for step in pending.preparation))):
+            # Let ordinary caller execution unwind frames or enter the branch.
             # The parked child cannot observe these intervening writes.
             pending.parked_at_entry = True
             handoff = None
@@ -6752,14 +6774,19 @@ class _Analyzer(TeachDiscovery):
             if numbers is not None and not all(self.task_has_current_pause(number, flow) for number in numbers):
                 raise _TaskOrderUnknown()
             if branch_wait is not None:
-                for depth, _, _, step in continuation:
-                    if step is branch_wait.result:
+                for depth, position, _, step in continuation:
+                    if step is not branch_wait.origin:
+                        continue
+                    if position is None:
                         caller = depth - step.consumed_frames
                         if caller <= stop_depth or not isinstance(blocks[caller - 1], tuple):
                             raise _TaskOrderUnknown()
                         blocks[caller:] = branch_wait.continuation
-                        self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', branch_wait.waiter)
-                        return True
+                    else:
+                        body, _ = blocks[depth]
+                        blocks[depth:] = [(body, position + 1), *branch_wait.continuation]
+                    self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', branch_wait.waiter)
+                    return True
                 raise _TaskOrderUnknown()
         for depth, position, _, step in continuation:
             if step is handoff.waiter:

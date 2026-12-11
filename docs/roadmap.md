@@ -132,8 +132,10 @@ procedure after implicit or explicit procedure returns. Discovery checks
 preparation on both sides of each return in its original scope. Checked
 scalar function results can feed assignments, IF tests, SELECT selectors,
 and CASE labels before a common caller wait or a wait inside the selected
-IF or SELECT arm. A branched wait requires every feasible path to reach
-the same statement for the same child. SELECT retains the captured
+IF or SELECT arm. Standalone launches and resumes can also reach nested
+arms or an arm in a caller after a checked procedure returns. A branch
+wait requires every feasible path to reach the same statement for the
+same child. SELECT retains the captured
 selector and earlier known labels, and checks later labels even after a
 match. Calls in scalar EVAL captures inside a pause-wait selector can launch
 or resume the child once per wait activation. A separate

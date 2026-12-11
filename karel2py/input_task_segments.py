@@ -98,7 +98,7 @@ class TaskHandoffReturn:
 
 @dataclass(frozen=True)
 class TaskHandoffBranchWait:
-    result: TaskHandoffReturn
+    origin: dict | TaskHandoffReturn
     continuation: tuple[tuple[list, int], ...]
     number: int | None = None
 
@@ -108,7 +108,7 @@ class TaskHandoffBranchWait:
         return body[position - 1]
 
     def same_site(self, other):
-        return (other is not None and self.result is other.result
+        return (other is not None and self.origin is other.origin
                 and len(self.continuation) == len(other.continuation)
                 and all(body is other_body and position == other_position
                         for (body, position), (other_body, other_position)
@@ -197,11 +197,15 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
             return branch_window
         preparation.append(step)
         depths.append(depth)
-        if (allow_branch_waits and isinstance(step, TaskHandoffReturn) and step.branch is not None
-                and _has_branch_pause_wait(step.branch, tick)):
-            # A wait in the selected arm runs one routine frame after this return.
-            branch_window = TaskHandoff(request, preparation=tuple(preparation),
-                                        binding_depths=(*depths, depth - 1), check_branch_waits=True)
+        if allow_branch_waits:
+            returns_value = isinstance(step, TaskHandoffReturn)
+            branch = step.branch if returns_value else step if kind in ('if', 'select') else None
+            if branch is not None and _has_branch_pause_wait(branch, tick):
+                # A returned selector moves the wait to the caller's routine scope.
+                wait_depth = depth - returns_value
+                scoped = (*depths, wait_depth) if wait_depth != binding_depth else ()
+                branch_window = TaskHandoff(request, preparation=tuple(preparation),
+                                            binding_depths=scoped, check_branch_waits=True)
     return branch_window or (TaskHandoff(request) if terminal_entry and not preparation else None)
 
 

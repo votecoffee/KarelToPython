@@ -1890,6 +1890,138 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['MAIN']['values']['OBSERVED'], 42)
 
+    def test_standalone_requests_reach_waits_in_selected_branches(self):
+        cases = (
+            ('if-then', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)", '',
+             'IF enabled THEN wanted=2 WAIT FOR PAUSE PROGRAM[EVAL(wanted)] observed=published ENDIF', False),
+            ('select-resume', 'RESUME PROGRAM[2]', '',
+             'SELECT wanted OF CASE(1): bad=unused CASE(wanted): '
+             'IF enabled THEN WAIT FOR PAUSE PROGRAM[wanted] observed=published ENDIF ENDSELECT', True),
+            ('later-branch', "CONT_TASK('CHILD',s)", '',
+             'IF NOT enabled THEN WAIT FOR PAUSE PROGRAM[1] ENDIF '
+             'IF enabled THEN wanted=2 WAIT FOR PAUSE PROGRAM[EVAL(wanted)] observed=published ENDIF', True),
+            ('private-path', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)",
+             'APPEND_NODE(route,s) route[1].tally=1 ',
+             'USING route[1] DO {request} IF enabled THEN tally=tally+1 '
+             'WAIT FOR PAUSE PROGRAM[EVAL(tally)] observed=published ENDIF ENDUSING', False),
+            ('private-path-exit', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)",
+             'APPEND_NODE(route,s) route[1].tally=1 ',
+             'USING route[1] DO {request} tally=tally+1 wanted=tally ENDUSING '
+             'IF enabled THEN WAIT FOR PAUSE PROGRAM[EVAL(wanted)] observed=published ENDIF', False),
+            ('common-wait', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)", '',
+             'IF enabled THEN wanted=2 ELSE WAIT FOR PAUSE PROGRAM[1] ENDIF '
+             'WAIT FOR PAUSE PROGRAM[wanted] observed=published', False),
+            ('shared-after-wait', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)", '',
+             'IF enabled THEN WAIT FOR PAUSE PROGRAM[2] observed=published ENDIF '
+             'wanted=published WAIT FOR PAUSE PROGRAM[published]', False),
+        )
+        for label, request, setup, control, resumed in cases:
+            with self.subTest(label=label):
+                release = control.format(request=request) if '{request}' in control else f'{request} {control}'
+                caller_prefix = ''
+                child_prefix = ''
+                expected = 2 if label == 'shared-after-wait' else 42
+                if resumed:
+                    caller_prefix = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] before=published "
+                    child_prefix = "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                main = self.module(
+                    'MAIN', f'enabled=TRUE wanted=2 {setup}{caller_prefix}{release} '
+                            f"IF observed<>{expected} THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE row_t=STRUCTURE tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+                    'VAR enabled:BOOLEAN route:route_t wanted,observed,before,published,bad,unused,s:INTEGER',
+                )
+                child = self.module(
+                    'CHILD', child_prefix + f"SET_VAR(e,'MAIN','published',{expected},s) PAUSE", 'VAR e,s:INTEGER',
+                )
+                target = self.folder / f'standalone-arm-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                gaps = ['task-scheduling'] + ['task-wait', 'task-continuation'] * (2 if resumed else 1)
+                if label == 'shared-after-wait':
+                    gaps.insert(-1, 'task-wait')
+                self.assertEqual([row['code'] for row in report['unresolved']], gaps)
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual(values['OBSERVED'], expected)
+                if resumed:
+                    self.assertEqual(values['BEFORE'], 21)
+                if label in ('private-path', 'private-path-exit'):
+                    self.assertEqual(values['ROUTE']['nodes'], [{'TALLY': 2}])
+
+    def test_standalone_request_returns_through_linked_procedure_to_branch_wait(self):
+        library = self.module(
+            'LIB', declarations='VAR spare:INTEGER',
+            routines="ROUTINE release(edit:INTEGER) VAR status:INTEGER BEGIN CONT_TASK('CHILD',status) "
+                     'edit=3 RETURN END release',
+        )
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[3] before=published "
+                    'USING box DO wanted=1 release(wanted) '
+                    'IF wanted=3 THEN WAIT FOR PAUSE PROGRAM[EVAL(wanted)] seen=published ENDIF ENDUSING '
+                    "IF box.seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE wanted:INTEGER seen:INTEGER ENDSTRUCTURE '
+            'VAR box:row_t before,published,bad,unused,s:INTEGER',
+            'ROUTINE release(edit:INTEGER) FROM LIB',
+        )
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        doc = create_project_document([main, library, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['BEFORE'], values['BOX']), (21, {'WANTED': 3, 'SEEN': 42}))
+
+    def test_standalone_paused_entry_allows_shared_branch_preparation(self):
+        main = self.module(
+            'MAIN', "enabled=TRUE RUN_TASK('CHILD',0,TRUE,FALSE,0,s) "
+                    'IF enabled THEN seed=9 WAIT FOR PAUSE PROGRAM[EVAL(2)] ENDIF '
+                    "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                    "IF published<>9 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR enabled:BOOLEAN seed,published,bad,unused,s:INTEGER',
+        )
+        child = self.module(
+            'CHILD', "GET_VAR(e,'MAIN','seed',sample,s) SET_VAR(e,'MAIN','published',sample,s) PAUSE",
+            'VAR e,s,sample:INTEGER',
+        )
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['MAIN']['values']['PUBLISHED'], 9)
+
+    def test_standalone_request_rejects_ambiguous_or_shared_branch_waits(self):
+        cases = (
+            ('split-sites', 'IF choose THEN WAIT FOR PAUSE PROGRAM[2] ELSE WAIT FOR PAUSE PROGRAM[2] ENDIF'),
+            ('different-targets', 'IF choose THEN wanted=1 ELSE wanted=2 ENDIF '
+                                  'IF TRUE THEN WAIT FOR PAUSE PROGRAM[wanted] ENDIF'),
+            ('shared-test', 'IF published=2 THEN WAIT FOR PAUSE PROGRAM[2] ENDIF'),
+            ('shared-write', 'IF TRUE THEN published=2 WAIT FOR PAUSE PROGRAM[2] ENDIF'),
+            ('shared-preparation', 'wanted=published IF TRUE THEN WAIT FOR PAUSE PROGRAM[wanted] ENDIF'),
+            ('other-wait', 'IF TRUE THEN WAIT FOR DIN[1]+ WAIT FOR PAUSE PROGRAM[2] ENDIF'),
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',2,s) PAUSE", 'VAR e,s:INTEGER')
+        for label, control in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', f"published=2 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) {control}",
+                    'VAR choose:BOOLEAN wanted,published,s:INTEGER',
+                )
+                target = self.folder / f'unproved-standalone-arm-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
     def test_task_handoff_only_uses_a_reachable_and_checked_branch_wait(self):
         cases = (
             ('unselected', 'IF request_number()=1 THEN WAIT FOR PAUSE PROGRAM[2] ENDIF'),
