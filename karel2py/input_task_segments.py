@@ -12,7 +12,7 @@ from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TY
 from .extended import OUTPUT_PORTS, PREDEFINED_FILE_NAMES, signature_for
 from .file_io import FILE_HANDLE_SIGNATURES
 from .fileops import NAMED_FILE_SIGNATURES
-from .input_robot_values import POSE_CONSTRUCTORS
+from .input_robot_values import POSE_CONSTRUCTORS, unpos_output_fields
 from .input_teach_discovery import TEACH_POSITION_GETTERS
 from .input_value_conversions import SCALARS, Value, array_dimensions
 from .schema_conversion import DATA_AGGREGATE_CONVERTERS
@@ -862,6 +862,15 @@ def checked_file_index_expression(plan, linked_plans, expression, tick, *, routi
     return _checked_selector_expression(entry, linked_plans, expression, tick, named_variables=named_variables)
 
 
+def selector_unpos(scope, call):
+    if (call['kind'] != 'call' or call['value'] != 'UNPOS' or 'UNPOS' in scope.plan['routines']
+            or len(call['args']) not in (8, 11)):
+        return False
+    outputs = call['args'][1:]
+    return all(scope.reference_schema(arg, staged=True) == list(spec)
+               for arg, (_, spec) in zip(outputs, unpos_output_fields(len(outputs) == 10), strict=True))
+
+
 def checked_record_capture_rules(plan, linked_plans, expression, tick, *, routine=None):
     rules = _SegmentRules(plan, tick, structured=True)
     scope = rules.routine_scope(plan, routine) if routine is not None else rules
@@ -904,9 +913,11 @@ def _checked_selector_expression(entry, linked_plans, expression, tick, *, named
         if interface is None:
             if private_record:
                 if procedure:
-                    if not (selector_path_edit(scope, node) or _selector_path_copy(scope, node)):
+                    if not (selector_path_edit(scope, node) or _selector_path_copy(scope, node)
+                            or selector_unpos(scope, node)):
                         return False
-                elif name not in CONSTANT_BUILTINS and name not in ('POS', 'VEC') and not _selector_path_query(scope, node):
+                elif (name not in CONSTANT_BUILTINS and name not in ('POS', 'VEC')
+                      and name not in rt.POSITION_AXIS_FUNCTIONS and not _selector_path_query(scope, node)):
                     return False
                 continue
             if procedure:

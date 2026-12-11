@@ -3088,6 +3088,106 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 if extended:
                     self.assertEqual(values['KEPT_AXIS'], -640.5)
 
+    def test_pause_wait_reads_orientation_vectors_with_editable_pose_fields(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('approach', 'seed.axis=APPROACH(pose)', 'axis.z=1.0', 'axis.z', 1.0),
+            ('orient', 'frame=pose seed.axis=ORIENT(frame)',
+             '(axis.x=-1.0) OR (axis.x=1.0)', 'axis.x', 1.0),
+            ('uncertain-orient', 'frame=pose seed.axis=ORIENT(frame)', 'axis.x=1.0', 'axis.x', None),
+            ('invalid-config', 'pose.config_data.cfg_turn_no1=9 seed.axis=APPROACH(pose)',
+             'axis.z=1.0', 'axis.z', None),
+        )
+        for label, compute, guard, sample, expected in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {guard} THEN task=tally ELSE task=unused ENDIF '
+                            f'WAIT FOR PAUSE PROGRAM[task] seen=published saved={sample} ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE row_t=STRUCTURE axis:VECTOR tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+                    'VAR cfg:CONFIG choose:BOOLEAN supplied,saved:REAL task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:route_t VAR pose:XYZWPREXT frame:POSITION seed:row_t out:route_t st:INTEGER BEGIN '
+                    'pose=POS(1,2,3,0,0,0,cfg,supplied,0,0) pose.x=supplied '
+                    f'IF choose THEN pose.r=90.0 ELSE pose.r=270.0 ENDIF {compute} '
+                    'seed.tally=2 APPEND_NODE(out,seed,st) RETURN out END build',
+                )
+                target = self.folder / f'checked-axis-{label}.run.json'
+                context = {'variables': [
+                    dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False),
+                    dict(program='MAIN', path='SUPPLIED', type='REAL', value=5.5),
+                ]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if expected is None:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE', 'SUPPLIED'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, expected))
+
+    def test_pause_wait_extracts_editable_unpos_components_in_a_private_builder(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('dropping-axes', 'XYZWPREXT', 'pose=POS(1,2,3,0,0,0,cfg,external,0,0) pose.r=supplied',
+             'pose', False, -450.0, 0.0),
+            ('padding-axes', 'XYZWPR', 'pose=POS(1,2,3,0,0,0,cfg) pose.r=supplied',
+             'pose', True, -450.0, 0.0),
+            ('using-axes', 'XYZWPREXT', 'pose=POS(1,2,3,0,0,0,cfg,external,0,0) pose.r=supplied',
+             'pose', True, -450.0, 7.5),
+            ('basis', 'XYZWPR', 'pose=POS(1,2,3,0,0,0,cfg) pose.r=supplied frame=pose',
+             'frame', True, -90.0, 0.0),
+            ('missing-axis', 'XYZWPREXT', 'pose.x=1.0 pose.y=2.0 pose.z=3.0 pose.w=0.0 pose.p=0.0 '
+             'pose.r=supplied pose.config_data=cfg pose.ext1=external pose.ext2=0.0',
+             'pose', False, None, 0.0),
+            ('overlapping-outputs', 'XYZWPR', 'pose=POS(1,2,3,0,0,0,cfg) pose.r=supplied i=1 j=1',
+             'pose', False, None, 0.0),
+        )
+        for label, schema, setup, operand, axes, yaw, external in cases:
+            with self.subTest(label=label):
+                axis_outputs = ',seed.ext,other1,other2' if axes else ''
+                set_axis = '' if axes else 'seed.ext=0.0'
+                if label == 'overlapping-outputs':
+                    first_outputs = 'xy[i],xy[j]'
+                    set_axis += ' seed.marker=2.0'
+                else:
+                    first_outputs = 'x,seed.marker'
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            'USING build()[1] DO IF marker=2.0 THEN task=tally ELSE task=unused ENDIF '
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published kept_yaw=yaw kept_axis=ext ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE row_t=STRUCTURE marker:REAL yaw:REAL ext:REAL setting:CONFIG tally:INTEGER ENDSTRUCTURE '
+                    'route_t=PATH NODEDATA=row_t VAR cfg:CONFIG supplied,external,kept_yaw,kept_axis:REAL '
+                    'task,seen,published,bad,unused,s:INTEGER',
+                    f'ROUTINE build:route_t VAR pose:{schema} frame:POSITION seed:row_t out:route_t st,i,j:INTEGER '
+                    f'xy:ARRAY[2] OF REAL x,z,w,p,other1,other2:REAL BEGIN {setup} '
+                    f'UNPOS({operand},{first_outputs},z,w,p,seed.yaw,seed.setting{axis_outputs}) '
+                    f'{set_axis} seed.tally=2 APPEND_NODE(out,seed,st) RETURN out END build',
+                )
+                target = self.folder / f'checked-unpos-{label}.run.json'
+                context = {'variables': [
+                    dict(program='MAIN', path='SUPPLIED', type='REAL', value=-450.0),
+                    dict(program='MAIN', path='EXTERNAL', type='REAL', value=7.5),
+                ]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if yaw is None:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                expected = ['EXTERNAL', 'SUPPLIED'] if schema == 'XYZWPREXT' else ['SUPPLIED']
+                self.assertEqual([row['path'] for row in report['inputs']], expected)
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['KEPT_YAW'], values['KEPT_AXIS']), (42, yaw, external))
+
     def test_pause_wait_converts_only_in_range_config_word_fields(self):
         child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
         cases = (

@@ -159,8 +159,13 @@ values along those paths. Checked record-returning routines can build
 the copy using private inputs and their own local storage. `VEC` preserves
 editable numeric components and finite choices. `POS` also preserves editable
 XYZ and WPR when their ranges fit the constructor limits, with a checked
-CONFIG and finite external axes when present. A checked PATH result can supply
-its header or a selected node, including from a returned PATH array.
+CONFIG and finite external axes when present. `APPROACH` and `ORIENT` carry
+proven axis components from a checked pose. A builder can use `UNPOS` with
+private, disjoint outputs. It captures the complete source before evaluating
+output selectors, preserves stored XYZWPR and XYZWPREXT angles, and converts a
+validated POSITION basis to Euler angles. External-axis outputs are copied or
+zero-padded according to the source type. A checked PATH result can supply its
+header or a selected node, including from a returned PATH array.
 A builder can edit local PATH storage and convert compatible layouts
 without a robot model. Discovery retains unchanged fields and checks
 changed fields using known values, finite choices, or bounded integer

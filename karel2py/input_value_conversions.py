@@ -711,6 +711,31 @@ def _project_cartesian_facts(expected, actual, path, fact_at, output, *, tick):
     return True
 
 
+def checked_cartesian_facts(value, *, tick):
+    """Require the same complete data and valid basis as runtime frame capture."""
+    if value.spec not in (['POSITION'], ['XYZWPR'], ['XYZWPREXT']) or not value.complete or value.facts is None:
+        return None
+    spec = tuple_spec(value.spec)
+    facts = value.facts
+    with rt._numeric_scope('pythonic'):
+        for address, schema in _leaf_specs(spec, ()):
+            fact = facts.get(address)
+            if fact is None or not fact.complete or fact.uninitialized:
+                return None
+            choices = (fact.constant,) if fact.constant is not UNKNOWN else scalar_options(fact)
+            tick(len(choices))
+            for item in choices:
+                rt.require(rt.checked(schema, item))
+        _, unproven = convert_value_facts(value.spec, value, tick=tick, require_safe=True)
+        if unproven:
+            return None
+        if spec == ('POSITION',) and facts[position_basis_paths(())[0]].position_bases is None:
+            facts = facts.copy()
+            if not _validate_projected_position((), facts, tick=tick):
+                return None
+    return replace(value, facts=facts)
+
+
 def _decode_config_facts(source, path, output, *, tick):
     bounds = integer_value_bounds(source)
     if bounds is None or not 0 <= bounds[0] <= bounds[1] <= 65535:

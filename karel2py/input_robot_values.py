@@ -1,10 +1,12 @@
 """Bounded, read-only evaluation of offline robot data and geometry."""
 
+from dataclasses import replace
+
 from . import runtime as rt
 from .extended import mirror
 from .input_value_conversions import (
-    MAX_SCALAR_CHOICES, UNKNOWN, Value, convert_value_facts, detached_facts, integer_value_bounds,
-    materialized_value, scalar_options,
+    MAX_SCALAR_CHOICES, UNKNOWN, Value, checked_cartesian_facts, convert_value_facts, detached_facts,
+    integer_value_bounds, materialized_value, scalar_options,
 )
 from .kinematics import SerialRobotModel
 from .storage import tuple_spec
@@ -84,12 +86,30 @@ def _construct_editable_pose(name, arguments, line, *, tick):
     return Value(spec=schema, facts=facts)
 
 
+def _project_pose_axis(name, value, *, tick):
+    pose = checked_cartesian_facts(value, tick=tick)
+    if pose is None:
+        return None
+    if pose.spec != ['POSITION']:
+        pose, unproven = convert_value_facts(['POSITION'], pose, tick=tick, require_safe=True)
+        if unproven:
+            return None
+    column = rt.POSITION_READ_ONLY_FIELDS[rt.POSITION_AXIS_FUNCTIONS[name]]
+    facts = {}
+    for field, _ in rt.record_fields(('VECTOR',)):
+        address = (('field', field),)
+        facts[address] = replace(pose.facts[(('field', column), *address)], position_bases=None)
+    return Value(spec=['VECTOR'], facts=facts)
+
+
 def construct_pose(name, arguments, line, *, tick):
     values = [materialized_value(value) for value in arguments]
     with rt._numeric_scope('pythonic'):
         if any(value is UNKNOWN for value in values):
             if name in ('POS', 'VEC'):
                 return _construct_editable_pose(name, arguments, line, tick=tick)
+            if name in rt.POSITION_AXIS_FUNCTIONS and len(arguments) == 1:
+                return _project_pose_axis(name, arguments[0], tick=tick)
             return None
         if name == 'MIRROR':
             result = mirror(*values, line=line)
@@ -130,19 +150,52 @@ def compare_pose_facts(values, tolerance, external_tolerance, line):
     return Value(answer, spec=['BOOLEAN'])
 
 
-def capture_unpos_value(value, line, *, with_axes):
-    raw = materialized_value(value)
-    if raw is UNKNOWN or not value.spec:
+def unpos_output_fields(with_axes):
+    return rt.record_fields(('XYZWPREXT',) if with_axes else ('XYZWPR',))
+
+
+def capture_unpos_value(value, line, *, with_axes, tick):
+    if not value.spec:
         return None
-    with rt._numeric_scope('pythonic'):
-        return rt.unpos_source(raw, tuple_spec(value.spec), line, with_axes=with_axes)
+    if value.uninitialized or any(fact.uninitialized for fact in (value.facts or {}).values()):
+        rt.require(rt.UNINITIALIZED, line)
+    raw = materialized_value(value)
+    if raw is not UNKNOWN:
+        with rt._numeric_scope('pythonic'):
+            return detached_facts(rt.unpos_source(raw, tuple_spec(value.spec), line, with_axes=with_axes))
+
+    pose = checked_cartesian_facts(value, tick=tick)
+    if pose is None:
+        return None
+    target = ['XYZWPREXT'] if with_axes else ['XYZWPR']
+    if pose.spec == ['POSITION']:
+        converted, unproven = convert_value_facts(target, pose, tick=tick, require_safe=True)
+        return None if unproven else converted
+
+    # UNPOS copies WPR angles as stored. The Cartesian assignment converter
+    # canonicalizes them, so it is used only when unpacking a POSITION.
+    facts = {}
+    for field, schema in unpos_output_fields(with_axes):
+        address = (('field', field),)
+        if schema == ('CONFIG',):
+            facts.update((path, fact) for path, fact in pose.facts.items() if path[:1] == address)
+        else:
+            facts[address] = pose.facts.get(address, Value(0., spec=['REAL']))
+    return Value(spec=target, facts=facts)
 
 
 def unpos_output_facts(value, specs, line):
-    with rt._numeric_scope('pythonic'):
-        outputs = [_reference(spec) for spec in specs]
-        rt.unpos_value(value, outputs, line)
-        return [_output_facts(output) for output in outputs]
+    fields = unpos_output_fields(value.spec == ['XYZWPREXT'])
+    if specs != [list(spec) for _, spec in fields]:
+        raise rt.KarelRuntimeError('UNPOS requires exact writable output types', line)
+
+    def component(field, schema):
+        address = (('field', field),)
+        if schema == ('CONFIG',):
+            facts = {path[1:]: fact for path, fact in value.facts.items() if path[:1] == address}
+            return Value(spec=['CONFIG'], facts=facts)
+        return value.facts[address]
+    return [component(field, schema) for field, schema in fields]
 
 
 def current_robot_facts(robot, operation, line, *, select):

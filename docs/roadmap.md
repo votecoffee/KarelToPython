@@ -152,8 +152,10 @@ private computed copy before a pause wait. Borrowed captures include live
 private PATH headers and nodes. Computed captures include checked record
 builders, VEC and POS values, and headers or selected nodes from private
 PATH results. Editable constructor inputs can carry proven component ranges,
-CONFIG turns, and external axes. Builders can edit their own PATH storage and convert
-compatible layouts without a robot model. Unchanged fields can remain
+CONFIG turns, and external axes. APPROACH and ORIENT project checked pose
+axes, and UNPOS can extract a captured pose into disjoint private outputs.
+Builders can edit their own PATH storage and convert compatible layouts without
+a robot model. Unchanged fields can remain
 editable. Changed fields can use known values, finite choices, bounded
 integer ranges, and initialized STRING data with a different capacity.
 Joint conversions preserve editable axes and require known zero for dropped

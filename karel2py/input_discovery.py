@@ -48,7 +48,7 @@ from .input_task_segments import (
     queue_task_signature, queue_task_storage, staged_entry_rules,
     resolve_routine, split_condition_captures,
     scalar_task_operator,
-    select_case_labels, selector_path_edit, source_task_pause,
+    select_case_labels, selector_path_edit, selector_unpos, source_task_pause,
     structured_child, task_data_storage, task_handoff_window, task_pause_wait_target, task_resource_storage,
     task_scalar_operand,
     variable_task_signature,
@@ -5464,6 +5464,8 @@ class _Analyzer(TeachDiscovery):
 
     def geometry_operand_facts(self, operation, value, node, flow):
         joint = value.spec and value.spec[0] == 'JOINTPOS'
+        if joint and self.private_record_owners is not None:
+            raise _TaskOrderUnknown()
         line = node.get('line')
         try:
             if joint:
@@ -5520,15 +5522,20 @@ class _Analyzer(TeachDiscovery):
             return _Value()
         line = node.get('line')
         try:
-            captured = capture_unpos_value(value, line, with_axes=len(outputs) == 10)
+            captured = capture_unpos_value(value, line, with_axes=len(outputs) == 10, tick=self.tick)
         except (rt.KarelRuntimeError, ValueError, ArithmeticError) as error:
             self.unresolved_at('geometry', str(error), source)
             flow.stopped = True
             return _Value()
+        if captured is None and self.private_record_owners is not None:
+            raise _TaskOrderUnknown()
         operands = self.service_operands(dict(node, args=outputs), 0, flow, conditional)
         if operands is None or not self.checked_robot_service_outputs(operands[1], node, flow):
             return _Value()
         locations = operands[1]
+        if self.private_record_owners is not None:
+            for location in locations:
+                self.check_record_capture_write(location)
         try:
             values = (unpos_output_facts(captured, [loc.spec for loc in locations], line) if captured is not None
                       else [_Value(spec=loc.spec) for loc in locations])
@@ -8783,6 +8790,11 @@ class _Analyzer(TeachDiscovery):
             return
         if kind == 'call':
             builtin = args[0]
+            if self.private_record_owners is not None and selector_unpos(scope, builtin):
+                self.unpos_call(builtin, flow, True)
+                if flow.opaque or flow.stopped:
+                    raise _TaskOrderUnknown()
+                return
             if (self.checked_entry_segment and builtin['kind'] == 'call' and builtin['value'] == 'RUN_TASK'
                     and 'RUN_TASK' not in self.plan['routines']):
                 self.statement(node, flow, False)
