@@ -92,7 +92,10 @@ transfer still pending. Matching detached queue layouts keep their entry
 IDs after the branches join. At a statement boundary, whole PATH
 replacements with the same header identity and node count can be joined
 by node position. Reads retain the node facts common to the branches.
-Different node counts or live record references still require review.
+When replacements contain different node counts, PATH_LEN retains the
+possible lengths across synchronized handoffs. Integer comparisons can
+rule out branches outside those choices. Record lookups still require
+proven positions, and live record references still require review.
 Extend handoff tracking to model-backed conversions and additional
 resource-backed aggregates.
 Continue extracting service

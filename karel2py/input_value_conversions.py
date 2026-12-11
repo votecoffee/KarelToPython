@@ -15,6 +15,7 @@ MAX_SCALAR_CHOICES = 8
 MAX_SERVICE_CASES = 24
 BOUNDED_INTEGER_UNARY = frozenset(('+', '-', 'NOT'))
 BOUNDED_INTEGER_BINARY = frozenset(('+', '-', '*', 'DIV', 'MOD', 'AND', 'OR'))
+INTEGER_COMPARISONS = frozenset(('=', '<>', '<', '<=', '>', '>='))
 BOUNDED_TEXT_BUILTINS = frozenset(('SUB_STR', 'STR_LEN', 'INDEX', 'CHR', 'ORD'))
 INTEGER_DOMAINS = {'BYTE': (0, 255), 'SHORT': (-32768, 32766), 'INTEGER': (-2147483648, 2147483647)}
 
@@ -142,7 +143,7 @@ def bounded_operator_choices(operator, operands):
         if strings:
             return strings
     if not ((arity == 1 and (operator in BOUNDED_INTEGER_UNARY or operator == 'ABS'))
-            or (arity == 2 and operator in BOUNDED_INTEGER_BINARY)):
+            or (arity == 2 and (operator in BOUNDED_INTEGER_BINARY or operator in INTEGER_COMPARISONS))):
         return ()
     if not 1 <= math.prod(map(len, operands)) <= MAX_SERVICE_CASES:
         return ()
@@ -166,7 +167,7 @@ def bounded_operator_result(operator, values):
         return None
     if choices:
         integer = type(choices[0]) is int
-        spec = ['INTEGER'] if integer else ['STRING', 254]
+        spec = ['BOOLEAN'] if type(choices[0]) is bool else ['INTEGER'] if integer else ['STRING', 254]
         if len(choices) == 1:
             return Value(choices[0], spec=spec)
         bounds = (min(choices), max(choices)) if integer else None
