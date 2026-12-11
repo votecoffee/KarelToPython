@@ -445,6 +445,16 @@ class _TaskQueue:
     buffer: tuple | None = None
 
 
+class _JoinedQueue:
+    """An initialized detached queue whose branches disagree on entry layout."""
+
+    __slots__ = ()
+
+
+def _detached_task_queue(queue):
+    return isinstance(queue, _TaskQueue) and queue.buffer is None
+
+
 @dataclass(frozen=True)
 class _TaskQueueEdit:
     entries: tuple[tuple[int, object], ...]
@@ -2445,6 +2455,8 @@ class _Analyzer(TeachDiscovery):
                 result.constant = True
             elif value.complete and value.spec:
                 result.constant = False
+        elif loc is not None and spec == ['QUEUE_TYPE']:
+            return self.task_queue_uninit_value(loc, flow)
         elif (loc is not None and loc.kind in ('variable', 'local', 'created-variable') and spec[0] not in ('FILE', 'QUEUE_TYPE')
               and not self.lost_path_reference(loc, flow)):
             leaves = self.leaves(loc)
@@ -3368,8 +3380,10 @@ class _Analyzer(TeachDiscovery):
             if tuple_spec(target.spec) != tuple_spec(captured.spec):
                 self.write(status, _Value(3, spec=['INTEGER']), flow, node)
                 return True
-            # Validate the receiver before replacing any of its cells.
-            self.capture_named_queue(target, node, flow)
+            # A joined scalar queue proves detached storage. Its old entry
+            # layout is irrelevant to a whole replacement.
+            if target.spec != ['QUEUE_TYPE'] or not isinstance(flow.task_queues.get(target.key), _JoinedQueue):
+                self.capture_named_queue(target, node, flow)
         except _TaskOrderUnknown:
             return False
         self.publish_task_queue_value(target, captured, flow)
@@ -7488,8 +7502,14 @@ class _Analyzer(TeachDiscovery):
             self.plan, self.frames, self.task_blocks = caller_plan, caller_frames, caller_blocks
             self.required_input_observer = caller_observer
 
-        joined = self.merge_task_path_outcomes(outcomes, suspensions) if suspensions is not None else _merge(outcomes)
-        self.merge_task_branch_queues(outcomes, joined)
+        statement_boundary = suspensions is not None and all(
+            cursor is None or (
+                not cursor.path_outcomes and len(cursor.blocks) == 1 and isinstance(cursor.blocks[0], tuple)
+            )
+            for cursor in suspensions
+        )
+        joined = self.merge_task_path_outcomes(outcomes) if statement_boundary else _merge(outcomes)
+        self.merge_task_branch_queues(outcomes, joined, summarize_shared=statement_boundary)
         if joined.task_file_outputs is None:
             backend = getattr(self.saved_bindings, 'memory_files', None)
             outputs = outcomes[0].task_file_outputs
@@ -7503,11 +7523,8 @@ class _Analyzer(TeachDiscovery):
         flow.take(joined)
         return tuple(outcomes)
 
-    def merge_task_path_outcomes(self, outcomes, suspensions):
+    def merge_task_path_outcomes(self, outcomes):
         """Join whole-PATH replacements at a synchronized statement boundary."""
-        if any(cursor is not None and (cursor.path_outcomes or len(cursor.blocks) != 1
-                                      or not isinstance(cursor.blocks[0], tuple)) for cursor in suspensions):
-            return _merge(outcomes)
         if any(flow.paused_tasks or flow.retired_paths or flow.path_shape_unknown for flow in outcomes):
             return _merge(outcomes)
         shared = self.shared_named_storage()
@@ -7579,21 +7596,26 @@ class _Analyzer(TeachDiscovery):
             setattr(result, field, {remap(key): fact for key, fact in facts.items()})
         return result
 
-    def merge_task_branch_queues(self, outcomes, joined):
+    def merge_task_branch_queues(self, outcomes, joined, *, summarize_shared=False):
         queues = [flow.task_queues for flow in outcomes]
+        shared = self.shared_named_storage().queues if summarize_shared else ()
         for key in set().union(*queues) - joined.task_queues.keys():
+            self.tick(len(queues))
             initial = self.entry_initial_queues.get(key, UNKNOWN)
             current = queues[0].get(key, initial)
             replaced = False
             for facts in queues[1:]:
                 other = facts.get(key, initial)
-                detached = (isinstance(current, _TaskQueue) and isinstance(other, _TaskQueue)
-                            and current.buffer is other.buffer is None and current.generation != other.generation)
+                detached = (_detached_task_queue(current) and _detached_task_queue(other)
+                            and current.generation != other.generation)
                 current = self.join_task_branch_queue(current, other, detached=detached)
                 if current is UNKNOWN:
                     break
                 replaced |= detached
-            if replaced and isinstance(current, _TaskQueue):
+            if current is UNKNOWN and key in shared and all(_detached_task_queue(facts.get(key, initial))
+                                                            for facts in queues):
+                current = _JoinedQueue()
+            elif replaced and isinstance(current, _TaskQueue):
                 # Matching detached contents can survive a join. A live READ
                 # captured before the replacements must see a different identity.
                 self.serial += 1
@@ -8220,8 +8242,8 @@ class _Analyzer(TeachDiscovery):
             # independently. The same object proves the caller kept this state.
             unchanged_queues = frozenset(
                 key for key in keys
-                if isinstance(queue := suspension.flow.task_queues.get(key), _TaskQueue)
-                and queue.buffer is None and shared.task_queues.get(key) is queue
+                if (isinstance(queue := suspension.flow.task_queues.get(key), _JoinedQueue)
+                    or _detached_task_queue(queue)) and shared.task_queues.get(key) is queue
             )
 
         def cases():
@@ -8232,8 +8254,7 @@ class _Analyzer(TeachDiscovery):
                 retained_paths = frozenset(key for key in unchanged_paths if branch.path_orders.get(key) is not None)
                 retained_queues = frozenset(
                     key for key in unchanged_queues
-                    if isinstance(queue := branch.task_queues.get(key), _TaskQueue)
-                    and queue.buffer is None and queue is not shared.task_queues[key]
+                    if _detached_task_queue(queue := branch.task_queues.get(key)) and queue is not shared.task_queues[key]
                 )
                 self.refresh_task_shared(branch, shared, resumed=True,
                                          retained_paths=retained_paths, retained_queues=retained_queues)
@@ -9104,9 +9125,9 @@ class _Analyzer(TeachDiscovery):
     def task_queue_state(self, loc, flow, *, allow_uninitialized=False):
         if loc.key in flow.task_queues:
             queue = flow.task_queues[loc.key]
-            if queue is UNKNOWN or queue is None and not allow_uninitialized:
-                raise _TaskOrderUnknown()
-            return queue
+            if isinstance(queue, _TaskQueue) or queue is None and allow_uninitialized:
+                return queue
+            raise _TaskOrderUnknown()
         load = getattr(self.saved_bindings, 'queue_topology', None)
         linked_entry = self.checked_entry_segment and len(self.task_roots) == 1 and loc.owner in self.linked_plans
         if linked_entry and loc.key in self.entry_initial_queues:
@@ -9138,6 +9159,15 @@ class _Analyzer(TeachDiscovery):
         return (not (flow.opaque or flow.task_order_unknown) and self.track_tasks
                 and (self.checked_child_segment or loc.owner in flow.requested_tasks)
                 and loc.key in self.shared_named_storage().queues)
+
+    def task_queue_uninit_value(self, loc, flow, *, load_storage=False):
+        queue = flow.task_queues.get(loc.key, UNKNOWN)
+        if isinstance(queue, (_TaskQueue, _JoinedQueue)) or queue is None:
+            return _Value(queue is None, spec=['BOOLEAN'])
+        if load_storage:
+            uninitialized = self.task_queue_state(loc, flow, allow_uninitialized=True) is None
+            return _Value(uninitialized, spec=['BOOLEAN'])
+        return _Value(spec=['BOOLEAN'])
 
     def task_queue_cells(self, loc, node, flow, *, allow_uninitialized=False):
         self.tick()
@@ -10641,8 +10671,7 @@ class _Analyzer(TeachDiscovery):
             if length is not None:
                 return length
         elif isinstance(query, _TaskQueueUninit) and loc.spec == ['QUEUE_TYPE']:
-            missing = self.task_queue_state(loc, flow, allow_uninitialized=True) is None
-            return _Value(missing, spec=['BOOLEAN'])
+            return self.task_queue_uninit_value(loc, flow, load_storage=True)
         raise _TaskOrderUnknown()
 
     def task_index_choice_flows(self, cells, operands, flow):

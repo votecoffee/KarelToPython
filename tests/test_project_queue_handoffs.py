@@ -152,3 +152,65 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                     self.assertEqual(values['SAMPLE'], 77 if replacing_source else original)
                     if replacement_target == 'published[1]':
                         self.assertEqual(values['PUBLISHED'][0]['entries'], [[1, 77]])
+
+    def test_divergent_queue_layouts_keep_initialization_and_resume_the_original_entries(self):
+        types = 'TYPE bank_t=ARRAY[2] OF QUEUE_TYPE '
+        for receiver, schema, action in (
+            ('published', 'QUEUE_TYPE', ''),
+            ('published[2]', 'bank_t', ''),
+            ('published[2]', 'bank_t', 'replace'),
+            ('published[2]', 'bank_t', 'copy'),
+        ):
+            if action == 'replace':
+                parent_action = f"SET_VAR(e,'','{receiver}',replacement,s) changed=TRUE "
+            elif action == 'copy':
+                parent_action = f"GET_VAR(e,'','{receiver}',mirror,s) "
+            else:
+                parent_action = ''
+            main = self.module(
+                'MAIN', "changed=FALSE RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                        "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        f"ready=NOT UNINIT({receiver}) IF NOT ready THEN bad=unused ENDIF {parent_action}"
+                        "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        "GET_VAR(e,'CHILD','observed',sample,s) GET_VAR(e,'CHILD','entry_id',key,s) "
+                        "CONT_TASK('CHILD',s)",
+                types + f'VAR published:{schema} mirror,replacement:QUEUE_TYPE changed,ready:BOOLEAN '
+                        'e,s,sample,key,bad,unused:INTEGER',
+            )
+            child = self.module(
+                'CHILD', "INIT_QUEUE(spare) APPEND_QUEUE(77,spare,spare_buffer,entry_id,s) "
+                         "SET_VAR(e,'MAIN','replacement',spare,s) INIT_QUEUE(origin) "
+                         f"SET_VAR(e,'MAIN','{receiver}',build(),s) PAUSE "
+                         f"GET_VAR(e,'MAIN','{receiver}',copied,s) GET_QUEUE(copied,read_buffer,observed,entry_id,s) "
+                         "GET_VAR(e,'MAIN','changed',edited,s) IF edited THEN expected=77 expected_id=1 ENDIF "
+                         "IF (observed<>expected) OR (entry_id<>expected_id) THEN bad=unused ENDIF PAUSE",
+                'VAR origin,spare,copied:QUEUE_TYPE first,edited:BOOLEAN '
+                'origin_buffer,spare_buffer,read_buffer:ARRAY[2] OF INTEGER '
+                'e,s,entry_id,expected,expected_id,observed,discard,bad,unused:INTEGER',
+                'ROUTINE build:QUEUE_TYPE BEGIN IF first THEN PAUSE expected=11 '
+                'ELSE PAUSE APPEND_QUEUE(99,origin,origin_buffer,entry_id,s) '
+                'GET_QUEUE(origin,origin_buffer,discard,entry_id,s) expected=21 ENDIF '
+                'APPEND_QUEUE(expected,origin,origin_buffer,expected_id,s) '
+                'IF expected=21 THEN APPEND_QUEUE(31,origin,origin_buffer,entry_id,s) ENDIF RETURN origin END build',
+            )
+            for first, entries in ((True, [[1, 11]]), (False, [[2, 21], [3, 31]])):
+                with self.subTest(receiver=receiver, action=action, first=first):
+                    target = self.folder / f'queue-layout-{schema}-{action}-{first}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    codes = [row['code'] for row in report['unresolved']]
+                    if action == 'copy':
+                        self.assertIn('queue-topology', codes)
+                    else:
+                        self.assertEqual(codes, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+                        self.assertEqual([row['path'] for row in report['inputs']], ['FIRST'])
+                    outcome = runner.run_document(target)['results']
+                    self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                    values = outcome['programs']['MAIN']['values']
+                    self.assertTrue(values['READY'])
+                    first_entry = [1, 77] if action == 'replace' else entries[0]
+                    self.assertEqual([values['KEY'], values['SAMPLE']], first_entry)
+                    if action == 'copy':
+                        self.assertEqual(values['MIRROR']['entries'], entries)
