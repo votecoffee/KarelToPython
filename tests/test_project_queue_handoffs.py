@@ -3188,6 +3188,113 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 values = result['programs']['MAIN']['values']
                 self.assertEqual((values['SEEN'], values['KEPT_YAW'], values['KEPT_AXIS']), (42, yaw, external))
 
+    def test_pause_wait_evaluates_finite_inverse_composition_and_mirror(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (
+            ('inverse-position', 'XYZWPR',
+             'left_pose=POS(1,2,3,0,0,0,cfg) IF choose THEN left_pose.r=90.0 ELSE left_pose.r=270.0 ENDIF '
+             'basis=left_pose seed.point=INV(basis)', '(point.r=90.0) OR (point.r=-90.0)', 'point.r', 90.0),
+            ('compose', 'XYZWPR',
+             'left_pose=POS(1,2,3,0,0,90,cfg) right_pose=POS(0,0,0,0,0,0,cfg) '
+             'IF choose THEN right_pose.x=20.0 ELSE right_pose.x=40.0 ENDIF seed.point=left_pose:right_pose',
+             '(point.y=22.0) OR (point.y=42.0)', 'point.y', 42.0),
+            ('compose-possible-overflow', 'XYZWPR',
+             'left_pose=POS(0,2,3,0,0,0,cfg) right_pose=POS(0,0,0,0,0,0,cfg) '
+             'left_pose.x=1.7E+308 IF choose THEN right_pose.x=1.7E+308 ELSE right_pose.x=-1.7E+308 ENDIF '
+             'seed.point=left_pose:right_pose',
+             'point.y=2.0', 'point.y', None),
+            ('mirror', 'XYZWPREXT',
+             'left_pose=POS(1,2,3,0,0,90,cfg) right_pose=POS(0,0,0,0,0,0,cfg) '
+             'seed.point=MIRROR(left_pose,right_pose,choose)',
+             '(point.y=-2.0) AND ((point.r=90.0) OR (point.r=-90.0))', 'point.r', 90.0),
+            ('mirror-unknown-guard', 'XYZWPREXT',
+             'left_pose=POS(1,2,3,0,0,90,cfg) right_pose=POS(0,0,0,0,0,0,cfg) '
+             'seed.point=MIRROR(left_pose,right_pose,choose)',
+             'point.r=90.0', 'point.r', None),
+        )
+        for label, schema, build, guard, sample, expected in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f'USING build()[1] DO IF {guard} THEN task=tally ELSE task=unused ENDIF '
+                            f'WAIT FOR PAUSE PROGRAM[task] seen=published saved={sample} ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    f'TYPE row_t=STRUCTURE point:{schema} tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+                    'VAR cfg:CONFIG choose:BOOLEAN saved:REAL task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:route_t VAR left_pose,right_pose:XYZWPR basis:POSITION '
+                    f'seed:row_t out:route_t st:INTEGER BEGIN {build} '
+                    'seed.tally=2 APPEND_NODE(out,seed,st) RETURN out END build',
+                )
+                target = self.folder / f'checked-transform-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if expected is None:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, expected))
+
+    def test_pause_wait_checks_all_finite_frame_constructor_points(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        cases = (('valid', '20.0', True), ('possible-degeneracy', '0.0', False))
+        for label, alternate, safe in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "CNV_STR_CONF('N',cfg,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            'USING build()[1] DO IF point.r=0.0 THEN task=tally ELSE task=unused ENDIF '
+                            'WAIT FOR PAUSE PROGRAM[task] seen=published saved=point.x ENDUSING '
+                            "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    'TYPE row_t=STRUCTURE point:XYZWPR tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+                    'VAR cfg:CONFIG choose:BOOLEAN saved:REAL task,seen,published,bad,unused,s:INTEGER',
+                    'ROUTINE build:route_t VAR first,second,third:VECTOR span:REAL seed:row_t out:route_t st:INTEGER BEGIN '
+                    f'IF choose THEN span={alternate} ELSE span=40.0 ENDIF '
+                    'first=VEC(3,0,0) second=VEC(3,0,0) second.x=span third=VEC(3,20,0) '
+                    'seed.point=FRAME(first,second,third,cfg) seed.tally=2 APPEND_NODE(out,seed,st) RETURN out END build',
+                )
+                target = self.folder / f'checked-frame-points-{label}.run.json'
+                context = {'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=False)]}
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context=context)
+                report = doc['inputs']['template']['discovery']
+                codes = [row['code'] for row in report['unresolved']]
+                if not safe:
+                    self.assertIn('condition-source', codes)
+                    continue
+                self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['SEEN'], values['SAVED']), (42, 3.0))
+
+    def test_pause_wait_inverts_a_vector_with_an_editable_component(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                    'USING build()[1] DO IF shift.y=-2.0 THEN task=tally ELSE task=unused ENDIF '
+                    'WAIT FOR PAUSE PROGRAM[task] seen=published saved=shift.x ENDUSING '
+                    "IF seen<>42 THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE shift:VECTOR tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
+            'VAR supplied,saved:REAL task,seen,published,bad,unused,s:INTEGER',
+            'ROUTINE build:route_t VAR seed:row_t out:route_t st:INTEGER BEGIN '
+            'seed.shift=INV(VEC(supplied,2,3)) seed.tally=2 APPEND_NODE(out,seed,st) RETURN out END build',
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
+        context = {'variables': [dict(program='MAIN', path='SUPPLIED', type='REAL', value=-2.5)]}
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True, context=context)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual([row['path'] for row in report['inputs']], ['SUPPLIED'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['SEEN'], values['SAVED']), (42, 2.5))
+
     def test_pause_wait_converts_only_in_range_config_word_fields(self):
         child = self.module('CHILD', "SET_VAR(e,'MAIN','published',42,s) PAUSE", 'VAR e,s:INTEGER')
         cases = (

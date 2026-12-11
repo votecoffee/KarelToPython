@@ -902,7 +902,8 @@ def _checked_selector_expression(entry, linked_plans, expression, tick, *, named
             path_range = not private_record and kind == 'path_io_range' and len(node['args']) == 3 and _selector_path_value(
                 scope, node['args'][0],
             )
-            if scalar_task_operator(node) or kind in ('index', 'field') or scalar_capture or path_range:
+            pose_transform = private_record and kind == 'binary' and node['value'] == ':'
+            if scalar_task_operator(node) or kind in ('index', 'field') or scalar_capture or path_range or pose_transform:
                 pending.extend((scope, operand, False, active) for operand in node['args'])
                 continue
         if kind != 'call':
@@ -916,8 +917,7 @@ def _checked_selector_expression(entry, linked_plans, expression, tick, *, named
                     if not (selector_path_edit(scope, node) or _selector_path_copy(scope, node)
                             or selector_unpos(scope, node)):
                         return False
-                elif (name not in CONSTANT_BUILTINS and name not in ('POS', 'VEC')
-                      and name not in rt.POSITION_AXIS_FUNCTIONS and not _selector_path_query(scope, node)):
+                elif name not in CONSTANT_BUILTINS and name not in POSE_CONSTRUCTORS and not _selector_path_query(scope, node):
                     return False
                 continue
             if procedure:
@@ -1134,7 +1134,7 @@ class _SegmentRules:
             schema = self.types.get(variable)
             if schema is None:
                 return variable in self.constants
-            if schema[0] in ('CONFIG', 'POSITION', 'XYZWPR', 'XYZWPREXT', 'JOINTPOS'):
+            if schema[0] in ('CONFIG', 'VECTOR', 'POSITION', 'XYZWPR', 'XYZWPREXT', 'JOINTPOS'):
                 self.uses_pose = True
                 return True
             return schema[0] in SCALARS

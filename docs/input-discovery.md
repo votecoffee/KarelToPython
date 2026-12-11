@@ -164,7 +164,12 @@ proven axis components from a checked pose. A builder can use `UNPOS` with
 private, disjoint outputs. It captures the complete source before evaluating
 output selectors, preserves stored XYZWPR and XYZWPREXT angles, and converts a
 validated POSITION basis to Euler angles. External-axis outputs are copied or
-zero-padded according to the source type. A checked PATH result can supply its
+zero-padded according to the source type. `INV`, `FRAME`, `MIRROR`, and `:`
+evaluate small combinations of complete candidate operands. Discovery keeps a
+validated POSITION basis together and carries common or finite result fields
+forward only when every checked combination succeeds. A possible overflow or
+degenerate frame requires review. `INV` on a VECTOR can also negate editable
+components without enumerating them. A checked PATH result can supply its
 header or a selected node, including from a returned PATH array.
 A builder can edit local PATH storage and convert compatible layouts
 without a robot model. Discovery retains unchanged fields and checks

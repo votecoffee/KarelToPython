@@ -416,6 +416,94 @@ def detached_facts(value):
     return Value(complete=all(fact.complete for fact in facts.values()), spec=list_spec(value.spec), facts=facts)
 
 
+def _bounded_scalar_samples(fact, limit):
+    if not fact.complete or fact.uninitialized:
+        return ()
+    options = scalar_options(fact, real=True)
+    if not options:
+        if fact.spec == ['BOOLEAN']:
+            options = (False, True)
+        else:
+            bounds = integer_value_bounds(fact)
+            if bounds is not None and bounds[1] - bounds[0] < limit:
+                options = range(bounds[0], bounds[1] + 1)
+    return tuple(options) if len(options) <= limit else ()
+
+
+def materialized_geometry_cases(value, *, limit, tick):
+    """Enumerate bounded complete operands, keeping each known basis together."""
+    if not value.complete or value.uninitialized:
+        return ()
+    known = materialized_value(value)
+    if known is not UNKNOWN:
+        return (known,)
+    if value.facts is None:
+        return _bounded_scalar_samples(value, limit)
+    spec = tuple_spec(value.spec)
+    if spec not in (('VECTOR',), ('CONFIG',), ('POSITION',), ('XYZWPR',), ('XYZWPREXT',)):
+        return ()
+
+    groups = []
+    basis_paths = ()
+    if spec == ('POSITION',):
+        addresses = position_basis_paths(())
+        anchor = value.facts.get(addresses[0])
+        if anchor is not None and anchor.position_bases:
+            basis_paths = addresses
+            groups.append((basis_paths, anchor.position_bases))
+
+    count = math.prod(len(samples) for _, samples in groups)
+    fixed = {}
+    for address, schema in _leaf_specs(spec, ()):
+        fact = value.facts.get(address)
+        if fact is None or not fact.complete or fact.uninitialized:
+            return ()
+        if address in basis_paths:
+            continue
+        samples = _bounded_scalar_samples(fact, limit // count)
+        if not samples:
+            return ()
+        if len(samples) == 1:
+            fixed[address] = samples[0]
+        else:
+            count *= len(samples)
+            groups.append(((address,), tuple((item,) for item in samples)))
+    if count > limit:
+        return ()
+
+    values = []
+    for sample in product(*(samples for _, samples in groups)):
+        tick(len(value.facts))
+        selected = fixed.copy()
+        for (addresses, _), fields in zip(groups, sample, strict=True):
+            selected.update(zip(addresses, fields, strict=True))
+        values.append(_materialize(spec, (), lambda address, schema: Value(selected[address], spec=list(schema))))
+    return tuple(values)
+
+
+def _merged_known_field(schema, facts):
+    facts = tuple(facts)
+    values = tuple(fact.constant for fact in facts)
+    choices = merge_scalar_choices((value,) for value in values)
+    bases = merge_position_bases(fact.position_bases for fact in facts) if schema == rt.REAL else None
+    if len(choices) == 1:
+        return Value(choices[0], spec=list(schema), position_bases=bases)
+    bounds = (min(values), max(values)) if schema[0] in INTEGER_DOMAINS else None
+    return Value(spec=list(schema), scalar_choices=choices, integer_bounds=bounds, position_bases=bases)
+
+
+def merge_geometry_results(results):
+    """Retain common fields and finite alternatives from checked geometry outcomes."""
+    spec = results[0].spec
+    if any(result.spec != spec for result in results[1:]):
+        return None
+    facts = {
+        address: _merged_known_field(schema, (result.facts[address] for result in results))
+        for address, schema in _leaf_specs(tuple_spec(spec), ())
+    }
+    return Value(spec=spec, facts=facts)
+
+
 def _cast_scalar(expected, actual, source):
     schema = list(expected)
     if source.uninitialized:
@@ -561,14 +649,7 @@ def _project_pose_samples(expected, path, poses, output, *, tick):
         converted.append(facts)
     output.update(converted[0])
     for address, schema in orientation:
-        choices = merge_scalar_choices((facts[address].constant,) for facts in converted)
-        if len(choices) == 1:
-            output[address] = Value(choices[0], spec=list(schema))
-        else:
-            output[address] = Value(spec=list(schema), scalar_choices=choices)
-    if expected == ('POSITION',):
-        anchor = orientation[0][0]
-        output[anchor].position_bases = merge_position_bases(facts[anchor].position_bases for facts in converted)
+        output[address] = _merged_known_field(schema, (facts[address] for facts in converted))
 
 
 def _project_pose_without_orientation(expected, path, pose, output):

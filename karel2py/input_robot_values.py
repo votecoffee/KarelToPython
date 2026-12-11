@@ -1,12 +1,14 @@
 """Bounded, read-only evaluation of offline robot data and geometry."""
 
 from dataclasses import replace
+from itertools import product
 
 from . import runtime as rt
 from .extended import mirror
 from .input_value_conversions import (
-    MAX_SCALAR_CHOICES, UNKNOWN, Value, checked_cartesian_facts, convert_value_facts, detached_facts,
-    integer_value_bounds, materialized_value, scalar_options,
+    MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, UNKNOWN, Value, checked_cartesian_facts, convert_value_facts,
+    detached_facts, integer_value_bounds, materialized_geometry_cases, materialized_value,
+    merge_geometry_results, scalar_options,
 )
 from .kinematics import SerialRobotModel
 from .storage import tuple_spec
@@ -102,22 +104,65 @@ def _project_pose_axis(name, value, *, tick):
     return Value(spec=['VECTOR'], facts=facts)
 
 
+def _evaluate_pose(name, operands, line):
+    if name == 'MIRROR':
+        return mirror(*operands, line=line)
+    if name == ':':
+        return rt.frame_transform(*operands, line=line)
+    return rt.builtin(name, operands, line)
+
+
+def _invert_editable_vector(value, line):
+    if not value.complete or value.facts is None:
+        return None
+    facts = {}
+    for field, _ in rt.record_fields(('VECTOR',)):
+        address = (('field', field),)
+        fact = value.facts.get(address)
+        component = _constructor_component(fact, None, line) if fact is not None else None
+        if component is None:
+            return None
+        if component.constant is UNKNOWN:
+            facts[address] = replace(component, scalar_choices=tuple(-item for item in component.scalar_choices))
+        else:
+            facts[address] = Value(-component.constant, spec=['REAL'])
+    return Value(spec=['VECTOR'], facts=facts)
+
+
+def _evaluate_pose_cases(name, arguments, line, *, tick):
+    options = []
+    count = 1
+    for value in arguments:
+        cases = materialized_geometry_cases(value, limit=MAX_SERVICE_CASES // count, tick=tick)
+        if not cases:
+            return None
+        count *= len(cases)
+        options.append(cases)
+
+    results = []
+    try:
+        for operands in product(*options):
+            tick()
+            results.append(detached_facts(_evaluate_pose(name, operands, line)))
+    except (rt.KarelRuntimeError, ValueError, ArithmeticError):
+        # A possible failing case cannot establish a checked result, but
+        # successful cases can still reach subsequent source operations.
+        return None
+    return merge_geometry_results(results)
+
+
 def construct_pose(name, arguments, line, *, tick):
     values = [materialized_value(value) for value in arguments]
     with rt._numeric_scope('pythonic'):
-        if any(value is UNKNOWN for value in values):
-            if name in ('POS', 'VEC'):
-                return _construct_editable_pose(name, arguments, line, tick=tick)
-            if name in rt.POSITION_AXIS_FUNCTIONS and len(arguments) == 1:
-                return _project_pose_axis(name, arguments[0], tick=tick)
-            return None
-        if name == 'MIRROR':
-            result = mirror(*values, line=line)
-        elif name == ':':
-            result = rt.frame_transform(*values, line=line)
-        else:
-            result = rt.builtin(name, values, line)
-    return detached_facts(result)
+        if all(value is not UNKNOWN for value in values):
+            return detached_facts(_evaluate_pose(name, values, line))
+        if name in ('POS', 'VEC'):
+            return _construct_editable_pose(name, arguments, line, tick=tick)
+        if name in rt.POSITION_AXIS_FUNCTIONS and len(arguments) == 1:
+            return _project_pose_axis(name, arguments[0], tick=tick)
+        if name == 'INV' and len(arguments) == 1 and arguments[0].spec == ['VECTOR']:
+            return _invert_editable_vector(arguments[0], line)
+        return _evaluate_pose_cases(name, arguments, line, tick=tick)
 
 
 def capture_geometry_value(value, operation, line):

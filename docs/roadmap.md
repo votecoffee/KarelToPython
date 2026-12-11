@@ -154,6 +154,8 @@ builders, VEC and POS values, and headers or selected nodes from private
 PATH results. Editable constructor inputs can carry proven component ranges,
 CONFIG turns, and external axes. APPROACH and ORIENT project checked pose
 axes, and UNPOS can extract a captured pose into disjoint private outputs.
+INV, FRAME, MIRROR, and pose composition carry common results from checked
+finite combinations. INV also supports editable VECTOR components.
 Builders can edit their own PATH storage and convert compatible layouts without
 a robot model. Unchanged fields can remain
 editable. Changed fields can use known values, finite choices, bounded
