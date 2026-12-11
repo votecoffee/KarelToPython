@@ -94,8 +94,12 @@ the wait, and a constant or known scalar can supply the task number.
 For a child running toward an in-body pause, discovery requires review if the
 path to the wait crosses an uncertain branch, exits a loop body or routine,
 or accesses shared storage. Queue value assignments and by-value routine
-calls after the wait use the published state. The wait can follow a child pause inside a statically
-chosen `IF` or `SELECT` branch. A continuation resumes within
+calls after the wait use the published state. Later waits can observe the
+same synchronized in-body pause without advancing the continuation or its
+FILE cursor. A numbered wait can use a finite set of scalar choices when each
+possible task is parked at entry or at a synchronized pause. The wait can
+follow a child pause inside a statically chosen `IF` or `SELECT` branch.
+A continuation resumes within
 the same arm without reevaluating its condition or selector and rejoins the
 surrounding body when that arm ends. The wait can also follow pauses in
 `FOR`, `WHILE`, and `REPEAT` loops. Discovery follows `INTEGER`,

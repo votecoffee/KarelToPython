@@ -497,6 +497,108 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 report = doc['inputs']['template']['discovery']
                 self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
 
+    def test_repeat_wait_preserves_the_in_body_file_and_queue_handoff(self):
+        child = self.module(
+            'CHILD', "OPEN FILE stream('RB','payload') INIT_QUEUE(outbox) "
+                     "IF first THEN READ stream(initial) PAUSE ELSE READ stream(initial) "
+                     "READ stream(initial) PAUSE ENDIF READ stream(sample) "
+                     "remaining=BYTES_LEFT(stream) IF first THEN IF remaining<>4 THEN bad=unused ENDIF "
+                     "ELSE IF remaining<>0 THEN bad=unused ENDIF ENDIF "
+                     "APPEND_QUEUE(sample,outbox,backing,key,s) SET_VAR(e,'MAIN','published',outbox,s) "
+                     "CLOSE FILE stream PAUSE",
+            'VAR stream:FILE outbox:QUEUE_TYPE first:BOOLEAN backing:ARRAY[1] OF INTEGER '
+            'e,s,key,initial,sample,remaining,bad,unused:INTEGER',
+        )
+        other = self.module('OTHER', 'n=99 PAUSE')
+        for another_task in (False, True):
+            intervening = ("RUN_TASK('OTHER',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[3] "
+                           if another_task else '')
+            main = self.module(
+                'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                        "IF recheck THEN WAIT FOR PAUSE PROGRAM[2] ELSE WAIT FOR PAUSE PROGRAM[2] ENDIF "
+                        "untouched=UNINIT(published) CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        f"{intervening}WAIT FOR PAUSE PROGRAM[2] copied=published "
+                        "IF NOT untouched OR UNINIT(copied) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                'VAR published,copied:QUEUE_TYPE recheck,untouched:BOOLEAN s,bad,unused:INTEGER',
+            )
+            for first in (False, True):
+                with self.subTest(another_task=another_task, first=first):
+                    target = self.folder / f'repeat-pause-{another_task}-{first}.run.json'
+                    modules = [main, child, other] if another_task else [main, child]
+                    doc = create_project_document(modules, target, entry='MAIN', discover=True, context={
+                        'files': {'payload': {'hex': '130000002900000049000000'}},
+                        'variables': [
+                            dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first),
+                            dict(program='MAIN', path='RECHECK', type='BOOLEAN', value=first),
+                        ],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    codes = [row['code'] for row in report['unresolved']]
+                    self.assertEqual(set(codes), {'task-scheduling', 'task-wait', 'task-continuation'})
+                    self.assertEqual(codes.count('task-wait'), 6 if another_task else 5)
+                    self.assertEqual({row['path'] for row in report['inputs']}, {'FIRST', 'RECHECK'})
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'paused' if another_task else 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertTrue(values['UNTOUCHED'])
+                    self.assertEqual(values['COPIED']['entries'], [[1, 41 if first else 73]])
+
+    def test_repeat_wait_accepts_finite_task_choices_when_each_task_is_paused(self):
+        left = self.module('LEFT', 'n=11 PAUSE n=12')
+        right = self.module('RIGHT', 'n=21')
+        for right_parked in (False, True):
+            park = "RUN_TASK('RIGHT',0,TRUE,FALSE,0,s) " if right_parked else ''
+            for choose in (False, True) if right_parked else (True,):
+                with self.subTest(right_parked=right_parked, choose=choose):
+                    main = self.module(
+                        'MAIN', "RUN_TASK('LEFT',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                                f"{park}IF choose THEN target=2 ELSE target=3 ENDIF "
+                                "WAIT FOR PAUSE PROGRAM[target] CONT_TASK('LEFT',s)",
+                        'VAR target,s:INTEGER choose:BOOLEAN',
+                    )
+                    target = self.folder / f'pause-targets-{right_parked}-{choose}.run.json'
+                    doc = create_project_document([main, left, right], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    codes = [row['code'] for row in report['unresolved']]
+                    if not right_parked:
+                        self.assertIn('condition-source', codes)
+                        continue
+                    self.assertEqual(codes, ['task-scheduling', 'task-wait', 'task-scheduling',
+                                             'task-wait', 'task-continuation'])
+                    self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'paused', result['error'])
+                    self.assertEqual(result['programs']['LEFT']['values']['N'], 12)
+                    self.assertEqual(result['programs']['RIGHT']['state'], 'paused')
+                    self.assertEqual(result['programs']['RIGHT']['values']['N'], {'uninitialized': True})
+
+    def test_repeat_wait_preserves_the_observed_pause_in_the_fallback_scan(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "DELAY 1 WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module('CHILD', 'n=7 PAUSE n=9')
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-wait', 'task-wait', 'task-continuation'])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['N'], 9)
+
+    def test_repeat_wait_requires_an_observed_in_body_pause(self):
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) DELAY 1 WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
+        )
+        child = self.module('CHILD', 'n=7 PAUSE WRITE(later)', 'VAR n,later:INTEGER')
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        self.assertFalse(any(row['message'] == 'The child pause depends on scheduler admission'
+                             for row in report['unresolved']))
+
     def test_caller_keeps_a_conditionally_parked_entry_unresolved(self):
         main = self.module(
             'MAIN', "IF choose THEN RUN_TASK('CHILD',0,TRUE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] ENDIF "

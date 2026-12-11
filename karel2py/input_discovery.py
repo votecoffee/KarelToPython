@@ -603,6 +603,7 @@ class _Suspension:
                   _TaskUsing, ...]
     flow: '_Flow'
     path_outcomes: tuple[_PausedTaskPath, ...] = ()
+    # Set when a synchronized handoff proves that the caller reached this pause.
     handoff_generation: int | None = None
 
 
@@ -5629,7 +5630,7 @@ class _Analyzer(TeachDiscovery):
         safe, number = self.task_handoff_value(handoff.selector, flow, assigned)
         return number if safe else UNKNOWN
 
-    def observe_parked_entry_wait(self, node, flow):
+    def observe_current_task_wait(self, node, flow):
         if (not self.track_tasks or len(self.task_roots) != 1 or not flow.paused_tasks
                 or flow.handlers or not self.teach_stable(flow)):
             return False
@@ -5637,10 +5638,23 @@ class _Analyzer(TeachDiscovery):
         if selector is None:
             return False
         safe, number = self.task_handoff_value(selector, flow, {})
-        if (not safe or type(number) is not int or not 1 <= number <= len(self.task_numbers)
-                or flow.paused_tasks.get(self.task_numbers[number - 1], UNKNOWN) is not None):
+        if not safe:
             return False
-        self.tick()
+        numbers = (number,)
+        if number is UNKNOWN:
+            loc = self.task_handoff_slot(selector)
+            if loc is None or loc.key not in flow.defined:
+                return False
+            numbers = flow.scalar_choices.get(loc.key, ())
+            if not numbers:
+                return False
+        for candidate in numbers:
+            self.tick()
+            if type(candidate) is not int or not 1 <= candidate <= len(self.task_numbers):
+                return False
+            cursor = flow.paused_tasks.get(self.task_numbers[candidate - 1], UNKNOWN)
+            if cursor is UNKNOWN or cursor is not None and cursor.handoff_generation is None:
+                return False
         self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', node)
         return True
 
@@ -5770,8 +5784,7 @@ class _Analyzer(TeachDiscovery):
                     flow.stopped = child.stopped
                 else:
                     handoff.reached = True
-                    if cursor.path_outcomes:
-                        cursor = replace(cursor, handoff_generation=self.task_handoff_generation)
+                    cursor = replace(cursor, handoff_generation=self.task_handoff_generation)
             if cursor is not None:
                 flow.paused_tasks[name] = cursor
             return True
@@ -7757,7 +7770,7 @@ class _Analyzer(TeachDiscovery):
     def start_task_statement(self, blocks, flow, scope, node, *, stage_select=False):
         self.tick()
         kind, args = node['kind'], node['args']
-        if kind == 'wait' and self.observe_parked_entry_wait(node, flow):
+        if kind == 'wait' and self.observe_current_task_wait(node, flow):
             return
         if kind == 'call':
             builtin = args[0]
@@ -12043,7 +12056,7 @@ class _Analyzer(TeachDiscovery):
             self.file_statement(node, flow, conditional)
             return
         if kind == 'wait':
-            if self.observe_parked_entry_wait(node, flow):
+            if self.observe_current_task_wait(node, flow):
                 return
             captured = self.sample_condition_inputs(args[0], flow, conditional, ('wait_eval',))
             predicate = self.sample_condition_inputs(captured, flow, conditional,

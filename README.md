@@ -3,7 +3,7 @@
 <img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current source build is **26.1211.142346**.
+offline inspection and execution. The current source build is **26.1211.142921**.
 
 [Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
 
@@ -138,8 +138,9 @@ Queue assignments and private routine calls preserve branch-dependent
 initialization in checked child tasks and in the caller between synchronized
 pause waits in checked branches, loops, and linked routines. A wait in an
 enclosing block can follow a request in a statically selected branch. A common
-wait can also observe a child that every feasible arm parked at entry.
-A resumed producer can recover its entries from those copies.
+wait can observe a child that every feasible arm parked at entry, and a repeat
+wait can observe the same synchronized in-body pause. A resumed producer can
+recover its entries from those copies.
 Console `WRITE` follows pausing PATH and queue selectors and PATH range bounds.
 Direct subscripts retain a PATH already selected before a pausing index.
 The analyzer also preserves captured records and entries while format
