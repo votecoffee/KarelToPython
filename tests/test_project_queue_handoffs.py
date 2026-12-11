@@ -907,6 +907,73 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 codes = [item['code'] for item in doc['inputs']['template']['discovery']['unresolved']]
                 self.assertIn('condition-source', codes)
 
+    def test_task_handoffs_follow_bounded_private_loops_before_the_wait(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        cases = (
+            ('for', 'total=0 FOR counter=2 TO counter+2 DO total=total+counter ENDFOR number=total-7 '),
+            ('downward', 'number=-3 FOR counter=3 DOWNTO 2 DO number=number+counter ENDFOR '),
+            ('zero-for', 'number=2 FOR counter=2 TO 1 DO DELAY 1 ENDFOR '),
+            ('max-for', 'number=0 FOR counter=1 TO 32 DO number=number+1 ENDFOR number=number-30 '),
+            ('while', 'number=0 WHILE number<2 DO number=number+1 ENDWHILE '),
+            ('repeat', 'number=0 REPEAT number=number+1 UNTIL number=2 '),
+            ('max-repeat', 'number=0 REPEAT number=number+1 UNTIL number=32 number=number-30 '),
+            ('bounded-paths', 'IF choose THEN number=1 ELSE number=0 ENDIF '
+                              'WHILE number<2 DO number=number+1 ENDWHILE '),
+        )
+        for label, preparation in cases:
+            cleanup = ('cleared=UNINIT(counter) IF NOT cleared THEN bad=unused ENDIF '
+                       if label in ('for', 'downward', 'zero-for', 'max-for') else 'cleared=TRUE ')
+            for choose in (False, True) if label == 'bounded-paths' else (True,):
+                with self.subTest(label=label, choose=choose):
+                    main = self.module(
+                        'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                                f"{preparation}WAIT FOR PAUSE PROGRAM[number] before=published "
+                                f"CONT_TASK('CHILD',s) {preparation}WAIT FOR PAUSE PROGRAM[number] after=published "
+                                "IF (before<>21) OR (after<>42) THEN bad=unused ENDIF "
+                                f"{cleanup}CONT_TASK('CHILD',s)",
+                        'VAR choose,cleared:BOOLEAN number,counter,total,published,before,after,bad,unused,s:INTEGER',
+                    )
+                    target = self.folder / f'loop-handoff-{label}-{choose}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'] if label == 'bounded-paths' else [])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['BEFORE'], values['AFTER'], values['NUMBER']), (21, 42, 2))
+                    self.assertTrue(values['CLEARED'])
+
+    def test_task_handoffs_leave_unsafe_preparation_loops_unresolved(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','shared_no',4,s) PAUSE", 'VAR e,s:INTEGER',
+        )
+        cases = (
+            ('shared-counter', 'FOR shared_no=1 TO 1 DO number=2 ENDFOR '),
+            ('shared-predicate', 'WHILE (shared_no=1) AND (counter<1) DO counter=counter+1 ENDWHILE '),
+            ('loop-budget', 'FOR counter=1 TO 33 DO number=2 ENDFOR '),
+            ('nonterminating', 'WHILE TRUE DO number=2 ENDWHILE '),
+            ('repeat-capture', 'REPEAT number=2 UNTIL EVAL(number)=2 '),
+            ('reached-action', 'REPEAT DELAY 1 UNTIL TRUE '),
+        )
+        for label, preparation in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "shared_no=1 number=2 counter=0 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f"{preparation}WAIT FOR PAUSE PROGRAM[number]",
+                    'VAR shared_no,counter,number,s:INTEGER',
+                )
+                target = self.folder / f'unsafe-handoff-loop-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                codes = [row['code'] for row in doc['inputs']['template']['discovery']['unresolved']]
+                self.assertIn('condition-source', codes)
+
     def test_repeat_wait_preserves_the_observed_pause_in_the_fallback_scan(self):
         main = self.module(
             'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "

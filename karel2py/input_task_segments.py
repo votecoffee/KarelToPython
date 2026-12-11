@@ -96,7 +96,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick):
             if (step.get('geometry_assignment') or step.get('path_assignment_type')
                     or step['args'][0]['kind'] not in ('name', 'field', 'index', 'group')):
                 return None
-        elif kind not in ('if', 'select'):
+        elif kind not in ('if', 'select') and kind not in STRUCTURED_LOOPS:
             return None
         preparation.append(step)
     return TaskHandoff(request) if terminal_entry and not preparation else None

@@ -97,8 +97,12 @@ when the selected destination and the expressions used to reach it are private.
 Checked `IF` and `SELECT` blocks can also prepare the wait. Discovery
 checks the predicates, selector, and every CASE label, then follows the
 reachable assignments until every path identifies the requested child.
-For a child running toward an in-body pause, a path with shared accesses,
-unsupported actions, or a loop or routine exit requires review. Queue value assignments and by-value routine
+Private `FOR` loops over ordinary scalar counters, `WHILE` loops, and
+`REPEAT` loops without `EVAL` captures can prepare the wait when they finish
+within 32 iterations. A `FOR` evaluates its final bound after assigning the
+initial counter value, and clears the counter on exit even with zero iterations.
+For a child running toward an in-body pause, shared accesses, unsupported
+actions, or a request and wait separated by a loop or routine exit require review. Queue value assignments and by-value routine
 calls after the wait use the published state. Later waits can observe the
 same synchronized in-body pause without advancing the continuation or its
 FILE cursor. A later numbered wait can use finite scalar choices or a checked

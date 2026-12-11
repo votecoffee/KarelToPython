@@ -119,8 +119,10 @@ before the wait, and requires one stable result matching the requested task.
 Checked assignments to private scalars, array cells, and record fields carry
 correlated values through the wait. Private IF and SELECT branches can prepare
 the number when all reachable assignments agree on the requested child.
-Shared reads in predicates, CASE labels, or subscripts and writes to shared
-cells still require review.
+Bounded private FOR, WHILE, and REPEAT loops can also prepare the wait.
+FOR cleanup clears its ordinary scalar counter even when the loop has no
+iterations. Shared storage accesses, REPEAT with EVAL captures, and loops
+that exceed the iteration budget still require review.
 At a statement boundary,
 whole PATH replacements with the same header identity and node count can
 be joined by node position. Reads retain the node facts common to the branches.

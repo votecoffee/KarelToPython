@@ -5660,6 +5660,10 @@ class _Analyzer(TeachDiscovery):
                 paths = self.task_handoff_assignment_paths(step, cases)
             elif step['kind'] in ('if', 'select'):
                 paths = self.task_handoff_branch_paths(step, cases, depth)
+            elif step['kind'] == 'for':
+                paths = self.task_handoff_for_paths(step, cases, depth)
+            elif step['kind'] in ('while', 'repeat'):
+                paths = self.task_handoff_loop_paths(step, cases, depth)
             else:
                 raise _TaskOrderUnknown()
             cases = list(islice(paths, MAX_SERVICE_CASES + 1))
@@ -5702,28 +5706,96 @@ class _Analyzer(TeachDiscovery):
                     self.write(location, stored, target_flow, step)
                     yield target_flow, inputs
 
-    def task_handoff_branch_paths(self, step, cases, depth):
-        selecting = step['kind'] == 'select'
-        labels = tuple(label for _, label in select_case_labels(step)) if selecting else ()
-        expressions = (step['args'][0], *labels)
-        checked = self.task_guard_indices(expressions)
+    def task_handoff_expression_paths(self, expressions, checked, cases):
         if checked is None:
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
         for branch, required in cases:
             paths = self.task_guard_expression_paths(expressions, plan, calls, projections, branch, required,
                                                      private_reads=True)
-            for (value, *label_values), candidate, observed in paths:
+            for values, candidate, observed in paths:
                 if (candidate.stopped or candidate.opaque or candidate.task_order_unknown
-                        or any(not fact.complete or fact.uninitialized for fact in (value, *label_values))):
+                        or any(not fact.complete or fact.uninitialized for fact in values)):
                     raise _TaskOrderUnknown()
-                if selecting:
-                    body = self.checked_task_select_body(step, value, iter(label_values))
-                else:
-                    if type(value.constant) is not bool:
+                yield values, candidate, observed
+
+    def task_handoff_branch_paths(self, step, cases, depth):
+        selecting = step['kind'] == 'select'
+        labels = tuple(label for _, label in select_case_labels(step)) if selecting else ()
+        expressions = (step['args'][0], *labels)
+        paths = self.task_handoff_expression_paths(expressions, self.task_guard_indices(expressions), cases)
+        for (value, *label_values), candidate, observed in paths:
+            if selecting:
+                body = self.checked_task_select_body(step, value, iter(label_values))
+            else:
+                if type(value.constant) is not bool:
+                    raise _TaskOrderUnknown()
+                body = step['body'] if value.constant else step['alternate']
+            yield from self.task_handoff_preparation_cases(body, [(candidate, observed)], depth=depth + 1)
+
+    def task_handoff_for_paths(self, node, cases, depth):
+        counter_node, initial, final, _ = node['args']
+        counter = self.task_handoff_slot(counter_node) if counter_node['kind'] == 'name' else None
+        if (counter is None or counter.spec[0] not in INTEGRAL_TYPES or node.get('for_guard') is not None
+                or self.shared_named_storage().shares_cell(counter.key)):
+            raise _TaskOrderUnknown()
+        bounds = self.task_handoff_for_bounds(node, cases, counter, initial, final)
+        for values, candidate, observed in bounds:
+            paths = [(candidate, observed)]
+            for number in values:
+                self.tick(len(paths))
+                for branch, _ in paths:
+                    self.write(counter, _Value(number, spec=counter.spec), branch, node)
+                paths = self.task_handoff_preparation_cases(node['body'], paths, depth=depth + 1)
+            for branch, required in paths:
+                self.clear_task_counter(counter, node, branch)
+                yield branch, required
+
+    def task_handoff_for_bounds(self, node, cases, counter, initial, final):
+        first = (initial,)
+        last = (final,)
+        last_plan = self.task_guard_indices(last)
+        beginnings = self.task_handoff_expression_paths(first, self.task_guard_indices(first), cases)
+        try:
+            for (value,), candidate, observed in beginnings:
+                start = rt.for_bound(tuple_spec(counter.spec), value.constant, initial.get('line'))
+                initialized = candidate.copy()
+                self.write(counter, _Value(start, spec=counter.spec), initialized, node)
+                endings = self.task_handoff_expression_paths(last, last_plan, [(initialized, observed)])
+                for (bound,), branch, required in endings:
+                    stop = rt.for_bound(tuple_spec(counter.spec), bound.constant, final.get('line'))
+                    start, step, count = self.for_range_bounds(node, branch, counter, stop)
+                    if count is None or count > MAX_LOOP_ITERATIONS:
                         raise _TaskOrderUnknown()
-                    body = step['body'] if value.constant else step['alternate']
-                yield from self.task_handoff_preparation_cases(body, [(candidate, observed)], depth=depth + 1)
+                    yield range(start, start + step * count, step), branch.copy(), required
+        except rt.KarelRuntimeError:
+            raise _TaskOrderUnknown() from None
+
+    def task_handoff_loop_paths(self, node, cases, depth):
+        repeat = node['kind'] == 'repeat'
+        expression = tuple(node['args'])
+        checked = self.task_guard_indices(expression)
+        if checked is None:
+            raise _TaskOrderUnknown()
+        if repeat:
+            cases = self.task_handoff_preparation_cases(node['body'], cases, depth=depth + 1)
+        for iterations in range(int(repeat), MAX_LOOP_ITERATIONS + 1):
+            self.tick()
+            continuing = []
+            for (value,), candidate, observed in self.task_handoff_expression_paths(expression, checked, cases):
+                if type(value.constant) is not bool:
+                    raise _TaskOrderUnknown()
+                if value.constant == repeat:
+                    yield candidate, observed
+                else:
+                    continuing.append((candidate, observed))
+                    if len(continuing) > MAX_SERVICE_CASES:
+                        raise _TaskOrderUnknown()
+            if not continuing:
+                return
+            if iterations == MAX_LOOP_ITERATIONS:
+                raise _TaskOrderUnknown()
+            cases = self.task_handoff_preparation_cases(node['body'], continuing, depth=depth + 1)
 
     def observe_current_task_wait(self, node, flow):
         if (not self.track_tasks or len(self.task_roots) != 1 or not flow.paused_tasks
