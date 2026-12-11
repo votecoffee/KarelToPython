@@ -452,11 +452,12 @@ class _QueueBranchOrigin:
 
 @dataclass(frozen=True, eq=False)
 class _JoinedQueue:
-    """An initialized detached queue whose branches disagree on entry layout."""
+    """A detached queue whose branches disagree on layout or initialization."""
 
     max_entries: int
     origin: _QueueBranchOrigin
     generation: int
+    may_be_uninitialized: bool = False
 
 
 def _detached_task_queue(queue):
@@ -3385,7 +3386,8 @@ class _Analyzer(TeachDiscovery):
 
     def publish_variable_result(self, entry, status, result, key, node, flow):
         self.write_variable_entry(entry, key, node, flow)
-        self.write(status, _Value(result, spec=['INTEGER']), flow, node)
+        value = result if isinstance(result, _Value) else _Value(result, spec=['INTEGER'])
+        self.write(status, value, flow, node)
 
     def variable_queue_copy(self, target, source, entry, status, node, flow, *, entry_key):
         if source is None:
@@ -3399,7 +3401,11 @@ class _Analyzer(TeachDiscovery):
         except _TaskOrderUnknown:
             return False
         self.publish_task_queue_value(target, captured, flow)
-        result = 12311 if any(queue is None for _, queue in captured.cells) else 0
+        result = 0
+        if any(queue is None for _, queue in captured.cells):
+            result = 12311
+        elif any(isinstance(queue, _JoinedQueue) and queue.may_be_uninitialized for _, queue in captured.cells):
+            result = _Value(spec=['INTEGER'], scalar_choices=(0, 12311))
         self.publish_variable_result(entry, status, result, entry_key, node, flow)
         return True
 
@@ -7626,10 +7632,15 @@ class _Analyzer(TeachDiscovery):
                 replaced |= detached
             if current is UNKNOWN and key in shared:
                 states = [facts.get(key, initial) for facts in queues]
-                if all(isinstance(state, _JoinedQueue) or _detached_task_queue(state) for state in states):
+                if all(state is None or isinstance(state, _JoinedQueue) or _detached_task_queue(state)
+                       for state in states):
+                    may_be_uninitialized = any(
+                        state is None or isinstance(state, _JoinedQueue) and state.may_be_uninitialized
+                        for state in states
+                    )
                     self.serial += 1
                     current = _JoinedQueue(max(_task_queue_entry_bound(state) for state in states),
-                                           _QueueBranchOrigin(key), self.serial)
+                                           _QueueBranchOrigin(key), self.serial, may_be_uninitialized)
             elif replaced and isinstance(current, _TaskQueue):
                 # Matching detached contents can survive a join. A live READ
                 # captured before the replacements must see a different identity.
@@ -8276,7 +8287,8 @@ class _Analyzer(TeachDiscovery):
                 retained_paths = frozenset(key for key in unchanged_paths if branch.path_orders.get(key) is not None)
                 retained_queues = frozenset(
                     key for key in unchanged_queues
-                    if _detached_task_queue(queue := branch.task_queues.get(key)) and queue is not shared.task_queues[key]
+                    if ((queue := branch.task_queues.get(key, UNKNOWN)) is None or _detached_task_queue(queue))
+                    and queue is not shared.task_queues[key]
                 )
                 self.refresh_task_shared(branch, shared, resumed=True,
                                          retained_paths=retained_paths, retained_queues=retained_queues)
@@ -8284,8 +8296,10 @@ class _Analyzer(TeachDiscovery):
                 for key, copied in copied_queues.items():
                     # Recover the paused source, even if the caller has since
                     # replaced it. The copy has its own live entry identity.
-                    original = outcome.flow.task_queues.get(copied.origin.key)
-                    if _detached_task_queue(original):
+                    original = outcome.flow.task_queues.get(copied.origin.key, UNKNOWN)
+                    if original is None:
+                        branch.task_queues[key] = None
+                    elif _detached_task_queue(original):
                         branch.task_queues[key] = _TaskQueue(copied.generation, original.entries, original.sequence)
                 if unchanged_files:
                     branch.task_file_outputs = outcome.flow.task_file_outputs
@@ -9191,6 +9205,8 @@ class _Analyzer(TeachDiscovery):
 
     def task_queue_uninit_value(self, loc, flow, *, load_storage=False):
         queue = flow.task_queues.get(loc.key, UNKNOWN)
+        if isinstance(queue, _JoinedQueue) and queue.may_be_uninitialized:
+            return _Value(spec=['BOOLEAN'], scalar_choices=(False, True))
         if isinstance(queue, (_TaskQueue, _JoinedQueue)) or queue is None:
             return _Value(queue is None, spec=['BOOLEAN'])
         if load_storage:

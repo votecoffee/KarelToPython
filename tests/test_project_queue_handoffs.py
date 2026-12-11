@@ -266,3 +266,70 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                         self.assertEqual(duplicate['entries'], [[1, 77]] if action == 'other_writes_copy' else entries)
                     if action == 'other_writes_source':
                         self.assertEqual(values['PUBLISHED'][1]['entries'], [[1, 77]])
+
+    def test_queue_initialization_and_copy_status_can_vary_by_branch(self):
+        for row, seed_sibling in ((False, False), (True, True), (True, False)):
+            types = 'TYPE grid_t=ARRAY[2,2] OF QUEUE_TYPE ' if row else ''
+            schema = 'grid_t' if row else 'QUEUE_TYPE'
+            mirror_type = 'ARRAY[2] OF QUEUE_TYPE' if row else 'QUEUE_TYPE'
+            cell = 'published[2,1]' if row else 'published'
+            source = 'published[2]' if row else 'published'
+            destination = 'duplicate[1]' if row else 'duplicate'
+            readback = 'duplicate[1,1]' if row else 'duplicate'
+            sibling = ("INIT_QUEUE(spare) APPEND_QUEUE(88,spare,spare_buffer,key,s) "
+                       "SET_VAR(e,'MAIN','published[2,2]',spare,s) ") if seed_sibling else ''
+            status_check = ("IF g<>12311 THEN bad=unused ENDIF IF t<>12311 THEN bad=unused ENDIF "
+                            if row and not seed_sibling else
+                            "IF g=3 THEN bad=unused ENDIF IF t=3 THEN bad=unused ENDIF ")
+            main = self.module(
+                'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                        "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        f"IF UNINIT({cell}) THEN seen=empty_value ELSE seen=ready_value ENDIF "
+                        f"GET_VAR(e,'','{source}',mirror,g) SET_VAR(e,'','{destination}',mirror,t) "
+                        f"{status_check}"
+                        "CONT_TASK('CHILD',s) WAIT FOR PAUSE PROGRAM[2] "
+                        "GET_VAR(e,'CHILD','observed',sample,s) GET_VAR(e,'CHILD','copied_status',received,s) "
+                        "CONT_TASK('CHILD',s)",
+                types + f'VAR published,duplicate:{schema} mirror:{mirror_type} '
+                        'e,s,g,t,seen,empty_value,ready_value,sample,received,bad,unused:INTEGER',
+            )
+            child = self.module(
+                'CHILD', sibling + "IF first THEN PAUSE INIT_QUEUE(source) "
+                         "APPEND_QUEUE(21,source,backing,key,s) ELSE PAUSE ENDIF "
+                         f"SET_VAR(e,'MAIN','{cell}',source,s) PAUSE "
+                         f"GET_VAR(e,'MAIN','{cell}',original,original_status) "
+                         f"GET_VAR(e,'MAIN','{readback}',copy,copied_status) "
+                         "IF original_status<>copied_status THEN bad=unused ENDIF "
+                         "IF UNINIT(copy) THEN observed=-1 "
+                         "ELSE GET_QUEUE(copy,read_buffer,observed,key,s) ENDIF PAUSE",
+                'VAR source,copy,spare,original:QUEUE_TYPE first:BOOLEAN '
+                'backing,read_buffer,spare_buffer:ARRAY[1] OF INTEGER e,s,key,observed,copied_status,original_status,bad,unused:INTEGER',
+            )
+            for first in (False, True):
+                with self.subTest(row=row, seed_sibling=seed_sibling, first=first):
+                    target = self.folder / f'queue-initialization-{row}-{seed_sibling}-{first}.run.json'
+                    doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                        'variables': [
+                            dict(program='CHILD', path='FIRST', type='BOOLEAN', value=first),
+                            dict(program='MAIN', path='EMPTY_VALUE', type='INTEGER', value=10),
+                            dict(program='MAIN', path='READY_VALUE', type='INTEGER', value=20),
+                        ],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([item['code'] for item in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+                    self.assertEqual({item['path'] for item in report['inputs']},
+                                     {'FIRST', 'EMPTY_VALUE', 'READY_VALUE'})
+                    outcome = runner.run_document(target)['results']
+                    self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                    values = outcome['programs']['MAIN']['values']
+                    code = 0 if first else 12311
+                    copy_code = 12311 if row and not seed_sibling else code
+                    self.assertEqual((values['G'], values['T'], values['RECEIVED']), (copy_code, copy_code, code))
+                    self.assertEqual((values['SEEN'], values['SAMPLE']), (20, 21) if first else (10, -1))
+                    copied = values['DUPLICATE']
+                    if row:
+                        self.assertEqual(copied[0][1]['entries'], [[1, 88]] if seed_sibling else [])
+                        copied = copied[0][0]
+                    self.assertEqual(copied['initialized'], first)
+                    self.assertEqual(copied['entries'], [[1, 21]] if first else [])

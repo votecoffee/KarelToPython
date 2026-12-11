@@ -95,7 +95,10 @@ queue snapshot. Replacing a queue or an array cell makes the child use the
 new value for that cell. When initialized detached queues have different
 entry layouts, the caller can use UNINIT or copy the queue through GET_VAR
 and SET_VAR. This includes bounded banks and array prefixes. Copies retain
-initialization, status and a bound on entry count. A resumed child can
+initialization, status and a bound on entry count. If only some branches
+initialize a cell, UNINIT keeps both outcomes and a copy can return
+either 0 or 12311. A cell known to be uninitialized makes its containing
+copy return 12311. A resumed child can
 recover the exact branch entries of a detached queue or its copy when
 the copy still traces to that pause. This also works across other
 synchronized task handoffs. Replacing the copied cell makes the child
