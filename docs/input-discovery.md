@@ -136,12 +136,15 @@ loop. A `WHILE` or `REPEAT` can finish normally when the next checked
 test exits on every feasible path. A first `REPEAT` test evaluates its
 scalar `EVAL` captures in order. Later tests reuse the samples from
 that activation. A pause wait can also follow the end of a `USING` scope
-over ordinary records, including an early `RETURN`. Discovery keeps the
-captured reference, discards private temporary records at scope exit,
-and restores enclosing bindings before evaluating the caller's
-expression or wait. Possible additional iterations, shared reads or
-writes while the child runs, PATH and resource-bearing `USING` bindings,
-and unchecked result consumers still stop the proof.
+over ordinary records or live records in a private PATH, including on an
+early `RETURN`. This covers headers and nodes in PATH arrays. Discovery
+keeps the captured record if its node position shifts, checks scalar
+access through the binding, and restores enclosing bindings before
+evaluating the caller's expression or wait. It discards private
+temporary records at scope exit. Detached PATH records, shared or
+unresolved PATH topology, resource-bearing bindings, possible additional
+iterations, shared accesses while the child runs, and unchecked result
+consumers still stop the proof.
 A child launched already paused stays parked while the caller completes
 the call or loop and prepares the wait.
 A final resume inside nested procedures can follow a checked child to

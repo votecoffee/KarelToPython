@@ -1493,12 +1493,133 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['MAIN']['values']['PUBLISHED'], 9)
 
+    def test_pause_wait_crosses_live_private_path_using_scopes(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                     "SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        types = ('TYPE detail_t=STRUCTURE tally:INTEGER ENDSTRUCTURE '
+                 'node_t=STRUCTURE tally:INTEGER detail:detail_t ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=node_t PATHHEADER=detail_t '
+                 'bank_t=ARRAY[2] OF route_t ')
+        cases = (
+            ('node', 'APPEND_NODE(route,s) route[1].tally=1 ', 'route[1].tally',
+             'USING route[1] DO {request} tally=tally+1 wanted=tally ENDUSING {wait} '),
+            ('bank-header', 'slot=1 routes[1].tally=1 routes[2].tally=17 ', 'routes[1].tally',
+             'USING routes[slot] DO {request} slot=2 tally=tally+1 wanted=tally ENDUSING {wait} '),
+            ('nested-node', 'APPEND_NODE(routes[1],s) routes[1,1].detail.tally=1 ', 'routes[1,1].detail.tally',
+             'USING routes[1,1] DO USING detail DO {request} tally=tally+1 ENDUSING '
+             'wanted=detail.tally {wait} ENDUSING '),
+        )
+        for label, init, field, body in cases:
+            with self.subTest(label=label):
+                wait = 'WAIT FOR PAUSE PROGRAM[EVAL(wanted)]'
+                launch = body.format(request="RUN_TASK('CHILD',0,FALSE,FALSE,0,s)", wait=wait)
+                resume = body.format(request="CONT_TASK('CHILD',s)", wait=wait)
+                reselect = 'slot=1 ' if label == 'bank-header' else ''
+                main = self.module(
+                    'MAIN', f'{init}{launch}before=published first={field} {field}=1 {reselect}'
+                            f'{resume}after=published last={field} '
+                            "IF (first<>2) OR (last<>2) OR (before<>21) OR (after<>42) "
+                            "THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                    types + 'VAR route:route_t routes:bank_t slot,wanted,first,last,before,after,'
+                    'published,bad,unused,s:INTEGER',
+                )
+                target = self.folder / f'path-using-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual(report['inputs'], [])
+                result = runner.run_document(target)['results']
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['BEFORE'], values['AFTER'], values['FIRST'], values['LAST']),
+                                 (21, 42, 2, 2))
+                if label == 'bank-header':
+                    self.assertEqual(values['SLOT'], 2)
+                    self.assertEqual(values['ROUTES'][1]['data']['TALLY'], 17)
+
+    def test_pause_wait_reads_the_private_node_after_its_position_shifts(self):
+        main = self.module(
+            'MAIN', 'APPEND_NODE(route,s) APPEND_NODE(route,s) route[1].tally=19 route[2].tally=2 '
+                    "USING route[2] DO DELETE_NODE(route,1,s) RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                    'WAIT FOR PAUSE PROGRAM[tally] observed=tally ENDUSING '
+                    "IF (observed<>2) OR (published<>43) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE node_t=STRUCTURE tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t '
+            'VAR route:route_t observed,published,bad,unused,s:INTEGER',
+        )
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','published',43,s) PAUSE", 'VAR e,s:INTEGER')
+        doc = create_project_document([main, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['OBSERVED'], values['PUBLISHED']), (2, 43))
+        self.assertEqual(values['ROUTE']['nodes'], [{'TALLY': 2}])
+
+    def test_linked_path_using_return_supplies_pause_wait_sample(self):
+        types = ('TYPE detail_t=STRUCTURE tally:INTEGER ENDSTRUCTURE '
+                 'route_t=PATH NODEDATA=detail_t PATHHEADER=detail_t ')
+        lib = self.module(
+            'LIB', declarations=types + 'VAR unused:INTEGER',
+            routines=('ROUTINE release_child:INTEGER VAR local_route:route_t s:INTEGER BEGIN '
+                      "local_route.tally=3 USING local_route DO CONT_TASK('CHILD',s) "
+                      "RETURN tally ENDUSING RETURN 1 END release_child"),
+        )
+        main = self.module(
+            'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[3] before=published "
+                    'WAIT FOR PAUSE PROGRAM[EVAL(release_child())] after=published '
+                    "IF (before<>21) OR (after<>42) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR before,after,published,bad,unused,s:INTEGER',
+            'ROUTINE release_child:INTEGER FROM LIB',
+        )
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                     "SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        doc = create_project_document([main, lib, child], self.document, entry='MAIN', discover=True)
+        report = doc['inputs']['template']['discovery']
+        self.assertEqual([row['code'] for row in report['unresolved']],
+                         ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+        self.assertEqual(report['inputs'], [])
+        result = runner.run_document(self.document)['results']
+        self.assertEqual(result['status'], 'completed', result['error'])
+        values = result['programs']['MAIN']['values']
+        self.assertEqual((values['BEFORE'], values['AFTER']), (21, 42))
+
+    def test_pause_wait_keeps_detached_and_shared_path_using_unresolved(self):
+        types = 'TYPE node_t=STRUCTURE tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=node_t '
+        request = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)"
+        cases = (
+            ('detached', f'DELETE_NODE(route,1,s) {request}', ''),
+            ('shared-path', request, "SET_VAR(e,'MAIN','route',replacement,s) "),
+            ('shared-member', f'{request} wanted=tally', "SET_VAR(e,'MAIN','route[1].tally',2,s) "),
+        )
+        for label, body, write in cases:
+            with self.subTest(label=label):
+                child = self.module('CHILD', f'{write}PAUSE', types + 'VAR replacement:route_t e,s:INTEGER')
+                wait = 'wanted' if label == 'shared-member' else '2'
+                main = self.module(
+                    'MAIN', f'APPEND_NODE(route,s) route[1].tally=2 USING route[1] DO {body} '
+                            f'ENDUSING WAIT FOR PAUSE PROGRAM[{wait}]',
+                    types + 'VAR route:route_t wanted,s:INTEGER',
+                )
+                target = self.folder / f'unproved-path-using-wait-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
     def test_pause_wait_keeps_unsafe_using_boundaries_unresolved(self):
         request = "RUN_TASK('CHILD',0,FALSE,FALSE,0,s)"
         cases = (
             ('shared-read', f'box.tally=2 USING box DO {request} wanted=tally ENDUSING ', 'wanted'),
             ('shared-write', f'box.tally=2 USING box DO {request} tally=2 ENDUSING ', '2'),
-            ('path-borrow', f'APPEND_NODE(route,s) USING route[1] DO {request} ENDUSING ', '2'),
         )
         for label, body, selector in cases:
             with self.subTest(label=label):
@@ -1506,8 +1627,7 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 child = self.module('CHILD', write + 'PAUSE', 'VAR e,s:INTEGER')
                 main = self.module(
                     'MAIN', f'{body}WAIT FOR PAUSE PROGRAM[{selector}]',
-                    'TYPE row_t=STRUCTURE tally:INTEGER ENDSTRUCTURE route_t=PATH NODEDATA=row_t '
-                    'VAR box:row_t route:route_t wanted,s:INTEGER',
+                    'TYPE row_t=STRUCTURE tally:INTEGER ENDSTRUCTURE VAR box:row_t wanted,s:INTEGER',
                 )
                 target = self.folder / f'unsafe-using-wait-{label}.run.json'
                 doc = create_project_document([main, child], target, entry='MAIN', discover=True)

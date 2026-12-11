@@ -2552,24 +2552,28 @@ class _Analyzer(TeachDiscovery):
         if len(status.parts) <= depth + 1 or not self.definite_path_effect(flow, conditional):
             return None
         part = status.parts[depth]
-        origin = _path_record_identity(part)
-        order = flow.path_orders.get(path.key)
-        if order is None:
-            if _path_header_part(part):
-                live = path.spec[2] is not None and origin == 0
-            else:
-                count = self.known_path_count(path, flow, conditional)
-                live = count is not None and origin is not None and 1 <= origin <= count
+        if self.live_path_record(path, part, flow, conditional):
+            if self.variable_path_storage(status, flow, conditional) is True:
+                return True
         else:
-            self.tick(len(order.nodes))
-            live = origin == order.header_origin if _path_header_part(part) else origin in order.nodes
-            if not live:
+            order = flow.path_orders.get(path.key)
+            if order is not None:
                 self.tick(len(order.retired_slots))
+                origin = _path_record_identity(part)
                 if origin in order.detached or origin in order.retired_slots.values():
                     return False
-        if live and self.variable_path_storage(status, flow, conditional) is True:
-            return True
         return None
+
+    def live_path_record(self, path, part, flow, conditional):
+        origin = _path_record_identity(part)
+        order = flow.path_orders.get(path.key)
+        if order is not None:
+            self.tick(len(order.nodes))
+            return origin == order.header_origin if _path_header_part(part) else origin in order.nodes
+        if _path_header_part(part):
+            return path.spec[2] is not None and origin == 0
+        count = self.known_path_count(path, flow, conditional)
+        return count is not None and origin is not None and 1 <= origin <= count
 
     def path_seed_layout(self, path, seed, convert):
         if seed is None:
@@ -5727,6 +5731,9 @@ class _Analyzer(TeachDiscovery):
                                                     and frame.owner == step.owner)
                 for branch in flows:
                     self.tick()
+                    for loc in using.bindings:
+                        if path_task_storage(loc.root_spec):
+                            self.task_private_path_using_binding(loc, using.node, branch)
                     self.close_task_using(branch, using)
             else:
                 for branch in flows:
@@ -6534,7 +6541,8 @@ class _Analyzer(TeachDiscovery):
                 cleanup.clear()
                 continue
             if isinstance(frame, _TaskUsing) and frame.entered:
-                if any(loc.path_slot is not None or loc.retains_path_record or not task_data_storage(loc.root_spec)
+                if any(not (task_data_storage(loc.root_spec)
+                            or path_task_storage(loc.root_spec) and task_data_storage(loc.spec))
                        for loc in frame.bindings):
                     return
                 exit_using = TaskHandoffUsingExit(frame.owner)
@@ -7088,9 +7096,12 @@ class _Analyzer(TeachDiscovery):
             return checked
         root, selectors = projection
         if root['kind'] == 'using_ref':
-            location = self.task_using_location(root, flow)
-            if (location is None or location.kind not in ('local', 'variable') or location.path_slot is not None
-                    or location.retains_path_record or not task_data_storage(location.root_spec)):
+            location = self.task_using_location(root, flow, capture_node=True)
+            if location is None or location.kind not in ('local', 'variable'):
+                raise _TaskOrderUnknown()
+            if path_task_storage(location.root_spec):
+                location = self.task_private_path_using_binding(location, source, flow)
+            elif not task_data_storage(location.root_spec):
                 raise _TaskOrderUnknown()
         else:
             location = self.task_select_location(root, flow)
@@ -9209,6 +9220,26 @@ class _Analyzer(TeachDiscovery):
         self.task_data_schema(loc.spec)
         if path_task_storage(loc.root_spec) and loc.path_slot is None:
             return self.retain_task_path_record(loc, node, flow)
+        return loc
+
+    def task_private_path_using_binding(self, loc, node, flow):
+        """Check that a captured ordinary record still belongs to a private PATH."""
+        if (loc.kind not in ('local', 'variable') or not task_data_storage(loc.spec)
+                or flow.task_order_unknown or not self.definite_path_effect(flow, False)):
+            raise _TaskOrderUnknown()
+        loc = self.resolve_path_slot(loc, node, flow)
+        if loc is None or None in flow.path_orders or self.lost_path_reference(loc, flow):
+            raise _TaskOrderUnknown()
+        dimensions, spec = _array_dimensions(loc.root_spec)
+        depth = len(dimensions)
+        if len(loc.parts) <= depth:
+            raise _TaskOrderUnknown()
+        path = replace(loc, parts=loc.parts[:depth], spec=spec, path_slot=None, retains_path_record=False)
+        shared = self.shared_named_storage()
+        if (path.key in shared.paths or shared.whole_path_member(path.key)
+                or not self.live_path_record(path, loc.parts[depth], flow, False)
+                or self.variable_path_storage(loc, flow, False) is not True):
+            raise _TaskOrderUnknown()
         return loc
 
     def remember_task_path_record(self, loc, node, flow, *, archived=None):
