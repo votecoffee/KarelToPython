@@ -5614,17 +5614,24 @@ class _Analyzer(TeachDiscovery):
 
     def task_handoff_number(self, handoff, flow, status, *, parked_entry):
         selector = task_scalar_operand(handoff.selector)
-        if selector is None and not self.checked_entry_segment:
+        computed_assignments = handoff.computed_assignments
+        computed = selector is None or computed_assignments
+        if computed and not self.checked_entry_segment:
             return UNKNOWN
         # Preview the status write and straight-line assignments on a copy.
-        projected = flow.copy() if selector is None else None
+        projected = flow.copy() if computed else None
         assigned = {status.key: UNKNOWN} if status is not None else {}
         if projected is not None and status is not None:
             self.write(status, _Value(), projected, handoff.request)
-        for target, source in handoff.assignments:
+        if computed_assignments:
+            cases = self.task_handoff_assignment_cases(handoff.assignments, projected)
+            numbers = self.computed_task_numbers(handoff.selector, cases, private_reads=not parked_entry)
+            return next(iter(numbers)) if len(numbers) == 1 else UNKNOWN
+        for step in handoff.assignments:
             self.tick()
+            target, source = step['args']
             output = self.task_handoff_slot(target)
-            safe, value = self.task_handoff_value(source, flow, assigned)
+            safe, value = self.task_handoff_value(task_scalar_operand(source), flow, assigned)
             if output is None or not safe:
                 return UNKNOWN
             if value is not UNKNOWN:
@@ -5638,10 +5645,38 @@ class _Analyzer(TeachDiscovery):
                 fact = assigned[output.key]
                 self.write(output, _Value(fact, complete=fact is not UNKNOWN, spec=output.spec), projected, target)
         if projected is not None:
-            numbers = self.computed_task_numbers(handoff.selector, projected, private_reads=not parked_entry)
+            numbers = self.computed_task_numbers(handoff.selector, ((projected, set()),),
+                                                 private_reads=not parked_entry)
             return next(iter(numbers)) if len(numbers) == 1 else UNKNOWN
         safe, number = self.task_handoff_value(selector, flow, assigned)
         return number if safe else UNKNOWN
+
+    def task_handoff_assignment_cases(self, assignments, flow):
+        cases = [(flow.copy(), set())]
+        for step in assignments:
+            target, source = step['args']
+            dest = self.task_handoff_slot(target)
+            checked = self.task_guard_indices((source,))
+            if dest is None or checked is None:
+                raise _TaskOrderUnknown()
+            plan, calls, projections = checked
+            next_cases = []
+            for branch, required in cases:
+                paths = self.task_guard_expression_paths((source,), plan, calls, projections, branch, required,
+                                                         private_reads=True)
+                for (value,), candidate, observed in paths:
+                    if candidate.stopped or candidate.opaque or candidate.task_order_unknown or not value.complete:
+                        raise _TaskOrderUnknown()
+                    stored = self.checked_task_scalar(dest.spec, value, step)
+                    target_flow = candidate.copy()
+                    self.write(dest, stored, target_flow, step)
+                    next_cases.append((target_flow, observed))
+                    if len(next_cases) > MAX_SERVICE_CASES:
+                        raise _TaskOrderUnknown()
+            if not next_cases:
+                raise _TaskOrderUnknown()
+            cases = next_cases
+        return cases
 
     def observe_current_task_wait(self, node, flow):
         if (not self.track_tasks or len(self.task_roots) != 1 or not flow.paused_tasks
@@ -5652,7 +5687,7 @@ class _Analyzer(TeachDiscovery):
             return False
         numbers = self.simple_pause_wait_numbers(target, flow)
         if not numbers and self.checked_entry_segment:
-            numbers = self.computed_task_numbers(target, flow)
+            numbers = self.computed_task_numbers(target, ((flow, set()),))
         if not numbers or not all(self.task_has_current_pause(number, flow) for number in numbers):
             return False
         self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', node)
@@ -5677,21 +5712,24 @@ class _Analyzer(TeachDiscovery):
         cursor = flow.paused_tasks.get(self.task_numbers[number - 1], UNKNOWN)
         return cursor is None or isinstance(cursor, _Suspension) and cursor.handoff_generation is not None
 
-    def computed_task_numbers(self, target, flow, *, private_reads=False):
+    def computed_task_numbers(self, target, cases, *, private_reads=False):
         checked = self.task_guard_indices((target,))
         if checked is None:
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
         common = None
         numbers = set()
-        paths = self.task_guard_expression_paths((target,), plan, calls, projections, flow.copy(), set(),
-                                                 private_reads=private_reads)
-        for (value,), branch, observed in paths:
-            if (branch.stopped or branch.opaque or branch.task_order_unknown
-                    or not value.complete or value.uninitialized or type(value.constant) is not int):
-                raise _TaskOrderUnknown()
-            numbers.add(value.constant)
-            common = observed if common is None else common & observed
+        count = 0
+        for flow, required in cases:
+            paths = self.task_guard_expression_paths((target,), plan, calls, projections, flow.copy(), required,
+                                                     private_reads=private_reads)
+            for (value,), branch, observed in paths:
+                count += 1
+                if (count > MAX_SERVICE_CASES or branch.stopped or branch.opaque or branch.task_order_unknown
+                        or not value.complete or value.uninitialized or type(value.constant) is not int):
+                    raise _TaskOrderUnknown()
+                numbers.add(value.constant)
+                common = observed if common is None else common & observed
         if common is None:
             raise _TaskOrderUnknown()
         self.require_task_branch_inputs(common)
@@ -5707,11 +5745,14 @@ class _Analyzer(TeachDiscovery):
         if shared.active:
             if status is not None and shared.shares_cell(status.key):
                 return None
-            for assignment in handoff.assignments:
+            for step in handoff.assignments:
                 self.tick()
-                if any(loc is not None and shared.shares_cell(loc.key)
-                       for loc in map(self.task_handoff_slot, assignment)):
-                    return None
+                target, source = step['args']
+                operand = task_scalar_operand(source)
+                for cell in (target, operand):
+                    location = self.task_handoff_slot(cell) if cell is not None else None
+                    if location is not None and shared.shares_cell(location.key):
+                        return None
         if handoff.waiter is None:
             return handoff
         # The running child can change shared storage between wait samples.
@@ -6109,6 +6150,11 @@ class _Analyzer(TeachDiscovery):
             return True
         if not handoff.reached:
             raise _TaskOrderUnknown()
+        computed_assignments = handoff.computed_assignments
+        if computed_assignments:
+            cases = self.task_handoff_assignment_cases(handoff.assignments, flow)
+            self.require_task_branch_inputs(set.intersection(*(required for _, required in cases)))
+            flow.take(_merge([branch for branch, _ in cases]))
         for depth, pending, position in continuation:
             step = pending[position]
             if step is handoff.waiter:
@@ -6116,9 +6162,10 @@ class _Analyzer(TeachDiscovery):
                 self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', step)
                 blocks[depth:] = [(pending, position + 1)]
                 return True
-            self.statement(step, flow, False)
-            if flow.opaque or flow.stopped or flow.task_order_unknown:
-                raise _TaskOrderUnknown()
+            if not computed_assignments:
+                self.statement(step, flow, False)
+                if flow.opaque or flow.stopped or flow.task_order_unknown:
+                    raise _TaskOrderUnknown()
         raise _TaskOrderUnknown()
 
     def scheduled_segment(self, blocks, child, rules, *, stop_depth=0):

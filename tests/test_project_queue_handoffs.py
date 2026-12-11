@@ -706,6 +706,73 @@ class SavedProjectQueueHandoffTests(project_run_support.ProjectRunFixture):
                 report = doc['inputs']['template']['discovery']
                 self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
 
+    def test_task_handoff_previews_and_replays_checked_computed_assignments(self):
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','published',21,s) PAUSE "
+                     "SET_VAR(e,'MAIN','published',42,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        routine = 'ROUTINE task_id(slot_arg:INTEGER):INTEGER BEGIN RETURN slot_arg+1 END task_id'
+        library = self.module('LIB', '', routines=routine)
+        cases = (
+            ('arithmetic', 'slot=1 ', 'number=slot+1 ', ''),
+            ('array', 'slots[1]=2 slot=1 ', 'number=slots[slot] ', ''),
+            ('routine', 'slot=1 ', 'number=task_id(slot) ', routine),
+            ('linked', 'slot=1 ', 'number=task_id(slot) ', 'ROUTINE task_id(slot_arg:INTEGER):INTEGER FROM LIB'),
+            ('correlated', 'IF choose THEN slot=1 ELSE slot=2 ENDIF ',
+             'offset=slot+3 number=offset-slot-1 ', ''),
+        )
+        for label, setup, assignments, routines in cases:
+            for choose in (False, True) if label == 'correlated' else (False,):
+                with self.subTest(label=label, choose=choose):
+                    main = self.module(
+                        'MAIN', f"{setup}RUN_TASK('CHILD',0,FALSE,FALSE,0,s) {assignments}"
+                                f"WAIT FOR PAUSE PROGRAM[number] before=published CONT_TASK('CHILD',s) "
+                                f"{assignments}WAIT FOR PAUSE PROGRAM[number] after=published "
+                                "IF (before<>21) OR (after<>42) OR (number<>2) THEN bad=unused ENDIF CONT_TASK('CHILD',s)",
+                        'VAR slots:ARRAY[1] OF INTEGER slot,offset,number,published,s,before,after,bad,unused:INTEGER '
+                        'choose:BOOLEAN',
+                        routines,
+                    )
+                    target = self.folder / f'handoff-assignments-{label}-{choose}.run.json'
+                    modules = [main, child, library] if label == 'linked' else [main, child]
+                    doc = create_project_document(modules, target, entry='MAIN', discover=True, context={
+                        'variables': [dict(program='MAIN', path='CHOOSE', type='BOOLEAN', value=choose)],
+                    })
+                    report = doc['inputs']['template']['discovery']
+                    self.assertEqual([row['code'] for row in report['unresolved']],
+                                     ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual([row['path'] for row in report['inputs']], ['CHOOSE'] if label == 'correlated' else [])
+                    result = runner.run_document(target)['results']
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual((values['BEFORE'], values['AFTER'], values['NUMBER']), (21, 42, 2))
+                    if label == 'correlated':
+                        self.assertEqual(values['OFFSET'], 4 if choose else 5)
+
+    def test_task_handoff_keeps_unsafe_intervening_computed_assignments_unresolved(self):
+        child = self.module('CHILD', "SET_VAR(e,'MAIN','shared_no',4,s) PAUSE", 'VAR e,s:INTEGER')
+        effect = 'ROUTINE task_id:INTEGER BEGIN calls=calls+1 RETURN 2 END task_id'
+        cases = (
+            ('shared-source', 'number=shared_no+1 ', ''),
+            ('shared-destination', 'shared_no=1+1 number=2 ', ''),
+            ('effectful-call', 'number=task_id() ', effect),
+            ('zero-divisor', 'number=2 DIV divisor ', ''),
+            ('request-status', 'number=ABS(s) ', ''),
+        )
+        for label, assignments, routines in cases:
+            with self.subTest(label=label):
+                main = self.module(
+                    'MAIN', "shared_no=1 calls=0 divisor=0 s=2 RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                            f"{assignments}WAIT FOR PAUSE PROGRAM[number]",
+                    'VAR shared_no,calls,divisor,number,s:INTEGER',
+                    routines,
+                )
+                target = self.folder / f'unsafe-handoff-assignments-{label}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True)
+                report = doc['inputs']['template']['discovery']
+                self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+
     def test_repeat_wait_preserves_the_observed_pause_in_the_fallback_scan(self):
         main = self.module(
             'MAIN', "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
