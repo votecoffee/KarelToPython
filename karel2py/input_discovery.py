@@ -90,7 +90,8 @@ from .input_string_relations import (
 from .input_value_conversions import (
     INTEGER_DOMAINS, MAX_SCALAR_CHOICES, MAX_SERVICE_CASES, SCALARS, UNKNOWN, Value as _Value,
     array_dimensions as _array_dimensions,
-    array_prefix_addresses, array_prefix_values, convert_value_facts, detached_facts, editable_aggregate_fields,
+    array_prefix_addresses, array_prefix_values, bounded_string_concat, convert_value_facts, detached_facts,
+    editable_aggregate_fields,
     integer_operator_result, integer_value_bounds, materialized_value, merge_scalar_choices, operand_cases,
     scalar_options, stored_value as _stored_value,
     variable_array_prefix_size, variable_transfer_policy,
@@ -3623,10 +3624,10 @@ class _Analyzer(TeachDiscovery):
             pending.append(entry)
             if flow.stopped and not flow.opaque:
                 return _Value(complete=False)
-            owner = self.expr(args[1], flow, conditional, argument_path_edits=entry is not None).constant
+            owner = self.expr(args[1], flow, conditional, argument_path_edits=entry is not None)
             if flow.stopped and not flow.opaque:
                 return _Value(complete=False)
-            path = self.expr(args[2], flow, conditional, argument_path_edits=entry is not None).constant
+            path = self.expr(args[2], flow, conditional, argument_path_edits=entry is not None)
             if flow.stopped and not flow.opaque:
                 return _Value(complete=False)
             getting = name == 'GET_VAR'
@@ -3646,10 +3647,30 @@ class _Analyzer(TeachDiscovery):
                                  selector_path_edits=receiver is not None if getting else source.value.spec is not None)
         if flow.stopped and not flow.opaque:
             return _Value(complete=False)
-        return self.apply_variable_transfer(
+        return self.apply_captured_variable_transfer(
             node, flow, conditional, owner=owner, path=path, entry=entry, status=status,
             target=target, target_storage=target_storage, source=source,
         )
+
+    def apply_captured_variable_transfer(self, node, flow, conditional, *, owner, path, entry, status,
+                                         target, target_storage, source, staged=False):
+        def transfer(case, branch, possible):
+            program, name = case
+            if staged and not all(type(text) is str and text.isascii() for text in case):
+                raise _TaskOrderUnknown()
+            result = self.apply_variable_transfer(
+                node, branch, possible, owner=program, path=name, entry=entry, status=status,
+                target=target, target_storage=target_storage, source=source,
+            )
+            if staged and (branch.opaque or branch.stopped or branch.task_order_unknown):
+                raise _TaskOrderUnknown()
+            return result
+
+        cases = operand_cases((owner, path), (0, 1)) if self.teach_stable(flow) else ()
+        if not cases:
+            return transfer((owner.constant, path.constant), flow, conditional)
+        self.apply_service_cases(flow, cases, lambda case, branch: transfer(case, branch, True))
+        return _Value()
 
     def apply_variable_transfer(self, node, flow, conditional, *, owner, path, entry, status, target, target_storage, source):
         name, args = node['value'], node['args']
@@ -8325,17 +8346,12 @@ class _Analyzer(TeachDiscovery):
 
     def apply_task_variable_transfer(self, call, actuals, flow):
         entry, owner, path, operand, status = actuals
-        owner, path = owner.constant, path.constant
-        if not all(type(name) is str and name.isascii() for name in (owner, path)):
-            raise _TaskOrderUnknown()
         getting = call['value'] == 'GET_VAR'
-        self.apply_variable_transfer(
-            call, flow, False, owner=owner, path=path, entry=entry, status=status,
+        self.apply_captured_variable_transfer(
+            call, flow, False, owner=owner, path=path, entry=entry, status=status, staged=True,
             target=operand if getting else None, target_storage=True if getting else None,
             source=None if getting else operand,
         )
-        if flow.opaque or flow.stopped or flow.task_order_unknown:
-            raise _TaskOrderUnknown()
 
     def task_queue_array_capacity(self, loc):
         shape, member = _array_dimensions(loc.spec)
@@ -10171,6 +10187,11 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         operands = tuple(value.constant for value in values)
         if any(value is UNKNOWN for value in operands):
+            if node['value'] == '+' and len(values) == 2:
+                strings = bounded_string_concat(*(scalar_options(value) for value in values))
+                if strings:
+                    spec = ['STRING', 254]
+                    return _merged_value([_Value(value, spec=spec) for value in strings], spec)
             bounded = integer_operator_result(node['value'], values) if node['value'] in ('MOD', 'AND', '+', '-') else None
             return bounded if bounded is not None else _Value(complete=all(value.complete for value in values))
         if any(type(value) not in (bool, int, float, str) for value in operands):

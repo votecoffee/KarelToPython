@@ -162,8 +162,11 @@ exchange declared scalar globals and bounded regions of fixed arrays and
 user records. A region can be a scalar member, a whole ordinary aggregate,
 or an array prefix. Its scalar footprint must fit the shared-storage
 analysis budget. The analyzer copies checked container facts with their
-cells. Equivalent index spellings share cell facts while the variable-entry
-cache keeps the program's requested spelling. A shared access between the
+cells. Bounded STRING assignments reserve possible addresses for a task
+handoff. A transfer uses the finite values actually captured by the call
+and merges the effects of its alternatives. Equivalent index spellings
+share cell facts while the variable-entry cache keeps the program's
+requested spelling. A shared access between the
 request and its pause wait leaves the ordering unresolved, as does a parent
 write to an untracked child member.
 

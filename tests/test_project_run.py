@@ -6988,10 +6988,68 @@ class SavedProjectTests(unittest.TestCase):
         self.assertEqual(values['PARCEL'], {'AMOUNT': 21, 'TAG': MISSING})
         self.assertEqual(values['OUTCOME'], 12311)
 
+    def test_linked_bounded_runtime_name_selects_a_shared_record_member(self):
+        main = self.module(
+            'MAIN', "parcel.first=7 parcel.second=9 "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(entry,'CHILD','written_status',ack,s) "
+                    "IF (s=0) AND (ack=0) THEN ok=TRUE ELSE bad=unused ENDIF CONT_TASK('CHILD',s)",
+            'TYPE row_t=STRUCTURE first:INTEGER second:INTEGER ENDSTRUCTURE '
+            'VAR parcel:row_t entry,ack,s,bad,unused:INTEGER ok:BOOLEAN',
+        )
+        child = self.module(
+            'CHILD', "IF early THEN suffix='first' ELSE suffix='second' ENDIF "
+                     "SET_VAR(e,'MAIN','parcel.'+suffix,31,written_status) PAUSE",
+            'VAR early:BOOLEAN suffix:STRING[8] e,written_status:INTEGER',
+        )
+        for early, values in ((True, {'FIRST': 31, 'SECOND': 9}), (False, {'FIRST': 7, 'SECOND': 31})):
+            with self.subTest(early=early):
+                target = self.folder / f'finite-named-member-{early}.run.json'
+                doc = create_project_document([main, child], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='CHILD', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['EARLY'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                self.assertTrue(outcome['programs']['MAIN']['values']['OK'])
+                self.assertEqual(outcome['programs']['MAIN']['values']['PARCEL'], values)
+                self.assertEqual(outcome['programs']['CHILD']['values']['WRITTEN_STATUS'], 0)
+
+    def test_linked_bounded_runtime_owner_reads_shared_values_after_the_pause(self):
+        main = self.module(
+            'MAIN', "IF early THEN owner_name='MAIN' ELSE owner_name='LIB' ENDIF "
+                    "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] "
+                    "GET_VAR(e,owner_name,'item',seen,s) "
+                    "IF s=0 THEN result=seen ELSE result=unused ENDIF CONT_TASK('CHILD',s)",
+            'VAR owner_name:STRING[8] early:BOOLEAN item,seen,e,s,result,unused:INTEGER',
+        )
+        child = self.module(
+            'CHILD', "SET_VAR(e,'MAIN','item',31,s) SET_VAR(e,'LIB','item',43,s) PAUSE",
+            'VAR e,s:INTEGER',
+        )
+        lib = self.module('LIB', declarations='VAR item:INTEGER')
+        for early, value, entry in ((True, 31, 1), (False, 43, 2)):
+            with self.subTest(early=early):
+                target = self.folder / f'finite-named-owner-{early}.run.json'
+                doc = create_project_document([main, child, lib], target, entry='MAIN', discover=True, context={
+                    'variables': [dict(program='MAIN', path='EARLY', type='BOOLEAN', value=early)],
+                })
+                report = doc['inputs']['template']['discovery']
+                self.assertEqual([row['code'] for row in report['unresolved']],
+                                 ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual([row['path'] for row in report['inputs']], ['EARLY'])
+                outcome = runner.run_document(target)['results']
+                self.assertEqual(outcome['status'], 'completed', outcome['error'])
+                values = outcome['programs']['MAIN']['values']
+                self.assertEqual((values['RESULT'], values['E']), (value, entry))
+
     def test_linked_named_member_handoff_keeps_untracked_sibling_writes_unresolved(self):
         row = 'TYPE row_t=STRUCTURE counter:INTEGER other:INTEGER ENDSTRUCTURE '
         main = self.module(
-            'MAIN', "seed.counter=11 seed.other=73 selected='parcel' SET_VAR(e,'CHILD',selected,seed,s) "
+            'MAIN', "seed.counter=11 seed.other=73 SET_VAR(e,'CHILD',selected,seed,s) "
                     "RUN_TASK('CHILD',0,FALSE,FALSE,0,s) WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)",
             row + 'VAR seed:row_t e,s:INTEGER selected:STRING[8]',
         )
@@ -6999,7 +7057,9 @@ class SavedProjectTests(unittest.TestCase):
             'CHILD', "GET_VAR(e,'','parcel.counter',observed,s) neighbor=parcel.other PAUSE",
             row + 'VAR parcel:row_t e,observed,s,neighbor:INTEGER',
         )
-        doc = self.create(main, child, discover=True)
+        doc = self.create(main, child, discover=True, context={
+            'variables': [dict(program='MAIN', path='SELECTED', type=['STRING', 8], value='parcel')],
+        })
         report = doc['inputs']['template']['discovery']
         self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
         outcome = runner.run_document(self.document)['results']

@@ -68,8 +68,10 @@ synchronous entry flow and linked FILE selector routines. Synchronized
 child slices exchange declared scalar slots and bounded ordinary records
 and arrays, along with the variable-entry cache. Named array prefixes
 preserve their unused destination cells. Address discovery accepts literal
-strings, declared string constants, and their concatenations. Extend this
-tracking to bounded runtime names and resource-backed aggregates.
+strings, declared string constants, and a bounded set of names assigned
+within the same scope. The completed call uses its captured owner and path
+to apply each feasible transfer. Extend this tracking to names supplied
+through linked routine results and to resource-backed aggregates.
 Continue extracting service
 families from `runtime.py` and
 `extended.py` behind their existing runtime interfaces with focused

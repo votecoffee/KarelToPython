@@ -50,6 +50,17 @@ def merge_scalar_choices(groups):
     return tuple(choices.values())
 
 
+def bounded_string_concat(left, right):
+    """Keep finite STRING results only when every combination is valid."""
+    if not left or not right or len(left) * len(right) > MAX_SERVICE_CASES:
+        return ()
+    if any(type(value) is not str or not value.isascii() for value in (*left, *right)):
+        return ()
+    if max(map(len, left)) + max(map(len, right)) > 254:
+        return ()
+    return merge_scalar_choices((first + second,) for first, second in product(left, right))
+
+
 def integer_value_bounds(value):
     if not value.complete or value.uninitialized:
         return None

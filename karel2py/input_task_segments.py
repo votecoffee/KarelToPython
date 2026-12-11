@@ -1,7 +1,7 @@
 """Classify child statements that can be followed to a task boundary."""
 
 from dataclasses import dataclass
-from itertools import chain, islice
+from itertools import chain, islice, product
 
 from . import runtime as rt
 from .compiler_language import CONSTANT_BUILTINS, DATA_RECORD_TYPES, INTEGRAL_TYPES, NUMERIC_REGISTER_SIGNATURES, RECORD_TYPES
@@ -11,7 +11,10 @@ from .file_io import FILE_HANDLE_SIGNATURES
 from .fileops import NAMED_FILE_SIGNATURES
 from .input_robot_values import POSE_CONSTRUCTORS
 from .input_teach_discovery import TEACH_POSITION_GETTERS
-from .input_value_conversions import SCALARS, Value, array_dimensions, ordinary_scalar_addresses
+from .input_value_conversions import (
+    MAX_SERVICE_CASES, SCALARS, Value, array_dimensions, bounded_string_concat,
+    merge_scalar_choices, ordinary_scalar_addresses,
+)
 from .storage import tuple_spec
 from .queue_operations import QUEUE_SIGNATURES
 from .io_plan import contract_read_plan, contract_write_plan
@@ -290,19 +293,52 @@ def variable_task_signature(plan, node):
     return None
 
 
-def _task_named_text(operand, constants, tick):
+def _task_named_texts(operand, symbols, tick):
     operand = _ungroup(operand)
     tick()
     kind, value = operand['kind'], operand['value']
     if kind == 'name':
-        value = constants.get(value)
-    if kind in ('literal', 'name'):
-        return value if type(value) is str and value.isascii() and len(value) <= 254 else None
+        return symbols.get(value, ())
+    if kind == 'literal' and type(value) is str and value.isascii() and len(value) <= 254:
+        return (value,)
     if kind == 'binary' and value == '+':
-        left, right = (_task_named_text(arg, constants, tick) for arg in operand['args'])
-        if left is not None and right is not None and len(left) + len(right) <= 254:
-            return left + right
-    return None
+        return bounded_string_concat(*(_task_named_texts(arg, symbols, tick) for arg in operand['args']))
+    return ()
+
+
+def _task_named_scope(plan, routine, tick):
+    if routine is None:
+        variables, constants, body = plan['types'], plan['constants'], plan['body']
+    else:
+        variables = plan['types'] | routine['types'] | dict(routine['parameters'])
+        constants, body = plan['constants'] | routine['constants'], routine['body']
+    fixed = {name: (value,) for name, value in constants.items()
+             if name not in variables and type(value) is str and value.isascii() and len(value) <= 254}
+    assigned = {}
+    transfers = []
+    pending = list(body)
+    while pending:
+        node = pending.pop()
+        tick()
+        if type(node) is list:
+            pending.extend(node)
+            continue
+        if type(node) is not dict or 'kind' not in node:
+            continue
+        if node['kind'] == 'assign':
+            target, expression = node['args']
+            if target['kind'] == 'name' and variables.get(target['value'], [None])[0] == 'STRING':
+                name = target['value']
+                previous = assigned.get(name)
+                values = _task_named_texts(expression, fixed, tick)
+                if values and previous != ():
+                    assigned[name] = merge_scalar_choices((previous, values)) if previous else values
+        if variable_task_signature(plan, node):
+            transfers.append(node)
+        pending.extend(node[field] for field in ('args', 'body', 'alternate') if node.get(field))
+    # Assignment candidates reserve possible shared cells. Actual operands
+    # still have to resolve to a finite set when a transfer runs.
+    return fixed | assigned, transfers
 
 
 def _task_named_data_selection(spec, rest, tick):
@@ -341,40 +377,28 @@ def task_named_storage_addresses(linked_plans, tick, *, limit):
     """Return shared scalar cells and named aggregate views in the checked contract."""
     imported = {name: {local for local, _, _ in plan.get('imports', ())}
                 for name, plan in linked_plans.items()}
-    pending = []
+    selections = {}
     for plan in linked_plans.values():
         if plan.get('status') != 'available':
             continue
-        global_variables = plan['types'].keys()
-        constants = plan['constants']
-        visible = {name: value for name, value in constants.items() if name not in global_variables}
-        pending.append((plan, visible, plan['body']))
-        for routine in plan['routines'].values():
-            variables = global_variables | routine['types'].keys() | {name for name, _ in routine['parameters']}
-            local = {name: value for name, value in (constants | routine['constants']).items() if name not in variables}
-            pending.append((plan, local, routine['body']))
-    selections = {}
-    while pending:
-        plan, constants, node = pending.pop()
-        tick()
-        if type(node) is list:
-            pending.extend((plan, constants, item) for item in node)
-            continue
-        if type(node) is not dict or 'kind' not in node:
-            continue
-        if variable_task_signature(plan, node):
-            owner, name = (_task_named_text(operand, constants, tick) for operand in node['args'][1:3])
-            if owner is not None and name is not None:
-                program, name = owner.upper() or plan['program'], name.upper()
-                root = NAMED_GLOBAL_ROOT.match(name)
-                if root is not None and program in imported and root[0] not in imported[program]:
+        for routine in (None, *plan['routines'].values()):
+            symbols, transfers = _task_named_scope(plan, routine, tick)
+            for call in transfers:
+                owners, names = (_task_named_texts(operand, symbols, tick) for operand in call['args'][1:3])
+                if len(owners) * len(names) > MAX_SERVICE_CASES:
+                    continue
+                for owner, name in product(owners, names):
+                    tick()
+                    program, name = owner.upper() or plan['program'], name.upper()
+                    root = NAMED_GLOBAL_ROOT.match(name)
+                    if root is None or program not in imported or root[0] in imported[program]:
+                        continue
                     target = linked_plans[program]
                     spec = target.get('types', {}).get(root[0]) if target.get('status') == 'available' else None
                     selection = _task_named_data_selection(spec, name[root.end():], tick)
                     if selection is not None:
                         parts, selected = selection
                         selections[program, root[0], parts] = selected
-        pending.extend((plan, constants, node[field]) for field in ('args', 'body', 'alternate') if node.get(field))
 
     cells = {key for key, spec in selections.items() if spec[0] in SCALARS}
     if len(cells) > limit:
