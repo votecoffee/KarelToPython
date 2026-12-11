@@ -8093,7 +8093,8 @@ VAR source:raw_t span:span_t bank:ARRAY[2] OF FILE flag:BOOLEAN
 ROUTINE file_slot(value:REAL):INTEGER FROM LIB
 BEGIN
   OPEN FILE bank[{opened}]('RB','payload')
-  source.cursor=(supplied AND 255)/256.0+1.5
+  {before_guard}
+  source.cursor=(supplied AND 255)/256.0+{start_value}
   source.edge=(supplied AND 31)/64.0+2.0
   source.pivot=2
   slot={slot_value}
@@ -8107,7 +8108,7 @@ BEGIN
 END CHILD
 """
         library = """PROGRAM LIB
-ROUTINE file_slot(value:REAL):INTEGER BEGIN RETURN TRUNC(value) END file_slot
+ROUTINE file_slot(value:REAL):INTEGER {routine}
 BEGIN END LIB
 """
         cases = (
@@ -8126,7 +8127,16 @@ BEGIN END LIB
             ('overlapping-real-cells-false', 'span.cursor>=span.edge', 2, 64, 17, True),
             ('overlapping-real-equality', 'span.cursor=span.edge', 2, 128, 41, True),
             ('edited-after-pause', 'span.cursor<2.0', 1, 64, 73, True),
-            ('unproved-file-index', 'span.cursor>=1.75', 1, 64, 41, False),
+            ('bounded-file-index', 'span.cursor>=1.75', 1, 64, 41, True),
+            ('both-open-first', 'span.cursor>=1.75', 1, 64, 41, True),
+            ('both-open-second', 'span.cursor>=1.75', 1, 128, 73, True),
+            ('bounded-edit-after-pause', 'span.cursor>=1.75', 1, 64, 73, True),
+            ('round-odd-side', 'span.cursor>=1.0', 1, 127, 41, True),
+            ('round-even-tie', 'span.cursor>=1.0', 2, 128, 41, True),
+            ('implicit-truncation', 'span.cursor>=1.75', 2, 128, 41, True),
+            ('offset-through-local', 'span.cursor>=0.75', 2, 128, 41, True),
+            ('index-may-be-outside', 'span.cursor>=1.75', 2, 64, 41, False),
+            ('unproved-modulo-index', 'span.cursor>=1.75', 2, 64, 41, False),
         )
         for label, guard, opened, supplied, expected, safe in cases:
             with self.subTest(label=label):
@@ -8134,16 +8144,35 @@ BEGIN END LIB
                              dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
                 files = {'payload': {'hex': '29000000'}}
                 slot_value = '(supplied AND 31)+2' if label == 'overlapping-integer-cell' else '2'
-                after_pause = close_second = ''
-                if label == 'edited-after-pause':
+                before_guard = after_pause = close_second = ''
+                start_value = '1.5'
+                routine = 'BEGIN RETURN TRUNC(value) END file_slot'
+                if label.startswith('both-open'):
+                    before_guard = "OPEN FILE bank[2]('RB','replacement')"
+                    close_second = 'CLOSE FILE bank[2]'
+                    files['replacement'] = {'hex': '49000000'}
+                if label in ('edited-after-pause', 'bounded-edit-after-pause'):
                     after_pause = "span.cursor=2.75 OPEN FILE bank[2]('RB','replacement')"
                     close_second = 'CLOSE FILE bank[2]'
                     files['replacement'] = {'hex': '49000000'}
+                if label.startswith('round-'):
+                    start_value = '1.0'
+                    routine = 'BEGIN RETURN ROUND(value) END file_slot'
+                if label == 'implicit-truncation':
+                    routine = 'BEGIN RETURN value END file_slot'
+                if label == 'offset-through-local':
+                    start_value = '0.5'
+                    routine = 'VAR idx:INTEGER BEGIN idx=TRUNC(value) RETURN idx+1 END file_slot'
+                if label == 'index-may-be-outside':
+                    routine = 'BEGIN RETURN TRUNC(value)+1 END file_slot'
+                if label == 'unproved-modulo-index':
+                    routine = 'BEGIN RETURN (TRUNC(value) MOD 2)+1 END file_slot'
                 report, result = self.prepare(
                     [('MAIN', main), ('CHILD', child.format(guard=guard, opened=opened,
-                                                          slot_value=slot_value, after_pause=after_pause,
+                                                          slot_value=slot_value, before_guard=before_guard,
+                                                          start_value=start_value, after_pause=after_pause,
                                                           close_second=close_second)),
-                     ('LIB', library)], files=files, variables=variables,
+                     ('LIB', library.format(routine=routine))], files=files, variables=variables,
                 )
                 if safe:
                     self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
@@ -8153,6 +8182,42 @@ BEGIN END LIB
                     self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+    def test_real_selector_cases_share_source_across_dimensions_and_projected_fields(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[2,2] OF FILE allow_read:ARRAY[2] OF BOOLEAN
+    cursor:REAL supplied,result,unexpected:INTEGER ready:BOOLEAN
+BEGIN
+  OPEN FILE bank[1,1]('RB','first')
+  OPEN FILE bank[2,2]('RB','second')
+  allow_read[1]=TRUE
+  allow_read[2]=TRUE
+  cursor=(supplied AND 255)/256.0+1.5
+  ready={guard}NOT UNINIT(bank[TRUNC(cursor),TRUNC(cursor)])
+  PAUSE
+  IF ready THEN READ bank[TRUNC(cursor),TRUNC(cursor)](result) ELSE result=unexpected ENDIF
+  CLOSE FILE bank[1,1]
+  CLOSE FILE bank[2,2]
+END CHILD
+"""
+        files = {'first': {'hex': '29000000'}, 'second': {'hex': '49000000'}}
+        for guard in ('', 'allow_read[TRUNC(cursor)] AND '):
+            for supplied, expected in ((64, 41), (128, 73)):
+                with self.subTest(guard=guard, supplied=supplied):
+                    variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare(
+                        [('MAIN', main), ('CHILD', child.format(guard=guard))], files=files, variables=variables,
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
     def test_file_flag_retains_editable_string_comparison_through_pause(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN

@@ -27,7 +27,7 @@ from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, U
 from .input_guards import (
     GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
     comparison_paths, guard_index_names, guard_index_routine, guard_integer_index_key, guard_paths, guard_reads_call,
-    guard_reads_port, guard_repeat_captures, real_pair_comparison_paths, storage_projection,
+    guard_reads_port, guard_repeat_captures, real_pair_comparison_paths, rounded_index_range, storage_projection,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
@@ -190,6 +190,13 @@ class _Location:
 
 def _known_missing(value):
     return value.uninitialized or any(fact.uninitialized for fact in (value.facts or {}).values())
+
+
+@dataclass(frozen=True)
+class _GuardIndexSource:
+    location: _Location
+    operation: str | None = None
+    offset: int = 0
 
 
 def _path_conversion_needs_model(layout, node_count):
@@ -7473,8 +7480,10 @@ class _Analyzer(TeachDiscovery):
         fact, observed = self.task_guard_scalar_fact(location, source, flow, required)
         if keep_numeric_bounds and not scalar_options(fact):
             bounds = integer_value_bounds(fact)
-            if ((bounds is not None and bounds[1] - bounds[0] >= MAX_SERVICE_CASES)
-                    or fact.real_bounds is not None):
+            if fact.real_bounds is not None and fact.constant is UNKNOWN:
+                yield replace(fact, guard_index_source=_GuardIndexSource(location)), flow, observed
+                return
+            if bounds is not None and bounds[1] - bounds[0] >= MAX_SERVICE_CASES:
                 yield fact, flow, observed
                 return
         if type(fact.constant) is float and math.isfinite(fact.constant):
@@ -7531,12 +7540,20 @@ class _Analyzer(TeachDiscovery):
                             (index,), plan, calls, projections, branch, observed,
                             keep_numeric_bounds=True, private_reads=private_reads):
                         value = selected.constant
-                        if type(value) is not int:
+                        if type(value) is int:
+                            choices = ((self.child(parent, kind, value, source), candidate),)
+                        elif selected.guard_index_source is not None:
+                            shape = (self.array_selection_shape(parent, 1, allow_aggregate=True)
+                                     if parent.spec[0] == 'ARRAY' else (parent.spec[1],))
+                            if shape is None:
+                                raise _TaskOrderUnknown()
+                            choices = self.task_guard_index_choices(parent, shape, (selected,), source, candidate)
+                        else:
                             raise _TaskOrderUnknown()
-                        cell = self.child(parent, kind, value, source)
-                        expanded.append((cell, candidate, inputs))
-                        if len(expanded) > MAX_SERVICE_CASES:
-                            raise _TaskOrderUnknown()
+                        for cell, selected_flow in choices:
+                            expanded.append((cell, selected_flow, inputs))
+                            if len(expanded) > MAX_SERVICE_CASES:
+                                raise _TaskOrderUnknown()
                 else:
                     raise _TaskOrderUnknown()
             if any(cell is None for cell, _, _ in expanded):
@@ -7621,17 +7638,48 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         plan, calls, projections = checked
         try:
+            count = 0
             paths = self.task_guard_expression_paths(
                 indices, plan, calls, projections, flow.copy(), required, keep_numeric_bounds=True,
             )
             for indices_at_case, candidate, observed in paths:
-                cells = self.array_choice_cells(root, shape, indices_at_case, node)
-                if cells is None or len(cells) != 1:
-                    raise _TaskOrderUnknown()
-                yield cells[0], candidate, observed
+                for cell, branch in self.task_guard_index_choices(root, shape, indices_at_case, node, candidate):
+                    count += 1
+                    if count > MAX_SERVICE_CASES:
+                        raise _TaskOrderUnknown()
+                    yield cell, branch, observed
         except _TaskOrderUnknown:
             self.unresolved_at('dynamic-address', f'Computed index for {root.path} may fail or exceed analysis bounds', node)
             raise
+
+    def task_guard_index_choices(self, root, shape, indices, node, flow):
+        cells = self.array_choice_cells(root, shape, indices, node)
+        if not cells:
+            raise _TaskOrderUnknown()
+        if len(cells) == 1:
+            yield cells[0], flow
+            return
+        for cell in cells:
+            branch = flow.copy()
+            for value, (_, index) in zip(indices, cell.parts[-len(indices):], strict=True):
+                if value.constant is not UNKNOWN:
+                    continue
+                source = value.guard_index_source
+                if source is None or source.operation is None:
+                    raise _TaskOrderUnknown()
+                # Several indexes can read the same source. Intersect each
+                # constraint with the live range from the earlier indexes.
+                fact = self.storage_read_fact(source.location, branch, True)
+                bounds = real_value_bounds(fact)
+                if bounds is None:
+                    raise _TaskOrderUnknown()
+                low, high = rounded_index_range(source.operation, index - source.offset)
+                narrowed = max(bounds[0], low), min(bounds[1], high)
+                if narrowed[0] > narrowed[1]:
+                    break
+                self.refine_task_branch_value(branch, source.location, (), narrowed)
+            else:
+                yield cell, branch
 
     def task_guard_index_value(self, node, names, calls, samples=None, *, request_reads=False):
         self.tick()
@@ -7668,16 +7716,30 @@ class _Analyzer(TeachDiscovery):
         if kind in ('unary', 'binary'):
             args = [self.task_guard_index_value(arg, names, calls, samples, request_reads=request_reads)
                     for arg in node['args']]
-            return self.checked_task_operator(node, args)
+            result = self.checked_task_operator(node, args)
+            if result.spec == ['INTEGER'] and kind == 'binary' and value in ('+', '-'):
+                first, second = args
+                if value == '+' and type(first.constant) is int:
+                    first, second = second, first
+                source = first.guard_index_source
+                if source is not None and source.operation is not None and type(second.constant) is int:
+                    delta = second.constant if value == '+' else -second.constant
+                    return replace(result, guard_index_source=replace(source, offset=source.offset + delta))
+            return result
         if kind == 'call':
             routine = calls.get(id(node))
             if routine is not None:
                 return self.task_guard_index_call(node, names, calls, routine, samples, request_reads=request_reads)
             args = []
             for index, arg in enumerate(node['args']):
-                value = self.task_guard_index_value(arg, names, calls, samples, request_reads=request_reads)
-                args.append(self.checked_task_builtin_argument(node, index, value))
-            return self.checked_task_builtin(node, args)
+                operand = self.task_guard_index_value(arg, names, calls, samples, request_reads=request_reads)
+                args.append(self.checked_task_builtin_argument(node, index, operand))
+            result = self.checked_task_builtin(node, args)
+            if value in ('ROUND', 'TRUNC') and result.spec == ['INTEGER']:
+                source = args[0].guard_index_source
+                if source is not None and source.operation is None:
+                    return replace(result, guard_index_source=replace(source, operation=value))
+            return result
         if kind == 'real_literal':
             return _Value(float(value))
         return _Value(PREDEFINED_CONSTANTS.get(value, UNKNOWN) if kind == 'predefined' else value)
@@ -7690,12 +7752,27 @@ class _Analyzer(TeachDiscovery):
                 if not value.spec or not rt.parameter_accepts(tuple_spec(spec), tuple_spec(value.spec)):
                     raise _TaskOrderUnknown()
             else:
-                value = self.checked_task_scalar_argument(spec, value, actual)
+                converted = self.checked_task_scalar_argument(spec, value, actual)
+                value = self.keep_guard_index_source(value, converted)
             bindings[formal] = value
         value = self.task_guard_routine_body(routine.body, routine, bindings, calls)
         if value is None:
             raise _TaskOrderUnknown()
         return value
+
+    @staticmethod
+    def keep_guard_index_source(value, converted):
+        source = value.guard_index_source
+        if source is None or not converted.complete or converted.uninitialized:
+            return converted
+        if value.spec == converted.spec:
+            return replace(converted, guard_index_source=source)
+        if converted.spec[0] in INTEGRAL_TYPES:
+            if value.spec == ['REAL'] and source.operation is None:
+                return replace(converted, guard_index_source=replace(source, operation='TRUNC'))
+            if value.spec and value.spec[0] in INTEGRAL_TYPES:
+                return replace(converted, guard_index_source=source)
+        return converted
 
     def task_guard_routine_body(self, body, routine, bindings, calls):
         for statement in body:
@@ -7709,10 +7786,12 @@ class _Analyzer(TeachDiscovery):
             source = args[0] if kind == 'select' else args[-1]
             value = self.task_guard_index_value(source, bindings, calls)
             if kind == 'return':
-                return self.checked_task_scalar(routine.result, value, statement, result=True)
+                converted = self.checked_task_scalar(routine.result, value, statement, result=True)
+                return self.keep_guard_index_source(value, converted)
             if kind == 'assign':
                 local = args[0]['value']
-                bindings[local] = self.checked_task_scalar(routine.local_types[local], value, statement)
+                converted = self.checked_task_scalar(routine.local_types[local], value, statement)
+                bindings[local] = self.keep_guard_index_source(value, converted)
                 continue
             if kind == 'select':
                 labels = (self.task_guard_index_value(label, bindings, calls)

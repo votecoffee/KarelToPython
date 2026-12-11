@@ -398,6 +398,19 @@ def real_pair_comparison_paths(left, operator, right):
                 yield selected, first, second
 
 
+def rounded_index_range(operation, index):
+    """Return the finite REAL interval mapped to this Pythonic integer."""
+    if operation == 'ROUND':
+        lower, upper = index - .5, index + .5
+        if index % 2:
+            return math.nextafter(lower, math.inf), math.nextafter(upper, -math.inf)
+        return lower, upper
+    # TRUNC and implicit REAL narrowing discard the fraction toward zero.
+    lower = float(index) if index > 0 else math.nextafter(index - 1., math.inf)
+    upper = float(index) if index < 0 else math.nextafter(index + 1., -math.inf)
+    return lower, upper
+
+
 def guard_paths(guard, flow, required, read, tick):
     """Yield each feasible path and the inputs its evaluated operands read."""
     # Keep checked address captures inside one read-only guard. Branch code

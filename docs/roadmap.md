@@ -176,7 +176,8 @@ remain missing when the conversion permits them.
 Checked UNINIT queries follow selected built-in records, joints, and scalar
 fields through pauses in linked results and subscripts. File guards split
 proven REAL ranges from converted fields and preserve feasible bounds
-across pauses. A bound can settle a computed FILE selector in its branch.
+across pauses. Checked selectors can track several FILE elements when each
+index maps back to a proven REAL range through a rounding or narrowing operation.
 Joint conversions preserve editable axes and require known zero for dropped
 axes. Cartesian conversions carry editable translation, checked CONFIG, and
 Euler angles from XYZWPR and XYZWPREXT. Small sets of Euler choices carry

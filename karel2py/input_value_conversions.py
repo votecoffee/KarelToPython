@@ -37,6 +37,7 @@ class Value:
     integer_bounds: tuple[int, int] | None = None
     position_bases: tuple | None = None  # Empty means a validated but variable basis.
     real_bounds: tuple[float, float] | None = None
+    guard_index_source: object | None = None  # Transient proof for checked, read-only selectors.
 
 
 def scalar_options(value, *, real=False):

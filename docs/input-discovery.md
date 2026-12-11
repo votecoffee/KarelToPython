@@ -1490,11 +1490,14 @@ REAL ranges in comparisons against literals, other REAL cells, or integral
 cells. It follows both feasible outcomes and retains each outcome's bounds
 across pauses. Strict comparisons use the adjacent representable REAL
 values at the boundary. A comparison between two ranges retains a bound for
-each cell. A linked helper such as one that applies `TRUNC` can use the refined
-range to prove one FILE array element. If an evaluated path still permits
-several file indexes, the selection stays unresolved. Discovery keeps the result with the
-path that selected the cell and
-follows Boolean short-circuiting. It stays partial when the address,
+each cell. When a checked subscript still permits several FILE elements,
+discovery can follow each one if its index can be traced to a bounded REAL
+read through `TRUNC`, `ROUND`, or implicit integer narrowing. A checked
+linked helper can carry the conversion through value arguments, local
+copies, returns, and constant integer offsets. If two subscripts read
+the same source, discovery intersects their ranges before visiting the cell.
+The selected descriptor and its narrowed source range stay together across
+pauses. Discovery follows Boolean short-circuiting and stays partial when the address,
 initialization state, or validity of the record cannot be established.
 A selector can also use `INIT_QUEUE` and check `UNINIT` on a declared
 queue or a queue array cell. It can append, insert, modify, delete, get,
