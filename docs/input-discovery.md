@@ -1347,9 +1347,12 @@ are written.
 For checked file operations with multidimensional addresses, discovery can
 retain a bounded index before the next index calls a routine that pauses or
 changes its source. It resolves the full address after all indexes run.
-This includes FILE queries in scalar assignments, `IF` conditions, and scalar
-`WRITE` items. Previously evaluated operands retain their values during pauses,
-and Boolean operators still skip a right operand when short-circuiting applies.
+This includes FILE queries in scalar assignments, `IF` tests, `SELECT` values,
+scalar `WRITE` items, and value arguments to local and linked scalar routines.
+Previously evaluated operands retain their values during pauses, and Boolean
+operators still skip a right operand when short-circuiting applies. In scalar
+calls, captured reference arguments still point to live storage while value
+arguments retain the values observed at evaluation.
 A linked call keeps borrowed FILE cells or rows and evaluated scalar arguments
 through later pauses.
 Selectors that can have side effects continue through staged evaluation in

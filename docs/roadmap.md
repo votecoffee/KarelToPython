@@ -360,7 +360,9 @@ report and output selections across the same handoffs.
 Multidimensional file addresses retain bounded indexes across a pausing index
 in the same address, including queries in scalar expressions and FILE cells or
 rows borrowed by linked routines. Scalar expressions can carry evaluated values
-through query pauses into assignments, conditions, and `WRITE`.
+through query pauses into assignments, conditions, `SELECT`, `WRITE`, and
+scalar calls. A scalar call also preserves live references through its argument
+pauses.
 Discovery tracks compatible file effects and cursor alternatives,
 keeps unrelated descriptors across diverging lifecycles, and can recover common
 format settings after closing. FILE array interfaces borrow descriptors.

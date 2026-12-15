@@ -8543,6 +8543,100 @@ END CHILD
                         if mode == 'arithmetic':
                             self.assertEqual(actual['VALUE'], 15 if outcome == 1 else 17)
 
+    def test_file_query_results_reach_scalar_calls_and_select_after_pauses(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[2,2] OF FILE cursor:REAL supplied,preset,live,total,outcome,unused,s:INTEGER
+ROUTINE combine(original:INTEGER; copied:INTEGER; amount:INTEGER; extra:INTEGER):INTEGER FROM LIB
+ROUTINE column_number:INTEGER
+BEGIN
+  preset=40
+  cursor=2.75
+  PAUSE
+  RETURN 2
+END column_number
+ROUTINE following:INTEGER
+BEGIN
+  live=9
+  preset=90
+  {later_effect}
+  PAUSE
+  RETURN 100
+END following
+ROUTINE record_seen(ready:BOOLEAN; extra:INTEGER; destination:INTEGER)
+BEGIN
+  IF extra=100 THEN
+    IF ready THEN destination=2 ELSE destination=1 ENDIF
+  ELSE
+    destination=unused
+  ENDIF
+END record_seen
+BEGIN
+  cursor=(supplied AND 255)/256.0+1.5
+  live=7
+  preset=4
+  {body}
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE combine(original:INTEGER; copied:INTEGER; amount:INTEGER; extra:INTEGER):INTEGER
+BEGIN
+  RETURN original+copied+amount+extra
+END combine
+BEGIN
+END LIB
+"""
+        numeric = """OPEN FILE bank[1,2]('RB','first')
+  OPEN FILE bank[2,2]('RB','second')
+  total=combine(live,preset+1,BYTES_LEFT(bank[TRUNC(cursor)][column_number()])+1,following())
+  IF total=119 THEN
+    outcome=1
+  ELSE
+    IF total=121 THEN outcome=2 ELSE outcome=unused ENDIF
+  ENDIF
+  CLOSE FILE bank[1,2]
+  CLOSE FILE bank[2,2]"""
+        boolean = """OPEN FILE bank[2,2]('RB','second')
+  record_seen(NOT UNINIT(bank[TRUNC(cursor)][column_number()]),following(),outcome)"""
+        selection = """OPEN FILE bank[1,2]('RB','first')
+  OPEN FILE bank[2,2]('RB','second')
+  SELECT BYTES_LEFT(bank[TRUNC(cursor)][column_number()])*2+following() OF
+    CASE(108): outcome=1
+    CASE(112): outcome=2
+    ELSE: outcome=unused
+  ENDSELECT
+  CLOSE FILE bank[1,2]
+  CLOSE FILE bank[2,2]"""
+        for mode, body, later_effect in (
+            ('function', numeric, 'SET_FILE_POS(bank[1,2],3,s) SET_FILE_POS(bank[2,2],5,s)'),
+            ('procedure', boolean, 'CLOSE FILE bank[2,2]'),
+            ('select', selection, 'SET_FILE_POS(bank[1,2],3,s) SET_FILE_POS(bank[2,2],5,s)'),
+        ):
+            for supplied, outcome in ((64, 1), (192, 2)):
+                with self.subTest(mode=mode, outcome=outcome):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    source = child.format(body=body, later_effect=later_effect)
+                    report, result = self.prepare(
+                        [('MAIN', main), ('CHILD', source), ('LIB', library)],
+                        variables=values, files={'first': 'ABCD', 'second': 'ABCDEF'},
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual(actual['OUTCOME'], outcome)
+                    self.assertEqual(actual['LIVE'], 9)
+                    self.assertEqual(actual['PRESET'], 90)
+                    if mode == 'function':
+                        self.assertEqual(actual['TOTAL'], 119 if outcome == 1 else 121)
+
     def test_linked_file_argument_keeps_a_rounded_index_through_two_pauses(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

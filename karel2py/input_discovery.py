@@ -278,6 +278,7 @@ class _TaskArguments:
     result_cases: list | None = None
     # A bounded index can be captured before the FILE argument is bound.
     checked_file_selection: bool = False
+    scalar_interface: bool = False
 
 
 @dataclass(frozen=True)
@@ -9033,7 +9034,7 @@ class _Analyzer(TeachDiscovery):
             call = scope.procedure_call(builtin)
             if call is None:
                 raise _TaskOrderUnknown()
-            blocks.append(_TaskArguments(call, None))
+            self.start_task_arguments(blocks, call, None)
             return
         if kind == 'write_items':
             self.start_task_write(blocks, flow, node)
@@ -9486,7 +9487,7 @@ class _Analyzer(TeachDiscovery):
             consumer = consumer.consumer
         needs_value_operand = result_kind is not None and result_kind not in INTEGRAL_TYPES
         if isinstance(consumer, _TaskArguments):
-            return (result_kind is None or result_kind in SCALARS) and self.resumable_file_arguments(consumer)
+            return (result_kind is None or result_kind in SCALARS) and self.resumable_task_arguments(consumer)
         if isinstance(consumer, _TaskResultSelection):
             target = consumer.consumer
             if (consumer.node['kind'] != 'index'
@@ -9511,7 +9512,7 @@ class _Analyzer(TeachDiscovery):
                     or location.retains_path_record or path_task_storage(location.root_spec) and not path_bank):
                 return False
             if isinstance(target, _TaskArguments):
-                return file_task_storage(location.spec) and self.resumable_file_arguments(target)
+                return file_task_storage(location.spec) and self.resumable_task_arguments(target)
             consumer = target
         if isinstance(consumer, _TaskFile):
             if consumer.result_cases is not None:
@@ -9560,16 +9561,22 @@ class _Analyzer(TeachDiscovery):
             item = consumer.items[consumer.index]
             return (consumer.aggregate is None and not item.line_break and item.capture.collection is None
                     and item.capture.data_type in SCALARS)
-        return isinstance(consumer, dict) and consumer['kind'] == 'if'
+        if isinstance(consumer, _TaskArguments):
+            index = len(consumer.actuals)
+            passing = consumer.call['passing']
+            return (consumer.scalar_interface and index < len(passing) and passing[index] == 'value'
+                    and self.resumable_task_arguments(consumer))
+        return isinstance(consumer, dict) and consumer['kind'] in ('if', 'select')
 
     @staticmethod
-    def resumable_file_arguments(arguments):
-        if (not arguments.checked_file_selection or arguments.result_cases is not None
+    def resumable_task_arguments(arguments):
+        if (not (arguments.checked_file_selection or arguments.scalar_interface)
+                or arguments.result_cases is not None
                 or isinstance(arguments.consumer, _TaskCallResults)):
             return False
         for actual in arguments.actuals:
             if isinstance(actual, _Location):
-                # Ordinary FILE slots and scalar references use stable storage keys.
+                # Ordinary scalar and FILE references use stable storage keys.
                 if (actual.kind not in ('local', 'variable', 'predefined-file') or actual.path_slot is not None
                         or actual.retains_path_record or actual.named_data):
                     return False
@@ -10750,7 +10757,7 @@ class _Analyzer(TeachDiscovery):
     def start_task_collection_value(self, blocks, flow, scope, node, consumer):
         call = scope.path_routine_call(node) or scope.queue_routine_call(node)
         if call is not None:
-            blocks.append(_TaskArguments(call, consumer))
+            self.start_task_arguments(blocks, call, consumer)
         elif self.selects_routine_result(node):
             while node['kind'] == 'group':
                 node = node['args'][0]
@@ -11391,7 +11398,7 @@ class _Analyzer(TeachDiscovery):
             return None
         call = scope.scalar_routine_call(node)
         if call is not None:
-            blocks.append(_TaskArguments(call, consumer))
+            self.start_task_arguments(blocks, call, consumer)
             return None
         if scalar_task_operator(node):
             blocks.append(_TaskExpression(node, consumer))
@@ -11471,7 +11478,7 @@ class _Analyzer(TeachDiscovery):
             return node['value']
         call = scope.path_routine_call(node) or scope.queue_routine_call(node) or scope.data_routine_call(node)
         if call is not None:
-            blocks.append(_TaskArguments(call, consumer))
+            self.start_task_arguments(blocks, call, consumer)
             return None
         if node['kind'] in ('field', 'index') and self.selects_routine_result(node):
             blocks.append(_TaskResultSelection(node, consumer))
@@ -12311,6 +12318,15 @@ class _Analyzer(TeachDiscovery):
             self.tick(sum(len(value.facts) for value in values))
         value = _merged_value(values, spec)
         return self.checked_task_path_value(spec, value) if path_task_storage(spec) else value
+
+    def start_task_arguments(self, blocks, call, consumer):
+        routine = self.plan['routines'][call['value']]
+        result = routine['result']
+        # Keep the caller's interface available even while an argument
+        # routine is running in another module.
+        scalar_interface = ((result is None or result[0] in SCALARS)
+                            and all(spec[0] in SCALARS for _, spec in routine['parameters']))
+        blocks.append(_TaskArguments(call, consumer, scalar_interface=scalar_interface))
 
     def next_task_argument(self, blocks, flow, scope, arguments):
         self.tick()
