@@ -12570,7 +12570,8 @@ class SavedProjectTests(project_run_support.ProjectRunFixture):
         lib = self.module(
             'LIB', declarations=types+' VAR amount_input:REAL',
             routines='ROUTINE build:ARRAY OF src_path VAR rows:ARRAY[2] OF src_path s:INTEGER '
-                     'BEGIN INSERT_NODE(rows[2],1,s) rows[2].total=41 rows[2,1].amount=amount_input '
+                     'BEGIN INSERT_NODE(rows[2],1,s) rows[2].total=41 '
+                     'IF amount_input>0.0 THEN rows[2,1].amount=42.75 ELSE rows[2,1].amount=-42.75 ENDIF '
                      'RETURN rows END build '
                      'ROUTINE forward(v:ARRAY OF dst_path):ARRAY OF dst_path BEGIN RETURN v END forward',
         )
