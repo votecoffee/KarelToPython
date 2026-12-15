@@ -128,6 +128,10 @@ expressions, and loop preparation. After a launch or resume, a bounded
 With read-only private operands, each arm can narrow the integer source of
 the selector before computing its private values. Computed integer selectors
 built from one cell and offsets retain this relationship.
+Caller `CASE` labels can use finite choices or narrowed integer ranges.
+When an arm has a single label and all operands are read-only and private,
+a match can also narrow the integer cell behind that label, including a
+label computed from one cell and offsets.
 All `CASE` labels are checked in order before the selected arm, even
 after a match. Discovery can reach a pause wait inside a selected
 `IF` or `SELECT` arm after either a function result or a standalone

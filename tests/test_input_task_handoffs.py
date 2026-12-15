@@ -9070,6 +9070,79 @@ END CHILD
                 actual = result['programs']['MAIN']['values']
                 self.assertEqual((actual['WANTED'], actual['BEFORE'], actual['AFTER']), (2, 21, 42))
 
+    def test_bounded_case_labels_prepare_common_pause_wait(self):
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+  SET_VAR(entry,'MAIN','published',42,s)
+  PAUSE
+END CHILD
+"""
+        exact = """SELECT 7 OF
+    CASE(11-source): wanted=source-2 chosen=1
+    CASE(7): wanted=2 chosen=2
+  ENDSELECT"""
+        ranged = """SELECT source OF
+    CASE(label_value):
+      IF (source>=100) AND (source<=611) THEN wanted=2 chosen=1 ELSE wanted=unused ENDIF
+    ELSE: wanted=2 chosen=2
+  ENDSELECT"""
+        cases = (
+            ('known-selector', '', exact, ((0, 0, 1), (1023, 0, 2))),
+            ('ranged-selector', 'label_value=(needle AND 511)+100', ranged,
+             ((96, 0, 1), (607, 511, 1), (97, 0, 2), (0, 0, 2))),
+        )
+        for mode, setup, select, scenarios in cases:
+            main = f"""PROGRAM MAIN
+VAR supplied,source,needle,label_value,chosen,wanted,published,before,after,unused,bad,s:INTEGER
+BEGIN
+  source=(supplied AND 1023)+4
+  {setup}
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {select}
+  WAIT FOR PAUSE PROGRAM[wanted]
+  before=published
+  CONT_TASK('CHILD',s)
+  {select}
+  WAIT FOR PAUSE PROGRAM[wanted]
+  after=published
+  IF (before<>21) OR (after<>42) THEN bad=unused ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+            for supplied, needle, chosen in scenarios:
+                with self.subTest(mode=mode, supplied=supplied, needle=needle):
+                    values = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    expected = [('variable', 'MAIN', 'SUPPLIED', 'required')]
+                    if setup:
+                        values.append(dict(program='MAIN', path='NEEDLE', type='INTEGER', value=needle))
+                        expected.append(('variable', 'MAIN', 'NEEDLE', 'required'))
+                    report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=values)
+                    self.assert_inputs(report, expected)
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['MAIN']['values']
+                    self.assertEqual((actual['CHOSEN'], actual['BEFORE'], actual['AFTER']), (chosen, 21, 42))
+
+    def test_unbounded_case_label_before_pause_wait_stays_unresolved(self):
+        main = """PROGRAM MAIN
+VAR supplied,s,wanted:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  SELECT 7 OF
+    CASE(supplied): wanted=2
+    CASE(7): wanted=2
+  ENDSELECT
+  WAIT FOR PAUSE PROGRAM[wanted]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = "PROGRAM CHILD BEGIN PAUSE END CHILD"
+        report, _ = self.prepare([('MAIN', main), ('CHILD', child)], replay=False)
+        self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
+
     def test_bounded_select_with_different_pause_wait_sites_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,source,s:INTEGER

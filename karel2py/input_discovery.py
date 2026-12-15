@@ -6278,7 +6278,7 @@ class _Analyzer(TeachDiscovery):
                     # These operands were just evaluated as read-only private expressions.
                     location, projection = self.task_select_source_projection(step['args'][0], candidate)
                 arms = self.task_select_arms(step, checked_labels, ((value, candidate, observed),),
-                                             location=location, projection=projection)
+                                             location=location, projection=projection, refine=not captured)
                 for frames, branch, inputs in arms:
                     (body, _), = frames
                     yield body, branch, inputs
@@ -7887,8 +7887,16 @@ class _Analyzer(TeachDiscovery):
             self.checked_handoff_scalar(value)
         else:
             self.checked_select_value(value.constant, category, node['args'][0])
-        return tuple((arm, (self.checked_select_value(next(label_values).constant, category, label),))
-                     for arm, label in select_case_labels(node))
+        checked = []
+        for arm, label in select_case_labels(node):
+            fact = next(label_values)
+            if fact.constant is UNKNOWN and not scalar_options(fact):
+                kind = self.task_select_kind(fact)
+                if kind not in INTEGRAL_TYPES or fact.integer_bounds in (None, INTEGER_DOMAINS[kind]):
+                    raise _TaskOrderUnknown()
+            choices = self.task_select_label_choices(fact, label, selected=value, category=category)
+            checked.append((arm, choices))
+        return tuple(checked)
 
     def checked_task_select_body(self, node, value, label_values):
         labels = self.checked_task_select_labels(node, value, label_values)
@@ -11151,16 +11159,17 @@ class _Analyzer(TeachDiscovery):
     def refine_task_matching_label(self, flow, labels, path):
         if len(labels) != 1:
             return
-        loc = self.task_select_location(labels[0], flow)
+        loc, projection = self.task_select_source_projection(labels[0], flow)
         if loc is None:
             return
         if loc.spec[0] == 'STRING' and path.choices and all(type(item) is str for item in path.choices):
             self.refine_task_branch_value(flow, loc, path.choices)
         elif loc.spec[0] in INTEGRAL_TYPES:
             if path.interval is not None:
-                self.refine_task_branch_value(flow, loc, (), path.interval)
+                self.refine_task_select_value(flow, loc, path, projection=projection)
             elif path.choices and all(type(item) in (int, float) and int(item) == item for item in path.choices):
-                self.refine_task_branch_value(flow, loc, tuple(map(int, path.choices)))
+                match = replace(path, choices=tuple(map(int, path.choices)))
+                self.refine_task_select_value(flow, loc, match, projection=projection)
 
     def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine, rules=None, retained_source=None):
         source = node['args'][0]
@@ -11363,7 +11372,7 @@ class _Analyzer(TeachDiscovery):
 
         return self.run_task_paths_to_boundary(blocks, flow, rules, cases())
 
-    def task_select_label_choices(self, value, selection, source):
+    def task_select_label_choices(self, value, source, *, selected, category):
         kind = self.task_select_kind(value)
         choices = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
         if not choices and kind == 'BOOLEAN':
@@ -11374,7 +11383,6 @@ class _Analyzer(TeachDiscovery):
                 if bounds[1] - bounds[0] < MAX_SERVICE_CASES:
                     choices = range(bounds[0], bounds[1] + 1)
                 else:
-                    selected = selection.selected
                     selectors = (selected.constant,) if selected.constant is not UNKNOWN else scalar_options(selected)
                     limits = integer_value_bounds(selected)
                     if not selectors and limits is not None and limits[1] - limits[0] < MAX_SERVICE_CASES:
@@ -11383,13 +11391,13 @@ class _Analyzer(TeachDiscovery):
                         choices = project_integer_labels(bounds, selectors)
                     elif limits is not None:
                         self.tick()
-                        self.checked_select_value(bounds[0], selection.category, source)
-                        self.checked_select_value(bounds[1], selection.category, source)
+                        self.checked_select_value(bounds[0], category, source)
+                        self.checked_select_value(bounds[1], category, source)
                         return range(bounds[0], bounds[1] + 1)
         if not choices:
             raise _TaskOrderUnknown()
         self.tick(len(choices))
-        return tuple(dict.fromkeys(self.checked_select_value(item, selection.category, source) for item in choices))
+        return tuple(dict.fromkeys(self.checked_select_value(item, category, source) for item in choices))
 
     def capture_task_case(self, blocks, flow, selection, value):
         if flow.stopped or flow.opaque:
@@ -11397,7 +11405,8 @@ class _Analyzer(TeachDiscovery):
         index, label = selection.labels[selection.index]
         # Later labels still run after a match, before entering the selected arm.
         if selection.captured_labels is not None:
-            choices = self.task_select_label_choices(value, selection, label)
+            choices = self.task_select_label_choices(value, label, selected=selection.selected,
+                                                     category=selection.category)
             captured = (*selection.captured_labels, (index, choices))
             blocks[-1] = replace(selection, index=selection.index + 1, captured_labels=captured)
             return
