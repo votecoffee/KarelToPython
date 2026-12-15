@@ -8715,6 +8715,90 @@ END CHILD
                     else:
                         self.assertEqual((actual['BANK'][0][1]['position'], actual['BANK'][1][1]['position']), (3, 5))
 
+    def test_bounded_select_snapshots_selector_before_pausing_labels_and_arms(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR stream:FILE supplied,selector,outcome,unused:INTEGER choose_run:BOOLEAN tag:STRING[5]
+ROUTINE next_number:INTEGER
+BEGIN
+  {change_number}
+  PAUSE
+  RETURN BYTES_LEFT(stream)
+END next_number
+ROUTINE next_text:STRING
+BEGIN
+  tag='OTHER'
+  PAUSE
+  RETURN 'STOP'
+END next_text
+BEGIN
+  OPEN FILE stream('RO','data')
+  {body}
+  CLOSE FILE stream
+END CHILD
+"""
+        numeric = """selector={value}
+  SELECT selector OF
+    CASE(4):
+      PAUSE
+      IF selector={first_live} THEN outcome=1 ELSE outcome=unused ENDIF
+    CASE(next_number(),4):
+      PAUSE
+      IF selector={second_live} THEN outcome=2 ELSE outcome=unused ENDIF
+    ELSE: outcome=unused
+  ENDSELECT"""
+        text = """IF choose_run THEN tag='RUN' ELSE tag='STOP' ENDIF
+  SELECT tag OF
+    CASE('RUN'):
+      PAUSE
+      IF tag='OTHER' THEN outcome=1 ELSE outcome=unused ENDIF
+    CASE(next_text(),'RUN'):
+      PAUSE
+      IF tag='OTHER' THEN outcome=2 ELSE outcome=unused ENDIF
+    ELSE: outcome=unused
+  ENDSELECT"""
+        for mode, body, change in (
+            ('changed', numeric.format(value='(supplied AND 1)+4', first_live=99, second_live=99), 'selector=99'),
+            ('retained', numeric.format(value='(supplied AND 1)+4', first_live=4, second_live=5), ''),
+            ('text', text, ''),
+        ):
+            for supplied, outcome in ((0, 1), (1, 2)):
+                with self.subTest(mode=mode, outcome=outcome):
+                    path, kind, value = ('CHOOSE_RUN', 'BOOLEAN', supplied == 0) if mode == 'text' else (
+                        'SUPPLIED', 'INTEGER', supplied,
+                    )
+                    variables = [dict(program='CHILD', path=path, type=kind, value=value)]
+                    source = child.format(body=body, change_number=change)
+                    report, result = self.prepare(
+                        [('MAIN', main), ('CHILD', source)], variables=variables, files={'data': 'ABCDE'},
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual(actual['OUTCOME'], outcome)
+                    if mode == 'text':
+                        self.assertEqual(actual['TAG'], 'OTHER')
+                    else:
+                        self.assertEqual(actual['SELECTOR'], 99 if mode == 'changed' else supplied + 4)
+
+        unbounded = numeric.format(value='supplied', first_live=99, second_live=99)
+        variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=5)]
+        report, result = self.prepare(
+            [('MAIN', main), ('CHILD', child.format(body=unbounded, change_number='selector=99'))],
+            variables=variables, files={'data': 'ABCDE'},
+        )
+        self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], 2)
+
     def test_file_query_returns_through_linked_and_forwarding_routines(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

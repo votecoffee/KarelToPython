@@ -7158,7 +7158,7 @@ class _Analyzer(TeachDiscovery):
                     return suspension
                 continue
             if isinstance(frame, _TaskSelect):
-                suspension = self.next_task_case(blocks, child, rules, scope, frame)
+                suspension = self.next_task_case(blocks, child, rules, scope, frame, at_boundary=stop_depth == 0)
                 if suspension is not None:
                     return suspension
                 continue
@@ -11229,24 +11229,41 @@ class _Analyzer(TeachDiscovery):
             return
         checked_select = (self.checked_entry_segment and len(self.task_roots) == 1
                           or self.checked_child_segment and self.task_predicate_call(blocks, file_only=True) is not None)
-        if not checked_select and value.constant is UNKNOWN:
-            raise _TaskOrderUnknown()
         kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
         known = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
+        if not checked_select and value.constant is UNKNOWN:
+            if not self.checked_child_segment:
+                raise _TaskOrderUnknown()
+            known = self.bounded_task_select_choices(value, kind)
+            if not known:
+                raise _TaskOrderUnknown()
+            value = replace(value, scalar_choices=known)
         for item in known:
             self.checked_select_value(item, category, node)
         labels = tuple(select_case_labels(node))
         capture = None
-        if checked_select and value.constant is UNKNOWN:
+        if value.constant is UNKNOWN:
             location = source_cell if source_cell is not None else self.task_select_location(node['args'][0], flow)
-            # Track source invalidation only for checked writes. Other expressions
-            # can change storage through services.
-            if location is not None and all(self.checked_task_file_index_expression(label) for _, label in labels):
+            # Bounded cases use the source before the first label. The other
+            # checked SELECT path tracks source invalidation on checked writes.
+            if location is not None and (not checked_select or all(
+                    self.checked_task_file_index_expression(label) for _, label in labels)):
                 capture = object()
                 flow.select_sources[capture] = location
         blocks.append(_TaskSelect(node, value, category, labels, captured_labels=() if checked_select else None,
                                   source_capture=capture))
+
+    @staticmethod
+    def bounded_task_select_choices(value, kind):
+        choices = scalar_options(value)
+        if not choices and kind == 'BOOLEAN':
+            choices = (False, True)
+        if not choices and kind in INTEGRAL_TYPES:
+            bounds = integer_value_bounds(value)
+            if bounds is not None and bounds[1] - bounds[0] < MAX_SERVICE_CASES:
+                choices = range(bounds[0], bounds[1] + 1)
+        return tuple(choices) if len(choices) <= MAX_SERVICE_CASES else ()
 
     def task_select_labels_are_read_only(self, labels, scope):
         pending = [source for _, source in labels]
@@ -11263,8 +11280,12 @@ class _Analyzer(TeachDiscovery):
                 return False
         return True
 
-    def next_task_case(self, blocks, flow, rules, scope, selection):
+    def next_task_case(self, blocks, flow, rules, scope, selection, *, at_boundary):
         self.tick()
+        if selection.captured_labels is None and selection.selected.constant is UNKNOWN:
+            if not at_boundary:
+                raise _TaskOrderUnknown()
+            return self.run_bounded_task_select(blocks, flow, rules, selection)
         if selection.index == len(selection.labels):
             node = selection.node
             blocks.pop()
@@ -11298,6 +11319,20 @@ class _Analyzer(TeachDiscovery):
         value = self.task_operand(label, flow, scope, blocks, selection)
         if value is not None:
             self.capture_task_case(blocks, flow, selection, value)
+
+    def run_bounded_task_select(self, blocks, flow, rules, selection):
+        source = flow.select_sources.pop(selection.source_capture, None)
+        blocks.pop()
+
+        def cases():
+            for item in selection.selected.scalar_choices:
+                branch = flow.copy()
+                if isinstance(source, _Location) and source.spec[0] in ('STRING', 'BOOLEAN', *INTEGRAL_TYPES):
+                    self.refine_task_branch_value(branch, source, (item,))
+                selected = replace(selection.selected, constant=item, scalar_choices=())
+                yield (replace(selection, selected=selected, source_capture=None),), branch, set()
+
+        return self.run_task_paths_to_boundary(blocks, flow, rules, cases())
 
     def task_select_label_choices(self, value, selection, source):
         kind = self.task_select_kind(value)
