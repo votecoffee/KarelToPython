@@ -8461,6 +8461,88 @@ END CHILD
                     self.assertEqual(actual['OUTCOME'], outcome)
                     self.assertEqual(actual['CURSOR'], 2.75)
 
+    def test_rounded_file_query_keeps_scalar_expression_operands_across_pauses(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  {more}
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[2,2] OF FILE target:FILE cursor:REAL supplied,prefix,value,outcome,unused:INTEGER
+ROUTINE column_number:INTEGER
+BEGIN
+  prefix=50
+  cursor=2.75
+  PAUSE
+  RETURN 2
+END column_number
+ROUTINE following:INTEGER
+BEGIN
+  prefix=90
+  PAUSE
+  RETURN 1
+END following
+BEGIN
+  cursor=(supplied AND 255)/256.0+1.5
+  prefix=10
+  {body}
+END CHILD
+"""
+        arithmetic = """OPEN FILE bank[1,2]('RB','first')
+  OPEN FILE bank[2,2]('RB','second')
+  value=prefix+BYTES_LEFT(bank[TRUNC(cursor)][column_number()])+following()
+  IF value=15 THEN
+    outcome=1
+  ELSE
+    IF value=17 THEN outcome=2 ELSE outcome=unused ENDIF
+  ENDIF
+  CLOSE FILE bank[1,2]
+  CLOSE FILE bank[2,2]"""
+        condition = """OPEN FILE bank[2,2]('RB','second')
+  IF FALSE AND (BYTES_LEFT(bank[TRUNC(cursor)][following()])=4) THEN
+    outcome=unused
+  ENDIF
+  IF TRUE AND NOT UNINIT(bank[TRUNC(cursor)][column_number()]) THEN
+    outcome=2
+  ELSE
+    outcome=1
+  ENDIF
+  CLOSE FILE bank[2,2]"""
+        write = """OPEN FILE bank[1,2]('RB','first')
+  OPEN FILE bank[2,2]('RB','second')
+  OPEN FILE target('WB','answer')
+  WRITE target((prefix+BYTES_LEFT(bank[TRUNC(cursor)][column_number()]))::4)
+  CLOSE FILE target
+  CLOSE FILE bank[1,2]
+  CLOSE FILE bank[2,2]"""
+        for mode, body, more, final_prefix in (
+            ('arithmetic', arithmetic, "WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)", 90),
+            ('condition', condition, '', 50),
+            ('write', write, '', 50),
+        ):
+            for supplied, outcome in ((64, 1), (192, 2)):
+                with self.subTest(mode=mode, outcome=outcome):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare(
+                        [('MAIN', main.format(more=more)), ('CHILD', child.format(body=body))],
+                        variables=values, files={'first': 'ABCD', 'second': 'ABCDEF'},
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    pauses = 2 if more else 1
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual(actual['PREFIX'], final_prefix)
+                    if mode == 'write':
+                        self.assertEqual(result['context']['files']['answer']['hex'],
+                                         '0e000000' if outcome == 1 else '10000000')
+                    else:
+                        self.assertEqual(actual['OUTCOME'], outcome)
+                        if mode == 'arithmetic':
+                            self.assertEqual(actual['VALUE'], 15 if outcome == 1 else 17)
+
     def test_linked_file_argument_keeps_a_rounded_index_through_two_pauses(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

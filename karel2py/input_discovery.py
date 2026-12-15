@@ -9475,12 +9475,15 @@ class _Analyzer(TeachDiscovery):
         return True
 
     def resumable_task_operand(self, consumer, *, result_spec=None):
+        result_kind = result_spec[0] if result_spec else None
+        if (isinstance(consumer, _TaskExpression) and (result_kind is None or result_kind in SCALARS)
+                and self.resumable_scalar_result(consumer)):
+            return True
         while isinstance(consumer, _TaskExpression):
             self.tick()
             if consumer.result_cases is not None:
                 return False
             consumer = consumer.consumer
-        result_kind = result_spec[0] if result_spec else None
         needs_value_operand = result_kind is not None and result_kind not in INTEGRAL_TYPES
         if isinstance(consumer, _TaskArguments):
             return (result_kind is None or result_kind in SCALARS) and self.resumable_file_arguments(consumer)
@@ -9515,11 +9518,10 @@ class _Analyzer(TeachDiscovery):
                 return False
             if consumer.signature is None:
                 target = consumer.consumer
-                scalar_assignment = (isinstance(target, _TaskAssignment) and target.port is None
-                                     and target.spec[0] in SCALARS and target.node['args'][0]['kind'] == 'name')
-                # A statement or a query assigning a scalar can await its
-                # receiver without sharing a result collector between paths.
-                return not needs_value_operand and consumer.key is None and (target is None or scalar_assignment)
+                # Query expressions can keep their evaluated scalar operands
+                # while the receiver's remaining indexes run.
+                return (not needs_value_operand and consumer.key is None
+                        and (target is None or self.resumable_scalar_result(target)))
             signature = consumer.signature
             index = 0 if consumer.key is None else len(consumer.values) + 1
         elif isinstance(consumer, _TaskServiceCall):
@@ -9541,6 +9543,24 @@ class _Analyzer(TeachDiscovery):
             return result_kind == ('STRUCTURE' if kind == 'PATH_NODE' else 'PATH')
         # A scalar result can feed an expression before reaching the argument.
         return result_kind in ('STRING', 'BOOLEAN', 'REAL') and (kind in SCALARS or kind == 'PORT_VALUE')
+
+    def resumable_scalar_result(self, consumer):
+        while isinstance(consumer, _TaskExpression):
+            self.tick()
+            if consumer.result_cases is not None or any(
+                    not isinstance(value, _Value) or not value.complete or value.uninitialized
+                    or (value.spec[0] not in SCALARS if value.spec else type(value.constant) not in (bool, int, float, str))
+                    for value in consumer.values):
+                return False
+            consumer = consumer.consumer
+        if isinstance(consumer, _TaskAssignment):
+            return (consumer.port is None and consumer.spec[0] in SCALARS
+                    and consumer.node['args'][0]['kind'] == 'name')
+        if isinstance(consumer, _TaskWrite) and consumer.index < len(consumer.items):
+            item = consumer.items[consumer.index]
+            return (consumer.aggregate is None and not item.line_break and item.capture.collection is None
+                    and item.capture.data_type in SCALARS)
+        return isinstance(consumer, dict) and consumer['kind'] == 'if'
 
     @staticmethod
     def resumable_file_arguments(arguments):

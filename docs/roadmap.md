@@ -358,8 +358,9 @@ selector cases when later formats, arguments, or output selectors pause.
 File comparisons, catalog listings, and cursor procedures preserve bounded
 report and output selections across the same handoffs.
 Multidimensional file addresses retain bounded indexes across a pausing index
-in the same address, including scalar query assignments and FILE cells or rows
-borrowed by linked routines.
+in the same address, including queries in scalar expressions and FILE cells or
+rows borrowed by linked routines. Scalar expressions can carry evaluated values
+through query pauses into assignments, conditions, and `WRITE`.
 Discovery tracks compatible file effects and cursor alternatives,
 keeps unrelated descriptors across diverging lifecycles, and can recover common
 format settings after closing. FILE array interfaces borrow descriptors.
