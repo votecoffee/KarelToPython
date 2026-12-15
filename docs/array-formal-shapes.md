@@ -93,9 +93,10 @@ one-based constrained/wildcard dimensions, declaring routine/parameter and
 physical include-file origins. `array_forward_uses` identifies retained aliases
 whose unknown sizes defer to concrete routine-entry checks.
 
-Static input discovery keeps uncast scalar values conservative when STRING
-truncation or integral coercion can change a branch. A converted SHORT missing
-sentinel remains an explicit derived-value gap rather than a seedable input.
+Static input discovery uses the stored value after a proven integral coercion
+and keeps unproven values conservative when coercion or STRING truncation can
+change a branch. A converted SHORT missing sentinel remains an explicit
+derived-value gap.
 Discovery now retains concrete private shapes through wildcard calls and
 internal returns, and uses known ARRAY_LEN dimensions for bounded loop analysis.
 The grouped forwarding example below has complete source-access discovery.
