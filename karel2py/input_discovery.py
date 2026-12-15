@@ -199,6 +199,13 @@ class _GuardIndexSource:
     offset: int = 0
 
 
+@dataclass(frozen=True)
+class _GuardIndexCases:
+    location: _Location
+    intervals: tuple[tuple[int, tuple[int | float, int | float]], ...]
+    offset: int = 0
+
+
 def _path_conversion_needs_model(layout, node_count):
     return layout[1] == 'kinematic' or (layout[0] == 'kinematic' and node_count > 0)
 
@@ -7720,7 +7727,7 @@ class _Analyzer(TeachDiscovery):
                 yield replace(fact, guard_index_source=_GuardIndexSource(location)), flow, observed
                 return
             if bounds is not None and bounds[1] - bounds[0] >= MAX_SERVICE_CASES:
-                yield fact, flow, observed
+                yield replace(fact, guard_index_source=_GuardIndexSource(location)), flow, observed
                 return
         if type(fact.constant) is float and math.isfinite(fact.constant):
             fact = replace(fact, scalar_choices=(fact.constant,))
@@ -7900,12 +7907,16 @@ class _Analyzer(TeachDiscovery):
             yield cells[0], flow
             return
         for cell in cells:
-            branch = flow.copy()
+            branches = (flow,)
             for value, (_, index) in zip(indices, cell.parts[-len(indices):], strict=True):
                 if value.constant is not UNKNOWN:
                     continue
                 source = value.guard_index_source
-                if source is None or source.operation is None:
+                if isinstance(source, _GuardIndexCases):
+                    limits = tuple(bounds for choice, bounds in source.intervals if choice == index - source.offset)
+                elif source is not None and source.operation is not None:
+                    limits = (rounded_index_range(source.operation, index - source.offset),)
+                else:
                     # Finite helper results still identify safe cells, even without
                     # a relation that narrows the original argument.
                     if scalar_options(value):
@@ -7913,17 +7924,37 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 # Several indexes can read the same source. Intersect each
                 # constraint with the live range from the earlier indexes.
-                fact = self.storage_read_fact(source.location, branch, True)
-                bounds = real_value_bounds(fact)
-                if bounds is None:
+                narrowed = (candidate for branch in branches for limit in limits
+                            if (candidate := self.task_narrow_guard_index_source(source.location, limit, branch))
+                            is not None)
+                branches = tuple(islice(narrowed, MAX_SERVICE_CASES + 1))
+                if len(branches) > MAX_SERVICE_CASES:
                     raise _TaskOrderUnknown()
-                low, high = rounded_index_range(source.operation, index - source.offset)
-                narrowed = max(bounds[0], low), min(bounds[1], high)
-                if narrowed[0] > narrowed[1]:
+                if not branches:
                     break
-                self.refine_task_branch_value(branch, source.location, (), narrowed)
             else:
-                yield cell, branch
+                for branch in branches:
+                    yield cell, branch.copy() if branch is flow else branch
+
+    def task_narrow_guard_index_source(self, location, interval, flow):
+        self.tick()
+        fact = self.storage_read_fact(location, flow, True)
+        real = location.spec[0] == 'REAL'
+        bounds = real_value_bounds(fact) if real else integer_value_bounds(fact)
+        if bounds is None:
+            raise _TaskOrderUnknown()
+        low, high = max(bounds[0], interval[0]), min(bounds[1], interval[1])
+        if not real:
+            low, high = math.ceil(low), math.floor(high)
+        if low > high:
+            return None
+        options = scalar_options(fact, real=real)
+        choices = tuple(value for value in options if low <= value <= high)
+        if options and not choices:
+            return None
+        branch = flow.copy()
+        self.refine_task_branch_value(branch, location, choices, (low, high))
+        return branch
 
     def task_guard_index_value(self, node, names, calls, samples=None, *, request_reads=False):
         self.tick()
@@ -7941,11 +7972,13 @@ class _Analyzer(TeachDiscovery):
         if kind == 'wait_sample':
             if not isinstance(value, _Value):
                 raise _TaskOrderUnknown()
-            return value
+            # A captured value survives later writes to the cell it came from.
+            return replace(value, guard_index_source=None) if value.guard_index_source is not None else value
         if kind == 'repeat_eval':
             if samples is None or id(node) not in samples:
                 raise _TaskOrderUnknown()
-            return samples[id(node)]
+            sampled = samples[id(node)]
+            return replace(sampled, guard_index_source=None) if sampled.guard_index_source is not None else sampled
         if kind == 'binary' and node.get('evaluation') == 'short-circuit':
             left, right = node['args']
             first = self.task_guard_index_value(left, names, calls, samples, request_reads=request_reads)
@@ -7966,7 +7999,9 @@ class _Analyzer(TeachDiscovery):
                 if value == '+' and type(first.constant) is int:
                     first, second = second, first
                 source = first.guard_index_source
-                if source is not None and source.operation is not None and type(second.constant) is int:
+                if (source is not None and type(second.constant) is int and
+                        (isinstance(source, _GuardIndexCases) or source.operation is not None
+                         or source.location.spec[0] in INTEGRAL_TYPES)):
                     delta = second.constant if value == '+' else -second.constant
                     return replace(result, guard_index_source=replace(source, offset=source.offset + delta))
             return result
@@ -7981,7 +8016,7 @@ class _Analyzer(TeachDiscovery):
             result = self.checked_task_builtin(node, args)
             if value in ('ROUND', 'TRUNC') and result.spec == ['INTEGER']:
                 source = args[0].guard_index_source
-                if source is not None and source.operation is None:
+                if isinstance(source, _GuardIndexSource) and source.operation is None:
                     return replace(result, guard_index_source=replace(source, operation=value))
             return result
         if kind == 'real_literal':
@@ -8012,7 +8047,7 @@ class _Analyzer(TeachDiscovery):
         if value.spec == converted.spec:
             return replace(converted, guard_index_source=source)
         if converted.spec[0] in INTEGRAL_TYPES:
-            if value.spec == ['REAL'] and source.operation is None:
+            if value.spec == ['REAL'] and isinstance(source, _GuardIndexSource) and source.operation is None:
                 return replace(converted, guard_index_source=replace(source, operation='TRUNC'))
             if value.spec and value.spec[0] in INTEGRAL_TYPES:
                 return replace(converted, guard_index_source=source)
@@ -8175,35 +8210,79 @@ class _Analyzer(TeachDiscovery):
             paths, default_arm = affine
             if default_arm is not None:
                 fallback = default_arm
-        arms = tuple(dict.fromkeys(path.arm if path.arm is not None else fallback for path in paths))
+        arms = {}
+        count = 0
+        for path in paths:
+            arm = path.arm if path.arm is not None else fallback
+            group = arms.setdefault(arm, [])
+            count += 1
+            if count <= MAX_SERVICE_CASES:
+                group.append(path)
         if not arms or len(arms) > MAX_SERVICE_CASES or None in arms and not node['has_else']:
             raise _TaskOrderUnknown()
         bodies = tuple(node['alternate'] if arm is None else node['args'][1][arm][2] for arm in arms)
         if len(bodies) == 1:
             result = self.task_guard_routine_body(bodies[0], routine, bindings, calls)
             return result, result is None
-        return self.task_guard_select_join(bodies, routine, bindings, calls)
+        conditions = (None,) * len(bodies)
+        if count <= MAX_SERVICE_CASES:
+            conditions = self.task_guard_select_conditions(value, bindings, selector_key, affine is not None, arms)
+        return self.task_guard_select_join(bodies, conditions, routine, bindings, calls)
 
-    def task_guard_select_join(self, bodies, routine, bindings, calls):
+    def task_guard_select_conditions(self, value, bindings, selector_key, source_coordinates, arms):
+        source = value.guard_index_source
+        projection = None
+        if selector_key is not None and (source_coordinates or not isinstance(source, _GuardIndexSource)):
+            name, projection = selector_key
+            source = bindings[name].guard_index_source
+            if source_coordinates:
+                projection = None
+        if not isinstance(source, _GuardIndexSource):
+            return (None,) * len(arms)
+        conditions = []
+        for paths in arms.values():
+            intervals = tuple(self.task_guard_case_source_interval(path, source, projection) for path in paths)
+            conditions.append((source.location, intervals) if all(interval is not None for interval in intervals) else None)
+        return tuple(conditions)
+
+    def task_guard_case_source_interval(self, path, source, projection):
+        if projection is not None:
+            path = self.project_integer_select_path(path, *projection)
+        if path.choices:
+            low, high = min(path.choices), max(path.choices)
+        else:
+            interval = path.interval or path.real_interval
+            if interval is None:
+                return None
+            low, high = interval
+        low, high = low - source.offset, high - source.offset
+        if source.operation is not None:
+            low = rounded_index_range(source.operation, low)[0]
+            high = rounded_index_range(source.operation, high)[1]
+        return low, high
+
+    def task_guard_select_join(self, bodies, conditions, routine, bindings, calls):
         # These arms execute only checked expressions and write only local bindings.
-        returned, continuing = [], []
-        for body in bodies:
+        returned, return_conditions, continuing, local_conditions = [], [], [], []
+        for body, condition in zip(bodies, conditions, strict=True):
             candidate = bindings.copy()
             result = self.task_guard_routine_body(body, routine, candidate, calls)
             if result is None:
                 continuing.append(candidate)
+                local_conditions.append(condition)
             else:
                 returned.append(result)
+                return_conditions.append(condition)
         if continuing:
             if any(candidate.keys() != continuing[0].keys() for candidate in continuing):
                 raise _TaskOrderUnknown()
-            joined = {name: self.join_guard_scalar_facts([candidate[name] for candidate in continuing])
+            joined = {name: self.join_guard_scalar_facts([candidate[name] for candidate in continuing], local_conditions)
                       for name in continuing[0]}
             bindings.clear()
             bindings.update(joined)
-        return self.join_guard_scalar_facts(returned) if returned else None, bool(continuing)
+        return self.join_guard_scalar_facts(returned, return_conditions) if returned else None, bool(continuing)
 
-    def join_guard_scalar_facts(self, values):
+    def join_guard_scalar_facts(self, values, conditions=()):
         first = values[0]
         if all(self.same_guard_scalar_fact(first, value) for value in values[1:]):
             return first
@@ -8216,6 +8295,14 @@ class _Analyzer(TeachDiscovery):
         source = first.guard_index_source
         if any(value.guard_index_source != source for value in values[1:]):
             source = None
+        if source is None and conditions and all(condition is not None for condition in conditions):
+            location = conditions[0][0]
+            if all(related == location for related, _ in conditions):
+                intervals = tuple(dict.fromkeys((choice, interval)
+                                                for value, (_, bounds) in zip(values, conditions, strict=True)
+                                                for choice in scalar_options(value) for interval in bounds))
+                if len(intervals) <= MAX_SERVICE_CASES:
+                    source = _GuardIndexCases(location, intervals)
         if len(choices) == 1:
             return _Value(choices[0], spec=spec, guard_index_source=source)
         return _Value(spec=spec, scalar_choices=choices, integer_bounds=(min(choices), max(choices)),

@@ -10153,6 +10153,82 @@ BEGIN END LIB
         self.assertIn('dynamic-address', {item['code'] for item in report['unresolved']})
         self.assertEqual(result['status'], 'completed', result['error'])
 
+    def test_correlated_file_helper_results_keep_guarded_cell_across_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback,unused:INTEGER
+    cursor:{kind} bank:ARRAY[4] OF FILE ready:BOOLEAN
+ROUTINE slot_for(arg:{kind}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[{opened}]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for(cursor){offset}])
+  PAUSE
+  {after_pause}
+  IF ready THEN READ bank[slot_for(cursor){offset}](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[{opened}]
+  {close}
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(arg:{kind}):INTEGER {body}
+BEGIN END LIB
+"""
+        real = 'BEGIN SELECT arg OF CASE(1.5): RETURN 1 CASE(arg): RETURN 3 ENDSELECT END slot_for'
+        integer = """VAR chosen:INTEGER BEGIN
+    SELECT arg+1 OF
+      CASE(10-arg): chosen=99
+      CASE(6): chosen=1
+      CASE(arg+1): chosen=3
+    ENDSELECT
+    RETURN chosen
+  END slot_for"""
+        rounded = 'BEGIN SELECT TRUNC(arg) OF CASE(2): RETURN 1 ELSE: RETURN 3 ENDSELECT END slot_for'
+        real_cursor = '(supplied AND 255)/256.0+1.0'
+        cases = (
+            ('real-match', 'REAL', real, real_cursor, 1, '', '', '', ((128, 41), (0, 17), (255, 17))),
+            ('real-miss', 'REAL', real, real_cursor, 3, '', '', '', ((128, 17), (0, 41), (255, 41))),
+            ('integer-offset', 'INTEGER', integer, '(supplied AND 1023)+4', 2, '+1', '', '',
+             ((1, 41), (0, 17), (1023, 17))),
+            ('rounded', 'REAL', rounded, '(supplied AND 255)/256.0+1.5', 3, '', '', '',
+             ((0, 41), (127, 41), (128, 17))),
+            ('edited-after-pause', 'REAL', real, real_cursor, 1, '',
+             "cursor=1.0 OPEN FILE bank[3]('RB','replacement')", 'CLOSE FILE bank[3]',
+             ((128, 73), (0, 17))),
+        )
+        for mode, kind, body, cursor, opened, offset, after_pause, close, scenarios in cases:
+            source = child.format(kind=kind, cursor=cursor, opened=opened, offset=offset,
+                                  after_pause=after_pause, close=close)
+            lib = library.format(kind=kind, body=body)
+            files = {'data': {'hex': '29000000'}}
+            if close:
+                files['replacement'] = {'hex': '49000000'}
+            for supplied, expected in scenarios:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        changed = child.format(kind='REAL', cursor=real_cursor, opened=1, offset='',
+                               after_pause='cursor=1.0', close='')
+        sources = [('MAIN', main), ('CHILD', changed), ('LIB', library.format(kind='REAL', body=real))]
+        values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                  for path, value in (('SUPPLIED', 128), ('FALLBACK', 17))]
+        report, result = self.prepare(sources, variables=values, files={'data': {'hex': '29000000'}})
+        self.assertIn('file-transport', {item['code'] for item in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER
