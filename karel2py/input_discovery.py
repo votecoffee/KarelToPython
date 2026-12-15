@@ -6272,12 +6272,21 @@ class _Analyzer(TeachDiscovery):
         for remaining, candidate, observed in paths:
             value, *label_values = (*captured, *remaining)
             if selecting:
-                body = self.checked_task_select_body(step, value, iter(label_values))
+                checked_labels = self.checked_task_select_labels(step, value, iter(label_values))
+                location, projection = None, None
+                if not captured and value.constant is UNKNOWN:
+                    # These operands were just evaluated as read-only private expressions.
+                    location, projection = self.task_select_source_projection(step['args'][0], candidate)
+                arms = self.task_select_arms(step, checked_labels, ((value, candidate, observed),),
+                                             location=location, projection=projection)
+                for frames, branch, inputs in arms:
+                    (body, _), = frames
+                    yield body, branch, inputs
             else:
                 if type(value.constant) is not bool:
                     raise _TaskOrderUnknown()
                 body = step['body'] if value.constant else step['alternate']
-            yield body, candidate, observed
+                yield body, candidate, observed
 
     def task_handoff_for_paths(self, node, cases, *, depth, check_waits):
         for counter, values, candidate, observed in self.task_handoff_for_bounds(node, cases):
@@ -7871,39 +7880,27 @@ class _Analyzer(TeachDiscovery):
         del bindings[name]
         return None
 
-    def checked_task_select_body(self, node, value, label_values):
-        source, clauses = node['args']
+    def checked_task_select_labels(self, node, value, label_values):
         kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
-        selector = value.constant
-        if selector is UNKNOWN:
+        if value.constant is UNKNOWN:
             self.checked_handoff_scalar(value)
         else:
-            selector = self.checked_select_value(selector, category, source)
-        cases = []
-        for _, labels, _ in clauses:
-            values = tuple(
-                self.checked_select_value(next(label_values).constant, category, label)
-                for label in labels
-            )
-            cases.append(values)
-        if selector is UNKNOWN:
-            labels = [(arm, (label,)) for arm, values in enumerate(cases) for label in values]
-            arms = {path.arm for path in self.task_select_paths(node, value, labels, excluded_strings=frozenset())}
-            if len(arms) != 1:
-                raise _TaskOrderUnknown()
-            arm, = arms
-            if arm is not None:
-                return clauses[arm][2]
-            if not node['has_else']:
-                raise _TaskOrderUnknown()
-            return node['alternate']
-        try:
-            with rt._numeric_scope('pythonic'):
-                arm = rt.select_case(selector, cases, node['has_else'], node.get('line'), category=category)
-        except rt.KarelRuntimeError:
-            raise _TaskOrderUnknown() from None
-        return clauses[arm][2] if arm < len(clauses) else node['alternate']
+            self.checked_select_value(value.constant, category, node['args'][0])
+        return tuple((arm, (self.checked_select_value(next(label_values).constant, category, label),))
+                     for arm, label in select_case_labels(node))
+
+    def checked_task_select_body(self, node, value, label_values):
+        labels = self.checked_task_select_labels(node, value, label_values)
+        arms = {path.arm for path in self.task_select_paths(node, value, labels, excluded_strings=frozenset())}
+        if len(arms) != 1:
+            raise _TaskOrderUnknown()
+        arm, = arms
+        if arm is not None:
+            return node['args'][1][arm][2]
+        if not node['has_else']:
+            raise _TaskOrderUnknown()
+        return node['alternate']
 
     def task_guard_read(self, test, flow, required, addresses):
         # Resolve storage only for operands that short-circuit evaluation reaches.
@@ -11130,6 +11127,16 @@ class _Analyzer(TeachDiscovery):
             return None
         return loc
 
+    def task_select_source_projection(self, source, flow):
+        location = self.task_select_location(source, flow)
+        if location is not None:
+            return location, None
+        computed = self.task_integer_select_projection(source, flow)
+        if computed is None:
+            return None, None
+        location, direction, offset = computed
+        return location, (direction, offset)
+
     def refine_task_select_value(self, flow, location, path, *, projection=None):
         if location is None or location.spec[0] == 'NUMERIC':
             return
@@ -11169,12 +11176,7 @@ class _Analyzer(TeachDiscovery):
                             integer_bounds=snapshot.integer_bounds or value.integer_bounds,
                             real_bounds=snapshot.real_bounds or value.real_bounds)
         if location is None and refine:
-            location = self.task_select_location(source, flow)
-            if location is None:
-                computed = self.task_integer_select_projection(source, flow)
-                if computed is not None:
-                    location, direction, offset = computed
-                    projection = direction, offset
+            location, projection = self.task_select_source_projection(source, flow)
         operand = self.task_uninit_guard_operand(source, scope) if refine else None
         if isinstance(retained_source, _Location):
             # Guards inside a label can narrow the captured value when its

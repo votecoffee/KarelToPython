@@ -9029,6 +9029,64 @@ END MAIN
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['MAIN']['values']['OUTCOME'], outcome)
 
+    def test_bounded_select_prepares_common_pause_wait_after_launch_and_resume(self):
+        prepare = """SELECT 11-source OF
+    CASE(7): wanted=source-2
+    CASE(6): wanted=source-3
+    CASE(6): wanted=unused
+    ELSE: IF source>5 THEN wanted=2 ELSE wanted=unused ENDIF
+  ENDSELECT
+  WAIT FOR PAUSE PROGRAM[wanted]"""
+        main = f"""PROGRAM MAIN
+VAR supplied,source,wanted,published,before,after,unused,bad,s:INTEGER
+BEGIN
+  source=(supplied AND 1023)+4
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {prepare}
+  before=published
+  CONT_TASK('CHILD',s)
+  {prepare}
+  after=published
+  IF (before<>21) OR (after<>42) THEN bad=unused ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+  SET_VAR(entry,'MAIN','published',42,s)
+  PAUSE
+END CHILD
+"""
+        for supplied in (0, 1, 1023):
+            with self.subTest(supplied=supplied):
+                values = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=values)
+                self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                self.assertEqual(result['status'], 'completed', result['error'])
+                actual = result['programs']['MAIN']['values']
+                self.assertEqual((actual['WANTED'], actual['BEFORE'], actual['AFTER']), (2, 21, 42))
+
+    def test_bounded_select_with_different_pause_wait_sites_stays_unresolved(self):
+        main = """PROGRAM MAIN
+VAR supplied,source,s:INTEGER
+BEGIN
+  source=(supplied AND 1023)+4
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  SELECT source+1 OF
+    CASE(5): WAIT FOR PAUSE PROGRAM[2]
+    ELSE: WAIT FOR PAUSE PROGRAM[2]
+  ENDSELECT
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = "PROGRAM CHILD BEGIN PAUSE END CHILD"
+        report, _ = self.prepare([('MAIN', main), ('CHILD', child)], replay=False)
+        self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
+
     def test_file_query_returns_through_linked_and_forwarding_routines(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

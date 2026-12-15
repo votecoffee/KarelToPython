@@ -123,9 +123,11 @@ already evaluated before the call, including the captured `SELECT`
 selector and any earlier labels with known values. It checks the remaining
 scalar expression, destination subscripts, or later labels in the caller.
 Proven numeric return ranges can pass through private assignments, caller
-expressions, and loop preparation. A bounded `SELECT` can settle the handoff
-when all possible values select the same arm, including an explicit `ELSE`
-when every checked label falls outside the range.
+expressions, and loop preparation. After a launch or resume, a bounded
+`SELECT` can prepare a common numbered wait through multiple feasible arms.
+With read-only private operands, each arm can narrow the integer source of
+the selector before computing its private values. Computed integer selectors
+built from one cell and offsets retain this relationship.
 All `CASE` labels are checked in order before the selected arm, even
 after a match. Discovery can reach a pause wait inside a selected
 `IF` or `SELECT` arm after either a function result or a standalone
