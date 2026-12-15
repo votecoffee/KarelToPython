@@ -6277,16 +6277,43 @@ class _Analyzer(TeachDiscovery):
                 if not captured and value.constant is UNKNOWN:
                     # These operands were just evaluated as read-only private expressions.
                     location, projection = self.task_select_source_projection(step['args'][0], candidate)
-                arms = self.task_select_arms(step, checked_labels, ((value, candidate, observed),),
-                                             location=location, projection=projection, refine=not captured)
-                for frames, branch, inputs in arms:
-                    (body, _), = frames
-                    yield body, branch, inputs
+                label_paths = ((checked_labels, candidate),)
+                if not captured:
+                    label_paths = self.task_handoff_select_label_paths(
+                        value.constant, labels, label_values, checked_labels, candidate)
+                for branch_labels, selected in label_paths:
+                    arms = self.task_select_arms(step, branch_labels, ((value, selected, observed),),
+                                                 location=location, projection=projection, refine=not captured)
+                    for frames, branch, inputs in arms:
+                        (body, _), = frames
+                        yield body, branch, inputs
             else:
                 if type(value.constant) is not bool:
                     raise _TaskOrderUnknown()
                 body = step['body'] if value.constant else step['alternate']
                 yield body, candidate, observed
+
+    def task_handoff_select_label_paths(self, selector, labels, values, checked, flow):
+        varying = [index for index, value in enumerate(values) if value.constant is UNKNOWN]
+        if type(selector) not in (int, float) or len(varying) != 1:
+            yield checked, flow
+            return
+        index, = varying
+        label, value = labels[index], values[index]
+        before, after = checked[:index], checked[index + 1:]
+        source, projection = self.task_select_source_projection(label, flow)
+        if (source is None or source.spec[0] not in INTEGRAL_TYPES or value.spec is None
+                or value.spec[0] not in INTEGRAL_TYPES or any(selector in choices for _, choices in before)):
+            yield checked, flow
+            return
+        arm = checked[index][0]
+        paths = self.task_case_match_paths(value, label, selector=selector, category='NUMERIC', arm=arm)
+        for path in paths:
+            branch = flow.copy()
+            self.refine_task_select_value(branch, source, path, projection=projection)
+            # Dispatch only needs to know whether this label matched. Keep each source range on its own path.
+            match = ((arm, (selector,)),) if path.arm is not None else ()
+            yield (*before, *match, *after), branch
 
     def task_handoff_for_paths(self, node, cases, *, depth, check_waits):
         for counter, values, candidate, observed in self.task_handoff_for_bounds(node, cases):
@@ -11411,7 +11438,8 @@ class _Analyzer(TeachDiscovery):
             blocks[-1] = replace(selection, index=selection.index + 1, captured_labels=captured)
             return
         if value.constant is UNKNOWN and self.checked_child_segment:
-            paths = self.staged_task_case_paths(value, selection, index, label)
+            paths = self.task_case_match_paths(value, label, selector=selection.selected.constant,
+                                               category=selection.category, arm=index)
             if selection.match is None and any(path.arm != paths[0].arm for path in paths[1:]):
                 # Capture before branching so later labels cannot re-evaluate this operand.
                 paths, source = self.task_case_source_paths(label, paths, flow)
@@ -11423,13 +11451,13 @@ class _Analyzer(TeachDiscovery):
             matched = selection.selected.constant == label_value
         blocks[-1] = self.advance_task_case(selection, matched)
 
-    def staged_task_case_paths(self, value, selection, index, label):
+    def task_case_match_paths(self, value, label, *, selector, category, arm):
         kind = self.task_select_kind(value)
         choices = self.bounded_task_select_choices(value, kind)
         bounds = None
         if choices:
             self.tick(len(choices))
-            choices = tuple(self.checked_select_value(item, selection.category, label) for item in choices)
+            choices = tuple(self.checked_select_value(item, category, label) for item in choices)
         elif (kind in INTEGRAL_TYPES and value.integer_bounds not in (None, INTEGER_DOMAINS[kind])
               and not value.scalar_choices):
             bounds = integer_value_bounds(value)
@@ -11437,11 +11465,11 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             self.tick()
             for endpoint in bounds:
-                self.checked_select_value(endpoint, selection.category, label)
+                self.checked_select_value(endpoint, category, label)
         else:
             raise _TaskOrderUnknown()
         # Partition the label domain by equality to the already captured selector.
-        return tuple(select_paths(((index, (selection.selected.constant,)),), choices=choices, bounds=bounds))
+        return tuple(select_paths(((arm, (selector,)),), choices=choices, bounds=bounds))
 
     def task_case_source_paths(self, label, paths, flow):
         source = self.task_select_location(label, flow)

@@ -9126,6 +9126,58 @@ END MAIN
                     actual = result['programs']['MAIN']['values']
                     self.assertEqual((actual['CHOSEN'], actual['BEFORE'], actual['AFTER']), (chosen, 21, 42))
 
+    def test_bounded_case_label_miss_refines_source_before_pause_wait(self):
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+  SET_VAR(entry,'MAIN','published',42,s)
+  PAUSE
+END CHILD
+"""
+        for label, fallback in (('12-source', 'ELSE'), ('source+2', 'CASE(7)')):
+            select = f"""SELECT 7 OF
+    CASE({label}): wanted=source-3 chosen=1
+    CASE(99): wanted=unused
+    {fallback}:
+      IF source<>5 THEN wanted=2 chosen=2 ELSE wanted=unused ENDIF
+      SELECT source OF
+        CASE(1027): seen=(edge AND 255)
+        ELSE: seen=0
+      ENDSELECT
+  ENDSELECT"""
+            main = f"""PROGRAM MAIN
+VAR supplied,source,chosen,wanted,published,before,after,unused,bad,seen,edge,s:INTEGER
+BEGIN
+  source=(supplied AND 1023)+4
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {select}
+  WAIT FOR PAUSE PROGRAM[wanted]
+  before=published
+  CONT_TASK('CHILD',s)
+  {select}
+  WAIT FOR PAUSE PROGRAM[wanted]
+  after=published
+  IF (before<>21) OR (after<>42) THEN bad=unused ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+            for supplied, chosen in ((1, 1), (0, 2), (1023, 2)):
+                with self.subTest(fallback=fallback, supplied=supplied):
+                    values = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied),
+                              dict(program='MAIN', path='EDGE', type='INTEGER', value=67)]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=values)
+                    self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required'),
+                                                ('variable', 'MAIN', 'EDGE', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['MAIN']['values']
+                    self.assertEqual((actual['CHOSEN'], actual['WANTED'], actual['BEFORE'], actual['AFTER']),
+                                     (chosen, 2, 21, 42))
+                    if supplied == 1023:
+                        self.assertEqual(actual['SEEN'], 67)
+
     def test_unbounded_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER
