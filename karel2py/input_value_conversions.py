@@ -107,6 +107,19 @@ def integer_value_bounds(value):
     return bounds if lower <= bounds[0] <= bounds[1] <= upper else None
 
 
+def with_integer_storage_bounds(value):
+    """Supply declared bounds for a checked read of integral storage."""
+    if (not value.complete or value.uninitialized or value.constant is not UNKNOWN
+            or value.scalar_choices or value.integer_bounds is not None
+            or not value.spec or value.spec[0] not in INTEGER_DOMAINS):
+        return value
+    kind = value.spec[0]
+    lower, upper = INTEGER_DOMAINS[kind]
+    if kind == 'INTEGER':
+        upper -= 1  # MAXINT is valid in expressions but reserved in INTEGER storage.
+    return replace(value, integer_bounds=(lower, upper))
+
+
 def real_value_bounds(value):
     """Return the finite range of a REAL or of an exactly widenable integer."""
     if not value.complete or value.uninitialized:

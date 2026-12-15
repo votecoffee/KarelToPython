@@ -128,7 +128,9 @@ expressions, and loop preparation. After a launch or resume, a bounded
 With read-only private operands, each arm can narrow the integer source of
 the selector before computing its private values. Computed integer selectors
 built from one cell and offsets retain this relationship.
-Caller `CASE` labels can use finite choices or narrowed integer ranges.
+Caller `CASE` labels can use finite choices, narrowed integer ranges, or
+the declared range of an initialized integral value. The same ranges can
+bound the caller's selector.
 When an arm has a single label and all operands are read-only and private,
 a match can also narrow the integer cell behind that label, including a
 label computed from one cell and offsets.
@@ -1388,8 +1390,10 @@ Discovery can also carry the captured integer range through labels that
 pause or update the live source. It applies first-match rules as each
 checked label returns a known value or a bounded set of integer values.
 Earlier read-only labels can narrow the source before the first effectful
-label runs. Later labels still run in order after a match. Unbounded label
-results require review.
+label runs. Later labels still run in order after a match. A checked read
+of `BYTE`, `SHORT`, or `INTEGER` storage can supply its declared range to
+either operand. The range excludes reserved storage values. Computed
+labels without proven bounds still require review.
 If a `CASE` label has a small set of possible values, discovery branches on
 the captured result when it could change the first match. This also works
 when the value comes from a routine that pauses before returning. For a

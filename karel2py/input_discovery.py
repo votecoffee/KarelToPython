@@ -99,7 +99,7 @@ from .input_value_conversions import (
     integer_value_bounds, materialized_value, merge_position_bases, merge_scalar_choices, operand_cases,
     position_basis_paths, real_value_bounds,
     scalar_options, stored_value as _stored_value,
-    variable_array_prefix_size, variable_transfer_policy,
+    variable_array_prefix_size, variable_transfer_policy, with_integer_storage_bounds,
 )
 from .schema_conversion import DATA_AGGREGATE_CONVERTERS, MODEL_CONVERSIONS, pythonic_schema_conversion
 from .storage import collection_array_cost, list_spec, tuple_spec
@@ -6319,7 +6319,7 @@ class _Analyzer(TeachDiscovery):
     def task_shared_integer_select_paths(self, location, projection, labels, values, checked, flow):
         if location is None or location.spec[0] not in INTEGRAL_TYPES:
             return None
-        fact = self.storage_read_fact(location, flow, True)
+        fact = with_integer_storage_bounds(self.storage_read_fact(location, flow, True))
         bounds = integer_value_bounds(fact)
         if bounds is None:
             return None
@@ -7673,6 +7673,7 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         fact, observed = self.task_guard_scalar_fact(location, source, flow, required)
         if keep_numeric_bounds and not scalar_options(fact):
+            fact = with_integer_storage_bounds(fact)
             bounds = integer_value_bounds(fact)
             if fact.real_bounds is not None and fact.constant is UNKNOWN:
                 yield replace(fact, guard_index_source=_GuardIndexSource(location)), flow, observed
@@ -8074,7 +8075,7 @@ class _Analyzer(TeachDiscovery):
     def checked_task_select_label_choices(self, fact, label, *, selected, category):
         if fact.constant is UNKNOWN and not scalar_options(fact):
             kind = self.task_select_kind(fact)
-            if kind not in INTEGRAL_TYPES or fact.integer_bounds in (None, INTEGER_DOMAINS[kind]):
+            if kind not in INTEGRAL_TYPES or fact.integer_bounds is None:
                 raise _TaskOrderUnknown()
         return self.task_select_label_choices(fact, label, selected=selected, category=category)
 
@@ -11333,10 +11334,10 @@ class _Analyzer(TeachDiscovery):
         if (location is None or location.spec[0] not in INTEGRAL_TYPES
                 or self.shared_named_storage().shares_cell(location.key)):
             return None
-        fact = self.storage_read_fact(location, flow, True)
+        fact = with_integer_storage_bounds(self.storage_read_fact(location, flow, True))
         bounds = integer_value_bounds(fact)
         if (fact.constant is not UNKNOWN or fact.scalar_choices or bounds is None
-                or bounds == INTEGER_DOMAINS[location.spec[0]] or bounds[1] - bounds[0] < MAX_SERVICE_CASES):
+                or bounds[1] - bounds[0] < MAX_SERVICE_CASES):
             return None
         for _, label in select_case_labels(node):
             if type(self.task_fixed_select_label(label, scope)) in (int, float):
@@ -11465,7 +11466,7 @@ class _Analyzer(TeachDiscovery):
                 value = replace(value, scalar_choices=known)
             else:
                 bounds = integer_value_bounds(value)
-                if kind not in INTEGRAL_TYPES or bounds in (None, INTEGER_DOMAINS[kind]):
+                if kind not in INTEGRAL_TYPES or value.integer_bounds is None or bounds is None:
                     raise _TaskOrderUnknown()
                 source, projection = self.task_select_source_projection(node['args'][0], flow)
                 if source is not None and (source.spec[0] not in INTEGRAL_TYPES
@@ -11674,7 +11675,9 @@ class _Analyzer(TeachDiscovery):
         # Convert paths from the common source back to the captured selector.
         forward = direction, -direction * offset
         if shared is None:
-            fact = selection.selected if ranges.source is None else self.storage_read_fact(ranges.source, flow, True)
+            fact = selection.selected
+            if ranges.source is not None:
+                fact = with_integer_storage_bounds(self.storage_read_fact(ranges.source, flow, True))
             domain = SelectPath(None, scalar_options(fact), integer_value_bounds(fact))
             if domain.interval is None:
                 raise _TaskOrderUnknown()
@@ -11707,7 +11710,7 @@ class _Analyzer(TeachDiscovery):
         if choices:
             self.tick(len(choices))
             choices = tuple(self.checked_select_value(item, category, label) for item in choices)
-        elif (kind in INTEGRAL_TYPES and value.integer_bounds not in (None, INTEGER_DOMAINS[kind])
+        elif (kind in INTEGRAL_TYPES and value.integer_bounds is not None
               and not value.scalar_choices):
             bounds = integer_value_bounds(value)
             if bounds is None:
@@ -12021,7 +12024,10 @@ class _Analyzer(TeachDiscovery):
                         and (key in flow.assigned or loc.kind == 'local' and key not in flow.maybe))
         if missing_byte or self.leaf_uninitialized(loc, flow):
             raise _TaskOrderUnknown()
-        return self.read(loc, node, flow, not self.checked_entry_segment if conditional is None else conditional)
+        value = self.read(loc, node, flow, not self.checked_entry_segment if conditional is None else conditional)
+        if loc.kind in ('variable', 'local'):
+            value = with_integer_storage_bounds(value)
+        return value
 
     def read_task_selected_value(self, loc, node, flow, consumer, conditional):
         if loc.spec[0] not in TASK_DATA_AGGREGATES:

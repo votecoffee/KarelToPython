@@ -8793,14 +8793,17 @@ END CHILD
                     if supplied == 1023:
                         self.assertEqual(actual['TAIL_SEEN'], 45)
 
-        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=5)]
         source = child.format(label_result='supplied', **callback)
-        report, result = self.prepare(
-            [('MAIN', main), ('CHILD', source)], variables=values, files={'data': 'ABCDE'},
-        )
-        self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
-        self.assertEqual(result['status'], 'completed', result['error'])
-        self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], 1)
+        for supplied, outcome in ((5, 1), (-2147483648, 2), (2147483646, 2)):
+            with self.subTest(mode='declared-integer-range', supplied=supplied):
+                values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare(
+                    [('MAIN', main), ('CHILD', source)], variables=values, files={'data': 'ABCDE'},
+                )
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], outcome)
 
     def test_computed_case_labels_refine_the_live_source_before_later_writes(self):
         child = """PROGRAM CHILD
@@ -9476,20 +9479,122 @@ END CHILD
                     self.assertEqual((actual['OUTCOME'], actual['SOURCE'], actual['VISITS']),
                                      (outcome, final_source, visits))
 
-        unchecked = child.format(selector='source+1', prefix='CASE(source+1): PAUSE outcome=1', returned='supplied',
-                                 extra_label='', final_source=99, visits=1)
+        unchecked = child.format(selector='source+1', prefix='CASE(source+1): PAUSE outcome=1',
+                                 returned='supplied+1', extra_label='', final_source=99, visits=1)
         values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=3)]
         report, result = self.prepare([('MAIN', main.format(extra_wait='')), ('CHILD', unchecked)], variables=values)
         self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
         self.assertEqual(result['status'], 'completed', result['error'])
 
-    def test_unbounded_case_label_before_pause_wait_stays_unresolved(self):
+    def test_declared_case_label_domain_refines_common_pause_wait(self):
+        main = """PROGRAM MAIN
+VAR supplied:{kind} s,wanted,unused:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  SELECT {selector} OF
+    CASE(supplied):
+      IF supplied={selector} THEN wanted=2 ELSE wanted=unused ENDIF
+    CASE({selector}):
+      IF supplied<>{selector} THEN wanted=2 ELSE wanted=unused ENDIF
+  ENDSELECT
+  WAIT FOR PAUSE PROGRAM[wanted]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = "PROGRAM CHILD BEGIN PAUSE END CHILD"
+        for kind, selector, values in (
+                ('BYTE', 7, (0, 7, 255)), ('SHORT', -7, (-32768, -7, 32766)),
+                ('INTEGER', 2147483647, (-2147483648, 2147483646))):
+            for supplied in values:
+                with self.subTest(kind=kind, supplied=supplied):
+                    source = main.format(kind=kind, selector=selector)
+                    context = [dict(program='MAIN', path='SUPPLIED', type=kind, value=supplied)]
+                    report, result = self.prepare([('MAIN', source), ('CHILD', child)], variables=context)
+                    self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['WANTED'], 2)
+
+    def test_declared_selector_range_clips_pausing_case_label_domain(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR supplied:{kind} entered:BYTE outcome,visits,unused:INTEGER
+ROUTINE later_label:INTEGER
+BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN entered
+END later_label
+BEGIN
+  visits=0
+  SELECT {selector} OF
+    CASE(later_label()): {match}
+    CASE(MAXINT): outcome=unused
+    CASE({fixed}): PAUSE outcome=2
+    ELSE: PAUSE outcome=3
+  ENDSELECT
+  IF visits<>1 THEN outcome=unused ENDIF
+END CHILD
+"""
+        cases = (
+            ('BYTE', 'supplied+300', 'outcome=unused', 555, ((0, 0, 3), (255, 255, 2))),
+            ('INTEGER', 'supplied', 'PAUSE outcome=1', 'MININT',
+             ((7, 7, 1), (7, 8, 3), (-2147483648, 0, 2), (2147483646, 255, 3))),
+        )
+        for kind, selector, match, fixed, scenarios in cases:
+            source = child.format(kind=kind, selector=selector, match=match, fixed=fixed)
+            for supplied, entered, outcome in scenarios:
+                with self.subTest(kind=kind, supplied=supplied, entered=entered):
+                    context = [dict(program='CHILD', path='SUPPLIED', type=kind, value=supplied),
+                               dict(program='CHILD', path='ENTERED', type='BYTE', value=entered)]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source)], variables=context)
+                    self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                                for name in ('SUPPLIED', 'ENTERED')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual((actual['OUTCOME'], actual['VISITS']), (outcome, 1))
+
+    def test_declared_selector_domain_refines_common_pause_wait(self):
+        main = """PROGRAM MAIN
+VAR supplied,s,wanted,unused:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  SELECT supplied OF
+    CASE(MAXINT): wanted=unused
+    CASE(0):
+      IF supplied=0 THEN wanted=2 ELSE wanted=unused ENDIF
+    ELSE:
+      IF supplied<>0 THEN wanted=2 ELSE wanted=unused ENDIF
+  ENDSELECT
+  WAIT FOR PAUSE PROGRAM[wanted]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = "PROGRAM CHILD BEGIN PAUSE END CHILD"
+        for supplied in (-2147483648, 0, 2147483646):
+            with self.subTest(supplied=supplied):
+                context = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=context)
+                self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['WANTED'], 2)
+
+    def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER
 BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
   SELECT 7 OF
-    CASE(supplied): wanted=2
+    CASE(supplied*supplied): wanted=2
     CASE(7): wanted=2
   ENDSELECT
   WAIT FOR PAUSE PROGRAM[wanted]
