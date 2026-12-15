@@ -1372,6 +1372,11 @@ Checked helpers retain ranges for both early returns and paths that continue
 to a later return. They can intersect ranges through nested or sequential
 `SELECT` statements and keep the range when a return occurs inside a checked
 loop.
+Inside a checked helper, the active `CASE` range also constrains comparisons,
+arithmetic, nested labels, and loop tests and bounds. Discovery can carry the
+constraint through a local copy, a checked integer offset, or a rounded or
+truncated value. It tests disjoint ranges separately. A reassigned local uses
+the proof for its new value.
 The same proof applies to file service operands. `COMPARE_FILE` can retain a
 selected report descriptor and its count destination, `FILE_LIST` can retain a
 selected catalog row, and file procedures such as `BYTES_AHEAD` can retain a

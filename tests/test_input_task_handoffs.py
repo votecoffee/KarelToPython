@@ -10289,7 +10289,66 @@ BEGIN END LIB
     ENDFOR
     RETURN 99
   END slot_for"""
+        comparisons = """BEGIN
+    SELECT arg OF CASE(1.5):
+      IF arg=1.5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE: ENDSELECT
+    IF arg<>1.5 THEN RETURN 3 ELSE RETURN 99 ENDIF
+  END slot_for"""
+        for_bound = """VAR i,shifted:INTEGER BEGIN
+    shifted=arg+2
+    SELECT arg+1 OF CASE(6):
+      FOR i=1 TO shifted-6 DO
+        RETURN shifted-6
+      ENDFOR
+      RETURN 99
+    ELSE: RETURN 3 ENDSELECT
+  END slot_for"""
+        rounded = """VAR slot_number:INTEGER BEGIN
+    slot_number=TRUNC(arg)
+    SELECT slot_number OF CASE(2):
+      WHILE arg>=2.0 DO RETURN 1 ENDWHILE
+      RETURN 99
+    ELSE:
+      IF slot_number=1 THEN RETURN 3 ELSE RETURN 99 ENDIF
+    ENDSELECT
+  END slot_for"""
+        round_ties = """VAR slot_number:INTEGER BEGIN
+    slot_number=ROUND(arg)
+    SELECT slot_number OF CASE(-2):
+      IF arg>=-2.5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE:
+      IF slot_number=-3 THEN RETURN 3 ELSE RETURN 99 ENDIF
+    ENDSELECT
+  END slot_for"""
+        repeat_label = """VAR turns:INTEGER BEGIN
+    SELECT arg OF CASE(5):
+      turns=0
+      REPEAT turns=turns+1 UNTIL turns=EVAL(arg-4)
+      SELECT turns OF CASE(arg-4): RETURN 1 ELSE: RETURN 99 ENDSELECT
+    ELSE: RETURN 3 ENDSELECT
+  END slot_for"""
+        joined = """VAR chosen:INTEGER BEGIN
+    SELECT arg OF
+      CASE(5): chosen=1
+      CASE(6): chosen=2
+      ELSE: chosen=3
+    ENDSELECT
+    SELECT arg OF CASE(5):
+      IF chosen=1 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE:
+      IF chosen<>1 THEN RETURN 3 ELSE RETURN 99 ENDIF
+    ENDSELECT
+  END slot_for"""
+        reassigned = """VAR shifted:INTEGER BEGIN
+    shifted=arg+2
+    SELECT arg OF CASE(5):
+      shifted=8
+      IF shifted=7 THEN RETURN 99 ELSE RETURN 1 ENDIF
+    ELSE: RETURN 3 ENDSELECT
+  END slot_for"""
         real_cursor = '(supplied AND 255)/256.0+1.0'
+        integer_cursor = '(supplied AND 1023)+4'
         cases = (
             ('early-match', 'REAL', early, real_cursor, 1, ((128, 41), (0, 17), (255, 17))),
             ('early-miss', 'REAL', early, real_cursor, 3, ((128, 17), (0, 41), (255, 41))),
@@ -10297,7 +10356,14 @@ BEGIN END LIB
             ('sequential', 'REAL', sequential, real_cursor, 2, ((64, 41), (128, 17), (0, 17))),
             ('nested-continuation', 'REAL', nested_continuation, real_cursor, 2,
              ((64, 41), (128, 17), (0, 17))),
-            ('loop', 'INTEGER', loop, '(supplied AND 1023)+4', 3, ((1, 17), (0, 41), (1023, 41))),
+            ('loop', 'INTEGER', loop, integer_cursor, 3, ((1, 17), (0, 41), (1023, 41))),
+            ('comparisons', 'REAL', comparisons, real_cursor, 1, ((128, 41), (0, 17), (255, 17))),
+            ('for-bound', 'INTEGER', for_bound, integer_cursor, 1, ((1, 41), (2, 17))),
+            ('truncated', 'REAL', rounded, '(supplied AND 255)/256.0+1.5', 1, ((128, 41), (127, 17))),
+            ('round-ties', 'REAL', round_ties, '(supplied AND 255)/256.0-3.0', 1, ((128, 41), (127, 17))),
+            ('repeat-label', 'INTEGER', repeat_label, integer_cursor, 1, ((1, 41), (2, 17))),
+            ('joined-local', 'INTEGER', joined, integer_cursor, 1, ((1, 41), (2, 17), (0, 17))),
+            ('reassigned', 'INTEGER', reassigned, integer_cursor, 1, ((1, 41), (2, 17))),
         )
         files = {'data': {'hex': '29000000'}}
         for mode, kind, body, cursor, opened, scenarios in cases:

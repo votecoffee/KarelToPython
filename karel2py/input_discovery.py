@@ -8066,6 +8066,72 @@ class _Analyzer(TeachDiscovery):
                 return replace(converted, guard_index_source=source)
         return converted
 
+    @staticmethod
+    def refine_guard_argument_binding(value, interval):
+        """Restrict a local copy using its relationship to the original argument."""
+        source = value.guard_index_source
+        real = value.spec == ['REAL']
+        bounds = real_value_bounds(value) if real else integer_value_bounds(value)
+        if bounds is None:
+            return value
+        options = scalar_options(value, real=real)
+        low, high = interval
+        if isinstance(source, _GuardIndexCases):
+            choices = {index + source.offset for index, _ in source.intervals}
+            if not options or not choices.issuperset(options):
+                return value
+            selected = {index + source.offset for index, (start, end) in source.intervals
+                        if start <= high and low <= end}
+            choices = tuple(option for option in options if option in selected)
+            if not choices:
+                return None
+            low, high = min(choices), max(choices)
+        else:
+            if source.operation is not None:
+                convert = round if source.operation == 'ROUND' else math.trunc
+                low, high = convert(low), convert(high)
+            low, high = max(bounds[0], low + source.offset), min(bounds[1], high + source.offset)
+            if not real:
+                low, high = math.ceil(low), math.floor(high)
+            if low > high:
+                return None
+            choices = tuple(option for option in options if low <= option <= high)
+            if options and not choices:
+                return None
+        if value.constant is not UNKNOWN:
+            return value
+        if len(choices) == 1:
+            return replace(value, constant=choices[0], scalar_choices=(), integer_bounds=None, real_bounds=None)
+        if real:
+            # A singleton range at zero can still contain both signs.
+            constant = float(low) if low == high and low != 0 else UNKNOWN
+            return replace(value, constant=constant, scalar_choices=choices, real_bounds=(float(low), float(high)))
+        constant = low if low == high else UNKNOWN
+        return replace(value, constant=constant, scalar_choices=choices, integer_bounds=(low, high))
+
+    def task_guard_routine_operand(self, node, bindings, calls, condition, samples=None):
+        if condition is not None:
+            related = {name: value for name, value in bindings.items()
+                       if value.guard_index_source is not None
+                       and value.guard_index_source.location.key == condition.location.key}
+            if related:
+                values, slices = [], []
+                for interval in condition.intervals:
+                    self.tick()
+                    narrowed = {name: self.refine_guard_argument_binding(value, interval)
+                                for name, value in related.items()}
+                    if all(value is not None for value in narrowed.values()):
+                        values.append(self.task_guard_index_value(node, bindings | narrowed, calls, samples))
+                        slices.append(_GuardArgumentRange(condition.location, (interval,)))
+                if not values:
+                    raise _TaskOrderUnknown()
+                try:
+                    return self.join_guard_scalar_facts(values, slices)
+                except _TaskOrderUnknown:
+                    # The existing widened evaluator can still handle some unmergeable results.
+                    pass
+        return self.task_guard_index_value(node, bindings, calls, samples)
+
     def task_guard_routine_body(self, body, routine, bindings, calls, condition=None):
         returned = None
         for statement in body:
@@ -8075,7 +8141,7 @@ class _Analyzer(TeachDiscovery):
                 paths = self.task_guard_routine_loop(statement, routine, bindings, calls, condition)
             else:
                 source = args[0] if kind == 'select' else args[-1]
-                value = self.task_guard_index_value(source, bindings, calls)
+                value = self.task_guard_routine_operand(source, bindings, calls, condition)
                 if kind == 'return':
                     converted = self.checked_task_scalar(routine.result, value, statement, result=True)
                     result = self.keep_guard_index_source(value, converted)
@@ -8113,12 +8179,12 @@ class _Analyzer(TeachDiscovery):
                 samples = {}
                 for capture in guard_repeat_captures(predicate, self.tick):
                     operand, = capture['args']
-                    value = self.task_guard_index_value(operand, bindings, calls, samples)
+                    value = self.task_guard_routine_operand(operand, bindings, calls, condition, samples)
                     if not value.complete or value.uninitialized or value.constant is UNKNOWN:
                         raise _TaskOrderUnknown()
                     samples[id(capture)] = value
             if not repeat or iterations:
-                value = self.task_guard_index_value(predicate, bindings, calls, samples).constant
+                value = self.task_guard_routine_operand(predicate, bindings, calls, condition, samples).constant
                 if type(value) is not bool:
                     raise _TaskOrderUnknown()
                 if value == repeat:
@@ -8136,10 +8202,10 @@ class _Analyzer(TeachDiscovery):
         name = counter['value']
         spec = routine.local_types[name]
         try:
-            first = self.task_guard_index_value(initial, bindings, calls).constant
+            first = self.task_guard_routine_operand(initial, bindings, calls, condition).constant
             start = rt.for_bound(tuple(spec), first, initial.get('line'))
             bindings[name] = _Value(start, spec=spec)
-            last = self.task_guard_index_value(final, bindings, calls).constant
+            last = self.task_guard_routine_operand(final, bindings, calls, condition).constant
             stop = rt.for_bound(tuple(spec), last, final.get('line'))
         except rt.KarelRuntimeError:
             raise _TaskOrderUnknown() from None
@@ -8205,7 +8271,7 @@ class _Analyzer(TeachDiscovery):
 
     def task_guard_select(self, node, value, routine, bindings, calls, condition):
         sources = tuple(label for _, label in select_case_labels(node))
-        values = tuple(self.task_guard_index_value(label, bindings, calls) for label in sources)
+        values = tuple(self.task_guard_routine_operand(label, bindings, calls, condition) for label in sources)
         checked = self.checked_task_select_labels(node, value, iter(values))
 
         def source_key(source):
