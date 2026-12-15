@@ -276,7 +276,8 @@ class _TaskArguments:
     consumer: '_TaskValueConsumer | None'
     actuals: 'tuple[_Location | _Value | _TaskQueueValue, ...]' = ()
     result_cases: list | None = None
-    file_selection_captured: bool = False
+    # A bounded index can be captured before the FILE argument is bound.
+    checked_file_selection: bool = False
 
 
 @dataclass(frozen=True)
@@ -9501,18 +9502,24 @@ class _Analyzer(TeachDiscovery):
             location, target = consumer.location, consumer.consumer
             path_bank = (isinstance(target, _TaskPathService) and location.spec[0] == 'ARRAY'
                          and path_task_storage(location.spec) and consumer.path_generation is None)
-            if (not isinstance(target, (_TaskServiceCall, _TaskFile, _TaskPathService)) or consumer.reading
+            if (not isinstance(target, (_TaskArguments, _TaskServiceCall, _TaskFile, _TaskPathService))
+                    or consumer.reading
                     or consumer.assignment is not None or location.path_slot is not None
                     or location.retains_path_record or path_task_storage(location.root_spec) and not path_bank):
                 return False
+            if isinstance(target, _TaskArguments):
+                return file_task_storage(location.spec) and self.resumable_file_arguments(target)
             consumer = target
         if isinstance(consumer, _TaskFile):
             if consumer.result_cases is not None:
                 return False
             if consumer.signature is None:
-                # Statement receivers awaiting an index carry no file
-                # transfer state or result collector.
-                return not needs_value_operand and consumer.key is None and consumer.consumer is None
+                target = consumer.consumer
+                scalar_assignment = (isinstance(target, _TaskAssignment) and target.port is None
+                                     and target.spec[0] in SCALARS and target.node['args'][0]['kind'] == 'name')
+                # A statement or a query assigning a scalar can await its
+                # receiver without sharing a result collector between paths.
+                return not needs_value_operand and consumer.key is None and (target is None or scalar_assignment)
             signature = consumer.signature
             index = 0 if consumer.key is None else len(consumer.values) + 1
         elif isinstance(consumer, _TaskServiceCall):
@@ -9537,23 +9544,20 @@ class _Analyzer(TeachDiscovery):
 
     @staticmethod
     def resumable_file_arguments(arguments):
-        if (not arguments.file_selection_captured or arguments.result_cases is not None
+        if (not arguments.checked_file_selection or arguments.result_cases is not None
                 or isinstance(arguments.consumer, _TaskCallResults)):
             return False
-        file_captured = False
         for actual in arguments.actuals:
             if isinstance(actual, _Location):
                 # Ordinary FILE slots and scalar references use stable storage keys.
                 if (actual.kind not in ('local', 'variable', 'predefined-file') or actual.path_slot is not None
                         or actual.retains_path_record or actual.named_data):
                     return False
-                if file_task_storage(actual.spec):
-                    file_captured = True
-                elif not actual.spec or actual.spec[0] not in SCALARS:
+                if not actual.spec or not (file_task_storage(actual.spec) or actual.spec[0] in SCALARS):
                     return False
             elif not (isinstance(actual, _Value) and actual.spec and actual.spec[0] in SCALARS):
                 return False
-        return file_captured
+        return True
 
     def task_paths_have_pause(self, blocks, cases):
         seen = set()
@@ -11742,8 +11746,11 @@ class _Analyzer(TeachDiscovery):
         receiver = isinstance(consumer, _TaskFile) and consumer.key is None
         if (len(operands) > 1 and selection.indices[-1].constant is UNKNOWN
                 and (not receiver or consumer.result_cases is None)
-                and all(value.constant is not UNKNOWN for value in prefix)
-                and (complete or self.resumable_task_path(blocks[-2:]))):
+                and all(value.constant is not UNKNOWN for value in prefix)):
+            if not complete:
+                staged = self.stage_task_file_selection(selection, blocks[-2])
+                if not self.resumable_task_path((staged.consumer, staged)):
+                    return None
             # Recheck only the index that just ran. Later indexes can change
             # its source, and earlier ones may already have had side effects.
             checked = self.task_guard_indices(operands[count - 1:count], allow_using=True)
@@ -11755,26 +11762,31 @@ class _Analyzer(TeachDiscovery):
                 return checked, ()
         return None
 
+    @staticmethod
+    def stage_task_file_selection(selection, pending):
+        if isinstance(pending, _TaskArguments):
+            pending = replace(pending, checked_file_selection=True)
+        return replace(selection, consumer=pending)
+
     def run_task_file_selection_paths(self, blocks, flow, rules, selection, node, checked, prefix):
         cases = []
-        pending = blocks[-2]
+        selection = self.stage_task_file_selection(selection, blocks[-2])
+        pending = selection.consumer
         rank = len(selection.indices)
         complete = rank == len(node['args']) - 1
-        if complete and isinstance(pending, _TaskArguments):
-            pending = replace(pending, file_selection_captured=True)
         paths = self.task_guard_array_paths(
             selection.location, node, flow, set(), checked=checked, captured=prefix, rank=rank,
         )
         for cell, branch, required in paths:
             captured = [pending]
             if complete:
-                bound = replace(selection, consumer=pending, location=cell, selectors=(), indices=())
+                bound = replace(selection, location=cell, selectors=(), indices=())
                 self.finish_task_selection(captured, branch, bound)
             else:
                 # A flat index list selects storage only after all its
                 # expressions have run. Retain the number, not a row reference.
                 index = _Value(cell.parts[-1][1], spec=['INTEGER'])
-                captured.append(replace(selection, consumer=pending, indices=(*prefix, index)))
+                captured.append(replace(selection, indices=(*prefix, index)))
             cases.append((tuple(captured), branch, required))
         if not cases:
             raise _TaskOrderUnknown()

@@ -1347,6 +1347,9 @@ are written.
 For checked file operations with multidimensional addresses, discovery can
 retain a bounded index before the next index calls a routine that pauses or
 changes its source. It resolves the full address after all indexes run.
+This includes `BYTES_LEFT` and `UNINIT` results assigned to scalar variables,
+and FILE cells and rows borrowed by linked routines. A linked call keeps the
+borrowed location and previously evaluated scalar arguments through later pauses.
 Selectors that can have side effects continue through staged evaluation in
 source order.
 Compatible descriptor states can join with distinct file images and cursor

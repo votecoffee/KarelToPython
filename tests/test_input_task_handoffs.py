@@ -8412,6 +8412,126 @@ END CHILD
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], 1)
 
+    def test_rounded_file_query_index_survives_a_later_pausing_index(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[2,2] OF FILE cursor:REAL supplied,available,outcome,unused:INTEGER missing:BOOLEAN
+ROUTINE column_number:INTEGER
+BEGIN
+  cursor=2.75
+  PAUSE
+  RETURN 2
+END column_number
+BEGIN
+  cursor=(supplied AND 255)/256.0+1.5
+  {body}
+END CHILD
+"""
+        lengths = """OPEN FILE bank[1,2]('RB','first')
+  OPEN FILE bank[2,2]('RB','second')
+  available=BYTES_LEFT(bank[TRUNC(cursor)][column_number()])
+  IF available=4 THEN
+    outcome=1
+  ELSE
+    IF available=6 THEN outcome=2 ELSE outcome=unused ENDIF
+  ENDIF
+  CLOSE FILE bank[1,2]
+  CLOSE FILE bank[2,2]"""
+        initialization = """OPEN FILE bank[2,2]('RB','second')
+  missing=UNINIT(bank[TRUNC(cursor)][column_number()])
+  IF missing THEN outcome=1 ELSE outcome=2 ENDIF
+  CLOSE FILE bank[2,2]"""
+        for query, body in (('BYTES_LEFT', lengths), ('UNINIT', initialization)):
+            for supplied, outcome in ((64, 1), (192, 2)):
+                with self.subTest(query=query, outcome=outcome):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare(
+                        [('MAIN', main), ('CHILD', child.format(body=body))],
+                        variables=values, files={'first': 'ABCD', 'second': 'ABCDEF'},
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual(actual['OUTCOME'], outcome)
+                    self.assertEqual(actual['CURSOR'], 2.75)
+
+    def test_linked_file_argument_keeps_a_rounded_index_through_two_pauses(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[{dimensions}] OF FILE cursor:REAL supplied,outcome,unused:INTEGER
+ROUTINE emit(prefix:INTEGER; stream:{formal}; amount:INTEGER) FROM LIB
+ROUTINE column_number:INTEGER
+BEGIN
+  cursor=2.75
+  PAUSE
+  RETURN 2
+END column_number
+ROUTINE next_amount:INTEGER
+BEGIN
+  cursor=1.75
+  PAUSE
+  RETURN 35
+END next_amount
+BEGIN
+  cursor=(supplied AND 255)/256.0+1.5
+  OPEN FILE bank[1,2{column}]('WB','first')
+  OPEN FILE bank[2,2{column}]('WB','second')
+  emit(5+1,bank[TRUNC(cursor)][column_number()],next_amount())
+  IF (GET_FILE_POS(bank[1,2{column}])=4) AND (GET_FILE_POS(bank[2,2{column}])=0) THEN
+    outcome=1
+  ELSE
+    IF (GET_FILE_POS(bank[1,2{column}])=0) AND (GET_FILE_POS(bank[2,2{column}])=4) THEN
+      outcome=2
+    ELSE
+      outcome=unused
+    ENDIF
+  ENDIF
+  CLOSE FILE bank[1,2{column}]
+  CLOSE FILE bank[2,2{column}]
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE emit(prefix:INTEGER; stream:{formal}; amount:INTEGER)
+BEGIN
+  WRITE stream{element}((prefix+amount)::4)
+END emit
+BEGIN
+END LIB
+"""
+        for formal, dimensions, column, element in (
+            ('FILE', '2,2', '', ''), ('ARRAY[*] OF FILE', '2,2,2', ',2', '[2]'),
+        ):
+            caller = child.format(formal=formal, dimensions=dimensions, column=column)
+            callee = library.format(formal=formal, element=element)
+            for supplied, outcome in ((64, 1), (192, 2)):
+                with self.subTest(formal=formal, outcome=outcome):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare(
+                        [('MAIN', main), ('CHILD', caller), ('LIB', callee)], variables=values, files={},
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual(actual['OUTCOME'], outcome)
+                    self.assertEqual(actual['CURSOR'], 1.75)
+                    files = result['context']['files']
+                    self.assertEqual((files['first']['hex'], files['second']['hex']),
+                                     ('29000000', '') if outcome == 1 else ('', '29000000'))
+
     def test_direct_rounded_file_open_and_query_keep_the_selected_slot(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
