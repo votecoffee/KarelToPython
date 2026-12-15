@@ -7412,6 +7412,13 @@ class _Analyzer(TeachDiscovery):
                 if call is not None:
                     self.start_task_statement(blocks, child, scope, node, stage_select=True)
                     continue
+                if self.checked_child_segment:
+                    arms = self.task_child_wide_select_arms(node, scope, child)
+                    if arms is not None and self.resumable_task_path(blocks):
+                        suspension = self.run_task_paths_to_boundary(blocks, child, rules, arms)
+                        if suspension is not None:
+                            return suspension
+                        continue
                 selector = self.task_guard_scalar_reference(node['args'][0], scope, scalar_types=('STRING',))
                 if selector is not None:
                     fixed = self.task_fixed_select(node, scope)
@@ -11306,6 +11313,26 @@ class _Analyzer(TeachDiscovery):
             return None, None
         location, direction, offset = computed
         return location, (direction, offset)
+
+    def task_child_wide_select_arms(self, node, scope, flow):
+        location, _ = self.task_select_source_projection(node['args'][0], flow)
+        if (location is None or location.spec[0] not in INTEGRAL_TYPES
+                or self.shared_named_storage().shares_cell(location.key)):
+            return None
+        fact = self.storage_read_fact(location, flow, True)
+        bounds = integer_value_bounds(fact)
+        if (fact.constant is not UNKNOWN or fact.scalar_choices or bounds is None
+                or bounds == INTEGER_DOMAINS[location.spec[0]] or bounds[1] - bounds[0] < MAX_SERVICE_CASES):
+            return None
+        for _, label in select_case_labels(node):
+            if type(self.task_fixed_select_label(label, scope)) in (int, float):
+                continue
+            source, _ = self.task_select_source_projection(label, flow)
+            if source is None or source.key != location.key:
+                return None
+        # Use the same checked operand evaluation and source partition as caller preparation.
+        arms = self.task_handoff_branch_arms(node, ((flow, set()),))
+        return ((((body, 0),), branch, required) for body, branch, required in arms)
 
     def refine_task_select_value(self, flow, location, path, *, projection=None):
         if location is None or location.spec[0] == 'NUMERIC':

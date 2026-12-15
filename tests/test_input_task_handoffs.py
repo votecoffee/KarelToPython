@@ -9304,6 +9304,132 @@ END MAIN
                     self.assertEqual((actual['CHOSEN'], actual['WANTED'], actual['BEFORE'], actual['AFTER']),
                                      (chosen, 2, 21, 42))
 
+    def test_wide_shared_select_operands_survive_child_arm_pauses(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR supplied,source,unused,edge,seen,chosen,outcome:INTEGER
+BEGIN
+  source=(supplied AND 1023)+4
+  SELECT {selector} OF
+    CASE(({selector})+1): chosen=unused
+    CASE({fractional}): chosen=unused
+    CASE({reflected}):
+      chosen=1
+      PAUSE
+      IF source=5 THEN outcome=source ELSE outcome=unused ENDIF
+    CASE({fixed}):
+      chosen=2
+      PAUSE
+      IF source=7 THEN outcome=source ELSE outcome=unused ENDIF
+    CASE({selector}):
+      chosen=3
+      PAUSE
+      IF (source<>5) AND (source<>7) THEN outcome=source ELSE outcome=unused ENDIF
+    CASE(source-1): chosen=unused
+    {alternate}
+  ENDSELECT
+  IF outcome=1027 THEN seen=edge ENDIF
+  PAUSE
+END CHILD
+"""
+        cases = (
+            ('source', '11-source', '10-source', 7, 'ELSE: chosen=unused'),
+            ('source+1', '12-source', '11-source', 8, 'ELSE: chosen=unused'),
+            ('13-source', 'source+2', 'source+3', 6, ''),
+        )
+        for selector, fractional, reflected, fixed, alternate in cases:
+            source = child.format(selector=selector, fractional=fractional, reflected=reflected,
+                                  fixed=fixed, alternate=alternate)
+            for supplied, chosen in ((1, 1), (3, 2), (1023, 3)):
+                with self.subTest(selector=selector, supplied=supplied):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                              dict(program='CHILD', path='EDGE', type='INTEGER', value=45)]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source)], variables=values)
+                    self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional')
+                                                for name in ('SUPPLIED', 'EDGE')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual((actual['CHOSEN'], actual['OUTCOME']), (chosen, supplied + 4))
+                    if supplied == 1023:
+                        self.assertEqual(actual['SEEN'], 45)
+
+    def test_wide_child_select_literal_labels_preserve_source_through_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+CONST upper_label=6
+VAR supplied,source,unused,outcome:INTEGER
+BEGIN
+  source=(supplied AND 1023)+4
+  SELECT 10-source OF
+    CASE(upper_label,5.0):
+      PAUSE
+      IF (source>=4) AND (source<=5) THEN outcome=1 ELSE outcome=unused ENDIF
+    CASE(5): outcome=unused
+    CASE(4):
+      PAUSE
+      IF source=6 THEN outcome=2 ELSE outcome=unused ENDIF
+    ELSE:
+      PAUSE
+      IF source>6 THEN outcome=3 ELSE outcome=unused ENDIF
+  ENDSELECT
+END CHILD
+"""
+        for supplied, outcome in ((0, 1), (1, 1), (2, 2), (1023, 3)):
+            with self.subTest(supplied=supplied):
+                values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=values)
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], outcome)
+
+    def test_wide_child_select_leaves_effectful_later_label_unresolved(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR supplied,source,visits,outcome:INTEGER
+ROUTINE later_label:INTEGER
+BEGIN
+  source=99
+  visits=visits+1
+  PAUSE
+  RETURN 0
+END later_label
+BEGIN
+  source=(supplied AND 1023)+4
+  visits=0
+  SELECT source+1 OF
+    CASE(source+1): PAUSE outcome=source+visits
+    CASE(later_label()): outcome=0
+  ENDSELECT
+END CHILD
+"""
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=3)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=values)
+        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+        self.assertEqual(result['status'], 'completed', result['error'])
+        actual = result['programs']['CHILD']['values']
+        self.assertEqual((actual['OUTCOME'], actual['SOURCE'], actual['VISITS']), (100, 99, 1))
+
     def test_unbounded_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

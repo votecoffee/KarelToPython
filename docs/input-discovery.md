@@ -1379,6 +1379,11 @@ selector values through pausing labels and arm bodies. Discovery narrows
 the source cell of an additive integer selector before the first label runs.
 A label can update the live selector variable while matching still uses the
 earlier value.
+For a wider bounded integer range, the child can use a private cell and
+literal additions or subtractions as the selector. Numeric constant labels
+and labels built from the same cell partition the range in first-match
+order. Discovery keeps each arm's source constraints through its pause and
+checks that all feasible arms agree on whether the task pauses or finishes.
 If a `CASE` label has a small set of possible values, discovery branches on
 the captured result when it could change the first match. This also works
 when the value comes from a routine that pauses before returning. For a
