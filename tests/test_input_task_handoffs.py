@@ -8311,6 +8311,107 @@ BEGIN END LIB
                     if label == 'effectful-selector':
                         self.assertEqual(result['programs']['LIB']['values']['VISITS'], 1)
 
+    def test_file_indices_keep_their_values_on_both_sides_of_a_pausing_index(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        template = """PROGRAM CHILD
+TYPE row_t=ARRAY[2] OF FILE bank_t=ARRAY[2] OF row_t
+VAR bank:bank_t handle:FILE counts:ARRAY[2,2] OF INTEGER
+    cursor:REAL supplied,s,outcome,unused:INTEGER
+ROUTINE later:INTEGER
+BEGIN
+  {change}
+  PAUSE
+  RETURN 2
+END later
+BEGIN
+  cursor=(supplied AND 255)/256.0+{offset}
+  {body}
+END CHILD
+"""
+        open_body = """OPEN FILE bank{index}('WB','selected')
+  IF (NOT UNINIT(bank{first})) AND UNINIT(bank[2,2]) THEN
+    outcome=1
+    CLOSE FILE bank{first}
+  ELSE
+    IF UNINIT(bank{first}) AND (NOT UNINIT(bank[2,2])) THEN
+      outcome=2
+      CLOSE FILE bank[2,2]
+    ELSE
+      outcome=unused
+    ENDIF
+  ENDIF"""
+        count_body = """counts[1,2]=77
+  counts[2,2]=77
+  OPEN FILE handle('RO','data')
+  BYTES_AHEAD(handle,counts[TRUNC(cursor)][later()],s)
+  IF (s=0) AND (counts[1,2]=6) AND (counts[2,2]=77) THEN
+    outcome=1
+  ELSE
+    IF (s=0) AND (counts[1,2]=77) AND (counts[2,2]=6) THEN
+      outcome=2
+    ELSE
+      outcome=unused
+    ENDIF
+  ENDIF
+  CLOSE FILE handle"""
+        write_body = """OPEN FILE bank[1,2]('WB','first')
+  OPEN FILE bank[2,2]('WB','second')
+  WRITE bank[TRUNC(cursor)][later()](41::4)
+  IF (GET_FILE_POS(bank[1,2])=4) AND (GET_FILE_POS(bank[2,2])=0) THEN
+    outcome=1
+  ELSE
+    IF (GET_FILE_POS(bank[1,2])=0) AND (GET_FILE_POS(bank[2,2])=4) THEN
+      outcome=2
+    ELSE
+      outcome=unused
+    ENDIF
+  ENDIF
+  CLOSE FILE bank[1,2]
+  CLOSE FILE bank[2,2]"""
+        for label, body, change in (
+            ('earlier', open_body.format(index='[TRUNC(cursor)][later()]', first='[1,2]'), 'cursor=2.75'),
+            ('later', open_body.format(index='[later()][TRUNC(cursor)]', first='[2,1]'), 's=9'),
+            ('output', count_body, 'cursor=2.75'),
+            ('write', write_body, 'cursor=2.75'),
+        ):
+            for supplied, selected in ((64, 1), (192, 2)):
+                with self.subTest(label=label, selected=selected):
+                    child = template.format(change=change, offset='1.5', body=body)
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare(
+                        [('MAIN', main), ('CHILD', child)], variables=values, files={'data': 'ABCDEF'},
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual(actual['OUTCOME'], selected)
+                    if label == 'output':
+                        self.assertEqual([row[1] for row in actual['COUNTS']], [6, 77] if selected == 1 else [77, 6])
+                    elif label == 'write':
+                        files = result['context']['files']
+                        self.assertEqual((files['first']['hex'], files['second']['hex']),
+                                         ('29000000', '') if selected == 1 else ('', '29000000'))
+                    else:
+                        address = (1, selected - 1) if label == 'later' else (selected - 1, 1)
+                        self.assertEqual(actual['BANK'][address[0]][address[1]]['file'], 'selected')
+
+        child = template.format(change='cursor=2.75', offset='0.5', body=open_body.format(
+            index='[TRUNC(cursor)][later()]', first='[1,2]',
+        ))
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=192)]
+        report, result = self.prepare(
+            [('MAIN', main), ('CHILD', child)], variables=values, files={'data': 'ABCDEF'},
+        )
+        self.assertIn('dynamic-address', [item['code'] for item in report['unresolved']])
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], 1)
+
     def test_direct_rounded_file_open_and_query_keep_the_selected_slot(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

@@ -1344,6 +1344,9 @@ selected report descriptor and its count destination, `FILE_LIST` can retain a
 selected catalog row, and file procedures such as `BYTES_AHEAD` can retain a
 selected output cell. Output references are checked for overlap before results
 are written.
+For checked file operations with multidimensional addresses, discovery can
+retain a bounded index before the next index calls a routine that pauses or
+changes its source. It resolves the full address after all indexes run.
 Selectors that can have side effects continue through staged evaluation in
 source order.
 Compatible descriptor states can join with distinct file images and cursor

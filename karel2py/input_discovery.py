@@ -7635,9 +7635,11 @@ class _Analyzer(TeachDiscovery):
                 completed += 1
                 yield values, branch, observed
 
-    def task_guard_array_paths(self, root, node, flow, required, *, checked=None):
-        indices = node['args'][1:]
-        shape = self.array_selection_shape(root, len(indices), allow_aggregate=True)
+    def task_guard_array_paths(self, root, node, flow, required, *, checked=None, captured=(), rank=None):
+        if rank is None:
+            rank = len(node['args']) - 1
+        indices = node['args'][1 + len(captured):1 + rank]
+        shape = self.array_selection_shape(root, rank, allow_aggregate=True)
         if checked is None:
             checked = self.task_guard_indices(indices)
         if shape is None or checked is None:
@@ -7649,7 +7651,8 @@ class _Analyzer(TeachDiscovery):
                 indices, plan, calls, projections, flow.copy(), required, keep_numeric_bounds=True,
             )
             for indices_at_case, candidate, observed in paths:
-                for cell, branch in self.task_guard_index_choices(root, shape, indices_at_case, node, candidate):
+                values = (*captured, *indices_at_case)
+                for cell, branch in self.task_guard_index_choices(root, shape, values, node, candidate):
                     count += 1
                     if count > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown()
@@ -9504,8 +9507,12 @@ class _Analyzer(TeachDiscovery):
                 return False
             consumer = target
         if isinstance(consumer, _TaskFile):
-            if consumer.signature is None or consumer.result_cases is not None:
+            if consumer.result_cases is not None:
                 return False
+            if consumer.signature is None:
+                # Statement receivers awaiting an index carry no file
+                # transfer state or result collector.
+                return not needs_value_operand and consumer.key is None and consumer.consumer is None
             signature = consumer.signature
             index = 0 if consumer.key is None else len(consumer.values) + 1
         elif isinstance(consumer, _TaskServiceCall):
@@ -11621,6 +11628,16 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 selection = replace(selection, path_generation=generation)
                 blocks[-1] = selection
+            if (boundary_rules is not None and self.checked_child_segment and not tail
+                    and any(value.constant is UNKNOWN for value in selection.indices)
+                    and self.task_file_selection_operand(selection)
+                    and self.resumable_task_path(blocks[:-2])):
+                plan = self.checked_task_file_indices(blocks, selection, operands)
+                if plan is not None:
+                    checked, captured = plan
+                    return self.run_task_file_selection_paths(
+                        blocks, flow, boundary_rules, selection, node, checked, captured,
+                    )
             if len(selection.indices) < len(operands):
                 operand = operands[len(selection.indices)]
                 value = self.task_operand(operand, flow, scope, blocks, selection)
@@ -11637,16 +11654,6 @@ class _Analyzer(TeachDiscovery):
             collection_value = isinstance(consumer, _TaskCollectionValue)
             allow_aggregate = (reading or read_target or passing_reference or file_receiver
                                or collection_query or collection_value)
-            if (boundary_rules is not None and self.checked_child_segment and not tail
-                    and any(value.constant is UNKNOWN for value in selection.indices)
-                    and self.task_file_selection_operand(selection)
-                    and self.resumable_task_path(blocks[:-2])):
-                # Only read-only indexes can be checked again against branch facts.
-                checked = self.task_guard_indices(operands, allow_using=True)
-                if checked is not None:
-                    return self.run_task_file_selection_paths(
-                        blocks, flow, boundary_rules, selection, node, checked,
-                    )
             if self.checked_entry_segment and len(self.task_roots) == 1 and not tail and (allow_aggregate or assigning):
                 shape = self.array_selection_shape(location, len(selection.indices), allow_aggregate=allow_aggregate)
                 if shape is not None and any(value.constant is UNKNOWN for value in selection.indices):
@@ -11715,7 +11722,7 @@ class _Analyzer(TeachDiscovery):
         consumer = selection.consumer
         if isinstance(consumer, _TaskFile):
             if consumer.key is None:
-                return selection.checked_file_receiver
+                return selection.checked_file_receiver or consumer.result_cases is None
             return (consumer.signature is not None and consumer.result_cases is None
                     and consumer.signature[len(consumer.values) + 1] == ('o', 'INTEGER'))
         if isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_FILE_SIGNATURES:
@@ -11727,16 +11734,47 @@ class _Analyzer(TeachDiscovery):
             return rt.file_storage_type(tuple_spec(spec))
         return False
 
-    def run_task_file_selection_paths(self, blocks, flow, rules, selection, node, checked):
+    def checked_task_file_indices(self, blocks, selection, operands):
+        count = len(selection.indices)
+        complete = count == len(operands)
+        prefix = selection.indices[:-1]
+        consumer = selection.consumer
+        receiver = isinstance(consumer, _TaskFile) and consumer.key is None
+        if (len(operands) > 1 and selection.indices[-1].constant is UNKNOWN
+                and (not receiver or consumer.result_cases is None)
+                and all(value.constant is not UNKNOWN for value in prefix)
+                and (complete or self.resumable_task_path(blocks[-2:]))):
+            # Recheck only the index that just ran. Later indexes can change
+            # its source, and earlier ones may already have had side effects.
+            checked = self.task_guard_indices(operands[count - 1:count], allow_using=True)
+            if checked is not None:
+                return checked, prefix
+        if complete and (not receiver or selection.checked_file_receiver):
+            checked = self.task_guard_indices(operands, allow_using=True)
+            if checked is not None:
+                return checked, ()
+        return None
+
+    def run_task_file_selection_paths(self, blocks, flow, rules, selection, node, checked, prefix):
         cases = []
         pending = blocks[-2]
-        if isinstance(pending, _TaskArguments):
+        rank = len(selection.indices)
+        complete = rank == len(node['args']) - 1
+        if complete and isinstance(pending, _TaskArguments):
             pending = replace(pending, file_selection_captured=True)
-        paths = self.task_guard_array_paths(selection.location, node, flow, set(), checked=checked)
+        paths = self.task_guard_array_paths(
+            selection.location, node, flow, set(), checked=checked, captured=prefix, rank=rank,
+        )
         for cell, branch, required in paths:
             captured = [pending]
-            bound = replace(selection, consumer=pending, location=cell, selectors=(), indices=())
-            self.finish_task_selection(captured, branch, bound)
+            if complete:
+                bound = replace(selection, consumer=pending, location=cell, selectors=(), indices=())
+                self.finish_task_selection(captured, branch, bound)
+            else:
+                # A flat index list selects storage only after all its
+                # expressions have run. Retain the number, not a row reference.
+                index = _Value(cell.parts[-1][1], spec=['INTEGER'])
+                captured.append(replace(selection, consumer=pending, indices=(*prefix, index)))
             cases.append((tuple(captured), branch, required))
         if not cases:
             raise _TaskOrderUnknown()
