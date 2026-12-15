@@ -144,8 +144,14 @@ selector and all varying labels use the same private integer cell with
 literal additions or subtractions, discovery can solve the comparisons
 over that cell's range without enumerating its values.
 All `CASE` labels are checked in order before the selected arm, even
-after a match. Discovery can reach a pause wait inside a selected
-`IF` or `SELECT` arm after either a function result or a standalone
+after a match. Repeated numeric labels from the same private cell can
+match only at their first comparison while the cell stays stable. This
+includes equivalent integer additions and subtractions. A label that
+reads the captured selector's unchanged source guarantees a match if
+earlier labels miss. A label that may write to storage ends that proof
+for subsequent comparisons in a staged task.
+Discovery can reach a pause wait inside a selected `IF` or `SELECT` arm
+after either a function result or a standalone
 launch or resume. This includes a nested arm and a caller's arm reached
 after a checked procedure returns. All feasible paths must reach the same
 wait for the same child. Discovery continues at the next statement in

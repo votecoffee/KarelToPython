@@ -9813,22 +9813,150 @@ END CHILD
                     actual = result['programs']['CHILD']['values']
                     self.assertEqual((actual['OUTCOME'], actual['SELECTOR'], actual['VISITS']), (outcome, 99.0, 1))
 
-    def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
+    def test_equivalent_numeric_case_labels_prepare_common_pause_wait(self):
         main = """PROGRAM MAIN
-VAR supplied,s,wanted:INTEGER
+VAR supplied,entered,other,whole,integer_label,s,wanted,chosen,unused:INTEGER
+    selector,real_label:REAL
 BEGIN
+  {setup}
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
-  SELECT 7 OF
-    CASE(supplied*supplied): wanted=2
-    CASE(7): wanted=2
+  SELECT {selector} OF
+    CASE({first}): wanted=2 chosen=1
+    CASE({repeat}): wanted=unused
+    CASE(({selector})): wanted=2 chosen=2
+    CASE(other): wanted=unused
   ENDSELECT
   WAIT FOR PAUSE PROGRAM[wanted]
   CONT_TASK('CHILD',s)
 END MAIN
 """
         child = "PROGRAM CHILD BEGIN PAUSE END CHILD"
-        report, _ = self.prepare([('MAIN', main), ('CHILD', child)], replay=False)
-        self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
+        real_selector = 'selector=(supplied AND 1023)/2.0-8.0'
+        integer_label = 'integer_label=(entered AND 1023)+4'
+        cases = (
+            ('whole', f'whole=(supplied AND 1023)+4 {integer_label}', 'integer_label+1', '2-(1-integer_label)',
+             ((1, 0, 1), (2, 0, 2))),
+            ('selector', f'{real_selector} {integer_label}', 'integer_label+1', '2-(1-integer_label)',
+             ((26, 0, 1), (25, 0, 2), (26, 1, 2))),
+            ('selector', f'{real_selector} real_label=(entered AND 63)/4.0-1.0', 'real_label', '(real_label)',
+             ((14, 0, 1), (15, 1, 2))),
+        )
+        for selector, setup, first, repeat, inputs in cases:
+            source = main.format(selector=selector, setup=setup, first=first, repeat=repeat)
+            for supplied, entered, chosen in inputs:
+                with self.subTest(selector=selector, first=first, supplied=supplied, entered=entered):
+                    values = [dict(program='MAIN', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('ENTERED', entered), ('OTHER', 11))]
+                    report, result = self.prepare([('MAIN', source), ('CHILD', child)], variables=values)
+                    self.assert_inputs(report, [('variable', 'MAIN', name, 'required')
+                                                for name in ('SUPPLIED', 'ENTERED', 'OTHER')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['CHOSEN'], chosen)
+
+    def test_equivalent_numeric_case_labels_are_reconsidered_after_a_write(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR supplied,entered,integer_label,visits,outcome,unused:INTEGER selector,real_label:REAL
+ROUTINE rewrite:REAL
+BEGIN
+  selector=99.0
+  integer_label=4
+  real_label=5.5
+  visits=visits+1
+  PAUSE
+  RETURN 2048.0
+END rewrite
+BEGIN
+  visits=0
+  selector=(supplied AND 1023)/2.0-8.0
+  {setup}
+  SELECT selector OF
+    CASE({first}): PAUSE outcome=1
+    CASE({repeat}): outcome=unused
+    CASE(rewrite()): outcome=unused
+    CASE({first}): PAUSE outcome=2
+    ELSE: PAUSE outcome=3
+  ENDSELECT
+  IF (selector<>99.0) OR (visits<>1) THEN outcome=unused ENDIF
+END CHILD
+"""
+        cases = (
+            ('integer_label=(entered AND 1023)+4', 'integer_label+1', '2-(1-integer_label)',
+             ((26, 0, 1), (26, 1, 2), (25, 0, 3))),
+            ('real_label=(entered AND 63)/4.0-1.0', 'real_label', '(real_label)',
+             ((27, 26, 1), (27, 27, 2), (26, 27, 3))),
+            ('', 'selector', '(selector)', ((26, 0, 1), (25, 0, 1))),
+        )
+        for setup, first, repeat, inputs in cases:
+            source = child.format(setup=setup, first=first, repeat=repeat)
+            for supplied, entered, outcome in inputs:
+                with self.subTest(first=first, supplied=supplied, entered=entered):
+                    parameters = [('SUPPLIED', supplied)]
+                    if setup:
+                        parameters.append(('ENTERED', entered))
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value) for path, value in parameters]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source)], variables=values)
+                    self.assert_inputs(report, [('variable', 'CHILD', name, 'conditional') for name, _ in parameters])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual((actual['OUTCOME'], actual['SELECTOR'], actual['VISITS']), (outcome, 99.0, 1))
+
+    def test_equivalent_numeric_case_labels_share_staged_entry_dispatch(self):
+        main = """PROGRAM MAIN
+VAR work:QUEUE_TYPE backing,result:ARRAY[1] OF INTEGER
+    supplied,entered,other,label_value,entry,status,count,unused:INTEGER selector:REAL
+BEGIN
+  selector=(supplied AND 1023)/2.0-8.0
+  label_value=(entered AND 1023)+4
+  INIT_QUEUE(work)
+  SELECT selector OF
+    CASE(label_value+1): APPEND_QUEUE(7,work,backing,entry,status)
+    CASE(2-(1-label_value)): count=unused
+    CASE(selector): APPEND_QUEUE(9,work,backing,entry,status)
+    CASE(other): count=unused
+  ENDSELECT
+  COPY_QUEUE(work,backing,0,0,result,count,status)
+END MAIN
+"""
+        for supplied, entered, expected in ((26, 0, 7), (26, 1, 9), (25, 0, 9)):
+            with self.subTest(supplied=supplied, entered=entered):
+                values = [dict(program='MAIN', path=path, type='INTEGER', value=value)
+                          for path, value in (('SUPPLIED', supplied), ('ENTERED', entered), ('OTHER', 11))]
+                report, result = self.prepare([('MAIN', main)], variables=values)
+                self.assert_inputs(report, [('variable', 'MAIN', name, 'required')
+                                            for name in ('SUPPLIED', 'ENTERED', 'OTHER')])
+                self.assertEqual(report['unresolved'], [])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                actual = result['programs']['MAIN']['values']
+                self.assertEqual((actual['COUNT'], actual['RESULT'][0]), (1, expected))
+
+    def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
+        main = """PROGRAM MAIN
+VAR supplied,s,wanted:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  SELECT 7 OF
+    {labels}
+  ENDSELECT
+  WAIT FOR PAUSE PROGRAM[wanted]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = "PROGRAM CHILD BEGIN PAUSE END CHILD"
+        for labels in ('CASE(supplied*supplied): wanted=2 CASE(7): wanted=2',
+                       'CASE(7): wanted=2 CASE(supplied*supplied): wanted=2'):
+            with self.subTest(labels=labels):
+                report, _ = self.prepare([('MAIN', main.format(labels=labels)), ('CHILD', child)], replay=False)
+                self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
 
     def test_bounded_select_with_different_pause_wait_sites_stays_unresolved(self):
         main = """PROGRAM MAIN

@@ -236,6 +236,7 @@ class _TaskNumericSelect:
     projection: tuple[int, int] | None
     pending: tuple[SelectPath, ...] = ()
     real_integrality: bool | None = None
+    compared_sources: frozenset[tuple] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -6292,14 +6293,23 @@ class _Analyzer(TeachDiscovery):
     def task_handoff_select_arms(self, step, value, labels, values, flow, observed, *, captured):
         checked = self.checked_task_select_labels(step, value, iter(values))
         location, projection = None, None
+        fallback_arm = None
         paths = ((value, checked, flow),)
         if not captured:
             if value.constant is UNKNOWN:
                 # All operands were just evaluated as read-only private expressions.
                 location, projection = self.task_select_source_projection(step['args'][0], flow)
+            selector_key = self.task_numeric_select_source_key(location, projection)
+            indices, fallback_arm = self.task_distinct_select_label_indices(labels, checked, selector_key, flow)
+            labels = tuple(labels[index] for index in indices)
+            values = tuple(values[index] for index in indices)
+            checked = tuple(checked[index] for index in indices)
+            if value.constant is UNKNOWN:
                 shared = self.task_shared_integer_select_paths(location, projection, labels, values, checked, flow)
                 if shared is not None:
                     source_paths, default_arm = shared
+                    if default_arm is None:
+                        default_arm = fallback_arm
                     for path in source_paths:
                         arm = path.arm if path.arm is not None else default_arm
                         if arm is None and not step['has_else']:
@@ -6312,10 +6322,29 @@ class _Analyzer(TeachDiscovery):
             paths = self.task_handoff_select_value_paths(value, location, projection, labels, values, checked, flow)
         for selected, branch_labels, candidate in paths:
             arms = self.task_select_arms(step, branch_labels, ((selected, candidate, observed),),
-                                         location=location, projection=projection, refine=not captured)
+                                         location=location, projection=projection, refine=not captured,
+                                         fallback_arm=fallback_arm)
             for frames, branch, inputs in arms:
                 (body, _), = frames
                 yield body, branch, inputs
+
+    def task_distinct_select_label_indices(self, labels, checked, selector_key, flow):
+        # Dispatch only the first comparison to each stable source. Operands
+        # have already been evaluated, including those past a guaranteed match.
+        distinct = []
+        compared = set()
+        for index, (label, (arm, _)) in enumerate(zip(labels, checked, strict=True)):
+            self.tick()
+            location, projection = self.task_select_source_projection(label, flow)
+            key = self.task_numeric_select_source_key(location, projection)
+            if key is not None:
+                if key == selector_key:
+                    return distinct, arm
+                if key in compared:
+                    continue
+                compared.add(key)
+            distinct.append(index)
+        return distinct, None
 
     def task_shared_integer_select_paths(self, location, projection, labels, values, checked, flow):
         if location is None or location.spec[0] not in INTEGRAL_TYPES:
@@ -11335,6 +11364,12 @@ class _Analyzer(TeachDiscovery):
         location, direction, offset = computed
         return location, (direction, offset)
 
+    def task_numeric_select_source_key(self, location, projection):
+        if (location is None or location.spec[0] not in ('REAL', *INTEGRAL_TYPES)
+                or location.named_data or self.shared_named_storage().shares_cell(location.key)):
+            return None
+        return location.key, projection or (1, 0)
+
     def task_child_wide_select_arms(self, node, scope, flow):
         location, _ = self.task_select_source_projection(node['args'][0], flow)
         if (location is None or location.spec[0] not in INTEGRAL_TYPES
@@ -11413,15 +11448,22 @@ class _Analyzer(TeachDiscovery):
             states = ((_Value(closed, spec=['BOOLEAN']), branch, required)
                       for closed, branch, required in self.task_uninit_guard_paths(operand, flow, set()))
 
+        fallback_arm = None
+        if refine:
+            sources = tuple(label for _, label in select_case_labels(node))
+            selector_key = self.task_numeric_select_source_key(location, projection)
+            indices, fallback_arm = self.task_distinct_select_label_indices(sources, labels, selector_key, flow)
+            labels = tuple(labels[index] for index in indices)
         arms = self.task_select_arms(node, labels, states, location=location, refine=refine, snapshot=snapshot,
-                                     projection=projection)
+                                     projection=projection, fallback_arm=fallback_arm)
         call = self.task_predicate_call(blocks, file_only=True) if rules is not None else None
         if call is not None:
             return self.run_task_predicate_returns(blocks, flow, rules, arms, *call)
         self.run_task_branches(blocks, flow, scope, arms)
         return None
 
-    def task_select_arms(self, node, labels, states, *, location=None, refine=False, snapshot=None, projection=None):
+    def task_select_arms(self, node, labels, states, *, location=None, refine=False, snapshot=None, projection=None,
+                         fallback_arm=None):
         cases = node['args'][1]
         for selected, candidate, required in states:
             excluded, capacity, bounds = frozenset(), None, None
@@ -11440,15 +11482,16 @@ class _Analyzer(TeachDiscovery):
                 self.set_string_fact_values(selected, values)
             for path in self.task_select_paths(node, selected, labels, excluded_strings=excluded,
                                                string_capacity=capacity, string_range=bounds):
-                if path.arm is None and not node['has_else']:
+                arm = path.arm if path.arm is not None else fallback_arm
+                if arm is None and not node['has_else']:
                     raise _TaskOrderUnknown()
                 branch = candidate.copy()
                 self.refine_task_select_value(branch, location, path, projection=projection)
-                if path.arm is None:
+                if arm is None:
                     body = node['alternate']
                 else:
-                    _, selected_labels, body = cases[path.arm]
-                    if refine:
+                    _, selected_labels, body = cases[arm]
+                    if refine and path.arm is not None:
                         self.refine_task_matching_label(branch, selected_labels, path)
                 yield ((body, 0),), branch, required
 
@@ -11554,10 +11597,11 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             return
         arm, label = selection.labels[selection.index]
-        if ranges is not None and ranges.source is not None and (
+        if ranges is not None and (ranges.source is not None or ranges.compared_sources) and (
                 scope is None or not self.task_select_labels_are_read_only(((arm, label),), scope)):
-            # The selector stays captured even if a later label replaces its source.
-            selection = replace(selection, numeric_range=replace(ranges, source=None, projection=None))
+            # A later label can write the selector source or any earlier label's source.
+            selection = replace(selection, numeric_range=replace(ranges, source=None, projection=None,
+                                                                 compared_sources=frozenset()))
             blocks[-1] = selection
         if scope is not None and selection.category == 'BOOLEAN':
             guard = self.task_guard(label, scope)
@@ -11674,6 +11718,17 @@ class _Analyzer(TeachDiscovery):
         if selection.match is not None:
             blocks[-1] = self.advance_task_case(selection, False)
             return
+        ranges = selection.numeric_range
+        location, projection = self.task_select_source_projection(label, flow)
+        key = self.task_numeric_select_source_key(location, projection)
+        if key is not None:
+            selector_key = self.task_numeric_select_source_key(ranges.source, ranges.projection)
+            if key == selector_key or key in ranges.compared_sources:
+                blocks[-1] = self.advance_task_case(selection, key == selector_key)
+                return
+            # A path with no match has missed every source compared so far.
+            self.tick(len(ranges.compared_sources))
+            selection = replace(selection, numeric_range=replace(ranges, compared_sources=ranges.compared_sources | {key}))
         paths = tuple(islice(self.task_numeric_case_paths(selection, value, label, arm, choices, flow),
                              MAX_SERVICE_CASES + 1))
         if not paths or len(paths) > MAX_SERVICE_CASES:
