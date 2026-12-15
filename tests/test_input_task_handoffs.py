@@ -9939,6 +9939,127 @@ END MAIN
                 actual = result['programs']['MAIN']['values']
                 self.assertEqual((actual['COUNT'], actual['RESULT'][0]), (1, expected))
 
+    def test_scalar_selector_helpers_share_correlated_case_dispatch(self):
+        main = """PROGRAM MAIN
+VAR supplied,entered,ticket,candidate,wanted,s:INTEGER value:REAL
+ROUTINE slot_for(arg:REAL; choice:INTEGER):INTEGER {implementation}
+BEGIN
+  value=(supplied AND 63)/32.0
+  ticket=(supplied AND 1023)+4
+  candidate=(entered AND 255)
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  wanted=slot_for(value,{actual})
+  WAIT FOR PAUSE PROGRAM[wanted]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = "PROGRAM CHILD BEGIN PAUSE END CHILD"
+        cases = (
+            (False, 'candidate', """VAR chosen:INTEGER BEGIN
+   SELECT arg OF
+     CASE(0.25,choice): chosen=2
+     CASE((arg)): chosen=2
+     CASE(0): chosen=701
+   ENDSELECT
+   RETURN chosen
+ END slot_for""", ((8, 0), (41, 12))),
+            (True, 'candidate', """BEGIN
+   SELECT arg OF
+     CASE(choice+1): RETURN 2
+     CASE(2-(1-choice)): RETURN 701
+     CASE(arg): RETURN 2
+   ENDSELECT
+ END slot_for""", ((32, 0), (32, 1), (25, 0))),
+            (True, 'ticket', """BEGIN
+   SELECT 13-choice OF
+     CASE(choice+2): RETURN 701
+     CASE(12-choice): RETURN 702
+     CASE(13-choice): RETURN 2
+     CASE(arg): RETURN 703
+   ENDSELECT
+ END slot_for""", ((1, 0), (3, 12), (1023, 0))),
+        )
+        for linked, actual, implementation, scenarios in cases:
+            caller = main.format(implementation='FROM LIB' if linked else implementation, actual=actual)
+            sources = [('MAIN', caller), ('CHILD', child)]
+            if linked:
+                library = 'PROGRAM LIB ROUTINE slot_for(arg:REAL; choice:INTEGER):INTEGER ' + implementation
+                sources.append(('LIB', library + ' BEGIN END LIB'))
+            for supplied, entered in scenarios:
+                with self.subTest(linked=linked, actual=actual, supplied=supplied, entered=entered):
+                    values = [dict(program='MAIN', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('ENTERED', entered))]
+                    report, result = self.prepare(sources, variables=values)
+                    self.assert_inputs(report, [('variable', 'MAIN', name, 'required')
+                                                for name in ('SUPPLIED', 'ENTERED')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['WANTED'], 2)
+
+        unsafe = """BEGIN SELECT arg OF
+    CASE(arg): RETURN 2
+    CASE(4 DIV choice): RETURN 701
+  ENDSELECT END slot_for"""
+        source = main.format(implementation=unsafe, actual='candidate')
+        for entered in (0, 1):
+            with self.subTest(late_label=True, entered=entered):
+                values = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=8),
+                          dict(program='MAIN', path='ENTERED', type='INTEGER', value=entered)]
+                report, result = self.prepare([('MAIN', source), ('CHILD', child)], variables=values)
+                self.assertIn('condition-source', {row['code'] for row in report['unresolved']})
+                self.assertEqual(result['status'], 'completed' if entered else 'failed', result['error'])
+
+        divergent = """VAR chosen:INTEGER BEGIN
+    SELECT arg OF CASE(0.25,choice): chosen=2 CASE(arg): chosen=701 ENDSELECT
+    RETURN chosen
+  END slot_for"""
+        source = main.format(implementation=divergent, actual='candidate')
+        values = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=8),
+                  dict(program='MAIN', path='ENTERED', type='INTEGER', value=0)]
+        report, result = self.prepare([('MAIN', source), ('CHILD', child)], variables=values)
+        self.assertIn('condition-source', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'completed', result['error'])
+
+    def test_file_selector_helper_keeps_correlated_case_branches(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR supplied,result,unused:INTEGER cursor:REAL bank:ARRAY[1] OF FILE ready:BOOLEAN
+ROUTINE slot_for(arg:REAL):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor=(supplied AND 255)/256.0+1.0
+  ready=NOT UNINIT(bank[slot_for(cursor)])
+  PAUSE
+  IF ready THEN READ bank[slot_for(cursor)](result) ELSE result=unused ENDIF
+  CLOSE FILE bank[1]
+END CHILD
+"""
+        lib = """PROGRAM LIB
+ROUTINE slot_for(arg:REAL):INTEGER
+BEGIN
+  SELECT arg OF
+    CASE(1.5): RETURN 1
+    CASE(arg): RETURN 1
+    CASE(1.0): RETURN 2
+  ENDSELECT
+END slot_for
+BEGIN END LIB
+"""
+        for supplied in (0, 128, 255):
+            with self.subTest(supplied=supplied):
+                values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child), ('LIB', lib)],
+                                              variables=values, files={'data': {'hex': '29000000'}})
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 41)
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

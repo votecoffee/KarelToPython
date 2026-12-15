@@ -20,6 +20,34 @@ class RealLabelRange:
     bounds: tuple[float, float]
 
 
+def integer_affine_projection(expression, resolve_name, tick):
+    """Find one integral source plus literal additions and subtractions."""
+    pending = [(expression, 1)]
+    source = None
+    direction, offset = 1, 0
+    while pending:
+        tick()
+        node, sign = pending.pop()
+        kind, value = node['kind'], node['value']
+        if kind == 'group':
+            pending.append((node['args'][0], sign))
+        elif kind == 'unary' and value in ('+', '-'):
+            pending.append((node['args'][0], sign if value == '+' else -sign))
+        elif kind == 'binary' and value in ('+', '-'):
+            left, right = node['args']
+            pending.extend(((left, sign), (right, sign if value == '+' else -sign)))
+        elif kind == 'literal' and type(value) is int:
+            offset += sign * value
+        elif kind == 'name' and source is None:
+            source = resolve_name(node)
+            if source is None:
+                return None
+            direction = sign
+        else:
+            return None
+    return (source, direction, offset) if source is not None else None
+
+
 def project_integer_labels(bounds, selectors):
     """Represent every match to a finite selector set plus one common miss."""
     lower, upper = bounds

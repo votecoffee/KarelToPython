@@ -1381,6 +1381,12 @@ arguments retain the values observed at evaluation.
 Scalar routines can also return query results through local forwarding routines
 after a pause. The caller retains earlier operands and receives the checked
 return value when the routine completes.
+Checked read-only scalar helpers used in subscripts or wait preparation
+apply the same first-match rules to their parameters and locals. Equivalent
+numeric labels and same-cell integer offsets rule out impossible arms. If
+several arms are feasible, analysis continues when their checked return
+facts agree or, when they fall through, their local scalar state agrees.
+Discovery checks every label before using the selected arm.
 A `SELECT` with a known scalar value can retain that value and its first match
 across a pausing `CASE` label. FILE queries in a label can pause during index
 evaluation. Later labels still run in source order before the selected arm.

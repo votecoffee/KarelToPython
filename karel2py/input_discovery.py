@@ -65,7 +65,7 @@ from .queue_operations import (
     QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
 )
 from .input_robot_tables import RobotTableFacts
-from .input_select_cases import RealLabelRange, SelectPath, project_integer_labels, select_paths
+from .input_select_cases import RealLabelRange, SelectPath, integer_affine_projection, project_integer_labels, select_paths
 from .input_robot_transfers import inspect_robot_variable, transfer_robot_variable
 from .input_robot_values import (
     CONFIG_TEXT_CONVERSIONS, GEOMETRY_FUNCTIONS, POSE_CONSTRUCTORS, ROBOT_CONVERSIONS, ROBOT_RANGE_QUERIES,
@@ -6300,7 +6300,8 @@ class _Analyzer(TeachDiscovery):
                 # All operands were just evaluated as read-only private expressions.
                 location, projection = self.task_select_source_projection(step['args'][0], flow)
             selector_key = self.task_numeric_select_source_key(location, projection)
-            indices, fallback_arm = self.task_distinct_select_label_indices(labels, checked, selector_key, flow)
+            indices, fallback_arm = self.task_distinct_select_label_indices(
+                labels, checked, selector_key, lambda label: self.task_numeric_select_expression_key(label, flow))
             labels = tuple(labels[index] for index in indices)
             values = tuple(values[index] for index in indices)
             checked = tuple(checked[index] for index in indices)
@@ -6328,15 +6329,14 @@ class _Analyzer(TeachDiscovery):
                 (body, _), = frames
                 yield body, branch, inputs
 
-    def task_distinct_select_label_indices(self, labels, checked, selector_key, flow):
+    def task_distinct_select_label_indices(self, labels, checked, selector_key, source_key):
         # Dispatch only the first comparison to each stable source. Operands
         # have already been evaluated, including those past a guaranteed match.
         distinct = []
         compared = set()
         for index, (label, (arm, _)) in enumerate(zip(labels, checked, strict=True)):
             self.tick()
-            location, projection = self.task_select_source_projection(label, flow)
-            key = self.task_numeric_select_source_key(location, projection)
+            key = source_key(label)
             if key is not None:
                 if key == selector_key:
                     return distinct, arm
@@ -6349,22 +6349,29 @@ class _Analyzer(TeachDiscovery):
     def task_shared_integer_select_paths(self, location, projection, labels, values, checked, flow):
         if location is None or location.spec[0] not in INTEGRAL_TYPES:
             return None
+        selector_key = self.task_numeric_select_source_key(location, projection)
+        if selector_key is None:
+            return None
         fact = with_integer_storage_bounds(self.storage_read_fact(location, flow, True))
+        return self.task_affine_integer_select_paths(
+            fact, selector_key, labels, values, checked, lambda label: self.task_numeric_select_expression_key(label, flow))
+
+    def task_affine_integer_select_paths(self, fact, selector_key, labels, values, checked, source_key):
         bounds = integer_value_bounds(fact)
         if bounds is None:
             return None
-        direction, offset = projection or (1, 0)
+        selector_source, (direction, offset) = selector_key
         equalities = []
         shared_label = False
         default_arm = None
         for label, value, (arm, _) in zip(labels, values, checked, strict=True):
             self.tick()
             if value.constant is UNKNOWN:
-                source, label_projection = self.task_select_source_projection(label, flow)
-                if (source is None or source.key != location.key or value.spec is None
+                key = source_key(label)
+                if (key is None or key[0] != selector_source or value.spec is None
                         or value.spec[0] not in INTEGRAL_TYPES):
                     return None
-                label_direction, label_offset = label_projection or (1, 0)
+                label_direction, label_offset = key[1]
                 shared_label = True
             else:
                 constant = value.constant
@@ -8027,14 +8034,12 @@ class _Analyzer(TeachDiscovery):
                 bindings[local] = self.keep_guard_index_source(value, converted)
                 continue
             if kind == 'select':
-                labels = (self.task_guard_index_value(label, bindings, calls)
-                          for _, label in select_case_labels(statement))
-                branch = self.checked_task_select_body(statement, value, labels)
+                result = self.task_guard_select(statement, value, routine, bindings, calls)
             else:
                 if type(value.constant) is not bool:
                     raise _TaskOrderUnknown()
                 branch = statement['body'] if value.constant else statement['alternate']
-            result = self.task_guard_routine_body(branch, routine, bindings, calls)
+                result = self.task_guard_routine_body(branch, routine, bindings, calls)
             if result is not None:
                 return result
         return None
@@ -8114,17 +8119,88 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
         return self.task_select_label_choices(fact, label, selected=selected, category=category)
 
-    def checked_task_select_body(self, node, value, label_values):
-        labels = self.checked_task_select_labels(node, value, label_values)
-        arms = {path.arm for path in self.task_select_paths(node, value, labels, excluded_strings=frozenset())}
-        if len(arms) != 1:
+    def task_guard_select_source_key(self, expression, bindings):
+        def integral_name(node):
+            name = node['value']
+            value = bindings.get(name)
+            if value is not None and (type(value.constant) is int or value.spec and value.spec[0] in INTEGRAL_TYPES):
+                return name
+            return None
+
+        while expression['kind'] == 'group':
+            expression = expression['args'][0]
+        if expression['kind'] == 'name':
+            name = expression['value']
+            value = bindings.get(name)
+            if value is not None and (type(value.constant) in (int, float)
+                                      or value.spec and value.spec[0] in ('REAL', *INTEGRAL_TYPES)):
+                return name, (1, 0)
+            return None
+        projection = integer_affine_projection(expression, integral_name, self.tick)
+        if projection is None:
+            return None
+        name, direction, offset = projection
+        return name, (direction, offset)
+
+    def task_guard_select(self, node, value, routine, bindings, calls):
+        sources = tuple(label for _, label in select_case_labels(node))
+        values = tuple(self.task_guard_index_value(label, bindings, calls) for label in sources)
+        checked = self.checked_task_select_labels(node, value, iter(values))
+
+        def source_key(source):
+            return self.task_guard_select_source_key(source, bindings)
+
+        selector_key = source_key(node['args'][0])
+        indices, fallback = self.task_distinct_select_label_indices(sources, checked, selector_key, source_key)
+        labels = tuple(checked[index] for index in indices)
+        affine = None
+        if selector_key is not None and value.spec and value.spec[0] in INTEGRAL_TYPES:
+            fact = bindings[selector_key[0]]
+            affine = self.task_affine_integer_select_paths(fact, selector_key, tuple(sources[index] for index in indices),
+                                                           tuple(values[index] for index in indices), labels, source_key)
+        if affine is None:
+            paths = self.task_select_paths(node, value, labels, excluded_strings=frozenset())
+        else:
+            paths, default_arm = affine
+            if default_arm is not None:
+                fallback = default_arm
+        arms = tuple(dict.fromkeys(path.arm if path.arm is not None else fallback for path in paths))
+        if not arms or len(arms) > MAX_SERVICE_CASES or None in arms and not node['has_else']:
             raise _TaskOrderUnknown()
-        arm, = arms
-        if arm is not None:
-            return node['args'][1][arm][2]
-        if not node['has_else']:
-            raise _TaskOrderUnknown()
-        return node['alternate']
+        bodies = tuple(node['alternate'] if arm is None else node['args'][1][arm][2] for arm in arms)
+        if len(bodies) == 1:
+            return self.task_guard_routine_body(bodies[0], routine, bindings, calls)
+        return self.task_guard_select_join(bodies, routine, bindings, calls)
+
+    def task_guard_select_join(self, bodies, routine, bindings, calls):
+        # These arms execute only checked expressions and write only local bindings.
+        first = bindings.copy()
+        result = self.task_guard_routine_body(bodies[0], routine, first, calls)
+        for body in bodies[1:]:
+            candidate = bindings.copy()
+            returned = self.task_guard_routine_body(body, routine, candidate, calls)
+            if not self.same_guard_scalar_fact(result, returned):
+                raise _TaskOrderUnknown()
+            if result is None and (first.keys() != candidate.keys() or any(
+                    not self.same_guard_scalar_fact(first[name], candidate[name]) for name in first)):
+                raise _TaskOrderUnknown()
+        if result is None:
+            bindings.clear()
+            bindings.update(first)
+        return result
+
+    @staticmethod
+    def same_guard_scalar_fact(left, right):
+        if left is right:
+            return True
+        if left is None or left != right:
+            return False
+        left_values = (left.constant, *left.scalar_choices)
+        right_values = (right.constant, *right.scalar_choices)
+        for first, second in zip(left_values, right_values, strict=True):
+            if type(first) is not type(second) or type(first) is float and first.hex() != second.hex():
+                return False
+        return True
 
     def task_guard_read(self, test, flow, required, addresses):
         # Resolve storage only for operands that short-circuit evaluation reaches.
@@ -11370,6 +11446,10 @@ class _Analyzer(TeachDiscovery):
             return None
         return location.key, projection or (1, 0)
 
+    def task_numeric_select_expression_key(self, expression, flow):
+        location, projection = self.task_select_source_projection(expression, flow)
+        return self.task_numeric_select_source_key(location, projection)
+
     def task_child_wide_select_arms(self, node, scope, flow):
         location, _ = self.task_select_source_projection(node['args'][0], flow)
         if (location is None or location.spec[0] not in INTEGRAL_TYPES
@@ -11452,7 +11532,8 @@ class _Analyzer(TeachDiscovery):
         if refine:
             sources = tuple(label for _, label in select_case_labels(node))
             selector_key = self.task_numeric_select_source_key(location, projection)
-            indices, fallback_arm = self.task_distinct_select_label_indices(sources, labels, selector_key, flow)
+            indices, fallback_arm = self.task_distinct_select_label_indices(
+                sources, labels, selector_key, lambda label: self.task_numeric_select_expression_key(label, flow))
             labels = tuple(labels[index] for index in indices)
         arms = self.task_select_arms(node, labels, states, location=location, refine=refine, snapshot=snapshot,
                                      projection=projection, fallback_arm=fallback_arm)
@@ -11827,31 +11908,11 @@ class _Analyzer(TeachDiscovery):
         return replace(path, choices=choices, interval=interval)
 
     def task_integer_select_projection(self, expression, flow):
-        # Invert checked addition or subtraction of integer literals around one stable cell.
-        pending = [(expression, 1)]
-        source = None
-        direction, offset = 1, 0
-        while pending:
-            self.tick()
-            node, sign = pending.pop()
-            kind, value = node['kind'], node['value']
-            if kind == 'group':
-                pending.append((node['args'][0], sign))
-            elif kind == 'unary' and value in ('+', '-'):
-                pending.append((node['args'][0], sign if value == '+' else -sign))
-            elif kind == 'binary' and value in ('+', '-'):
-                left, right = node['args']
-                pending.extend(((left, sign), (right, sign if value == '+' else -sign)))
-            elif kind == 'literal' and type(value) is int:
-                offset += sign * value
-            elif kind == 'name' and source is None:
-                source = self.task_select_location(node, flow)
-                if source is None or source.spec[0] not in INTEGRAL_TYPES:
-                    return None
-                direction = sign
-            else:
-                return None
-        return (source, direction, offset) if source is not None else None
+        def integral_name(node):
+            source = self.task_select_location(node, flow)
+            return source if source is not None and source.spec[0] in INTEGRAL_TYPES else None
+
+        return integer_affine_projection(expression, integral_name, self.tick)
 
     @staticmethod
     def advance_task_case(selection, matched):
