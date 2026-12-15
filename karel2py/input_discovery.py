@@ -11351,7 +11351,11 @@ class _Analyzer(TeachDiscovery):
                 if name == 'UNINIT' and len(args) == 1 else None
             )
             if uninit_schema == ['QUEUE_TYPE']:
-                self.start_task_selection(blocks, flow, args[0], _TaskQueueUninit(consumer))
+                query = _TaskQueueUninit(consumer)
+                if self.selects_routine_result(args[0]):
+                    self.start_task_collection_value(blocks, flow, scope, args[0], query)
+                else:
+                    self.start_task_selection(blocks, flow, args[0], query)
                 return None
             if uninit_schema and uninit_schema[0] in DATA_UNINIT_TYPES:
                 target = args[0]
