@@ -1979,9 +1979,11 @@ data accesses and FILE transfers use that shape. The destination can be a
 declared PATH with no saved seed.
 
 A copy preserves missing leaves. Reading an incompletely proven copied
-value later can report a `derived-value` gap. Known rejected layouts or
-bounds produce status 3 or 2 before reading the source records. A known
-conversion failure prevents publication and the success status write.
+value later can report a `derived-value` gap. For a REAL field copied to
+integral storage, discovery needs bounds that fit the converted destination.
+Known rejected layouts or bounds produce status 3 or 2 before reading the
+source records. A known conversion failure prevents publication and the
+success status write.
 Unknown bounds, unproved destination references, and unavailable model
 results leave the destination effect unresolved.
 

@@ -11536,22 +11536,35 @@ class SavedProjectTests(project_run_support.ProjectRunFixture):
                     'IF (s=0) AND (PATH_LEN(target)=1) THEN WRITE(target,CR) ELSE WRITE(unused) ENDIF',
             types+' VAR target:dst_t s,unused:INTEGER', 'ROUTINE build:src_t FROM LIB',
         )
-        lib = self.module(
-            'LIB', declarations=types+' VAR amount_input:REAL',
-            routines='ROUTINE build:src_t VAR local_path:src_t s:INTEGER '
-                     'BEGIN INSERT_NODE(local_path,1,s) local_path[1].amount=amount_input '
-                     'RETURN local_path END build',
-        )
-        report = self.create(main, lib, discover=True)['inputs']['template']['discovery']
-        self.assertTrue(report['complete'], report['unresolved'])
-        candidate, = report['inputs']
-        self.assertEqual((candidate['program'], candidate['path'], candidate['type']),
-                         ('LIB', 'AMOUNT_INPUT', ['REAL']))
-        runner.save_input_value(self.document, ('variable', 'LIB', 'AMOUNT_INPUT'), 'REAL', '12.75',
-                                expected=self.document.read_bytes())
-        result = runner.run_document(self.document)['results']
-        self.assertEqual(result['status'], 'completed', result['error'])
-        self.assertEqual(result['text_output'], ' 12\n')
+        for mode, assignment, supplied, expected in (
+            ('bounded', 'IF amount_input>0.0 THEN local_path[1].amount=12.75 '
+             'ELSE local_path[1].amount=-12.75 ENDIF', '12.75', ' 12\n'),
+            ('unbounded', 'local_path[1].amount=amount_input', '2147483648.0', None),
+        ):
+            with self.subTest(mode=mode):
+                lib = self.module(
+                    'LIB', declarations=types+' VAR amount_input:REAL',
+                    routines='ROUTINE build:src_t VAR local_path:src_t s:INTEGER '
+                             f'BEGIN INSERT_NODE(local_path,1,s) {assignment} RETURN local_path END build',
+                )
+                document = self.folder/f'copy-{mode}.run.json'
+                prepared = create_project_document((main, lib), document, entry='main', discover=True)
+                report = prepared['inputs']['template']['discovery']
+                candidate, = report['inputs']
+                self.assertEqual((candidate['program'], candidate['path'], candidate['type']),
+                                 ('LIB', 'AMOUNT_INPUT', ['REAL']))
+                runner.save_input_value(document, ('variable', 'LIB', 'AMOUNT_INPUT'), 'REAL', supplied,
+                                        expected=document.read_bytes())
+                result = runner.run_document(document)['results']
+                if expected is None:
+                    self.assertFalse(report['complete'])
+                    self.assertEqual([item['code'] for item in report['unresolved']], ['derived-value'])
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('INTEGER overflow', result['error']['message'])
+                else:
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['text_output'], expected)
 
     def test_linked_variable_array_prefix_roundtrip_preserves_the_foreign_tail(self):
         main = self.module(
