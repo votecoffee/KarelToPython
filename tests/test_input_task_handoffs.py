@@ -8637,6 +8637,101 @@ END LIB
                     if mode == 'function':
                         self.assertEqual(actual['TOTAL'], 119 if outcome == 1 else 121)
 
+    def test_file_query_returns_through_linked_and_forwarding_routines(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  {more}
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[2,2] OF FILE cursor:REAL supplied,bias,score,outcome,unused:INTEGER
+ROUTINE tally(handles:ARRAY[*,*] OF FILE; row:REAL; amount:INTEGER):INTEGER FROM LIB
+ROUTINE opened(handles:ARRAY[*,*] OF FILE; row:REAL; amount:INTEGER):BOOLEAN FROM LIB
+ROUTINE score_now:INTEGER
+BEGIN
+  RETURN tally(bank,cursor,bias)
+END score_now
+ROUTINE ready:BOOLEAN
+BEGIN
+  RETURN opened(bank,cursor,bias)
+END ready
+BEGIN
+  cursor=(supplied AND 255)/256.0+1.5
+  bias=5
+  {setup}
+  {use_result}
+  {close}
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE column_number(row:REAL; amount:INTEGER):INTEGER
+BEGIN
+  row=2.75
+  amount=40
+  PAUSE
+  RETURN 2
+END column_number
+ROUTINE later(amount:INTEGER):INTEGER
+BEGIN
+  amount=90
+  PAUSE
+  RETURN 100
+END later
+ROUTINE tally(handles:ARRAY[*,*] OF FILE; row:REAL; amount:INTEGER):INTEGER
+BEGIN
+  RETURN amount+BYTES_LEFT(handles[TRUNC(row)][column_number(row,amount)])+later(amount)
+END tally
+ROUTINE opened(handles:ARRAY[*,*] OF FILE; row:REAL; amount:INTEGER):BOOLEAN
+BEGIN
+  RETURN NOT UNINIT(handles[TRUNC(row)][column_number(row,amount)])
+END opened
+BEGIN
+END LIB
+"""
+        score = """score={expression}
+  IF score={low} THEN
+    outcome=1
+  ELSE
+    IF score={high} THEN outcome=2 ELSE outcome=unused ENDIF
+  ENDIF"""
+        selection = """SELECT score_now() OF
+    CASE(109): outcome=1
+    CASE(111): outcome=2
+    ELSE: outcome=unused
+  ENDSELECT"""
+        second_only = "OPEN FILE bank[2,2]('RB','second')"
+        close_second = 'CLOSE FILE bank[2,2]'
+        for mode, use_result, scores in (
+            ('assignment', score.format(expression='score_now()', low=109, high=111), (109, 111)),
+            ('expression', score.format(expression='bias+score_now()', low=114, high=116), (114, 116)),
+            ('select', selection, ()),
+            ('condition', 'IF ready() THEN outcome=2 ELSE outcome=1 ENDIF', ()),
+        ):
+            conditional = mode == 'condition'
+            setup = second_only if conditional else "OPEN FILE bank[1,2]('RB','first') " + second_only
+            close = close_second if conditional else 'CLOSE FILE bank[1,2] ' + close_second
+            more = '' if conditional else "WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)"
+            source = child.format(setup=setup, use_result=use_result, close=close)
+            for supplied, outcome in ((64, 1), (192, 2)):
+                with self.subTest(mode=mode, outcome=outcome):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare(
+                        [('MAIN', main.format(more=more)), ('CHILD', source), ('LIB', library)],
+                        variables=values, files={'first': 'ABCD', 'second': 'ABCDEF'},
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    pauses = 1 if conditional else 2
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual(actual['OUTCOME'], outcome)
+                    self.assertEqual(actual['BIAS'], 40 if conditional else 90)
+                    self.assertEqual(actual['CURSOR'], 2.75)
+                    if scores:
+                        self.assertEqual(actual['SCORE'], scores[outcome - 1])
+
     def test_linked_file_argument_keeps_a_rounded_index_through_two_pauses(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

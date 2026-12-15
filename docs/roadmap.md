@@ -363,6 +363,8 @@ rows borrowed by linked routines. Scalar expressions can carry evaluated values
 through query pauses into assignments, conditions, `SELECT`, `WRITE`, and
 scalar calls. A scalar call also preserves live references through its argument
 pauses.
+Linked scalar routines can carry query results through a pause and return them
+through local wrappers to assignments, expressions, and control flow.
 Discovery tracks compatible file effects and cursor alternatives,
 keeps unrelated descriptors across diverging lifecycles, and can recover common
 format settings after closing. FILE array interfaces borrow descriptors.

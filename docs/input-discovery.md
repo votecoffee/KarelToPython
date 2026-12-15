@@ -1353,6 +1353,9 @@ Previously evaluated operands retain their values during pauses, and Boolean
 operators still skip a right operand when short-circuiting applies. In scalar
 calls, captured reference arguments still point to live storage while value
 arguments retain the values observed at evaluation.
+Scalar routines can also return query results through local forwarding routines
+after a pause. The caller retains earlier operands and receives the checked
+return value when the routine completes.
 A linked call keeps borrowed FILE cells or rows and evaluated scalar arguments
 through later pauses.
 Selectors that can have side effects continue through staged evaluation in

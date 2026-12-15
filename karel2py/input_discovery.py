@@ -9477,7 +9477,7 @@ class _Analyzer(TeachDiscovery):
 
     def resumable_task_operand(self, consumer, *, result_spec=None):
         result_kind = result_spec[0] if result_spec else None
-        if (isinstance(consumer, _TaskExpression) and (result_kind is None or result_kind in SCALARS)
+        if ((result_kind in SCALARS or result_kind is None and isinstance(consumer, _TaskExpression))
                 and self.resumable_scalar_result(consumer)):
             return True
         while isinstance(consumer, _TaskExpression):
@@ -9566,7 +9566,7 @@ class _Analyzer(TeachDiscovery):
             passing = consumer.call['passing']
             return (consumer.scalar_interface and index < len(passing) and passing[index] == 'value'
                     and self.resumable_task_arguments(consumer))
-        return isinstance(consumer, dict) and consumer['kind'] in ('if', 'select')
+        return isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')
 
     @staticmethod
     def resumable_task_arguments(arguments):
