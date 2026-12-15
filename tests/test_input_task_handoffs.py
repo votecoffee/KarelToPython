@@ -9240,6 +9240,70 @@ END MAIN
                     self.assertEqual((actual['CHOSEN'], actual['WANTED'], actual['BEFORE'], actual['AFTER']),
                                      (chosen, 2, 21, 42))
 
+    def test_varying_selector_and_bounded_case_labels_prepare_pause_wait(self):
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+  SET_VAR(entry,'MAIN','published',42,s)
+  PAUSE
+END CHILD
+"""
+        finite = """SELECT (pick AND 1)+5 OF
+    CASE(source+1):
+      IF (source>=4) AND (source<=5) THEN wanted=2 chosen=1 ELSE wanted=unused ENDIF
+    CASE(5):
+      IF source<>4 THEN wanted=2 chosen=2 ELSE wanted=unused ENDIF
+    ELSE:
+      IF source<>5 THEN wanted=2 chosen=3 ELSE wanted=unused ENDIF
+  ENDSELECT"""
+        shared = """SELECT source+1 OF
+    CASE(source+2): wanted=unused
+    CASE(12-source): wanted=unused
+    CASE(11-source): wanted=source-3 chosen=1
+    CASE(8): wanted=source-5 chosen=2
+    CASE(source+1):
+      IF (source<>5) AND (source<>7) THEN wanted=2 chosen=3 ELSE wanted=unused ENDIF
+    CASE(source-1): wanted=unused
+    ELSE: wanted=unused
+  ENDSELECT"""
+        cases = (
+            ('finite-selector', finite, ((0, 0, 1), (1, 1, 1), (1, 0, 2), (0, 1, 3))),
+            ('shared-source', shared, ((1, 0, 1), (3, 0, 2), (1023, 0, 3))),
+        )
+        for mode, select, scenarios in cases:
+            main = f"""PROGRAM MAIN
+VAR supplied,pick,source,chosen,wanted,published,before,after,unused,bad,s:INTEGER
+BEGIN
+  source=(supplied AND 1023)+4
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {select}
+  WAIT FOR PAUSE PROGRAM[wanted]
+  before=published
+  CONT_TASK('CHILD',s)
+  {select}
+  WAIT FOR PAUSE PROGRAM[wanted]
+  after=published
+  IF (before<>21) OR (after<>42) THEN bad=unused ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+            for supplied, pick, chosen in scenarios:
+                with self.subTest(mode=mode, supplied=supplied, pick=pick):
+                    values = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    inputs = [('variable', 'MAIN', 'SUPPLIED', 'required')]
+                    if mode == 'finite-selector':
+                        values.append(dict(program='MAIN', path='PICK', type='INTEGER', value=pick))
+                        inputs.append(('variable', 'MAIN', 'PICK', 'required'))
+                    report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=values)
+                    self.assert_inputs(report, inputs)
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['MAIN']['values']
+                    self.assertEqual((actual['CHOSEN'], actual['WANTED'], actual['BEFORE'], actual['AFTER']),
+                                     (chosen, 2, 21, 42))
+
     def test_unbounded_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

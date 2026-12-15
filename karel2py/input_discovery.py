@@ -6272,26 +6272,108 @@ class _Analyzer(TeachDiscovery):
         for remaining, candidate, observed in paths:
             value, *label_values = (*captured, *remaining)
             if selecting:
-                checked_labels = self.checked_task_select_labels(step, value, iter(label_values))
-                location, projection = None, None
-                if not captured and value.constant is UNKNOWN:
-                    # These operands were just evaluated as read-only private expressions.
-                    location, projection = self.task_select_source_projection(step['args'][0], candidate)
-                label_paths = ((checked_labels, candidate),)
-                if not captured:
-                    label_paths = self.task_handoff_select_label_paths(
-                        value.constant, labels, label_values, checked_labels, candidate)
-                for branch_labels, selected in label_paths:
-                    arms = self.task_select_arms(step, branch_labels, ((value, selected, observed),),
-                                                 location=location, projection=projection, refine=not captured)
-                    for frames, branch, inputs in arms:
-                        (body, _), = frames
-                        yield body, branch, inputs
+                yield from self.task_handoff_select_arms(
+                    step, value, labels, label_values, candidate, observed, captured=bool(captured))
             else:
                 if type(value.constant) is not bool:
                     raise _TaskOrderUnknown()
                 body = step['body'] if value.constant else step['alternate']
                 yield body, candidate, observed
+
+    def task_handoff_select_arms(self, step, value, labels, values, flow, observed, *, captured):
+        checked = self.checked_task_select_labels(step, value, iter(values))
+        location, projection = None, None
+        paths = ((value, checked, flow),)
+        if not captured:
+            if value.constant is UNKNOWN:
+                # All operands were just evaluated as read-only private expressions.
+                location, projection = self.task_select_source_projection(step['args'][0], flow)
+                shared = self.task_handoff_shared_select_paths(location, projection, labels, values, checked, flow)
+                if shared is not None:
+                    source_paths, default_arm = shared
+                    for path in source_paths:
+                        arm = path.arm if path.arm is not None else default_arm
+                        if arm is None and not step['has_else']:
+                            raise _TaskOrderUnknown()
+                        branch = flow.copy()
+                        self.refine_task_select_value(branch, location, path)
+                        body = step['alternate'] if arm is None else step['args'][1][arm][2]
+                        yield body, branch, observed
+                    return
+            paths = self.task_handoff_select_value_paths(value, location, projection, labels, values, checked, flow)
+        for selected, branch_labels, candidate in paths:
+            arms = self.task_select_arms(step, branch_labels, ((selected, candidate, observed),),
+                                         location=location, projection=projection, refine=not captured)
+            for frames, branch, inputs in arms:
+                (body, _), = frames
+                yield body, branch, inputs
+
+    def task_handoff_shared_select_paths(self, location, projection, labels, values, checked, flow):
+        if location is None or location.spec[0] not in INTEGRAL_TYPES:
+            return None
+        fact = self.storage_read_fact(location, flow, True)
+        bounds = integer_value_bounds(fact)
+        if bounds is None:
+            return None
+        direction, offset = projection or (1, 0)
+        equalities = []
+        shared_label = False
+        default_arm = None
+        for label, value, (arm, _) in zip(labels, values, checked, strict=True):
+            self.tick()
+            if value.constant is UNKNOWN:
+                source, label_projection = self.task_select_source_projection(label, flow)
+                if (source is None or source.key != location.key or value.spec is None
+                        or value.spec[0] not in INTEGRAL_TYPES):
+                    return None
+                label_direction, label_offset = label_projection or (1, 0)
+                shared_label = True
+            else:
+                constant = value.constant
+                if type(constant) is float and not constant.is_integer():
+                    continue
+                label_direction, label_offset = 0, int(constant)
+
+            # Solve equality in source coordinates, so earlier misses also constrain later labels.
+            difference = direction - label_direction
+            delta = label_offset - offset
+            if difference == 0:
+                if delta == 0:
+                    default_arm = arm
+                    break
+            elif delta % difference == 0:
+                equalities.append((arm, (delta // difference,)))
+        if not shared_label:
+            return None
+        return select_paths(equalities, choices=scalar_options(fact), bounds=bounds, tick=self.tick), default_arm
+
+    def task_handoff_select_value_paths(self, value, location, projection, labels, values, checked, flow):
+        if value.constant is not UNKNOWN:
+            for branch_labels, branch in self.task_handoff_select_label_paths(
+                    value.constant, labels, values, checked, flow):
+                yield value, branch_labels, branch
+            return
+        kind = self.task_select_kind(value)
+        if kind in INTEGRAL_TYPES and any(label.constant is UNKNOWN for label in values):
+            choices = self.bounded_task_select_choices(value, kind)
+            if choices:
+                paths = self.task_handoff_finite_select_paths(value, choices, location, projection,
+                                                               labels, values, checked, flow)
+                refined = tuple(islice(paths, MAX_SERVICE_CASES + 1))
+                if len(refined) <= MAX_SERVICE_CASES:
+                    yield from refined
+                    return
+        yield value, checked, flow
+
+    def task_handoff_finite_select_paths(self, value, choices, location, projection, labels, values, checked, flow):
+        for choice in choices:
+            self.tick()
+            selected = replace(value, constant=choice, scalar_choices=())
+            branch = flow.copy()
+            self.refine_task_select_value(branch, location, SelectPath(None, (choice,)), projection=projection)
+            for branch_labels, candidate in self.task_handoff_select_label_paths(
+                    choice, labels, values, checked, branch):
+                yield selected, branch_labels, candidate
 
     def task_handoff_select_label_paths(self, selector, labels, values, checked, flow):
         if type(selector) not in (int, float):
