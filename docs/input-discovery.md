@@ -1356,6 +1356,9 @@ arguments retain the values observed at evaluation.
 Scalar routines can also return query results through local forwarding routines
 after a pause. The caller retains earlier operands and receives the checked
 return value when the routine completes.
+A `SELECT` with a known scalar value can retain that value and its first match
+across a pausing `CASE` label. FILE queries in a label can pause during index
+evaluation. Later labels still run in source order before the selected arm.
 A linked call keeps borrowed FILE cells or rows and evaluated scalar arguments
 through later pauses.
 Selectors that can have side effects continue through staged evaluation in

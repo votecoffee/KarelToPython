@@ -9457,7 +9457,8 @@ class _Analyzer(TeachDiscovery):
         for block in blocks:
             if isinstance(block, (tuple, TaskLoopFrame, TaskUsingFrame, _TaskWrite, _TaskServiceCall, _TaskPathService)):
                 continue
-            if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection, _TaskFile, _TaskArguments))
+            if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection,
+                                   _TaskFile, _TaskArguments, _TaskSelect))
                     and self.resumable_task_operand(block)):
                 continue
             if isinstance(block, _TaskRead):
@@ -9477,7 +9478,7 @@ class _Analyzer(TeachDiscovery):
 
     def resumable_task_operand(self, consumer, *, result_spec=None):
         result_kind = result_spec[0] if result_spec else None
-        if ((result_kind in SCALARS or result_kind is None and isinstance(consumer, _TaskExpression))
+        if ((result_kind in SCALARS or result_kind is None and isinstance(consumer, (_TaskExpression, _TaskSelect)))
                 and self.resumable_scalar_result(consumer)):
             return True
         while isinstance(consumer, _TaskExpression):
@@ -9566,6 +9567,12 @@ class _Analyzer(TeachDiscovery):
             passing = consumer.call['passing']
             return (consumer.scalar_interface and index < len(passing) and passing[index] == 'value'
                     and self.resumable_task_arguments(consumer))
+        if isinstance(consumer, _TaskSelect):
+            # Keep the captured selector and previous matches while later
+            # labels run. This path does not need to refine live storage.
+            selected = consumer.selected
+            return (consumer.source_capture is None and selected.complete and not selected.uninitialized
+                    and type(selected.constant) in (bool, int, float, str))
         return isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')
 
     @staticmethod

@@ -8637,6 +8637,84 @@ END LIB
                     if mode == 'function':
                         self.assertEqual(actual['TOTAL'], 119 if outcome == 1 else 121)
 
+    def test_file_queries_keep_select_value_and_first_match_through_label_pauses(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[2,2] OF FILE cursor:REAL supplied,visits,outcome,s,unused:INTEGER
+ROUTINE column_number:INTEGER
+BEGIN
+  visits=visits*10+1
+  cursor=2.75
+  PAUSE
+  RETURN 2
+END column_number
+ROUTINE next_label:INTEGER
+BEGIN
+  visits=visits*10+2
+  cursor=1.75
+  {effect}
+  PAUSE
+  RETURN {label}
+END next_label
+BEGIN
+  cursor=(supplied AND 255)/256.0+1.5
+  visits=0
+  {setup}
+  {body}
+  {cleanup}
+END CHILD
+"""
+        selector = """SELECT BYTES_LEFT(bank[TRUNC(cursor)][column_number()]) OF
+    CASE(4): outcome=1
+    CASE(next_label(),4): outcome=2
+    ELSE: outcome=unused
+  ENDSELECT"""
+        label = """SELECT 6 OF
+    CASE(4): outcome=unused
+    CASE(BYTES_LEFT(bank[TRUNC(cursor)][column_number()])+next_label()): outcome=2
+    CASE(6): outcome=1
+    ELSE: outcome=unused
+  ENDSELECT"""
+        boolean_label = """SELECT TRUE OF
+    CASE(NOT UNINIT(bank[TRUNC(cursor)][column_number()])): outcome=2
+    CASE(next_label()=0): outcome=1
+    ELSE: outcome=unused
+  ENDSELECT"""
+        for mode, body, label_value in (('selector', selector, 6), ('label', label, 0), ('boolean', boolean_label, 0)):
+            setup = "OPEN FILE bank[2,2]('RB','second')"
+            if mode == 'boolean':
+                effect, cleanup = 'CLOSE FILE bank[2,2]', ''
+            else:
+                setup = "OPEN FILE bank[1,2]('RB','first') " + setup
+                effect = 'SET_FILE_POS(bank[1,2],3,s) SET_FILE_POS(bank[2,2],5,s)'
+                cleanup = 'CLOSE FILE bank[1,2] CLOSE FILE bank[2,2]'
+            source = child.format(body=body, label=label_value, setup=setup, effect=effect, cleanup=cleanup)
+            for supplied, outcome in ((64, 1), (192, 2)):
+                with self.subTest(mode=mode, outcome=outcome):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare(
+                        [('MAIN', main), ('CHILD', source)],
+                        variables=values, files={'first': 'ABCD', 'second': 'ABCDEF'},
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual(actual['OUTCOME'], outcome)
+                    self.assertEqual(actual['VISITS'], 12)
+                    self.assertEqual(actual['CURSOR'], 1.75)
+                    if mode == 'boolean':
+                        self.assertFalse(actual['BANK'][1][1]['open'])
+                    else:
+                        self.assertEqual((actual['BANK'][0][1]['position'], actual['BANK'][1][1]['position']), (3, 5))
+
     def test_file_query_returns_through_linked_and_forwarding_routines(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

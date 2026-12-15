@@ -1,7 +1,7 @@
 """KAREL source conversion prototype; no robot connection is created."""
 
 # Fixed UTC release timestamp: YY.MMDD.HHmmss. Never derive it at import time.
-__version__ = "26.1215.171955"
+__version__ = "26.1215.172720"
 
 
 def translate(source, *, filename="<input>", array_shapes=None, mode="pythonic", cooperative=False, includes=None, array_context=None):
