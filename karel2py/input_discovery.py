@@ -65,7 +65,7 @@ from .queue_operations import (
     QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
 )
 from .input_robot_tables import RobotTableFacts
-from .input_select_cases import SelectPath, project_integer_labels, select_paths
+from .input_select_cases import RealLabelRange, SelectPath, project_integer_labels, select_paths
 from .input_robot_transfers import inspect_robot_variable, transfer_robot_variable
 from .input_robot_values import (
     CONFIG_TEXT_CONVERSIONS, GEOMETRY_FUNCTIONS, POSE_CONSTRUCTORS, ROBOT_CONVERSIONS, ROBOT_RANGE_QUERIES,
@@ -231,7 +231,7 @@ class _TaskRepeatCapture:
 
 
 @dataclass(frozen=True)
-class _TaskIntegerSelect:
+class _TaskNumericSelect:
     source: _Location | None
     projection: tuple[int, int] | None
     pending: tuple[SelectPath, ...] = ()
@@ -245,10 +245,10 @@ class _TaskSelect:
     labels: tuple[tuple[int, dict], ...]
     index: int = 0
     match: int | None = None
-    captured_labels: tuple[tuple[int, tuple | range], ...] | None = None
+    captured_labels: tuple[tuple[int, tuple | range | RealLabelRange], ...] | None = None
     source_capture: object | None = None
     pending_label: tuple[tuple[SelectPath, ...], _Location | None] | None = None
-    integer_range: _TaskIntegerSelect | None = None
+    numeric_range: _TaskNumericSelect | None = None
 
 
 @dataclass(frozen=True)
@@ -6362,7 +6362,7 @@ class _Analyzer(TeachDiscovery):
                 yield value, branch_labels, branch
             return
         kind = self.task_select_kind(value)
-        if kind in INTEGRAL_TYPES and any(label.constant is UNKNOWN for label in values):
+        if kind in ('REAL', *INTEGRAL_TYPES) and any(label.constant is UNKNOWN for label in values):
             choices = self.bounded_task_select_choices(value, kind)
             if choices:
                 paths = self.task_handoff_finite_select_paths(value, choices, location, projection,
@@ -6394,8 +6394,10 @@ class _Analyzer(TeachDiscovery):
                     break
                 continue
             source, projection = self.task_select_source_projection(label, flow)
-            if (source is None or source.spec[0] not in INTEGRAL_TYPES or value.spec is None
-                    or value.spec[0] not in INTEGRAL_TYPES):
+            source_kind = source.spec[0] if source is not None else None
+            value_kind = value.spec[0] if value.spec else None
+            if not (source_kind in INTEGRAL_TYPES and value_kind in INTEGRAL_TYPES
+                    or source_kind == value_kind == 'REAL'):
                 yield checked, flow
                 return
             paths = self.task_case_match_paths(value, label, selector=selector, category='NUMERIC', arm=arm)
@@ -6437,11 +6439,12 @@ class _Analyzer(TeachDiscovery):
     def intersect_task_case_source(self, flow, source, path):
         # Several read-only labels can constrain the same cell.
         fact = self.storage_read_fact(source, flow, True)
-        bounds = integer_value_bounds(fact)
+        real = source.spec[0] == 'REAL'
+        bounds = real_value_bounds(fact) if real else integer_value_bounds(fact)
         if bounds is None:
             raise _TaskOrderUnknown()
         lower, upper = bounds
-        current_choices = scalar_options(fact)
+        current_choices = scalar_options(fact, real=real)
         if path.choices:
             choices = tuple(item for item in path.choices
                             if lower <= item <= upper and (not current_choices or item in current_choices))
@@ -6449,7 +6452,8 @@ class _Analyzer(TeachDiscovery):
                 return None
             interval = None
         else:
-            lower, upper = max(lower, path.interval[0]), min(upper, path.interval[1])
+            first, last = path.real_interval if real else path.interval
+            lower, upper = max(lower, first), min(upper, last)
             choices = tuple(item for item in current_choices if lower <= item <= upper)
             if lower > upper or (current_choices and not choices):
                 return None
@@ -7174,7 +7178,7 @@ class _Analyzer(TeachDiscovery):
                     or consumer.selected.constant is UNKNOWN or labels is None or len(labels) != consumer.index):
                 return None
             self.tick(len(labels))
-            if any(len(choices) != 1 for _, choices in labels):
+            if any(isinstance(choices, RealLabelRange) or len(choices) != 1 for _, choices in labels):
                 return None
             captured = (consumer.selected, *(_Value(choices[0]) for _, choices in labels))
             destination = TaskHandoffCaseLabel(consumer.node, captured)
@@ -8075,7 +8079,8 @@ class _Analyzer(TeachDiscovery):
     def checked_task_select_label_choices(self, fact, label, *, selected, category):
         if fact.constant is UNKNOWN and not scalar_options(fact):
             kind = self.task_select_kind(fact)
-            if kind not in INTEGRAL_TYPES or fact.integer_bounds is None:
+            if not (kind in INTEGRAL_TYPES and fact.integer_bounds is not None
+                    or kind == 'REAL' and fact.real_bounds is not None):
                 raise _TaskOrderUnknown()
         return self.task_select_label_choices(fact, label, selected=selected, category=category)
 
@@ -9758,9 +9763,9 @@ class _Analyzer(TeachDiscovery):
             # Keep the captured selector and previous matches while later
             # labels run. This path does not need to refine live storage.
             selected = consumer.selected
-            if consumer.integer_range is not None:
-                return (consumer.integer_range.source is None and not consumer.integer_range.pending
-                        and integer_value_bounds(selected) is not None)
+            if consumer.numeric_range is not None:
+                return (consumer.numeric_range.source is None and not consumer.numeric_range.pending
+                        and real_value_bounds(selected) is not None)
             return (consumer.source_capture is None and selected.complete and not selected.uninitialized
                     and type(selected.constant) in (bool, int, float, str))
         return isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')
@@ -11142,7 +11147,7 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             return select_paths(labels, bounds=bounds, tick=self.tick)
         if kind == 'REAL':
-            return select_paths(labels, real_bounds=real_value_bounds(value))
+            return select_paths(labels, real_bounds=real_value_bounds(value), tick=self.tick)
         return select_paths(labels)
 
     def task_guard_value_cases(self, guard, flow, consumer):
@@ -11357,6 +11362,8 @@ class _Analyzer(TeachDiscovery):
         if path.choices or path.interval is not None:
             choices = tuple(float(item) for item in path.choices) if location.spec == ['REAL'] else path.choices
             self.refine_task_branch_value(flow, location, choices, path.interval)
+        elif location.spec == ['REAL'] and path.real_interval is not None:
+            self.refine_task_branch_value(flow, location, (), path.real_interval)
         elif location.spec[0] == 'STRING' and path.excluded_strings:
             self.refine_task_string_exclusions(flow, location.key, path.excluded_strings)
 
@@ -11457,7 +11464,7 @@ class _Analyzer(TeachDiscovery):
         kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
         known = (value.constant,) if value.constant is not UNKNOWN else scalar_options(value)
-        integer_range = None
+        numeric_range = None
         if not checked_select and value.constant is UNKNOWN:
             if not self.checked_child_segment:
                 raise _TaskOrderUnknown()
@@ -11465,19 +11472,20 @@ class _Analyzer(TeachDiscovery):
             if known:
                 value = replace(value, scalar_choices=known)
             else:
-                bounds = integer_value_bounds(value)
-                if kind not in INTEGRAL_TYPES or value.integer_bounds is None or bounds is None:
+                if not (kind in INTEGRAL_TYPES and value.integer_bounds is not None
+                        or kind == 'REAL' and real_value_bounds(value) is not None):
                     raise _TaskOrderUnknown()
                 source, projection = self.task_select_source_projection(node['args'][0], flow)
-                if source is not None and (source.spec[0] not in INTEGRAL_TYPES
+                source_types = ('REAL',) if kind == 'REAL' else INTEGRAL_TYPES
+                if source is not None and (source.spec[0] not in source_types
                                            or self.shared_named_storage().shares_cell(source.key)):
                     source, projection = None, None
-                integer_range = _TaskIntegerSelect(source, projection)
+                numeric_range = _TaskNumericSelect(source, projection)
         for item in known:
             self.checked_select_value(item, category, node)
         labels = tuple(select_case_labels(node))
         capture = None
-        if value.constant is UNKNOWN and integer_range is None:
+        if value.constant is UNKNOWN and numeric_range is None:
             location = source_cell if source_cell is not None else self.task_select_location(node['args'][0], flow)
             # Bounded cases use the source before the first label. The other
             # checked SELECT path tracks source invalidation on checked writes.
@@ -11486,7 +11494,7 @@ class _Analyzer(TeachDiscovery):
                 capture = object()
                 flow.select_sources[capture] = location
         blocks.append(_TaskSelect(node, value, category, labels, captured_labels=() if checked_select else None,
-                                  source_capture=capture, integer_range=integer_range))
+                                  source_capture=capture, numeric_range=numeric_range))
 
     @staticmethod
     def bounded_task_select_choices(value, kind):
@@ -11516,13 +11524,13 @@ class _Analyzer(TeachDiscovery):
 
     def next_task_case(self, blocks, flow, rules, scope, selection, *, at_boundary):
         self.tick()
-        ranges = selection.integer_range
+        ranges = selection.numeric_range
         if ranges is not None and ranges.pending:
             if not at_boundary:
                 raise _TaskOrderUnknown()
             blocks.pop()
             return self.run_task_paths_to_boundary(
-                blocks, flow, rules, self.task_integer_select_cases(selection, flow))
+                blocks, flow, rules, self.task_numeric_select_cases(selection, flow))
         if (selection.pending_label is not None or ranges is None
                 and selection.captured_labels is None and selection.selected.constant is UNKNOWN):
             if not at_boundary:
@@ -11548,7 +11556,7 @@ class _Analyzer(TeachDiscovery):
         if ranges is not None and ranges.source is not None and (
                 scope is None or not self.task_select_labels_are_read_only(((arm, label),), scope)):
             # The selector stays captured even if a later label replaces its source.
-            selection = replace(selection, integer_range=_TaskIntegerSelect(None, None))
+            selection = replace(selection, numeric_range=_TaskNumericSelect(None, None))
             blocks[-1] = selection
         if scope is not None and selection.category == 'BOOLEAN':
             guard = self.task_guard(label, scope)
@@ -11586,7 +11594,7 @@ class _Analyzer(TeachDiscovery):
         def cases():
             for path in paths:
                 branch = flow.copy()
-                if isinstance(source, _Location) and source.spec[0] in ('STRING', 'BOOLEAN', *INTEGRAL_TYPES):
+                if isinstance(source, _Location) and source.spec[0] in ('STRING', 'BOOLEAN', 'REAL', *INTEGRAL_TYPES):
                     self.refine_task_select_value(branch, source, path, projection=projection)
                 if pending_label is None:
                     selected = replace(selection.selected, constant=path.choices[0], scalar_choices=())
@@ -11619,6 +11627,13 @@ class _Analyzer(TeachDiscovery):
                         self.checked_select_value(bounds[0], category, source)
                         self.checked_select_value(bounds[1], category, source)
                         return range(bounds[0], bounds[1] + 1)
+        if not choices and kind == 'REAL' and real_value_bounds(selected) is not None:
+            bounds = real_value_bounds(value)
+            if bounds is not None:
+                self.tick()
+                for endpoint in bounds:
+                    self.checked_select_value(endpoint, category, source)
+                return (bounds[0],) if bounds[0] == bounds[1] else RealLabelRange(bounds)
         if not choices:
             raise _TaskOrderUnknown()
         self.tick(len(choices))
@@ -11629,8 +11644,8 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         index, label = selection.labels[selection.index]
         # Later labels still run after a match, before entering the selected arm.
-        if selection.integer_range is not None:
-            self.capture_task_integer_case(blocks, flow, selection, value, label, index)
+        if selection.numeric_range is not None:
+            self.capture_task_numeric_case(blocks, flow, selection, value, label, index)
             return
         if selection.captured_labels is not None:
             choices = self.task_select_label_choices(value, label, selected=selection.selected,
@@ -11652,32 +11667,38 @@ class _Analyzer(TeachDiscovery):
             matched = selection.selected.constant == label_value
         blocks[-1] = self.advance_task_case(selection, matched)
 
-    def capture_task_integer_case(self, blocks, flow, selection, value, label, arm):
+    def capture_task_numeric_case(self, blocks, flow, selection, value, label, arm):
         selected = selection.selected
         choices = self.checked_task_select_label_choices(value, label, selected=selected, category=selection.category)
         if selection.match is not None:
             blocks[-1] = self.advance_task_case(selection, False)
             return
-        paths = tuple(islice(self.task_integer_case_paths(selection, value, label, arm, choices, flow),
+        paths = tuple(islice(self.task_numeric_case_paths(selection, value, label, arm, choices, flow),
                              MAX_SERVICE_CASES + 1))
         if not paths or len(paths) > MAX_SERVICE_CASES:
             raise _TaskOrderUnknown()
         if len(paths) == 1:
-            blocks[-1] = self.apply_task_integer_case_path(selection, paths[0], flow)
+            blocks[-1] = self.apply_task_numeric_case_path(selection, paths[0], flow)
         else:
-            blocks[-1] = replace(selection, integer_range=replace(selection.integer_range, pending=paths))
+            blocks[-1] = replace(selection, numeric_range=replace(selection.numeric_range, pending=paths))
 
-    def task_integer_case_paths(self, selection, value, label, arm, choices, flow):
-        ranges = selection.integer_range
+    def task_numeric_case_paths(self, selection, value, label, arm, choices, flow):
+        ranges = selection.numeric_range
         labels = ((arm, choices),)
+        fact = selection.selected
+        if ranges.source is not None:
+            fact = with_integer_storage_bounds(self.storage_read_fact(ranges.source, flow, True))
+        if fact.spec[0] == 'REAL':
+            bounds = real_value_bounds(fact)
+            if bounds is None:
+                raise _TaskOrderUnknown()
+            yield from select_paths(labels, choices=scalar_options(fact, real=True), real_bounds=bounds, tick=self.tick)
+            return
         shared = self.task_shared_integer_select_paths(ranges.source, ranges.projection, (label,), (value,), labels, flow)
         direction, offset = ranges.projection or (1, 0)
         # Convert paths from the common source back to the captured selector.
         forward = direction, -direction * offset
         if shared is None:
-            fact = selection.selected
-            if ranges.source is not None:
-                fact = with_integer_storage_bounds(self.storage_read_fact(ranges.source, flow, True))
             domain = SelectPath(None, scalar_options(fact), integer_value_bounds(fact))
             if domain.interval is None:
                 raise _TaskOrderUnknown()
@@ -11689,24 +11710,26 @@ class _Analyzer(TeachDiscovery):
             selected = self.project_integer_select_path(path, *forward)
             yield replace(selected, arm=selected.arm if selected.arm is not None else default_arm)
 
-    def task_integer_select_cases(self, selection, flow):
-        for path in selection.integer_range.pending:
+    def task_numeric_select_cases(self, selection, flow):
+        for path in selection.numeric_range.pending:
             branch = flow.copy()
-            continued = self.apply_task_integer_case_path(selection, path, branch)
+            continued = self.apply_task_numeric_case_path(selection, path, branch)
             yield (continued,), branch, set()
 
-    def apply_task_integer_case_path(self, selection, path, flow):
-        ranges = selection.integer_range
+    def apply_task_numeric_case_path(self, selection, path, flow):
+        ranges = selection.numeric_range
         self.refine_task_select_value(flow, ranges.source, path, projection=ranges.projection)
         constant = path.choices[0] if path.choices else UNKNOWN
-        selected = replace(selection.selected, constant=constant, scalar_choices=(), integer_bounds=path.interval)
-        continued = replace(selection, selected=selected, integer_range=replace(ranges, pending=()))
+        selected = replace(selection.selected, constant=constant, scalar_choices=(),
+                            integer_bounds=path.interval, real_bounds=path.real_interval)
+        continued = replace(selection, selected=selected, numeric_range=replace(ranges, pending=()))
         return self.advance_task_case(continued, path.arm is not None)
 
     def task_case_match_paths(self, value, label, *, selector, category, arm):
         kind = self.task_select_kind(value)
         choices = self.bounded_task_select_choices(value, kind)
         bounds = None
+        real_bounds = None
         if choices:
             self.tick(len(choices))
             choices = tuple(self.checked_select_value(item, category, label) for item in choices)
@@ -11718,10 +11741,14 @@ class _Analyzer(TeachDiscovery):
             self.tick()
             for endpoint in bounds:
                 self.checked_select_value(endpoint, category, label)
+        elif kind == 'REAL' and (real_bounds := real_value_bounds(value)) is not None:
+            self.tick()
+            for endpoint in real_bounds:
+                self.checked_select_value(endpoint, category, label)
         else:
             raise _TaskOrderUnknown()
         # Partition the label domain by equality to the already captured selector.
-        return tuple(select_paths(((arm, (selector,)),), choices=choices, bounds=bounds))
+        return tuple(select_paths(((arm, (selector,)),), choices=choices, bounds=bounds, real_bounds=real_bounds))
 
     def task_case_source_paths(self, label, paths, flow):
         source = self.task_select_location(label, flow)

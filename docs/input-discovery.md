@@ -130,7 +130,9 @@ the selector before computing its private values. Computed integer selectors
 built from one cell and offsets retain this relationship.
 Caller `CASE` labels can use finite choices, narrowed integer ranges, or
 the declared range of an initialized integral value. The same ranges can
-bound the caller's selector.
+bound the caller's selector. Bounded `REAL` selectors and labels can also
+prepare a common wait. Discovery splits the selector range at possible
+matches and uses adjacent floating-point values to retain the miss ranges.
 When an arm has a single label and all operands are read-only and private,
 a match can also narrow the integer cell behind that label, including a
 label computed from one cell and offsets.
@@ -1394,6 +1396,11 @@ label runs. Later labels still run in order after a match. A checked read
 of `BYTE`, `SHORT`, or `INTEGER` storage can supply its declared range to
 either operand. The range excludes reserved storage values. Computed
 labels without proven bounds still require review.
+The captured selector, a label result, or both can also carry a bounded
+`REAL` range across a pause. Two signed zeros compare as equal in
+`SELECT`; discovery keeps both signs possible for a range narrowed to zero.
+A `REAL` label against an integer selector matches only at integers inside
+the label's range.
 If a `CASE` label has a small set of possible values, discovery branches on
 the captured result when it could change the first match. This also works
 when the value comes from a routine that pauses before returning. For a

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+import math
 
 
 @dataclass(frozen=True)
@@ -10,6 +11,12 @@ class SelectPath:
     choices: tuple = ()
     interval: tuple[int, int] | None = None
     excluded_strings: tuple[str, ...] = ()
+    real_interval: tuple[float, float] | None = None
+
+
+@dataclass(frozen=True)
+class RealLabelRange:
+    bounds: tuple[float, float]
 
 
 def project_integer_labels(bounds, selectors):
@@ -23,6 +30,17 @@ def project_integer_labels(bounds, selectors):
     while miss in matches:
         miss += 1
     return (*sorted(matches), miss)
+
+
+def project_real_labels(bounds, selectors):
+    """Represent every match to a finite selector set plus one common miss."""
+    lower, upper = bounds
+    matches = {item for item in selectors if lower <= item <= upper}
+    miss = lower
+    while miss in matches:
+        miss = math.nextafter(miss, math.inf)
+    choices = tuple(sorted(matches))
+    return (*choices, miss) if miss <= upper else choices
 
 
 def first_match_arms(labels):
@@ -54,18 +72,33 @@ def active_first_match_arms(labels, active, certain):
     return (*arms, None)
 
 
-def integer_range_paths(labels, bounds, tick):
-    """Sweep the clipped label endpoints without enumerating integer values."""
+def numeric_range_paths(labels, bounds, tick, *, real=False):
+    """Sweep the clipped label endpoints without enumerating the selector domain."""
+    def advance(value, step):
+        return math.nextafter(value, math.inf if step > 0 else -math.inf) if real else value + step
+
+    def path(arm, first, last):
+        if real:
+            return SelectPath(arm, real_interval=(first, last))
+        return SelectPath(arm, interval=(first, last))
+
     lower, upper = bounds
     starts, ends = defaultdict(set), defaultdict(set)
     certain = set()
     for index, (_, values) in enumerate(labels):
-        if isinstance(values, range):
+        if isinstance(values, RealLabelRange):
+            first, last = values.bounds
+            singleton = first == last
+            intervals = ((first, last),) if real else ((math.ceil(first), math.floor(last)),)
+        elif isinstance(values, range):
             intervals = ((values.start, values.stop - 1),)
             singleton = values.stop - values.start == 1
         else:
-            intervals = ((int(value), int(value)) for value in values
-                         if lower <= value <= upper and int(value) == value)
+            if real:
+                intervals = ((float(value), float(value)) for value in values if lower <= value <= upper)
+            else:
+                intervals = ((int(value), int(value)) for value in values
+                             if lower <= value <= upper and int(value) == value)
             singleton = len(values) == 1
         if singleton:
             certain.add(index)
@@ -73,12 +106,12 @@ def integer_range_paths(labels, bounds, tick):
             first, last = max(first, lower), min(last, upper)
             if first <= last:
                 starts[first].add(index)
-                ends[last + 1].add(index)
+                ends[advance(last, 1)].add(index)
 
     active = set()
     previous = None
     first = lower
-    points = {lower, upper + 1} | starts.keys() | ends.keys()
+    points = {lower, advance(upper, 1)} | starts.keys() | ends.keys()
     for point in sorted(points)[:-1]:
         active.difference_update(ends.get(point, ()))
         active.update(starts.get(point, ()))
@@ -87,26 +120,38 @@ def integer_range_paths(labels, bounds, tick):
         arms = active_first_match_arms(labels, active, certain)
         if previous is not None and arms != previous:
             for arm in previous:
-                yield SelectPath(arm, interval=(first, point - 1))
+                yield path(arm, first, advance(point, -1))
             first = point
         previous = arms
     for arm in previous:
-        yield SelectPath(arm, interval=(first, upper))
+        yield path(arm, first, upper)
 
 
 def select_paths(labels, *, choices=(), bounds=None, real_bounds=None, string_capacity=None,
                  excluded_strings=frozenset(), string_range=None, tick=None):
     """Partition the selector domain by possible first matches and ELSE ranges."""
-    if bounds is not None and any(isinstance(values, range) for _, values in labels):
-        yield from integer_range_paths(labels, bounds, tick)
-        return
-    first_matches = first_match_arms(labels)
     if choices:
+        projected = []
+        for arm, values in labels:
+            if isinstance(values, RealLabelRange):
+                values = project_real_labels(values.bounds, choices)
+            elif isinstance(values, range):
+                values = project_integer_labels((values.start, values.stop - 1), choices)
+            projected.append((arm, values))
+        first_matches = first_match_arms(projected)
         for value in choices:
             if value not in excluded_strings:
                 for arm in first_matches.get(value, (None,)):
                     yield SelectPath(arm, (value,))
-    elif bounds is not None:
+        return
+    if real_bounds is not None:
+        yield from numeric_range_paths(labels, real_bounds, tick, real=True)
+        return
+    if bounds is not None and any(isinstance(values, (range, RealLabelRange)) for _, values in labels):
+        yield from numeric_range_paths(labels, bounds, tick)
+        return
+    first_matches = first_match_arms(labels)
+    if bounds is not None:
         lower, upper = bounds
         matches = sorted((int(label), arms) for label, arms in first_matches.items()
                          if lower <= label <= upper and int(label) == label)
@@ -118,17 +163,6 @@ def select_paths(labels, *, choices=(), bounds=None, real_bounds=None, string_ca
             lower = value + 1
         if lower <= upper:
             yield SelectPath(None, interval=(lower, upper))
-    elif real_bounds is not None:
-        lower, upper = real_bounds
-        for label, arms in first_matches.items():
-            if lower <= label <= upper:
-                for arm in arms:
-                    yield SelectPath(arm)
-        # A varying REAL range can include an unmatched value. Keep the
-        # original range on that path, since excluding exact values can
-        # fragment a floating-point interval.
-        if lower != upper or lower not in first_matches:
-            yield SelectPath(None)
     else:
         string_labels = []
         for label, arms in first_matches.items():
