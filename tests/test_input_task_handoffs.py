@@ -9765,6 +9765,51 @@ END CHILD
         self.assertEqual((values['NAMES'][1],values['STATES']),(['a.kl','b.kl','tail'],[77,0]))
         self.assertEqual(result['text_output'],' 2')
 
+    def test_file_list_keeps_rounded_row_before_a_pausing_status_selector(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR names:ARRAY[2,2] OF STRING[20] states:ARRAY[2] OF INTEGER
+    supplied,n,outcome,unused:INTEGER cursor:REAL
+ROUTINE status_cell:INTEGER
+BEGIN
+  cursor=2.75
+  PAUSE
+  RETURN 2
+END status_cell
+BEGIN
+  cursor=(supplied AND 255)/256.0+1.5
+  names[1,1]='first'
+  names[2,1]='second'
+  states[1]=77
+  FILE_LIST('jobs/*.kl',0,3,names[TRUNC(cursor)],n,states[status_cell()])
+  IF (n=1) AND (states[1]=77) AND (states[2]=0) AND
+     (((names[1,1]='a.kl') AND (names[2,1]='second')) OR
+      ((names[1,1]='first') AND (names[2,1]='a.kl'))) THEN
+    outcome=0
+  ELSE
+    outcome=unused
+  ENDIF
+END CHILD
+"""
+        for supplied, expected in ((64, ('a.kl', 'second')), (192, ('first', 'a.kl'))):
+            with self.subTest(supplied=supplied):
+                values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare(
+                    [('MAIN', main), ('CHILD', child)], variables=values, files={'jobs/a.kl': '17'},
+                )
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                actual = result['programs']['CHILD']['values']
+                self.assertEqual(tuple(row[0] for row in actual['NAMES']), expected)
+                self.assertEqual(actual['OUTCOME'], 0)
+                self.assertEqual(actual['CURSOR'], 2.75)
+
     def test_file_list_format_four_tracks_size_and_deleted_names_across_pause(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
@@ -10131,6 +10176,122 @@ END CHILD
         data=bytes.fromhex(result['context']['files']['comparison']['hex'])
         self.assertEqual(data,b'{"mode":"ascii","left":"left","right":"right","different_lines":1}|'
                               b'{"line":2,"left":"before","right":"after"}|')
+
+    def test_rounded_compare_file_keeps_its_report_and_count_addresses(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR source:FILE reports:ARRAY[2] OF FILE differences:ARRAY[2] OF INTEGER statuses:ARRAY[1] OF INTEGER
+    supplied,s,first_pos,second_pos,unused:INTEGER cursor:REAL
+ROUTINE last_status:INTEGER
+BEGIN
+  cursor=2.75
+  PAUSE
+  RETURN 1
+END last_status
+BEGIN
+  cursor=(supplied AND 255)/256.0+1.5
+  differences[1]=77
+  differences[2]=77
+  OPEN FILE source('WO','left')
+  WRITE source('same',CR,'before',CR)
+  CLOSE FILE source
+  OPEN FILE source('WO','right')
+  WRITE source('same',CR,'after',CR)
+  CLOSE FILE source
+  OPEN FILE reports[1]('WO','report_a')
+  OPEN FILE reports[2]('WO','report_b')
+  COMPARE_FILE('left','right',reports[TRUNC(cursor)],TRUE,differences[TRUNC(cursor)],statuses[last_status()])
+  first_pos=GET_FILE_POS(reports[1])
+  second_pos=GET_FILE_POS(reports[2])
+  IF (statuses[1]=0) AND (((first_pos>0) AND (second_pos=0) AND
+     (differences[1]=1) AND (differences[2]=77)) OR ((first_pos=0) AND
+     (second_pos>0) AND (differences[1]=77) AND (differences[2]=1))) THEN
+    s=0
+  ELSE
+    s=unused
+  ENDIF
+  CLOSE FILE reports[1]
+  CLOSE FILE reports[2]
+END CHILD
+"""
+        for supplied, selected in ((64, 1), (192, 2)):
+            with self.subTest(selected=selected):
+                values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare(
+                    [('MAIN', main), ('CHILD', child)], variables=values, files={},
+                )
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                actual = result['programs']['CHILD']['values']
+                self.assertEqual(actual['S'], 0)
+                self.assertEqual(actual['DIFFERENCES'], [1, 77] if selected == 1 else [77, 1])
+                self.assertEqual(actual['CURSOR'], 2.75)
+                files = result['context']['files']
+                for index, name in enumerate(('report_a', 'report_b'), 1):
+                    data = bytes.fromhex(files[name]['hex'])
+                    if index == selected:
+                        self.assertIn(b'"different_lines":1', data)
+                    else:
+                        self.assertEqual(data, b'')
+
+    def test_rounded_file_availability_captures_output_before_a_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR handle:FILE cursor:REAL counts,statuses:ARRAY[2] OF INTEGER supplied,unused:INTEGER
+    outcome:INTEGER
+ROUTINE status_cell:INTEGER
+BEGIN
+  cursor=2.75
+  PAUSE
+  RETURN 2
+END status_cell
+BEGIN
+  cursor=(supplied AND 255)/256.0+1.5
+  counts[1]=77
+  counts[2]=77
+  statuses[1]=88
+  OPEN FILE handle('RO','data')
+  BYTES_AHEAD(handle,counts[TRUNC(cursor)],{status}[status_cell()])
+  IF (statuses[2]=0) AND (statuses[1]=88) AND
+     (((counts[1]=6) AND (counts[2]=77)) OR ((counts[1]=77) AND (counts[2]=6))) THEN
+    outcome=0
+  ELSE
+    outcome=unused
+  ENDIF
+  CLOSE FILE handle
+END CHILD
+"""
+        for status, supplied, selected in (('statuses', 64, 1), ('statuses', 192, 2), ('counts', 192, 2)):
+            with self.subTest(status=status, selected=selected):
+                values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare(
+                    [('MAIN', main), ('CHILD', child.format(status=status))],
+                    variables=values, files={'data': 'ABCDEF'},
+                )
+                actual = result['programs']['CHILD']['values']
+                if status == 'counts':
+                    self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('references must not overlap', result['error']['message'])
+                    self.assertEqual(actual['COUNTS'], [77, 77])
+                else:
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(actual['COUNTS'], [6, 77] if selected == 1 else [77, 6])
+                    self.assertEqual(actual['STATUSES'], [88, 0])
+                    self.assertEqual(actual['OUTCOME'], 0)
 
     def test_binary_compare_file_keeps_report_and_count_when_next_source_is_missing(self):
         main="""PROGRAM MAIN

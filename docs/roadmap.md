@@ -355,6 +355,8 @@ Discovery joins compatible scalar and data aggregate returns.
 Bounded FILE array selectors can bind reference arguments or direct memory-file
 operations. Checked child operations and reference calls retain rounded REAL
 selector cases when later formats, arguments, or output selectors pause.
+File comparisons, catalog listings, and cursor procedures preserve bounded
+report and output selections across the same handoffs.
 Discovery tracks compatible file effects and cursor alternatives,
 keeps unrelated descriptors across diverging lifecycles, and can recover common
 format settings after closing. FILE array interfaces borrow descriptors.

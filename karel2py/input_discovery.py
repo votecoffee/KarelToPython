@@ -11639,8 +11639,7 @@ class _Analyzer(TeachDiscovery):
                                or collection_query or collection_value)
             if (boundary_rules is not None and self.checked_child_segment and not tail
                     and any(value.constant is UNKNOWN for value in selection.indices)
-                    and (file_receiver and selection.checked_file_receiver
-                         or passing_reference and self.task_file_reference_argument(consumer))
+                    and self.task_file_selection_operand(selection)
                     and self.resumable_task_path(blocks[:-2])):
                 # Only read-only indexes can be checked again against branch facts.
                 checked = self.task_guard_indices(operands, allow_using=True)
@@ -11710,10 +11709,23 @@ class _Analyzer(TeachDiscovery):
         blocks[-1] = replace(selection, location=location, selectors=tuple(tail), indices=(),
                              path_generation=None, read_record_field=record_field)
 
-    def task_file_reference_argument(self, arguments):
-        routine = self.plan['routines'][arguments.call['value']]
-        _, spec = routine['parameters'][len(arguments.actuals)]
-        return rt.file_storage_type(tuple_spec(spec))
+    def task_file_selection_operand(self, selection):
+        if selection.reading:
+            return False
+        consumer = selection.consumer
+        if isinstance(consumer, _TaskFile):
+            if consumer.key is None:
+                return selection.checked_file_receiver
+            return (consumer.signature is not None and consumer.result_cases is None
+                    and consumer.signature[len(consumer.values) + 1] == ('o', 'INTEGER'))
+        if isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_FILE_SIGNATURES:
+            passing, kind = consumer.signature[len(consumer.actuals)]
+            return kind == 'FILE' or passing in ('o', 'r')
+        if isinstance(consumer, _TaskArguments):
+            routine = self.plan['routines'][consumer.call['value']]
+            _, spec = routine['parameters'][len(consumer.actuals)]
+            return rt.file_storage_type(tuple_spec(spec))
+        return False
 
     def run_task_file_selection_paths(self, blocks, flow, rules, selection, node, checked):
         cases = []
@@ -11728,8 +11740,8 @@ class _Analyzer(TeachDiscovery):
             cases.append((tuple(captured), branch, required))
         if not cases:
             raise _TaskOrderUnknown()
-        # Keep the selected descriptor paired with its flow before any
-        # remaining argument, format operand, or output selector runs.
+        # Keep the selected descriptor or output cell paired with its flow
+        # before any remaining operands run.
         del blocks[-2:]
         if len(cases) == 1:
             return self.run_task_outcomes(blocks, flow, rules, None, cases)

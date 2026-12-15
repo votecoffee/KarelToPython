@@ -1339,6 +1339,11 @@ In a checked child, a read-only selector that rounds or narrows a bounded REAL
 can keep multiple descriptors on separate paths for direct file operations
 and reference arguments. Each path keeps the selected descriptor if a later
 argument, format operand, or output subscript changes the index source or pauses.
+The same proof applies to file service operands. `COMPARE_FILE` can retain a
+selected report descriptor and its count destination, `FILE_LIST` can retain a
+selected catalog row, and file procedures such as `BYTES_AHEAD` can retain a
+selected output cell. Output references are checked for overlap before results
+are written.
 Selectors that can have side effects continue through staged evaluation in
 source order.
 Compatible descriptor states can join with distinct file images and cursor
