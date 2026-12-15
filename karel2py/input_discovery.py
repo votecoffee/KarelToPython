@@ -65,7 +65,7 @@ from .queue_operations import (
     QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
 )
 from .input_robot_tables import RobotTableFacts
-from .input_select_cases import project_integer_labels, select_paths
+from .input_select_cases import SelectPath, project_integer_labels, select_paths
 from .input_robot_transfers import inspect_robot_variable, transfer_robot_variable
 from .input_robot_values import (
     CONFIG_TEXT_CONVERSIONS, GEOMETRY_FUNCTIONS, POSE_CONSTRUCTORS, ROBOT_CONVERSIONS, ROBOT_RANGE_QUERIES,
@@ -240,7 +240,7 @@ class _TaskSelect:
     match: int | None = None
     captured_labels: tuple[tuple[int, tuple | range], ...] | None = None
     source_capture: object | None = None
-    pending_label: tuple[tuple, _Location | None] | None = None
+    pending_label: tuple[tuple[SelectPath, ...], _Location | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -11326,21 +11326,21 @@ class _Analyzer(TeachDiscovery):
         pending_label = selection.pending_label
         if pending_label is None:
             source = flow.select_sources.pop(selection.source_capture, None)
-            choices = selection.selected.scalar_choices
+            paths = (SelectPath(None, (item,)) for item in selection.selected.scalar_choices)
         else:
-            choices, source = pending_label
+            paths, source = pending_label
         blocks.pop()
 
         def cases():
-            for item in choices:
+            for path in paths:
                 branch = flow.copy()
                 if isinstance(source, _Location) and source.spec[0] in ('STRING', 'BOOLEAN', *INTEGRAL_TYPES):
-                    self.refine_task_branch_value(branch, source, (item,))
+                    self.refine_task_branch_value(branch, source, path.choices, path.interval)
                 if pending_label is None:
-                    selected = replace(selection.selected, constant=item, scalar_choices=())
+                    selected = replace(selection.selected, constant=path.choices[0], scalar_choices=())
                     continued = replace(selection, selected=selected, source_capture=None)
                 else:
-                    continued = self.advance_task_case(selection, item)
+                    continued = self.advance_task_case(selection, path.arm is not None)
                 yield (continued,), branch, set()
 
         return self.run_task_paths_to_boundary(blocks, flow, rules, cases())
@@ -11384,24 +11384,44 @@ class _Analyzer(TeachDiscovery):
             blocks[-1] = replace(selection, index=selection.index + 1, captured_labels=captured)
             return
         if value.constant is UNKNOWN and self.checked_child_segment:
-            choices = self.bounded_task_select_choices(value, self.task_select_kind(value))
-            if not choices:
-                raise _TaskOrderUnknown()
-            self.tick(len(choices))
-            choices = tuple(self.checked_select_value(item, selection.category, label) for item in choices)
-            if selection.match is None and len({selection.selected.constant == item for item in choices}) > 1:
+            paths = self.staged_task_case_paths(value, selection, index, label)
+            if selection.match is None and any(path.arm != paths[0].arm for path in paths[1:]):
                 # Capture before branching so later labels cannot re-evaluate this operand.
-                blocks[-1] = replace(selection, pending_label=(choices, self.task_select_location(label, flow)))
+                source = self.task_select_location(label, flow)
+                if source is None:
+                    paths = tuple(SelectPath(arm) for arm in dict.fromkeys(path.arm for path in paths))
+                blocks[-1] = replace(selection, pending_label=(paths, source))
                 return
-            label_value = choices[0]
+            matched = paths[0].arm is not None
         else:
             label_value = self.checked_select_value(value.constant, selection.category, label)
-        blocks[-1] = self.advance_task_case(selection, label_value)
+            matched = selection.selected.constant == label_value
+        blocks[-1] = self.advance_task_case(selection, matched)
+
+    def staged_task_case_paths(self, value, selection, index, label):
+        kind = self.task_select_kind(value)
+        choices = self.bounded_task_select_choices(value, kind)
+        bounds = None
+        if choices:
+            self.tick(len(choices))
+            choices = tuple(self.checked_select_value(item, selection.category, label) for item in choices)
+        elif (kind in INTEGRAL_TYPES and value.integer_bounds not in (None, INTEGER_DOMAINS[kind])
+              and not value.scalar_choices):
+            bounds = integer_value_bounds(value)
+            if bounds is None:
+                raise _TaskOrderUnknown()
+            self.tick()
+            for endpoint in bounds:
+                self.checked_select_value(endpoint, selection.category, label)
+        else:
+            raise _TaskOrderUnknown()
+        # Partition the label domain by equality to the already captured selector.
+        return tuple(select_paths(((index, (selection.selected.constant,)),), choices=choices, bounds=bounds))
 
     @staticmethod
-    def advance_task_case(selection, label_value):
+    def advance_task_case(selection, matched):
         match = selection.match
-        if match is None and selection.selected.constant == label_value:
+        if match is None and matched:
             match = selection.labels[selection.index][0]
         return replace(selection, index=selection.index + 1, match=match, pending_label=None)
 

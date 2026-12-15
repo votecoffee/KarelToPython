@@ -1364,8 +1364,11 @@ selector values through pausing labels and arm bodies. A label can update
 the live selector variable while matching still uses the earlier value.
 If a `CASE` label has a small set of possible values, discovery branches on
 the captured result when it could change the first match. This also works
-when the value comes from a routine that pauses before returning. Later
-labels still execute once per path before the matching arm.
+when the value comes from a routine that pauses before returning. For a
+known selector and a narrowed integer label range, discovery splits the range
+at the matching value. A named label retains the applicable match or miss
+range on each path. Later labels still execute once per path before the
+matching arm.
 A linked call keeps borrowed FILE cells or rows and evaluated scalar arguments
 through later pauses.
 Selectors that can have side effects continue through staged evaluation in

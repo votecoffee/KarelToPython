@@ -8727,7 +8727,7 @@ END CHILD
 END MAIN
 """
         child = """PROGRAM CHILD
-VAR stream:FILE supplied,selector,label_value,visits,outcome,unused:INTEGER
+VAR stream:FILE supplied,selector,label_value,visits,outcome,unused,tail,tail_seen:INTEGER
 ROUTINE first_label:INTEGER
 BEGIN
   visits=1
@@ -8746,34 +8746,52 @@ BEGIN
   selector=5
   OPEN FILE stream('RO','data')
   {setup}
-  SELECT selector OF
+  SELECT selector{offset} OF
     CASE({first}):
       PAUSE
       IF (selector=99) AND (visits=12){match_guard} THEN outcome=1 ELSE outcome=unused ENDIF
-    CASE(later_label()):
+    CASE(later_label(){offset}):
       PAUSE
       IF (selector=99) AND (visits=12){miss_guard} THEN outcome=2 ELSE outcome=unused ENDIF
+      {tail_read}
     ELSE: outcome=unused
   ENDSELECT
   CLOSE FILE stream
 END CHILD
 """
-        callback = dict(setup='', first='first_label()+0', match_guard='', miss_guard='')
-        variable = dict(setup='label_value=(supplied AND 1)+4 visits=1 PAUSE', first='label_value',
+        callback = dict(setup='', first='first_label()+0', match_guard='', miss_guard='', offset='', tail_read='')
+        variable = dict(callback, setup='label_value={expression} visits=1 PAUSE', first='label_value',
                         match_guard=' AND (label_value=5)', miss_guard=' AND (label_value=4)')
-        for mode, arguments in (('routine', callback), ('variable', variable)):
-            source = child.format(label_result='(supplied AND 1)+4', **arguments)
-            for supplied, outcome in ((1, 1), (0, 2)):
-                with self.subTest(mode=mode, outcome=outcome):
-                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+        wide_variable = dict(variable, miss_guard=' AND (label_value<>5)',
+                             tail_read='IF label_value=1027 THEN tail_seen=tail ENDIF')
+        cases = (
+            ('routine', callback, 1, ((1, 1), (0, 2))),
+            ('variable', variable, 1, ((1, 1), (0, 2))),
+            ('wide-routine', callback, 1023, ((1, 1), (512, 2))),
+            ('wide-variable', wide_variable, 1023, ((1, 1), (0, 2), (1023, 2))),
+            ('fractional-selector', dict(callback, offset='+0.5'), 1023, ((1, 2),)),
+        )
+        for mode, arguments, mask, inputs in cases:
+            expression = f'(supplied AND {mask})+4'
+            source = child.format(label_result=expression,
+                                  **dict(arguments, setup=arguments['setup'].format(expression=expression)))
+            for supplied, outcome in inputs:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                              dict(program='CHILD', path='TAIL', type='INTEGER', value=45)]
                     report, result = self.prepare(
                         [('MAIN', main), ('CHILD', source)], variables=values, files={'data': 'ABCDE'},
                     )
-                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    expected = [('variable', 'CHILD', 'SUPPLIED', 'conditional')]
+                    if arguments['tail_read']:
+                        expected.append(('variable', 'CHILD', 'TAIL', 'conditional'))
+                    self.assert_inputs(report, expected)
                     self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
                     self.assertEqual(result['status'], 'completed', result['error'])
                     actual = result['programs']['CHILD']['values']
                     self.assertEqual((actual['OUTCOME'], actual['SELECTOR'], actual['VISITS']), (outcome, 99, 12))
+                    if supplied == 1023:
+                        self.assertEqual(actual['TAIL_SEEN'], 45)
 
         values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=5)]
         source = child.format(label_result='supplied', **callback)
