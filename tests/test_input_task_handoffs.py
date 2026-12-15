@@ -9715,6 +9715,104 @@ END CHILD
                     self.assertEqual(result['status'], 'completed', result['error'])
                     self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], outcome)
 
+    def test_wide_integer_label_prepares_wait_for_bounded_real_selector(self):
+        main = """PROGRAM MAIN
+VAR supplied,entered,label_value,s,wanted,chosen,unused:INTEGER selector:REAL
+BEGIN
+  selector={selector}
+  label_value={label}
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  SELECT selector OF
+    CASE(label_value): {match}
+    CASE(4.5):
+      IF selector=4.5 THEN wanted=2 chosen=2 ELSE wanted=unused ENDIF
+    CASE(5):
+      IF selector=5.0 THEN wanted=2 chosen=3 ELSE wanted=unused ENDIF
+    ELSE:
+      IF (selector<>4.5) AND (selector<>5.0) THEN wanted=2 chosen=4 ELSE wanted=unused ENDIF
+  ENDSELECT
+  WAIT FOR PAUSE PROGRAM[wanted]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = "PROGRAM CHILD BEGIN PAUSE END CHILD"
+        cases = (
+            ('(supplied AND 1)/4.0+4.25', 'entered', 'wanted=unused', ((0, 4, 4), (1, 5, 2))),
+            ('(supplied AND 1073741823)/2.0-8.0', '(entered AND 1023)+4',
+             'IF (selector>=4.0) AND (selector<=1027.0) THEN wanted=2 chosen=1 ELSE wanted=unused ENDIF',
+             ((26, 1, 1), (26, 2, 3), (25, 0, 2), (0, 0, 4), (1073741823, 1023, 4))),
+            ('(supplied AND 1073741823)/2.0-8.0', 'entered', 'wanted=2 chosen=1',
+             ((0, -8, 1), (16, 0, 1), (17, 0, 4), (1073741822, 536870903, 1))),
+        )
+        for selector, label, match, scenarios in cases:
+            source = main.format(selector=selector, label=label, match=match)
+            for supplied, entered, chosen in scenarios:
+                with self.subTest(selector=selector, label=label, supplied=supplied, entered=entered):
+                    values = [dict(program='MAIN', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('ENTERED', entered))]
+                    report, result = self.prepare([('MAIN', source), ('CHILD', child)], variables=values)
+                    self.assert_inputs(report, [('variable', 'MAIN', path, 'required')
+                                                for path in ('SUPPLIED', 'ENTERED')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['MAIN']['values']['CHOSEN'], chosen)
+
+    def test_wide_integer_label_keeps_real_selector_through_child_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR supplied,entered,leading,visits,outcome,unused:INTEGER selector:REAL
+ROUTINE later_label:INTEGER
+BEGIN
+  selector=99.0
+  visits=visits+1
+  PAUSE
+  RETURN entered
+END later_label
+BEGIN
+  visits=0
+  selector={selector}
+  SELECT selector OF
+    {prefix}
+    CASE(later_label()): {match}
+    CASE(4.5): PAUSE outcome=2
+    CASE(5): PAUSE outcome=3
+    CASE(selector): PAUSE outcome=5
+    ELSE: PAUSE outcome=4
+  ENDSELECT
+  IF (selector<>99.0) OR (visits<>1) THEN outcome=unused ENDIF
+END CHILD
+"""
+        cases = (
+            ('(supplied AND 1)/4.0+4.25', '', 'outcome=unused', ((0, 4, 0, 4), (1, 5, 0, 2))),
+            ('(supplied AND 1073741823)/2.0-8.0', '', 'PAUSE outcome=1',
+             ((26, 5, 0, 1), (26, 6, 0, 3), (25, 5, 0, 2), (214, 100, 0, 5),
+              (0, 4, 0, 4), (1073741822, 536870903, 0, 1))),
+            ('(supplied AND 63)/2.0-8.0', 'CASE(leading): PAUSE outcome=6', 'PAUSE outcome=1',
+             ((26, 6, 5, 6), (26, 5, 7, 1), (25, 5, 5, 2))),
+        )
+        for selector, prefix, match, scenarios in cases:
+            source = child.format(selector=selector, prefix=prefix, match=match)
+            for supplied, entered, leading, outcome in scenarios:
+                with self.subTest(selector=selector, supplied=supplied, entered=entered, leading=leading):
+                    parameters = [('SUPPLIED', supplied), ('ENTERED', entered)]
+                    if prefix:
+                        parameters.append(('LEADING', leading))
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value) for path, value in parameters]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source)], variables=values)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path, _ in parameters])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual((actual['OUTCOME'], actual['SELECTOR'], actual['VISITS']), (outcome, 99.0, 1))
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

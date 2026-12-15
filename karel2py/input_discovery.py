@@ -235,6 +235,7 @@ class _TaskNumericSelect:
     source: _Location | None
     projection: tuple[int, int] | None
     pending: tuple[SelectPath, ...] = ()
+    real_integrality: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -11556,7 +11557,7 @@ class _Analyzer(TeachDiscovery):
         if ranges is not None and ranges.source is not None and (
                 scope is None or not self.task_select_labels_are_read_only(((arm, label),), scope)):
             # The selector stays captured even if a later label replaces its source.
-            selection = replace(selection, numeric_range=_TaskNumericSelect(None, None))
+            selection = replace(selection, numeric_range=replace(ranges, source=None, projection=None))
             blocks[-1] = selection
         if scope is not None and selection.category == 'BOOLEAN':
             guard = self.task_guard(label, scope)
@@ -11622,7 +11623,7 @@ class _Analyzer(TeachDiscovery):
                         selectors = range(limits[0], limits[1] + 1)
                     if selectors:
                         choices = project_integer_labels(bounds, selectors)
-                    elif limits is not None:
+                    elif limits is not None or real_value_bounds(selected) is not None:
                         self.tick()
                         self.checked_select_value(bounds[0], category, source)
                         self.checked_select_value(bounds[1], category, source)
@@ -11692,7 +11693,8 @@ class _Analyzer(TeachDiscovery):
             bounds = real_value_bounds(fact)
             if bounds is None:
                 raise _TaskOrderUnknown()
-            yield from select_paths(labels, choices=scalar_options(fact, real=True), real_bounds=bounds, tick=self.tick)
+            yield from select_paths(labels, choices=scalar_options(fact, real=True), real_bounds=bounds,
+                                    real_integrality=ranges.real_integrality, tick=self.tick)
             return
         shared = self.task_shared_integer_select_paths(ranges.source, ranges.projection, (label,), (value,), labels, flow)
         direction, offset = ranges.projection or (1, 0)
@@ -11722,7 +11724,8 @@ class _Analyzer(TeachDiscovery):
         constant = path.choices[0] if path.choices else UNKNOWN
         selected = replace(selection.selected, constant=constant, scalar_choices=(),
                             integer_bounds=path.interval, real_bounds=path.real_interval)
-        continued = replace(selection, selected=selected, numeric_range=replace(ranges, pending=()))
+        continued = replace(selection, selected=selected,
+                            numeric_range=replace(ranges, pending=(), real_integrality=path.real_integrality))
         return self.advance_task_case(continued, path.arm is not None)
 
     def task_case_match_paths(self, value, label, *, selector, category, arm):

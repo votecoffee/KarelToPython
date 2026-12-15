@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from karel2py import translate,translate_project,runtime as rt
+from karel2py.input_select_cases import select_paths
 from karel2py.lexer import TranslationError
 from tests.legacy_numeric_support import translate as legacy_translate
 
@@ -361,6 +362,30 @@ class ScalarSelectRuntimeTests(unittest.TestCase):
         for value,cases in ((True,((True,),)),('yes',(('yes',),)),(1.0,((1.0,),))):
             with rt._numeric_scope('strict'),self.assertRaises(rt.KarelRuntimeError):rt.select_case(value,cases,False)
         with rt._numeric_scope('strict'),self.assertRaises(rt.KarelRuntimeError):rt.select_case(1,((1,),),False,category='NUMERIC')
+
+
+class ScalarSelectDiscoveryTests(unittest.TestCase):
+    def test_real_selector_separates_integer_label_matches_and_fractional_misses(self):
+        wide_label = range(-2147483648, 2147483647)
+        paths = tuple(select_paths(((0, wide_label),), real_bounds=(-1.5, 1.5)))
+
+        def arms_at(value):
+            return {path.arm for path in paths
+                    if path.real_interval[0] <= value <= path.real_interval[1]
+                    and (path.real_integrality is None or path.real_integrality == value.is_integer())}
+
+        self.assertEqual(arms_at(0.0), {0, None})
+        self.assertEqual(arms_at(-0.0), {0, None})
+        self.assertEqual(arms_at(0.5), {None})
+        self.assertEqual(arms_at(-0.5), {None})
+
+        integral_miss, = (path for path in paths if path.arm is None and path.real_integrality is True)
+        fractional_miss, = (path for path in paths if path.arm is None and path.real_integrality is False)
+        later = ((1, wide_label), (2, (0.5,)), (3, (0,)))
+        for miss, expected in ((integral_miss, {1, 3, None}), (fractional_miss, {2, None})):
+            with self.subTest(integral=miss.real_integrality):
+                remaining = select_paths(later, real_bounds=miss.real_interval, real_integrality=miss.real_integrality)
+                self.assertEqual({path.arm for path in remaining}, expected)
 
 
 class ScalarSelectReportAndIntegrationTests(unittest.TestCase):

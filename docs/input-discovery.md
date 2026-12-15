@@ -1400,7 +1400,10 @@ The captured selector, a label result, or both can also carry a bounded
 `REAL` range across a pause. Two signed zeros compare as equal in
 `SELECT`; discovery keeps both signs possible for a range narrowed to zero.
 A `REAL` label against an integer selector matches only at integers inside
-the label's range.
+the label's range. For a bounded `REAL` selector and a wide integer label,
+discovery separates the integral and fractional selector values where the
+label could match. Both subsets continue through later labels, including
+labels that pause, without enumerating the integer values.
 If a `CASE` label has a small set of possible values, discovery branches on
 the captured result when it could change the first match. This also works
 when the value comes from a routine that pauses before returning. For a

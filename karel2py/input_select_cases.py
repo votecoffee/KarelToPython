@@ -1,7 +1,7 @@
 """Find possible outcomes of a checked SELECT with bounded label choices."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 
@@ -12,6 +12,7 @@ class SelectPath:
     interval: tuple[int, int] | None = None
     excluded_strings: tuple[str, ...] = ()
     real_interval: tuple[float, float] | None = None
+    real_integrality: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -127,8 +128,60 @@ def numeric_range_paths(labels, bounds, tick, *, real=False):
         yield path(arm, first, upper)
 
 
+def integral_real_paths(labels, bounds, tick):
+    """A span split by an INTEGER label contains exactly representable integers."""
+    first, last = math.ceil(bounds[0]), math.floor(bounds[1])
+    if first <= last:
+        for path in numeric_range_paths(labels, (first, last), tick):
+            lower, upper = path.interval
+            yield SelectPath(path.arm, real_interval=(float(lower), float(upper)), real_integrality=True)
+
+
+def fractional_real_paths(labels, bounds, tick):
+    # At magnitude 2**52 and above, every representable float is an integer.
+    limit = math.nextafter(2.0**52, 0.0)
+    for path in numeric_range_paths(labels, bounds, tick, real=True):
+        lower, upper = path.real_interval
+        lower, upper = float(max(lower, -limit)), float(min(upper, limit))
+        if lower.is_integer():
+            lower = math.nextafter(lower, math.inf)
+        if upper.is_integer():
+            upper = math.nextafter(upper, -math.inf)
+        if lower <= upper:
+            yield replace(path, real_interval=(lower, upper), real_integrality=False)
+
+
+def real_range_paths(labels, bounds, tick, integrality):
+    if integrality is True:
+        yield from integral_real_paths(labels, bounds, tick)
+        return
+    dense_labels = tuple((arm, values) for arm, values in labels if not isinstance(values, range))
+    if integrality is False:
+        yield from fractional_real_paths(dense_labels, bounds, tick)
+        return
+    integer_labels = tuple(values for _, values in labels if isinstance(values, range))
+    if not integer_labels:
+        yield from numeric_range_paths(dense_labels, bounds, tick, real=True)
+        return
+
+    # Only split the span where an INTEGER interval could supply a match.
+    lower, upper = bounds
+    first = max(math.ceil(lower), min(values.start for values in integer_labels))
+    last = min(math.floor(upper), max(values.stop - 1 for values in integer_labels))
+    if first > last:
+        yield from numeric_range_paths(dense_labels, bounds, tick, real=True)
+        return
+    first, last = float(first), float(last)
+    if lower < first:
+        yield from numeric_range_paths(dense_labels, (lower, math.nextafter(first, -math.inf)), tick, real=True)
+    yield from integral_real_paths(labels, (first, last), tick)
+    yield from fractional_real_paths(dense_labels, (first, last), tick)
+    if last < upper:
+        yield from numeric_range_paths(dense_labels, (math.nextafter(last, math.inf), upper), tick, real=True)
+
+
 def select_paths(labels, *, choices=(), bounds=None, real_bounds=None, string_capacity=None,
-                 excluded_strings=frozenset(), string_range=None, tick=None):
+                 real_integrality=None, excluded_strings=frozenset(), string_range=None, tick=None):
     """Partition the selector domain by possible first matches and ELSE ranges."""
     if choices:
         projected = []
@@ -140,12 +193,13 @@ def select_paths(labels, *, choices=(), bounds=None, real_bounds=None, string_ca
             projected.append((arm, values))
         first_matches = first_match_arms(projected)
         for value in choices:
-            if value not in excluded_strings:
+            if (value not in excluded_strings
+                    and (real_integrality is None or float(value).is_integer() == real_integrality)):
                 for arm in first_matches.get(value, (None,)):
-                    yield SelectPath(arm, (value,))
+                    yield SelectPath(arm, (value,), real_integrality=real_integrality)
         return
     if real_bounds is not None:
-        yield from numeric_range_paths(labels, real_bounds, tick, real=True)
+        yield from real_range_paths(labels, real_bounds, tick, real_integrality)
         return
     if bounds is not None and any(isinstance(values, (range, RealLabelRange)) for _, values in labels):
         yield from numeric_range_paths(labels, bounds, tick)
