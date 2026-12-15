@@ -240,6 +240,7 @@ class _TaskSelect:
     match: int | None = None
     captured_labels: tuple[tuple[int, tuple | range], ...] | None = None
     source_capture: object | None = None
+    pending_label: tuple[tuple, _Location | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -11282,7 +11283,8 @@ class _Analyzer(TeachDiscovery):
 
     def next_task_case(self, blocks, flow, rules, scope, selection, *, at_boundary):
         self.tick()
-        if selection.captured_labels is None and selection.selected.constant is UNKNOWN:
+        if (selection.pending_label is not None
+                or selection.captured_labels is None and selection.selected.constant is UNKNOWN):
             if not at_boundary:
                 raise _TaskOrderUnknown()
             return self.run_bounded_task_select(blocks, flow, rules, selection)
@@ -11321,16 +11323,25 @@ class _Analyzer(TeachDiscovery):
             self.capture_task_case(blocks, flow, selection, value)
 
     def run_bounded_task_select(self, blocks, flow, rules, selection):
-        source = flow.select_sources.pop(selection.source_capture, None)
+        pending_label = selection.pending_label
+        if pending_label is None:
+            source = flow.select_sources.pop(selection.source_capture, None)
+            choices = selection.selected.scalar_choices
+        else:
+            choices, source = pending_label
         blocks.pop()
 
         def cases():
-            for item in selection.selected.scalar_choices:
+            for item in choices:
                 branch = flow.copy()
                 if isinstance(source, _Location) and source.spec[0] in ('STRING', 'BOOLEAN', *INTEGRAL_TYPES):
                     self.refine_task_branch_value(branch, source, (item,))
-                selected = replace(selection.selected, constant=item, scalar_choices=())
-                yield (replace(selection, selected=selected, source_capture=None),), branch, set()
+                if pending_label is None:
+                    selected = replace(selection.selected, constant=item, scalar_choices=())
+                    continued = replace(selection, selected=selected, source_capture=None)
+                else:
+                    continued = self.advance_task_case(selection, item)
+                yield (continued,), branch, set()
 
         return self.run_task_paths_to_boundary(blocks, flow, rules, cases())
 
@@ -11372,11 +11383,27 @@ class _Analyzer(TeachDiscovery):
             captured = (*selection.captured_labels, (index, choices))
             blocks[-1] = replace(selection, index=selection.index + 1, captured_labels=captured)
             return
-        label_value = self.checked_select_value(value.constant, selection.category, label)
+        if value.constant is UNKNOWN and self.checked_child_segment:
+            choices = self.bounded_task_select_choices(value, self.task_select_kind(value))
+            if not choices:
+                raise _TaskOrderUnknown()
+            self.tick(len(choices))
+            choices = tuple(self.checked_select_value(item, selection.category, label) for item in choices)
+            if selection.match is None and len({selection.selected.constant == item for item in choices}) > 1:
+                # Capture before branching so later labels cannot re-evaluate this operand.
+                blocks[-1] = replace(selection, pending_label=(choices, self.task_select_location(label, flow)))
+                return
+            label_value = choices[0]
+        else:
+            label_value = self.checked_select_value(value.constant, selection.category, label)
+        blocks[-1] = self.advance_task_case(selection, label_value)
+
+    @staticmethod
+    def advance_task_case(selection, label_value):
         match = selection.match
         if match is None and selection.selected.constant == label_value:
-            match = index
-        blocks[-1] = replace(selection, index=selection.index + 1, match=match)
+            match = selection.labels[selection.index][0]
+        return replace(selection, index=selection.index + 1, match=match, pending_label=None)
 
     def checked_select_value(self, value, category, node):
         try:

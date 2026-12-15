@@ -8715,6 +8715,75 @@ END CHILD
                     else:
                         self.assertEqual((actual['BANK'][0][1]['position'], actual['BANK'][1][1]['position']), (3, 5))
 
+    def test_bounded_case_labels_preserve_first_match_through_later_pauses(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR stream:FILE supplied,selector,label_value,visits,outcome,unused:INTEGER
+ROUTINE first_label:INTEGER
+BEGIN
+  visits=1
+  PAUSE
+  RETURN {label_result}
+END first_label
+ROUTINE later_label:INTEGER
+BEGIN
+  visits=visits*10+2
+  selector=99
+  PAUSE
+  RETURN BYTES_LEFT(stream)
+END later_label
+BEGIN
+  visits=0
+  selector=5
+  OPEN FILE stream('RO','data')
+  {setup}
+  SELECT selector OF
+    CASE({first}):
+      PAUSE
+      IF (selector=99) AND (visits=12){match_guard} THEN outcome=1 ELSE outcome=unused ENDIF
+    CASE(later_label()):
+      PAUSE
+      IF (selector=99) AND (visits=12){miss_guard} THEN outcome=2 ELSE outcome=unused ENDIF
+    ELSE: outcome=unused
+  ENDSELECT
+  CLOSE FILE stream
+END CHILD
+"""
+        callback = dict(setup='', first='first_label()+0', match_guard='', miss_guard='')
+        variable = dict(setup='label_value=(supplied AND 1)+4 visits=1 PAUSE', first='label_value',
+                        match_guard=' AND (label_value=5)', miss_guard=' AND (label_value=4)')
+        for mode, arguments in (('routine', callback), ('variable', variable)):
+            source = child.format(label_result='(supplied AND 1)+4', **arguments)
+            for supplied, outcome in ((1, 1), (0, 2)):
+                with self.subTest(mode=mode, outcome=outcome):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare(
+                        [('MAIN', main), ('CHILD', source)], variables=values, files={'data': 'ABCDE'},
+                    )
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual((actual['OUTCOME'], actual['SELECTOR'], actual['VISITS']), (outcome, 99, 12))
+
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=5)]
+        source = child.format(label_result='supplied', **callback)
+        report, result = self.prepare(
+            [('MAIN', main), ('CHILD', source)], variables=values, files={'data': 'ABCDE'},
+        )
+        self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], 1)
+
     def test_bounded_select_snapshots_selector_before_pausing_labels_and_arms(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

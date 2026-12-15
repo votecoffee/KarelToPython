@@ -137,8 +137,10 @@ arms or an arm in a caller after a checked procedure returns. A branch
 wait requires every feasible path to reach the same statement for the
 same child. SELECT retains the captured
 selector and earlier known labels, and checks later labels even after a
-match. Calls in scalar EVAL captures inside a pause-wait selector can launch
-or resume the child once per wait activation. A separate
+match. Checked child tasks can also retain a bounded CASE label result
+returned after a pause and follow the possible first matches through later
+labels and arm bodies. Calls in scalar EVAL captures inside a pause-wait
+selector can launch or resume the child once per wait activation. A separate
 request can also synchronize with a later wait whose captures and live
 selector can be proved read-only. Explicit returns can unwind loops and
 clear private FOR counters before a caller waits. A wait can also follow
