@@ -8802,6 +8802,71 @@ END CHILD
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], 1)
 
+    def test_computed_case_labels_refine_the_live_source_before_later_writes(self):
+        child = """PROGRAM CHILD
+VAR supplied,label_value,outcome,unused,edge,seen:INTEGER
+ROUTINE rewrite:INTEGER
+BEGIN
+  label_value=99
+  PAUSE
+  RETURN 1
+END rewrite
+ROUTINE choose_later:INTEGER
+BEGIN
+  label_value=label_value+10
+  PAUSE
+  RETURN 5
+END choose_later
+BEGIN
+  label_value=(supplied AND 1023)+4
+  SELECT 5 OF
+    CASE({first}):
+      PAUSE
+      IF label_value={hit} THEN outcome=1 ELSE outcome=unused ENDIF
+    CASE({repeat}):
+      PAUSE
+      outcome=unused
+    CASE(choose_later()):
+      PAUSE
+      IF label_value{miss} THEN outcome=2 ELSE outcome=unused ENDIF
+      IF label_value=1037 THEN seen=edge ENDIF
+    ELSE: outcome=unused
+  ENDSELECT
+END CHILD
+"""
+        cases = (
+            ('offset', 'label_value+(1)', 0, 14),
+            ('reversed', '11-(label_value-1)', 3, 17),
+            ('signed', '-(-label_value)-1', 2, 16),
+            ('effectful', 'label_value+rewrite()', 0, 109),
+        )
+        wait = "WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s) "
+        for mode, expression, matching_input, hit in cases:
+            effectful = mode == 'effectful'
+            extra_cycles = 1 if effectful else 0
+            main = ("PROGRAM MAIN VAR s:INTEGER BEGIN RUN_TASK('CHILD',0,FALSE,FALSE,0,s) "
+                    + wait * (2 + extra_cycles) + "END MAIN")
+            source = child.format(first=expression, repeat='0' if effectful else expression,
+                                  hit=hit, miss='=109' if effectful else f'<>{hit}')
+            inputs = (matching_input, 1) if effectful else (matching_input, 1, 1023)
+            for supplied in inputs:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                              dict(program='CHILD', path='EDGE', type='INTEGER', value=45)]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source)], variables=values)
+                    expected = [('variable', 'CHILD', 'SUPPLIED', 'conditional')]
+                    if not effectful:
+                        expected.append(('variable', 'CHILD', 'EDGE', 'conditional'))
+                    self.assert_inputs(report, expected)
+                    self.assert_task_gaps(report, ['task-scheduling']
+                                          + ['task-wait', 'task-continuation'] * (2 + extra_cycles))
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual(actual['OUTCOME'], 1 if supplied == matching_input else 2)
+                    self.assertEqual(actual['LABEL_VALUE'], 109 if effectful else supplied + 14)
+                    if supplied == 1023:
+                        self.assertEqual(actual['SEEN'], 45)
+
     def test_bounded_select_snapshots_selector_before_pausing_labels_and_arms(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

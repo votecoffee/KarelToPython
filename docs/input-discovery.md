@@ -1367,8 +1367,10 @@ the captured result when it could change the first match. This also works
 when the value comes from a routine that pauses before returning. For a
 known selector and a narrowed integer label range, discovery splits the range
 at the matching value. A named label retains the applicable match or miss
-range on each path. Later labels still execute once per path before the
-matching arm.
+range on each path. Discovery can also use a label built from one integer
+cell, integer literals, and addition or subtraction to narrow that cell.
+Later labels still execute once per path before the matching arm. A later
+write updates the live cell while preserving the earlier match.
 A linked call keeps borrowed FILE cells or rows and evaluated scalar arguments
 through later pauses.
 Selectors that can have side effects continue through staged evaluation in

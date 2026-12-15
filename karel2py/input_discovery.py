@@ -11387,9 +11387,7 @@ class _Analyzer(TeachDiscovery):
             paths = self.staged_task_case_paths(value, selection, index, label)
             if selection.match is None and any(path.arm != paths[0].arm for path in paths[1:]):
                 # Capture before branching so later labels cannot re-evaluate this operand.
-                source = self.task_select_location(label, flow)
-                if source is None:
-                    paths = tuple(SelectPath(arm) for arm in dict.fromkeys(path.arm for path in paths))
+                paths, source = self.task_case_source_paths(label, paths, flow)
                 blocks[-1] = replace(selection, pending_label=(paths, source))
                 return
             matched = paths[0].arm is not None
@@ -11417,6 +11415,53 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         # Partition the label domain by equality to the already captured selector.
         return tuple(select_paths(((index, (selection.selected.constant,)),), choices=choices, bounds=bounds))
+
+    def task_case_source_paths(self, label, paths, flow):
+        source = self.task_select_location(label, flow)
+        if source is not None:
+            return paths, source
+        projection = self.task_integer_case_projection(label, flow)
+        if projection is None:
+            return tuple(SelectPath(arm) for arm in dict.fromkeys(path.arm for path in paths)), None
+        source, direction, offset = projection
+
+        def invert(value):
+            return direction * (value - offset)
+
+        projected = tuple(
+            replace(path, choices=tuple(map(invert, path.choices)),
+                    interval=tuple(sorted(map(invert, path.interval))) if path.interval is not None else None)
+            for path in paths
+        )
+        return projected, source
+
+    def task_integer_case_projection(self, label, flow):
+        # Recognize one stable cell with integer literal additions or subtractions.
+        # Calls and additional reads can change which value the label observed.
+        pending = [(label, 1)]
+        source = None
+        direction, offset = 1, 0
+        while pending:
+            self.tick()
+            node, sign = pending.pop()
+            kind, value = node['kind'], node['value']
+            if kind == 'group':
+                pending.append((node['args'][0], sign))
+            elif kind == 'unary' and value in ('+', '-'):
+                pending.append((node['args'][0], sign if value == '+' else -sign))
+            elif kind == 'binary' and value in ('+', '-'):
+                left, right = node['args']
+                pending.extend(((left, sign), (right, sign if value == '+' else -sign)))
+            elif kind == 'literal' and type(value) is int:
+                offset += sign * value
+            elif kind == 'name' and source is None:
+                source = self.task_select_location(node, flow)
+                if source is None or source.spec[0] not in INTEGRAL_TYPES:
+                    return None
+                direction = sign
+            else:
+                return None
+        return (source, direction, offset) if source is not None else None
 
     @staticmethod
     def advance_task_case(selection, matched):
