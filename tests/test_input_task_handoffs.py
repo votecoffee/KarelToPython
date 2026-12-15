@@ -9178,6 +9178,68 @@ END MAIN
                     if supplied == 1023:
                         self.assertEqual(actual['SEEN'], 67)
 
+    def test_multiple_bounded_case_label_misses_refine_sources_before_pause_wait(self):
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+  SET_VAR(entry,'MAIN','published',42,s)
+  PAUSE
+END CHILD
+"""
+        independent = """SELECT 7 OF
+    CASE(source+2): wanted=source-3 chosen=1
+    CASE(12-other):
+      IF source<>5 THEN wanted=other-3 chosen=2 ELSE wanted=unused ENDIF
+    ELSE:
+      IF (source<>5) AND (other<>5) THEN wanted=2 chosen=3 ELSE wanted=unused ENDIF
+  ENDSELECT"""
+        related = """SELECT 7 OF
+    CASE(12-source): wanted=source-3 chosen=1
+    CASE(source+2): wanted=unused
+    CASE(source+1):
+      IF source<>5 THEN wanted=source-4 chosen=2 ELSE wanted=unused ENDIF
+    ELSE:
+      IF (source<>5) AND (source<>6) THEN wanted=2 chosen=3 ELSE wanted=unused ENDIF
+  ENDSELECT"""
+        cases = (
+            ('independent', 'other=(incoming AND 1023)+4', independent, ((1, 1, 1), (0, 1, 2), (1023, 0, 3))),
+            ('one-source', '', related, ((1, 0, 1), (2, 0, 2), (0, 0, 3), (1023, 0, 3))),
+        )
+        for mode, setup, select, scenarios in cases:
+            main = f"""PROGRAM MAIN
+VAR supplied,incoming,source,other,chosen,wanted,published,before,after,unused,bad,s:INTEGER
+BEGIN
+  source=(supplied AND 1023)+4
+  {setup}
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {select}
+  WAIT FOR PAUSE PROGRAM[wanted]
+  before=published
+  CONT_TASK('CHILD',s)
+  {select}
+  WAIT FOR PAUSE PROGRAM[wanted]
+  after=published
+  IF (before<>21) OR (after<>42) THEN bad=unused ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+            for supplied, incoming, chosen in scenarios:
+                with self.subTest(mode=mode, supplied=supplied, incoming=incoming):
+                    values = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    inputs = [('variable', 'MAIN', 'SUPPLIED', 'required')]
+                    if setup:
+                        values.append(dict(program='MAIN', path='INCOMING', type='INTEGER', value=incoming))
+                        inputs.append(('variable', 'MAIN', 'INCOMING', 'required'))
+                    report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=values)
+                    self.assert_inputs(report, inputs)
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['MAIN']['values']
+                    self.assertEqual((actual['CHOSEN'], actual['WANTED'], actual['BEFORE'], actual['AFTER']),
+                                     (chosen, 2, 21, 42))
+
     def test_unbounded_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

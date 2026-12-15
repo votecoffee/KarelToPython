@@ -132,9 +132,10 @@ Caller `CASE` labels can use finite choices or narrowed integer ranges.
 When an arm has a single label and all operands are read-only and private,
 a match can also narrow the integer cell behind that label, including a
 label computed from one cell and offsets.
-With a known numeric selector and one varying private integer label,
-discovery also carries the label's miss intervals into later `CASE` arms
-and `ELSE`.
+With a known numeric selector, discovery carries misses from bounded
+private integer labels into later `CASE` arms and `ELSE`. When several
+labels read the same cell, each comparison uses the range established
+by the previous misses.
 All `CASE` labels are checked in order before the selected arm, even
 after a match. Discovery can reach a pause wait inside a selected
 `IF` or `SELECT` arm after either a function result or a standalone

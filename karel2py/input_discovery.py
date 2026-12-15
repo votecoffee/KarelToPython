@@ -6294,26 +6294,79 @@ class _Analyzer(TeachDiscovery):
                 yield body, candidate, observed
 
     def task_handoff_select_label_paths(self, selector, labels, values, checked, flow):
-        varying = [index for index, value in enumerate(values) if value.constant is UNKNOWN]
-        if type(selector) not in (int, float) or len(varying) != 1:
+        if type(selector) not in (int, float):
             yield checked, flow
             return
-        index, = varying
-        label, value = labels[index], values[index]
-        before, after = checked[:index], checked[index + 1:]
-        source, projection = self.task_select_source_projection(label, flow)
-        if (source is None or source.spec[0] not in INTEGRAL_TYPES or value.spec is None
-                or value.spec[0] not in INTEGRAL_TYPES or any(selector in choices for _, choices in before)):
+        partitions = {}
+        for index, (label, value, (arm, choices)) in enumerate(zip(labels, values, checked, strict=True)):
+            if value.constant is not UNKNOWN:
+                if selector in choices:
+                    break
+                continue
+            source, projection = self.task_select_source_projection(label, flow)
+            if (source is None or source.spec[0] not in INTEGRAL_TYPES or value.spec is None
+                    or value.spec[0] not in INTEGRAL_TYPES):
+                yield checked, flow
+                return
+            paths = self.task_case_match_paths(value, label, selector=selector, category='NUMERIC', arm=arm)
+            if projection is not None:
+                paths = tuple(self.project_integer_select_path(path, *projection) for path in paths)
+            partitions[index] = source, paths
+        if not partitions:
             yield checked, flow
             return
-        arm = checked[index][0]
-        paths = self.task_case_match_paths(value, label, selector=selector, category='NUMERIC', arm=arm)
-        for path in paths:
-            branch = flow.copy()
-            self.refine_task_select_value(branch, source, path, projection=projection)
-            # Dispatch only needs to know whether this label matched. Keep each source range on its own path.
-            match = ((arm, (selector,)),) if path.arm is not None else ()
-            yield (*before, *match, *after), branch
+
+        remaining = [flow]
+        for index, (arm, choices) in enumerate(checked):
+            if index not in partitions:
+                if selector in choices:
+                    for branch in remaining:
+                        yield ((arm, (selector,)),), branch
+                    return
+                continue
+            source, paths = partitions[index]
+            misses = []
+            for candidate in remaining:
+                for path in paths:
+                    self.tick()
+                    branch = self.intersect_task_case_source(candidate, source, path)
+                    if branch is None:
+                        continue
+                    if path.arm is not None:
+                        yield ((arm, (selector,)),), branch
+                    else:
+                        misses.append(branch)
+                        if len(misses) > MAX_SERVICE_CASES:
+                            raise _TaskOrderUnknown()
+            remaining = misses
+            if not remaining:
+                return
+        for branch in remaining:
+            yield (), branch
+
+    def intersect_task_case_source(self, flow, source, path):
+        # Several read-only labels can constrain the same cell.
+        fact = self.storage_read_fact(source, flow, True)
+        bounds = integer_value_bounds(fact)
+        if bounds is None:
+            raise _TaskOrderUnknown()
+        lower, upper = bounds
+        current_choices = scalar_options(fact)
+        if path.choices:
+            choices = tuple(item for item in path.choices
+                            if lower <= item <= upper and (not current_choices or item in current_choices))
+            if not choices:
+                return None
+            interval = None
+        else:
+            lower, upper = max(lower, path.interval[0]), min(upper, path.interval[1])
+            choices = tuple(item for item in current_choices if lower <= item <= upper)
+            if lower > upper or (current_choices and not choices):
+                return None
+            interval = lower, upper
+        branch = flow.copy()
+        self.refine_task_branch_value(branch, source, choices, interval)
+        return branch
 
     def task_handoff_for_paths(self, node, cases, *, depth, check_waits):
         for counter, values, candidate, observed in self.task_handoff_for_bounds(node, cases):
