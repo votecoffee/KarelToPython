@@ -11130,9 +11130,11 @@ class _Analyzer(TeachDiscovery):
             return None
         return loc
 
-    def refine_task_select_value(self, flow, location, path):
+    def refine_task_select_value(self, flow, location, path, *, projection=None):
         if location is None or location.spec[0] == 'NUMERIC':
             return
+        if projection is not None:
+            path = self.project_integer_select_path(path, *projection)
         if path.choices or path.interval is not None:
             choices = tuple(float(item) for item in path.choices) if location.spec == ['REAL'] else path.choices
             self.refine_task_branch_value(flow, location, choices, path.interval)
@@ -11155,6 +11157,7 @@ class _Analyzer(TeachDiscovery):
 
     def run_task_select_paths(self, blocks, flow, scope, node, value, labels, *, refine, rules=None, retained_source=None):
         source = node['args'][0]
+        projection = None
         snapshot = retained_source if isinstance(retained_source, _SelectSnapshot) else None
         location = retained_source if snapshot is None else None
         if snapshot is not None:
@@ -11167,6 +11170,11 @@ class _Analyzer(TeachDiscovery):
                             real_bounds=snapshot.real_bounds or value.real_bounds)
         if location is None and refine:
             location = self.task_select_location(source, flow)
+            if location is None:
+                computed = self.task_integer_select_projection(source, flow)
+                if computed is not None:
+                    location, direction, offset = computed
+                    projection = direction, offset
         operand = self.task_uninit_guard_operand(source, scope) if refine else None
         if isinstance(retained_source, _Location):
             # Guards inside a label can narrow the captured value when its
@@ -11182,14 +11190,15 @@ class _Analyzer(TeachDiscovery):
             states = ((_Value(closed, spec=['BOOLEAN']), branch, required)
                       for closed, branch, required in self.task_uninit_guard_paths(operand, flow, set()))
 
-        arms = self.task_select_arms(node, labels, states, location=location, refine=refine, snapshot=snapshot)
+        arms = self.task_select_arms(node, labels, states, location=location, refine=refine, snapshot=snapshot,
+                                     projection=projection)
         call = self.task_predicate_call(blocks, file_only=True) if rules is not None else None
         if call is not None:
             return self.run_task_predicate_returns(blocks, flow, rules, arms, *call)
         self.run_task_branches(blocks, flow, scope, arms)
         return None
 
-    def task_select_arms(self, node, labels, states, *, location=None, refine=False, snapshot=None):
+    def task_select_arms(self, node, labels, states, *, location=None, refine=False, snapshot=None, projection=None):
         cases = node['args'][1]
         for selected, candidate, required in states:
             excluded, capacity, bounds = frozenset(), None, None
@@ -11211,7 +11220,7 @@ class _Analyzer(TeachDiscovery):
                 if path.arm is None and not node['has_else']:
                     raise _TaskOrderUnknown()
                 branch = candidate.copy()
-                self.refine_task_select_value(branch, location, path)
+                self.refine_task_select_value(branch, location, path, projection=projection)
                 if path.arm is None:
                     body = node['alternate']
                 else:
@@ -11324,9 +11333,16 @@ class _Analyzer(TeachDiscovery):
 
     def run_bounded_task_select(self, blocks, flow, rules, selection):
         pending_label = selection.pending_label
+        projection = None
         if pending_label is None:
             source = flow.select_sources.pop(selection.source_capture, None)
             paths = (SelectPath(None, (item,)) for item in selection.selected.scalar_choices)
+            if selection.source_capture is None and selection.category == 'NUMERIC':
+                computed = self.task_integer_select_projection(selection.node['args'][0], flow)
+                if computed is not None:
+                    # Refine while the source is still live, before a label can write to it.
+                    source, direction, offset = computed
+                    projection = direction, offset
         else:
             paths, source = pending_label
         blocks.pop()
@@ -11335,7 +11351,7 @@ class _Analyzer(TeachDiscovery):
             for path in paths:
                 branch = flow.copy()
                 if isinstance(source, _Location) and source.spec[0] in ('STRING', 'BOOLEAN', *INTEGRAL_TYPES):
-                    self.refine_task_branch_value(branch, source, path.choices, path.interval)
+                    self.refine_task_select_value(branch, source, path, projection=projection)
                 if pending_label is None:
                     selected = replace(selection.selected, constant=path.choices[0], scalar_choices=())
                     continued = replace(selection, selected=selected, source_capture=None)
@@ -11420,25 +11436,23 @@ class _Analyzer(TeachDiscovery):
         source = self.task_select_location(label, flow)
         if source is not None:
             return paths, source
-        projection = self.task_integer_case_projection(label, flow)
+        projection = self.task_integer_select_projection(label, flow)
         if projection is None:
             return tuple(SelectPath(arm) for arm in dict.fromkeys(path.arm for path in paths)), None
         source, direction, offset = projection
+        return tuple(self.project_integer_select_path(path, direction, offset) for path in paths), source
 
-        def invert(value):
-            return direction * (value - offset)
+    @staticmethod
+    def project_integer_select_path(path, direction, offset):
+        choices = tuple(direction * (value - offset) for value in path.choices)
+        interval = None
+        if path.interval is not None:
+            interval = tuple(sorted(direction * (endpoint - offset) for endpoint in path.interval))
+        return replace(path, choices=choices, interval=interval)
 
-        projected = tuple(
-            replace(path, choices=tuple(map(invert, path.choices)),
-                    interval=tuple(sorted(map(invert, path.interval))) if path.interval is not None else None)
-            for path in paths
-        )
-        return projected, source
-
-    def task_integer_case_projection(self, label, flow):
-        # Recognize one stable cell with integer literal additions or subtractions.
-        # Calls and additional reads can change which value the label observed.
-        pending = [(label, 1)]
+    def task_integer_select_projection(self, expression, flow):
+        # Invert checked addition or subtraction of integer literals around one stable cell.
+        pending = [(expression, 1)]
         source = None
         direction, offset = 1, 0
         while pending:

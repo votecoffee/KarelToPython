@@ -1220,7 +1220,9 @@ captures the selector once, then evaluates every label in source order before
 choosing the first match. A label routine can update the live selector while
 dispatch still uses the captured value. With read-only labels, a named
 integer selector and a case's single named integer label retain the bounds
-of a possible match. A checked STRING selector uses earlier equality and
+of a possible match. An integer selector built from one cell and integer
+offsets also narrows that cell when discovery follows the matched arm or
+`ELSE`. A checked STRING selector uses earlier equality and
 inequality tests to rule out cases. A match supplies the exact value for the
 selected cell and, for a single named STRING label, that label. The `ELSE`
 arm excludes values guaranteed to match while allowing a computed label to
@@ -1360,8 +1362,10 @@ A `SELECT` with a known scalar value can retain that value and its first match
 across a pausing `CASE` label. FILE queries in a label can pause during index
 evaluation. Later labels still run in source order before the selected arm.
 In checked child tasks, discovery can also follow small finite sets of
-selector values through pausing labels and arm bodies. A label can update
-the live selector variable while matching still uses the earlier value.
+selector values through pausing labels and arm bodies. Discovery narrows
+the source cell of an additive integer selector before the first label runs.
+A label can update the live selector variable while matching still uses the
+earlier value.
 If a `CASE` label has a small set of possible values, discovery branches on
 the captured result when it could change the first match. This also works
 when the value comes from a routine that pauses before returning. For a

@@ -8951,6 +8951,84 @@ END CHILD
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], 2)
 
+    def test_additive_selectors_refine_the_source_before_case_pauses(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR supplied,source,outcome,unused:INTEGER
+ROUTINE rewrite:INTEGER
+BEGIN
+  source=99
+  RETURN 1
+END rewrite
+ROUTINE later_label:INTEGER
+BEGIN
+  {update}
+  PAUSE
+  RETURN 6
+END later_label
+BEGIN
+  source=(supplied AND 1)+4
+  SELECT {expression} OF
+    CASE({first}):
+      PAUSE
+      IF source={first_live} THEN outcome=1 ELSE outcome=unused ENDIF
+    CASE(later_label()):
+      PAUSE
+      IF source={second_live} THEN outcome=2 ELSE outcome=unused ENDIF
+    ELSE: outcome=unused
+  ENDSELECT
+END CHILD
+"""
+        cases = (
+            ('offset', 'source+1', 5, '', 4, 5),
+            ('reflected', '11-source', 7, 'source=source+10', 14, 15),
+            ('effectful', 'source+rewrite()', 5, '', 99, 99),
+        )
+        for mode, expression, first, update, first_live, second_live in cases:
+            source = child.format(expression=expression, first=first, update=update,
+                                  first_live=first_live, second_live=second_live)
+            for supplied, live in ((0, first_live), (1, second_live)):
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source)], variables=values)
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual((actual['OUTCOME'], actual['SOURCE']), (supplied + 1, live))
+
+    def test_caller_select_refines_wide_additive_selector_before_wait(self):
+        main = """PROGRAM MAIN
+VAR supplied,source,outcome,unused,s:INTEGER
+BEGIN
+  source=(supplied AND 1023)+4
+  SELECT 11-source OF
+    CASE(7): IF source=4 THEN outcome=1 ELSE outcome=unused ENDIF
+    CASE(6): IF source=5 THEN outcome=2 ELSE outcome=unused ENDIF
+    ELSE: IF source>5 THEN outcome=3 ELSE outcome=unused ENDIF
+  ENDSELECT
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = "PROGRAM CHILD BEGIN PAUSE END CHILD"
+        for supplied, outcome in ((0, 1), (1, 2), (1023, 3)):
+            with self.subTest(supplied=supplied):
+                values = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=values)
+                self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['OUTCOME'], outcome)
+
     def test_file_query_returns_through_linked_and_forwarding_routines(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
