@@ -1384,6 +1384,12 @@ literal additions or subtractions as the selector. Numeric constant labels
 and labels built from the same cell partition the range in first-match
 order. Discovery keeps each arm's source constraints through its pause and
 checks that all feasible arms agree on whether the task pauses or finishes.
+Discovery can also carry the captured integer range through labels that
+pause or update the live source. It applies first-match rules as each
+checked label returns a known value or a bounded set of integer values.
+Earlier read-only labels can narrow the source before the first effectful
+label runs. Later labels still run in order after a match. Unbounded label
+results require review.
 If a `CASE` label has a small set of possible values, discovery branches on
 the captured result when it could change the first match. This also works
 when the value comes from a routine that pauses before returning. For a

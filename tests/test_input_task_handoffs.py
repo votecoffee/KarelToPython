@@ -9396,39 +9396,92 @@ END CHILD
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], outcome)
 
-    def test_wide_child_select_leaves_effectful_later_label_unresolved(self):
+    def test_wide_child_select_keeps_captured_value_across_effectful_labels(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
   WAIT FOR PAUSE PROGRAM[2]
   CONT_TASK('CHILD',s)
   WAIT FOR PAUSE PROGRAM[2]
   CONT_TASK('CHILD',s)
+  {extra_wait}
 END MAIN
 """
         child = """PROGRAM CHILD
-VAR supplied,source,visits,outcome:INTEGER
+VAR supplied,pick,source,visits,outcome,bad,unused:INTEGER
 ROUTINE later_label:INTEGER
 BEGIN
   source=99
   visits=visits+1
   PAUSE
-  RETURN 0
+  RETURN {returned}
 END later_label
+ROUTINE last_label:INTEGER
+BEGIN
+  source=101
+  visits=visits*10+2
+  PAUSE
+  RETURN 7
+END last_label
 BEGIN
   source=(supplied AND 1023)+4
   visits=0
-  SELECT source+1 OF
-    CASE(source+1): PAUSE outcome=source+visits
-    CASE(later_label()): outcome=0
+  SELECT {selector} OF
+    {prefix}
+    CASE(later_label()): PAUSE outcome=2
+    {extra_label}
+    CASE(6): PAUSE outcome=3
+    CASE(7): PAUSE outcome=4
+    CASE(source+1): PAUSE outcome=5
+    ELSE: PAUSE outcome=6
   ENDSELECT
+  IF (source<>{final_source}) OR (visits<>{visits}) THEN bad=unused ENDIF
 END CHILD
 """
+        wide_prefix = """CASE(source+2): outcome=unused
+    CASE(12-source): outcome=unused
+    CASE(11-source): PAUSE outcome=1"""
+        reflected_prefix = """CASE(14-source): outcome=unused
+    CASE(source+2): outcome=unused
+    CASE(source+3): PAUSE outcome=1"""
+        cases = (
+            ('guaranteed', 'source+1', 'CASE(source+1): PAUSE outcome=1', '8', ((3, 0, 1),)),
+            ('split-prefix', 'source+1', wide_prefix, '8',
+             ((1, 0, 1), (3, 0, 2), (2, 0, 4), (95, 0, 5), (1023, 0, 6))),
+            ('reflected-prefix', '13-source', reflected_prefix, '8', ((1, 0, 1), (3, 0, 3), (1023, 0, 6))),
+            ('effectful-first', 'source+1', '', '(pick AND 1)+7', ((1, 0, 3), (2, 0, 2), (2, 1, 4), (3, 1, 2))),
+            ('two-effectful-labels', 'source+1', wide_prefix, '8',
+             ((1, 0, 1), (3, 0, 2), (2, 0, 7), (97, 0, 5), (1023, 0, 6))),
+        )
+        for mode, selector, prefix, returned, scenarios in cases:
+            extended = mode == 'two-effectful-labels'
+            extra_wait = "WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)" if extended else ''
+            extra_label = 'CASE(last_label()): PAUSE outcome=7' if extended else ''
+            final_source, visits = (101, 12) if extended else (99, 1)
+            source = child.format(selector=selector, prefix=prefix, returned=returned, extra_label=extra_label,
+                                  final_source=final_source, visits=visits)
+            for supplied, pick, outcome in scenarios:
+                with self.subTest(mode=mode, supplied=supplied, pick=pick):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional')]
+                    if mode == 'effectful-first':
+                        values.append(dict(program='CHILD', path='PICK', type='INTEGER', value=pick))
+                        inputs.append(('variable', 'CHILD', 'PICK', 'conditional'))
+                    sources = [('MAIN', main.format(extra_wait=extra_wait)), ('CHILD', source)]
+                    report, result = self.prepare(sources, variables=values)
+                    self.assert_inputs(report, inputs)
+                    waits = 3 if extended else 2
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * waits)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual((actual['OUTCOME'], actual['SOURCE'], actual['VISITS']),
+                                     (outcome, final_source, visits))
+
+        unchecked = child.format(selector='source+1', prefix='CASE(source+1): PAUSE outcome=1', returned='supplied',
+                                 extra_label='', final_source=99, visits=1)
         values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=3)]
-        report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=values)
+        report, result = self.prepare([('MAIN', main.format(extra_wait='')), ('CHILD', unchecked)], variables=values)
         self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
         self.assertEqual(result['status'], 'completed', result['error'])
-        actual = result['programs']['CHILD']['values']
-        self.assertEqual((actual['OUTCOME'], actual['SOURCE'], actual['VISITS']), (100, 99, 1))
 
     def test_unbounded_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
