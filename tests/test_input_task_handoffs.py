@@ -10229,6 +10229,100 @@ BEGIN END LIB
         self.assertIn('file-transport', {item['code'] for item in report['unresolved']})
         self.assertEqual(result['status'], 'failed', result['error'])
 
+    def test_file_helper_ranges_survive_early_and_later_returns(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback:INTEGER cursor:{kind} bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(arg:{kind}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[{opened}]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for(cursor)])
+  PAUSE
+  {after_pause}
+  IF ready THEN READ bank[slot_for(cursor)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[{opened}]
+END CHILD
+"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(arg:{kind}):INTEGER {body}
+BEGIN END LIB
+"""
+        early = """BEGIN
+    SELECT arg OF CASE(1.5): RETURN 1 ELSE: ENDSELECT
+    RETURN 3
+  END slot_for"""
+        nested = """VAR chosen:INTEGER BEGIN
+    SELECT arg OF
+      CASE(1.5):
+        SELECT arg OF CASE(1.5): RETURN 1 ENDSELECT
+      ELSE: chosen=2
+    ENDSELECT
+    RETURN chosen+1
+  END slot_for"""
+        sequential = """VAR chosen:INTEGER BEGIN
+    SELECT arg OF CASE(1.5): RETURN 1 ELSE: chosen=1 ENDSELECT
+    SELECT arg OF
+      CASE(1.5): RETURN 99
+      CASE(1.25): RETURN 2
+      ELSE: chosen=chosen+2
+    ENDSELECT
+    RETURN chosen
+  END slot_for"""
+        nested_continuation = """BEGIN
+    SELECT arg OF
+      CASE(1.25,1.5):
+        SELECT arg OF CASE(1.5): RETURN 1 ELSE: ENDSELECT
+      CASE(arg): RETURN 3
+    ENDSELECT
+    RETURN 2
+  END slot_for"""
+        loop = """VAR i,count:INTEGER BEGIN
+    SELECT arg+1 OF CASE(6): RETURN 1 ELSE: count=1 ENDSELECT
+    FOR i=1 TO count DO
+      IF i=1 THEN RETURN 3 ENDIF
+    ENDFOR
+    RETURN 99
+  END slot_for"""
+        real_cursor = '(supplied AND 255)/256.0+1.0'
+        cases = (
+            ('early-match', 'REAL', early, real_cursor, 1, ((128, 41), (0, 17), (255, 17))),
+            ('early-miss', 'REAL', early, real_cursor, 3, ((128, 17), (0, 41), (255, 41))),
+            ('nested', 'REAL', nested, real_cursor, 1, ((128, 41), (64, 17))),
+            ('sequential', 'REAL', sequential, real_cursor, 2, ((64, 41), (128, 17), (0, 17))),
+            ('nested-continuation', 'REAL', nested_continuation, real_cursor, 2,
+             ((64, 41), (128, 17), (0, 17))),
+            ('loop', 'INTEGER', loop, '(supplied AND 1023)+4', 3, ((1, 17), (0, 41), (1023, 41))),
+        )
+        files = {'data': {'hex': '29000000'}}
+        for mode, kind, body, cursor, opened, scenarios in cases:
+            source = child.format(kind=kind, cursor=cursor, opened=opened, after_pause='')
+            lib = library.format(kind=kind, body=body)
+            for supplied, expected in scenarios:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        source = child.format(kind='REAL', cursor=real_cursor, opened=1, after_pause='cursor=1.0')
+        lib = library.format(kind='REAL', body=early)
+        values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                  for path, value in (('SUPPLIED', 128), ('FALLBACK', 17))]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)], variables=values, files=files)
+        self.assertIn('file-transport', {item['code'] for item in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

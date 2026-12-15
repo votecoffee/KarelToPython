@@ -1368,6 +1368,10 @@ When a checked `SELECT` helper maps the argument's numeric ranges to
 different FILE cells, a guard can retain the argument range for each cell
 through a pause. A later read can use that range while the argument stays
 unchanged. A write makes discovery use the new argument for the next lookup.
+Checked helpers retain ranges for both early returns and paths that continue
+to a later return. They can intersect ranges through nested or sequential
+`SELECT` statements and keep the range when a return occurs inside a checked
+loop.
 The same proof applies to file service operands. `COMPARE_FILE` can retain a
 selected report descriptor and its count destination, `FILE_LIST` can retain a
 selected catalog row, and file procedures such as `BYTES_AHEAD` can retain a
