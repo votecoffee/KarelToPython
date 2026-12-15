@@ -7778,7 +7778,7 @@ class _Analyzer(TeachDiscovery):
                         value = selected.constant
                         if type(value) is int:
                             choices = ((self.child(parent, kind, value, source), candidate),)
-                        elif selected.guard_index_source is not None:
+                        elif selected.guard_index_source is not None or scalar_options(selected):
                             shape = (self.array_selection_shape(parent, 1, allow_aggregate=True)
                                      if parent.spec[0] == 'ARRAY' else (parent.spec[1],))
                             if shape is None:
@@ -7906,6 +7906,10 @@ class _Analyzer(TeachDiscovery):
                     continue
                 source = value.guard_index_source
                 if source is None or source.operation is None:
+                    # Finite helper results still identify safe cells, even without
+                    # a relation that narrows the original argument.
+                    if scalar_options(value):
+                        continue
                     raise _TaskOrderUnknown()
                 # Several indexes can read the same source. Intersect each
                 # constraint with the live range from the earlier indexes.
@@ -8015,33 +8019,40 @@ class _Analyzer(TeachDiscovery):
         return converted
 
     def task_guard_routine_body(self, body, routine, bindings, calls):
+        returned = None
         for statement in body:
             self.tick()
             kind, args = statement['kind'], statement['args']
             if kind in STRUCTURED_LOOPS:
                 result = self.task_guard_routine_loop(statement, routine, bindings, calls)
-                if result is not None:
-                    return result
-                continue
-            source = args[0] if kind == 'select' else args[-1]
-            value = self.task_guard_index_value(source, bindings, calls)
-            if kind == 'return':
-                converted = self.checked_task_scalar(routine.result, value, statement, result=True)
-                return self.keep_guard_index_source(value, converted)
-            if kind == 'assign':
-                local = args[0]['value']
-                converted = self.checked_task_scalar(routine.local_types[local], value, statement)
-                bindings[local] = self.keep_guard_index_source(value, converted)
-                continue
-            if kind == 'select':
-                result = self.task_guard_select(statement, value, routine, bindings, calls)
+                continues = result is None
             else:
-                if type(value.constant) is not bool:
-                    raise _TaskOrderUnknown()
-                branch = statement['body'] if value.constant else statement['alternate']
-                result = self.task_guard_routine_body(branch, routine, bindings, calls)
+                source = args[0] if kind == 'select' else args[-1]
+                value = self.task_guard_index_value(source, bindings, calls)
+                if kind == 'return':
+                    converted = self.checked_task_scalar(routine.result, value, statement, result=True)
+                    result = self.keep_guard_index_source(value, converted)
+                    continues = False
+                elif kind == 'assign':
+                    local = args[0]['value']
+                    converted = self.checked_task_scalar(routine.local_types[local], value, statement)
+                    bindings[local] = self.keep_guard_index_source(value, converted)
+                    continue
+                elif kind == 'select':
+                    result, continues = self.task_guard_select(statement, value, routine, bindings, calls)
+                else:
+                    if type(value.constant) is not bool:
+                        raise _TaskOrderUnknown()
+                    branch = statement['body'] if value.constant else statement['alternate']
+                    result = self.task_guard_routine_body(branch, routine, bindings, calls)
+                    continues = result is None
             if result is not None:
-                return result
+                returned = result if returned is None else self.join_guard_scalar_facts((returned, result))
+            if not continues:
+                return returned
+        # This block cannot return both a value and an unfinished continuation.
+        if returned is not None:
+            raise _TaskOrderUnknown()
         return None
 
     def task_guard_routine_loop(self, node, routine, bindings, calls):
@@ -8169,25 +8180,46 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         bodies = tuple(node['alternate'] if arm is None else node['args'][1][arm][2] for arm in arms)
         if len(bodies) == 1:
-            return self.task_guard_routine_body(bodies[0], routine, bindings, calls)
+            result = self.task_guard_routine_body(bodies[0], routine, bindings, calls)
+            return result, result is None
         return self.task_guard_select_join(bodies, routine, bindings, calls)
 
     def task_guard_select_join(self, bodies, routine, bindings, calls):
         # These arms execute only checked expressions and write only local bindings.
-        first = bindings.copy()
-        result = self.task_guard_routine_body(bodies[0], routine, first, calls)
-        for body in bodies[1:]:
+        returned, continuing = [], []
+        for body in bodies:
             candidate = bindings.copy()
-            returned = self.task_guard_routine_body(body, routine, candidate, calls)
-            if not self.same_guard_scalar_fact(result, returned):
+            result = self.task_guard_routine_body(body, routine, candidate, calls)
+            if result is None:
+                continuing.append(candidate)
+            else:
+                returned.append(result)
+        if continuing:
+            if any(candidate.keys() != continuing[0].keys() for candidate in continuing):
                 raise _TaskOrderUnknown()
-            if result is None and (first.keys() != candidate.keys() or any(
-                    not self.same_guard_scalar_fact(first[name], candidate[name]) for name in first)):
-                raise _TaskOrderUnknown()
-        if result is None:
+            joined = {name: self.join_guard_scalar_facts([candidate[name] for candidate in continuing])
+                      for name in continuing[0]}
             bindings.clear()
-            bindings.update(first)
-        return result
+            bindings.update(joined)
+        return self.join_guard_scalar_facts(returned) if returned else None, bool(continuing)
+
+    def join_guard_scalar_facts(self, values):
+        first = values[0]
+        if all(self.same_guard_scalar_fact(first, value) for value in values[1:]):
+            return first
+        spec = first.spec
+        if not spec or spec[0] not in INTEGRAL_TYPES or any(value.spec != spec for value in values):
+            raise _TaskOrderUnknown()
+        choices = merge_scalar_choices(scalar_options(value) for value in values)
+        if not choices or any(type(choice) is not int for choice in choices):
+            raise _TaskOrderUnknown()
+        source = first.guard_index_source
+        if any(value.guard_index_source != source for value in values[1:]):
+            source = None
+        if len(choices) == 1:
+            return _Value(choices[0], spec=spec, guard_index_source=source)
+        return _Value(spec=spec, scalar_choices=choices, integer_bounds=(min(choices), max(choices)),
+                      guard_index_source=source)
 
     @staticmethod
     def same_guard_scalar_fact(left, right):

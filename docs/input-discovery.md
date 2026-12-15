@@ -1384,9 +1384,11 @@ return value when the routine completes.
 Checked read-only scalar helpers used in subscripts or wait preparation
 apply the same first-match rules to their parameters and locals. Equivalent
 numeric labels and same-cell integer offsets rule out impossible arms. If
-several arms are feasible, analysis continues when their checked return
-facts agree or, when they fall through, their local scalar state agrees.
-Discovery checks every label before using the selected arm.
+several arms are feasible, analysis keeps their common scalar facts and
+small sets of differing integer return or local values. An arm can return
+while other arms continue to a later return in the same block. Discovery checks every label before
+dispatch. It validates each possible subscript and requires every feasible
+path to reach the same numbered pause wait.
 A `SELECT` with a known scalar value can retain that value and its first match
 across a pausing `CASE` label. FILE queries in a label can pause during index
 evaluation. Later labels still run in source order before the selected arm.
