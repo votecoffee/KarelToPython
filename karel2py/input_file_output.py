@@ -81,6 +81,10 @@ def editable_binary_piece(kind, formats, line, *, reverse, checked, value=None):
     if kind in INTEGER_DOMAINS and value is not None:
         choices = scalar_options(value)
         bounds = integer_value_bounds(value)
+        # Expressions can produce MAXINT, which an INTEGER read cannot store.
+        if (kind == 'INTEGER' and (choices or value.integer_bounds is not None)
+                and bounds is not None and bounds[1] == INTEGER_DOMAINS['INTEGER'][1]):
+            return UnknownFileBytes(width)
     return UnknownFileBytes(width, kind, _binary_code(code, width, reverse), choices, bounds)
 
 

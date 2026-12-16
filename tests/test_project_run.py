@@ -2110,6 +2110,7 @@ class SavedProjectTests(project_run_support.ProjectRunFixture):
             ('clipped', '', 'editable', 'SET_FILE_POS(source,5,s) WRITE source(0::1) ', 'middle:INTEGER'),
             ('type', '', 'editable', '', 'middle:REAL'),
             ('unchecked', '', 'editable+1', '', 'middle:INTEGER'),
+            ('bounded', '', '(editable AND 255)+1', '', 'middle:INTEGER'),
         ):
             with self.subTest(case=case):
                 main = self.module(
@@ -2125,6 +2126,12 @@ class SavedProjectTests(project_run_support.ProjectRunFixture):
                 document = self.folder / (case+'.run.json')
                 prepared = create_project_document([main], document, entry='MAIN', context=context, discover=True)
                 report = prepared['inputs']['template']['discovery']
+                if case == 'bounded':
+                    self.assertTrue(report['complete'], report['unresolved'])
+                    results = runner.run_document(document)['results']
+                    self.assertEqual(results['status'], 'completed', results['error'])
+                    self.assertEqual(results['programs']['MAIN']['values']['MIDDLE'], 22)
+                    continue
                 self.assertFalse(report['complete'])
                 if case == 'unchecked':
                     results = runner.run_document(document)['results']

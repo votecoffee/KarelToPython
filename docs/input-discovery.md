@@ -1912,7 +1912,9 @@ width, and byte order. The destination becomes initialized and its value
 remains editable. This also applies when a read combines known fields and
 intact editable fields, or follows a memory file copy. Unknown byte ranges
 with no matching field, clipped fields, and destinations with extra domain
-checks such as CONFIG turn numbers remain unresolved. A later overwrite can
+checks such as CONFIG turn numbers remain unresolved. An INTEGER expression
+that can produce the reserved `MAXINT` value retains its output width, but
+reading it into INTEGER storage remains unresolved. A later overwrite can
 make such a range readable again.
 
 A binary aggregate `WRITE` can capture known and editable initialized
