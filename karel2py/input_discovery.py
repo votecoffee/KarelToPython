@@ -205,6 +205,13 @@ class _GuardIndexCases:
     intervals: tuple[tuple[int, tuple[int | float, int | float]], ...]
     offset: int = 0
 
+    def result_ranges(self, choices):
+        """Return the mapped ranges only when every requested result is covered."""
+        choices = set(choices)
+        pairs = tuple((index + self.offset, interval) for index, interval in self.intervals
+                      if index + self.offset in choices)
+        return pairs if {index for index, _ in pairs} == choices else None
+
 
 @dataclass(frozen=True)
 class _GuardArgumentRange:
@@ -8077,11 +8084,10 @@ class _Analyzer(TeachDiscovery):
         options = scalar_options(value, real=real)
         low, high = interval
         if isinstance(source, _GuardIndexCases):
-            choices = {index + source.offset for index, _ in source.intervals}
-            if not options or not choices.issuperset(options):
+            pairs = source.result_ranges(options)
+            if not pairs:
                 return value
-            selected = {index + source.offset for index, (start, end) in source.intervals
-                        if start <= high and low <= end}
+            selected = {index for index, (start, end) in pairs if start <= high and low <= end}
             choices = tuple(option for option in options if option in selected)
             if not choices:
                 return None
@@ -8313,23 +8319,30 @@ class _Analyzer(TeachDiscovery):
     def task_guard_select_conditions(self, value, bindings, selector_key, source_coordinates, arms):
         source = value.guard_index_source
         projection = None
-        if selector_key is not None and (source_coordinates or not isinstance(source, _GuardIndexSource)):
+        if selector_key is not None and (source_coordinates or source is None):
             name, projection = selector_key
             source = bindings[name].guard_index_source
             if source_coordinates:
                 projection = None
-        if not isinstance(source, _GuardIndexSource):
+        if source is None:
             return (None,) * len(arms)
         conditions = []
         for paths in arms.values():
-            intervals = tuple(self.task_guard_case_source_interval(path, source, projection) for path in paths)
+            ranges = tuple(self.task_guard_case_source_ranges(path, source, projection) for path in paths)
+            if any(group is None for group in ranges):
+                conditions.append(None)
+                continue
+            intervals = tuple(dict.fromkeys(interval for group in ranges for interval in group))
             conditions.append(_GuardArgumentRange(source.location, intervals)
-                              if all(interval is not None for interval in intervals) else None)
+                              if len(intervals) <= MAX_SERVICE_CASES else None)
         return tuple(conditions)
 
-    def task_guard_case_source_interval(self, path, source, projection):
+    def task_guard_case_source_ranges(self, path, source, projection):
         if projection is not None:
             path = self.project_integer_select_path(path, *projection)
+        if isinstance(source, _GuardIndexCases):
+            pairs = source.result_ranges(path.choices)
+            return tuple(interval for _, interval in pairs) if pairs else None
         if path.choices:
             low, high = min(path.choices), max(path.choices)
         else:
@@ -8341,7 +8354,7 @@ class _Analyzer(TeachDiscovery):
         if source.operation is not None:
             low = rounded_index_range(source.operation, low)[0]
             high = rounded_index_range(source.operation, high)[1]
-        return low, high
+        return ((low, high),)
 
     def task_guard_select_join(self, bodies, conditions, routine, bindings, calls, incoming):
         # These arms execute only checked expressions and write only local bindings.
@@ -8420,9 +8433,8 @@ class _Analyzer(TeachDiscovery):
             source = value.guard_index_source
             if isinstance(source, _GuardIndexCases):
                 related = source.location
-                pairs = tuple((index + source.offset, interval) for index, interval in source.intervals
-                              if index + source.offset in choices)
-                if {index for index, _ in pairs} != set(choices):
+                pairs = source.result_ranges(choices)
+                if pairs is None:
                     return None
             elif condition is not None:
                 related = condition.location
@@ -8441,6 +8453,10 @@ class _Analyzer(TeachDiscovery):
         first = values[0]
         if all(self.same_guard_scalar_fact(first, value) for value in values[1:]):
             return first
+        # Literal and range-based comparisons can agree without carrying the same schema.
+        if type(first.constant) is bool and all(value.complete and not value.uninitialized
+                                                and value.constant is first.constant for value in values):
+            return _Value(first.constant, spec=['BOOLEAN'])
         spec = first.spec
         if not spec or spec[0] not in INTEGRAL_TYPES or any(value.spec != spec for value in values):
             raise _TaskOrderUnknown()

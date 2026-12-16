@@ -10340,6 +10340,35 @@ BEGIN END LIB
       IF chosen<>1 THEN RETURN 3 ELSE RETURN 99 ENDIF
     ENDSELECT
   END slot_for"""
+        derived_local = """VAR chosen:INTEGER BEGIN
+    SELECT arg OF CASE(1.25,1.75): chosen=2 ELSE: chosen=3 ENDSELECT
+    SELECT chosen+1 OF CASE(3):
+      IF arg<>1.5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE:
+      IF (arg<>1.25) AND (arg<>1.75) THEN RETURN 3 ELSE RETURN 99 ENDIF
+    ENDSELECT
+  END slot_for"""
+        derived_call = """BEGIN
+    SELECT classify(arg)+1 OF CASE(3):
+      IF arg=5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE:
+      IF arg<>5 THEN RETURN 3 ELSE RETURN 99 ENDIF
+    ENDSELECT
+  END slot_for
+  ROUTINE classify(arg:INTEGER):INTEGER
+  BEGIN SELECT arg OF CASE(5): RETURN 2 CASE(6): RETURN 4 ELSE: RETURN 8 ENDSELECT
+  END classify"""
+        reflected = """VAR chosen:INTEGER BEGIN
+    chosen=classify(arg)
+    SELECT 10-chosen OF CASE(8):
+      IF arg=5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE:
+      IF arg<>5 THEN RETURN 3 ELSE RETURN 99 ENDIF
+    ENDSELECT
+  END slot_for
+  ROUTINE classify(arg:INTEGER):INTEGER
+  BEGIN SELECT arg OF CASE(5): RETURN 2 CASE(6): RETURN 4 ELSE: RETURN 8 ENDSELECT
+  END classify"""
         reassigned = """VAR shifted:INTEGER BEGIN
     shifted=arg+2
     SELECT arg OF CASE(5):
@@ -10363,6 +10392,9 @@ BEGIN END LIB
             ('round-ties', 'REAL', round_ties, '(supplied AND 255)/256.0-3.0', 1, ((128, 41), (127, 17))),
             ('repeat-label', 'INTEGER', repeat_label, integer_cursor, 1, ((1, 41), (2, 17))),
             ('joined-local', 'INTEGER', joined, integer_cursor, 1, ((1, 41), (2, 17), (0, 17))),
+            ('derived-local', 'REAL', derived_local, real_cursor, 1, ((64, 41), (192, 41), (128, 17), (0, 17))),
+            ('derived-call', 'INTEGER', derived_call, integer_cursor, 1, ((1, 41), (2, 17), (0, 17))),
+            ('reflected', 'INTEGER', reflected, integer_cursor, 1, ((1, 41), (2, 17), (0, 17))),
             ('reassigned', 'INTEGER', reassigned, integer_cursor, 1, ((1, 41), (2, 17))),
         )
         files = {'data': {'hex': '29000000'}}

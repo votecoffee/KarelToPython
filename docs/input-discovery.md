@@ -1377,6 +1377,11 @@ arithmetic, nested labels, and loop tests and bounds. Discovery can carry the
 constraint through a local copy, a checked integer offset, or a rounded or
 truncated value. It tests disjoint ranges separately. A reassigned local uses
 the proof for its new value.
+A later `SELECT` can also dispatch on a finite integer result from an earlier
+`SELECT` assignment or a checked helper call. Each arm recovers the original
+argument ranges for that result, including separate ranges that produce the
+same result. Checked integer offsets and reflected expressions such as
+`10-chosen` can use the same proof.
 The same proof applies to file service operands. `COMPARE_FILE` can retain a
 selected report descriptor and its count destination, `FILE_LIST` can retain a
 selected catalog row, and file procedures such as `BYTES_AHEAD` can retain a
