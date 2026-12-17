@@ -1390,6 +1390,10 @@ them through either branch or an early return. They can compare the argument,
 a rounded or truncated value, or a finite result from an earlier branch
 with a known number. Boolean `AND` and `OR` test the right operand only on
 paths where Pythonic execution reaches it.
+An `IF` can also compare two values derived from the same argument.
+Discovery tracks integer offsets and reflections, values produced by the
+same rounding operation, and finite `CASE` results whose argument ranges
+overlap.
 Checked `WHILE` and `REPEAT` tests can split those ranges as well.
 Each exit keeps its local values and argument range while other paths
 continue. Branches that return from the loop retain the same proof.

@@ -373,6 +373,29 @@ def comparison_paths(bounds, operator, limit, *, real=False):
             yield selected, (lo, hi)
 
 
+def affine_comparison_paths(left, right, operator, left_projection, right_projection):
+    """Partition the left value when both integers use the same source."""
+    left_sign, left_offset = left_projection
+    right_sign, right_offset = right_projection
+    if left_sign == right_sign:
+        delta = left_offset - right_offset
+        bounds = max(left[0], right[0] + delta), min(left[1], right[1] + delta)
+        if bounds[0] <= bounds[1]:
+            selected, _ = next(comparison_paths((left_offset, left_offset), operator, right_offset))
+            yield selected, bounds
+        return
+
+    # With opposite signs the right value is the sum of the offsets minus the left.
+    total = left_offset + right_offset
+    low, high = max(left[0], total - right[1]), min(left[1], total - right[0])
+    if low > high:
+        return
+    for selected, (lower, upper) in comparison_paths((2 * low, 2 * high), operator, total):
+        low, high = (lower + 1) // 2, upper // 2
+        if low <= high:
+            yield selected, (low, high)
+
+
 def real_pair_comparison_paths(left, operator, right):
     """Enclose each value separately after a comparison between two ranges."""
     if right[0] == right[1]:

@@ -10813,6 +10813,87 @@ BEGIN END LIB"""
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('overflow', result['error']['message'].lower())
 
+    def test_file_helper_keeps_shared_argument_comparisons_through_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,other,peer,result,fallback:INTEGER cursor:{kind} bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for({formals}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor={cursor}
+  {setup}
+  ready=NOT UNINIT(bank[slot_for({actuals})])
+  PAUSE
+  IF ready THEN READ bank[slot_for({actuals})](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for({formals}):INTEGER {body}
+END slot_for
+BEGIN END LIB"""
+        parallel = """VAR low,high:INTEGER BEGIN
+  low=arg+1
+  high=arg+2
+  IF low>=high THEN RETURN 99 ENDIF
+  IF arg=5 THEN RETURN 1 ELSE RETURN 3 ENDIF"""
+        crossing = """VAR reflected:INTEGER BEGIN
+  reflected=11-arg
+  IF arg<reflected THEN
+    IF arg<=5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+  ELSE
+    IF arg>5 THEN RETURN 3 ELSE RETURN 99 ENDIF
+  ENDIF"""
+        rounded = """VAR left_value,right_value:INTEGER BEGIN
+  left_value=ROUND(arg)+1
+  right_value=4-ROUND(arg)
+  IF left_value<right_value THEN RETURN 1 ELSE RETURN 3 ENDIF"""
+        mapped = """VAR left_value,right_value:INTEGER BEGIN
+  SELECT arg OF
+    CASE(5,7): left_value=1 right_value=2
+    ELSE: left_value=2 right_value=1
+  ENDSELECT
+  IF left_value<right_value THEN
+    IF arg<>6 THEN RETURN 1 ELSE RETURN 99 ENDIF
+  ELSE RETURN 3 ENDIF"""
+        int_cursor = '(supplied AND 1023)+4'
+        cases = (
+            ('parallel', 'INTEGER', int_cursor, parallel, ((1, 41), (2, 17))),
+            ('crossing', 'INTEGER', int_cursor, crossing, ((0, 41), (1, 41), (2, 17))),
+            ('rounded', 'REAL', '(supplied AND 255)/256.0+1.0', rounded, ((127, 41), (128, 17))),
+            ('mapped', 'INTEGER', int_cursor, mapped, ((1, 41), (3, 41), (2, 17))),
+        )
+        files = {'data': {'hex': '29000000'}}
+        for mode, kind, cursor, body, scenarios in cases:
+            formals = 'arg:' + kind
+            source = child.format(kind=kind, formals=formals, cursor=cursor, setup='', actuals='cursor')
+            lib = library.format(formals=formals, body=body)
+            for supplied, expected in scenarios:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        formals = 'arg,second:INTEGER'
+        source = child.format(kind='INTEGER', formals=formals, cursor=int_cursor,
+                              setup='peer=(other AND 1023)+4', actuals='cursor,peer')
+        lib = library.format(formals=formals, body='BEGIN IF arg=second THEN RETURN 99 ELSE RETURN 1 ENDIF')
+        values = [dict(program='CHILD', path=path, type='INTEGER', value=1) for path in ('SUPPLIED', 'OTHER')]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 99', result['error']['message'])
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

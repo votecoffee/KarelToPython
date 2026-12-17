@@ -26,7 +26,8 @@ from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_guards import (
     GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
-    comparison_paths, guard_index_names, guard_index_routine, guard_integer_index_key, guard_paths, guard_reads_call,
+    affine_comparison_paths, comparison_paths, guard_index_names, guard_index_routine, guard_integer_index_key,
+    guard_paths, guard_reads_call,
     guard_reads_port, guard_repeat_captures, real_pair_comparison_paths, rounded_index_range, storage_projection,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
@@ -8255,6 +8256,18 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         first, second = (self.task_guard_routine_operand(arg, bindings, calls, condition, samples)
                          for arg in node['args'])
+        if first.constant is UNKNOWN and second.constant is UNKNOWN:
+            shared = self.task_guard_shared_comparison(operator, first, second)
+            if shared is not None:
+                location, ranges = shared
+                for selected, interval in ranges:
+                    if interval is None:
+                        continue
+                    active = self.intersect_guard_argument_ranges(
+                        condition, _GuardArgumentRange(location, (interval,)))
+                    if active.intervals:
+                        yield selected, active
+                return
         if second.guard_index_source is not None and type(first.constant) in (int, float):
             first, second = second, first
             operator = REVERSED_COMPARISONS[operator]
@@ -8285,6 +8298,36 @@ class _Analyzer(TeachDiscovery):
             active = self.intersect_guard_argument_ranges(condition, _GuardArgumentRange(source.location, intervals))
             if active.intervals:
                 yield selected, active
+
+    def task_guard_shared_comparison(self, operator, first, second):
+        left, right = first.guard_index_source, second.guard_index_source
+        if left is None or right is None or left.location.key != right.location.key:
+            return None
+        if (isinstance(left, _GuardIndexSource) and isinstance(right, _GuardIndexSource)
+                and left.integral_result and right.integral_result and left.operation == right.operation):
+            left_bounds, right_bounds = real_value_bounds(first), real_value_bounds(second)
+            if left_bounds is None or right_bounds is None:
+                return None
+            cases = affine_comparison_paths(
+                (math.ceil(left_bounds[0]), math.floor(left_bounds[1])),
+                (math.ceil(right_bounds[0]), math.floor(right_bounds[1])),
+                operator, (left.direction, left.offset), (right.direction, right.offset),
+            )
+            return left.location, ((selected, left.argument_interval(*interval)) for selected, interval in cases)
+        if isinstance(left, _GuardIndexCases) and isinstance(right, _GuardIndexCases):
+            left_cases = left.result_ranges(scalar_options(first, real=True))
+            right_cases = right.result_ranges(scalar_options(second, real=True))
+            if left_cases and right_cases:
+                return left.location, self.task_guard_mapped_comparison_paths(operator, left_cases, right_cases)
+        return None
+
+    def task_guard_mapped_comparison_paths(self, operator, left_cases, right_cases):
+        for (left_value, left), (right_value, right) in product(left_cases, right_cases):
+            self.tick()
+            low, high = max(left[0], right[0]), min(left[1], right[1])
+            if low <= high:
+                selected, _ = next(comparison_paths((left_value, left_value), operator, right_value))
+                yield selected, (low, high)
 
     def task_guard_routine_loop(self, node, routine, bindings, calls, condition):
         if node['kind'] == 'for':
