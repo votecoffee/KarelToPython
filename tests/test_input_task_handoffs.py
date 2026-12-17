@@ -10894,6 +10894,86 @@ BEGIN END LIB"""
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('Array index 99', result['error']['message'])
 
+    def test_file_helper_keeps_boolean_result_ranges_through_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback:INTEGER cursor:{kind} bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(arg:{kind}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for(cursor)])
+  PAUSE
+  IF ready THEN READ bank[slot_for(cursor)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(arg:{kind}):INTEGER {body}
+BEGIN END LIB"""
+        branch_returns = """BEGIN
+  IF matches(arg) THEN
+    IF arg=5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+  ELSE RETURN 3 ENDIF
+END slot_for
+ROUTINE matches(n:INTEGER):BOOLEAN BEGIN
+  IF n=5 THEN RETURN TRUE ELSE RETURN FALSE ENDIF
+END matches"""
+        boolean_select = """VAR choice:BOOLEAN BEGIN
+  choice=matches(arg)
+  SELECT choice OF
+    CASE(TRUE): IF arg>=1.5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE: RETURN 3
+  ENDSELECT
+END slot_for
+ROUTINE matches(n:REAL):BOOLEAN BEGIN RETURN n>=1.5 END matches"""
+        forwarded_flag = """VAR choice:BOOLEAN BEGIN
+  choice=(arg>=5) AND (arg<6)
+  IF NOT relay((choice)) THEN RETURN 3 ENDIF
+  IF arg=5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+END slot_for
+ROUTINE relay(flag:BOOLEAN):BOOLEAN BEGIN RETURN flag END relay"""
+        lazy_return = """BEGIN
+  IF TRUE=matches(arg) THEN
+    IF arg=5 THEN RETURN 1 ELSE RETURN 3 ENDIF
+  ELSE RETURN 99 ENDIF
+END slot_for
+ROUTINE matches(n:INTEGER):BOOLEAN BEGIN RETURN (n<>5) OR (10 DIV (n-4)=10) END matches"""
+        int_cursor = '(supplied AND 1023)+4'
+        cases = (
+            ('branch-returns', 'INTEGER', int_cursor, branch_returns, ((1, 41), (2, 17))),
+            ('boolean-select', 'REAL', '(supplied AND 255)/256.0+1.0', boolean_select, ((128, 41), (127, 17))),
+            ('forwarded-flag', 'INTEGER', int_cursor, forwarded_flag, ((1, 41), (0, 17), (2, 17))),
+            ('lazy-return', 'INTEGER', int_cursor, lazy_return, ((1, 41), (0, 17))),
+        )
+        files = {'data': {'hex': '29000000'}}
+        for mode, kind, cursor, body, scenarios in cases:
+            source = child.format(kind=kind, cursor=cursor)
+            lib = library.format(kind=kind, body=body)
+            for supplied, expected in scenarios:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        source = child.format(kind='INTEGER', cursor=int_cursor)
+        lib = library.format(kind='INTEGER', body=lazy_return.replace('n-4', 'n-5'))
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=1)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('zero', result['error']['message'].lower())
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

@@ -138,6 +138,10 @@ class _TaskOrderUnknown(Exception):
     pass
 
 
+class _GuardPredicateUnmapped(_TaskOrderUnknown):
+    """A checked scalar expression lacks a proof that partitions its truth values."""
+
+
 @dataclass
 class _GuardReadPending(Exception):
     key: str | int
@@ -231,9 +235,9 @@ class _GuardIndexSource:
 
 
 @dataclass(frozen=True)
-class _GuardIndexCases:
+class _GuardResultCases:
     location: _Location
-    intervals: tuple[tuple[int, tuple[int | float, int | float]], ...]
+    intervals: tuple[tuple[int | bool, tuple[int | float, int | float]], ...]
 
     def transformed(self, direction, offset):
         return replace(self, intervals=tuple((direction * index + offset, interval)
@@ -241,9 +245,11 @@ class _GuardIndexCases:
 
     def result_ranges(self, choices):
         """Return the mapped ranges only when every requested result is covered."""
-        choices = set(choices)
-        pairs = tuple((index, interval) for index, interval in self.intervals if index in choices)
-        return pairs if {index for index, _ in pairs} == choices else None
+        # Widened integer choices compare exactly with their REAL equivalents.
+        keys = {(type(choice) is bool, choice) for choice in choices}
+        pairs = tuple((value, interval) for value, interval in self.intervals
+                      if (type(value) is bool, value) in keys)
+        return pairs if {(type(value) is bool, value) for value, _ in pairs} == keys else None
 
 
 @dataclass(frozen=True)
@@ -7965,7 +7971,7 @@ class _Analyzer(TeachDiscovery):
                 if value.constant is not UNKNOWN:
                     continue
                 source = value.guard_index_source
-                if isinstance(source, _GuardIndexCases):
+                if isinstance(source, _GuardResultCases):
                     limits = tuple(bounds for choice, bounds in source.intervals if choice == index)
                 elif source is not None and source.integral_result:
                     interval = source.argument_interval(index, index)
@@ -8082,7 +8088,7 @@ class _Analyzer(TeachDiscovery):
                 source, direction, offset = second.guard_index_source, sign, first.constant
             else:
                 return result
-        if source is not None and (isinstance(source, _GuardIndexCases) or source.integral_result):
+        if source is not None and (isinstance(source, _GuardResultCases) or source.integral_result):
             return replace(result, guard_index_source=source.transformed(direction, offset))
         return result
 
@@ -8123,12 +8129,9 @@ class _Analyzer(TeachDiscovery):
         """Restrict a local copy using its relationship to the original argument."""
         source = value.guard_index_source
         real = value.spec == ['REAL']
-        bounds = real_value_bounds(value) if real else integer_value_bounds(value)
-        if bounds is None:
-            return value
         options = scalar_options(value, real=real)
         low, high = interval
-        if isinstance(source, _GuardIndexCases):
+        if isinstance(source, _GuardResultCases):
             pairs = source.result_ranges(options)
             if not pairs:
                 return value
@@ -8138,6 +8141,9 @@ class _Analyzer(TeachDiscovery):
                 return None
             low, high = min(choices), max(choices)
         else:
+            bounds = real_value_bounds(value) if real else integer_value_bounds(value)
+            if bounds is None:
+                return value
             low, high = source.result_interval(low, high)
             low, high = max(bounds[0], low), min(bounds[1], high)
             if not real or source.integral_result:
@@ -8151,6 +8157,8 @@ class _Analyzer(TeachDiscovery):
             return value
         if len(choices) == 1:
             return replace(value, constant=choices[0], scalar_choices=(), integer_bounds=None, real_bounds=None)
+        if value.spec == ['BOOLEAN']:
+            return replace(value, scalar_choices=choices)
         if real:
             # A singleton range at zero can still contain both signs.
             constant = float(low) if low == high and low != 0 else UNKNOWN
@@ -8190,26 +8198,35 @@ class _Analyzer(TeachDiscovery):
                 paths = self.task_guard_routine_loop(statement, routine, bindings, calls, condition)
             elif kind == 'if':
                 paths = self.task_guard_routine_if(statement, routine, bindings, calls, condition)
+            elif kind == 'select':
+                value = self.task_guard_routine_operand(args[0], bindings, calls, condition)
+                paths = self.task_guard_select(statement, value, routine, bindings, calls, condition)
             else:
-                source = args[0] if kind == 'select' else args[-1]
-                value = self.task_guard_routine_operand(source, bindings, calls, condition)
+                local = args[0]['value'] if kind == 'assign' else None
+                spec = routine.local_types[local] if local is not None else routine.result
+                operand = self.task_guard_boolean_value if spec == ['BOOLEAN'] else self.task_guard_routine_operand
+                value = operand(args[-1], bindings, calls, condition)
+                converted = self.checked_task_scalar(spec, value, statement, result=kind == 'return')
+                result = self.keep_guard_index_source(value, converted)
                 if kind == 'return':
-                    converted = self.checked_task_scalar(routine.result, value, statement, result=True)
-                    result = self.keep_guard_index_source(value, converted)
                     result = self.task_guard_return_condition(result, condition)
                     return _GuardRoutinePaths(self.join_guard_returns(returned, result), False)
-                elif kind == 'assign':
-                    local = args[0]['value']
-                    converted = self.checked_task_scalar(routine.local_types[local], value, statement)
-                    bindings[local] = self.keep_guard_index_source(value, converted)
-                    continue
-                else:
-                    paths = self.task_guard_select(statement, value, routine, bindings, calls, condition)
+                bindings[local] = result
+                continue
             returned = self.join_guard_returns(returned, paths.returned)
             if not paths.continues:
                 return _GuardRoutinePaths(returned, False)
             condition = paths.condition
         return _GuardRoutinePaths(returned, True, condition)
+
+    def task_guard_boolean_value(self, node, bindings, calls, condition):
+        try:
+            outcomes = self.task_guard_test_conditions(node, bindings, calls, condition)
+        except _GuardPredicateUnmapped:
+            # Keep the ordinary scalar value when its truth-to-argument relation is unknown.
+            return self.task_guard_routine_operand(node, bindings, calls, condition)
+        values = tuple(_Value(flag, spec=['BOOLEAN']) for flag in outcomes)
+        return self.join_guard_scalar_facts(values, tuple(outcomes.values()))
 
     def task_guard_routine_if(self, node, routine, bindings, calls, condition):
         predicate, = node['args']
@@ -8252,30 +8269,41 @@ class _Analyzer(TeachDiscovery):
         if type(result.constant) is bool:
             yield result.constant, condition
             return
+        source = result.guard_index_source
+        if result.spec == ['BOOLEAN'] and isinstance(source, _GuardResultCases):
+            pairs = source.result_ranges(scalar_options(result))
+            if not pairs:
+                raise _TaskOrderUnknown()
+            yield from self.task_guard_condition_paths(source.location, pairs, condition)
+            return
         if kind != 'binary' or operator not in REVERSED_COMPARISONS:
-            raise _TaskOrderUnknown()
+            raise _GuardPredicateUnmapped()
         first, second = (self.task_guard_routine_operand(arg, bindings, calls, condition, samples)
                          for arg in node['args'])
         if first.constant is UNKNOWN and second.constant is UNKNOWN:
             shared = self.task_guard_shared_comparison(operator, first, second)
             if shared is not None:
                 location, ranges = shared
-                for selected, interval in ranges:
-                    if interval is None:
-                        continue
-                    active = self.intersect_guard_argument_ranges(
-                        condition, _GuardArgumentRange(location, (interval,)))
-                    if active.intervals:
-                        yield selected, active
+                yield from self.task_guard_condition_paths(location, ranges, condition)
                 return
-        if second.guard_index_source is not None and type(first.constant) in (int, float):
+        if second.guard_index_source is not None and type(first.constant) in (bool, int, float):
             first, second = second, first
             operator = REVERSED_COMPARISONS[operator]
         source = first.guard_index_source
         limit = second.constant
-        if (source is None or not second.complete or second.uninitialized
-                or type(limit) not in (int, float) or not math.isfinite(limit)):
+        if not second.complete or second.uninitialized:
             raise _TaskOrderUnknown()
+        if (type(limit) is bool and operator in ('=', '<>') and first.spec == ['BOOLEAN']
+                and isinstance(source, _GuardResultCases)):
+            pairs = source.result_ranges(scalar_options(first))
+            if not pairs:
+                raise _TaskOrderUnknown()
+            equal = operator == '='
+            cases = (((flag is limit) == equal, interval) for flag, interval in pairs)
+            yield from self.task_guard_condition_paths(source.location, cases, condition)
+            return
+        if source is None or type(limit) not in (int, float) or not math.isfinite(limit):
+            raise _GuardPredicateUnmapped()
         real = first.spec == ['REAL']
         bounds = real_value_bounds(first) if real else integer_value_bounds(first)
         if bounds is None:
@@ -8285,7 +8313,7 @@ class _Analyzer(TeachDiscovery):
             choices = tuple(choice for choice in options if low <= choice <= high)
             if options and not choices:
                 continue
-            if isinstance(source, _GuardIndexCases):
+            if isinstance(source, _GuardResultCases):
                 pairs = source.result_ranges(choices)
                 if not pairs:
                     raise _TaskOrderUnknown()
@@ -8296,6 +8324,14 @@ class _Analyzer(TeachDiscovery):
                     continue
                 intervals = (interval,)
             active = self.intersect_guard_argument_ranges(condition, _GuardArgumentRange(source.location, intervals))
+            if active.intervals:
+                yield selected, active
+
+    def task_guard_condition_paths(self, location, cases, condition):
+        for selected, interval in cases:
+            if interval is None:
+                continue
+            active = self.intersect_guard_argument_ranges(condition, _GuardArgumentRange(location, (interval,)))
             if active.intervals:
                 yield selected, active
 
@@ -8314,7 +8350,8 @@ class _Analyzer(TeachDiscovery):
                 operator, (left.direction, left.offset), (right.direction, right.offset),
             )
             return left.location, ((selected, left.argument_interval(*interval)) for selected, interval in cases)
-        if isinstance(left, _GuardIndexCases) and isinstance(right, _GuardIndexCases):
+        if (isinstance(left, _GuardResultCases) and isinstance(right, _GuardResultCases)
+                and first.spec != ['BOOLEAN'] and second.spec != ['BOOLEAN']):
             left_cases = left.result_ranges(scalar_options(first, real=True))
             right_cases = right.result_ranges(scalar_options(second, real=True))
             if left_cases and right_cases:
@@ -8411,7 +8448,7 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             active = condition
             if source is not None and fact.constant is UNKNOWN:
-                if isinstance(source, _GuardIndexCases):
+                if isinstance(source, _GuardResultCases):
                     pairs = source.result_ranges((choice,))
                     if not pairs:
                         raise _TaskOrderUnknown()
@@ -8434,7 +8471,8 @@ class _Analyzer(TeachDiscovery):
         kind = self.task_select_kind(value)
         category = kind if kind in ('BOOLEAN', 'STRING') else 'NUMERIC'
         if value.constant is UNKNOWN:
-            self.checked_handoff_scalar(value)
+            if kind != 'BOOLEAN' or not scalar_options(value):
+                self.checked_handoff_scalar(value)
         else:
             self.checked_select_value(value.constant, category, node['args'][0])
         checked = []
@@ -8540,7 +8578,7 @@ class _Analyzer(TeachDiscovery):
     def task_guard_case_source_ranges(self, path, source, projection):
         if projection is not None:
             path = self.project_integer_select_path(path, *projection)
-        if isinstance(source, _GuardIndexCases):
+        if isinstance(source, _GuardResultCases):
             pairs = source.result_ranges(path.choices)
             return tuple(interval for _, interval in pairs) if pairs else None
         if path.choices:
@@ -8617,21 +8655,21 @@ class _Analyzer(TeachDiscovery):
     def task_guard_return_condition(self, value, condition):
         if condition is None or value.guard_index_source is not None:
             return value
-        source = self.task_guard_join_index_cases((value,), (condition,))
+        source = self.task_guard_join_result_cases((value,), (condition,))
         return replace(value, guard_index_source=source) if source is not None else value
 
     @staticmethod
-    def task_guard_join_index_cases(values, conditions):
+    def task_guard_join_result_cases(values, conditions):
         location = None
         intervals = {}
         if not conditions:
             conditions = (None,) * len(values)
         for value, condition in zip(values, conditions, strict=True):
             choices = scalar_options(value)
-            if not choices or any(type(choice) is not int for choice in choices):
+            if not choices or any(type(choice) not in (int, bool) for choice in choices):
                 return None
             source = value.guard_index_source
-            if isinstance(source, _GuardIndexCases):
+            if isinstance(source, _GuardResultCases):
                 related = source.location
                 pairs = source.result_ranges(choices)
                 if pairs is None:
@@ -8647,31 +8685,32 @@ class _Analyzer(TeachDiscovery):
             intervals.update(dict.fromkeys(pairs))
             if len(intervals) > MAX_SERVICE_CASES:
                 return None
-        return _GuardIndexCases(location, tuple(intervals)) if intervals else None
+        return _GuardResultCases(location, tuple(intervals)) if intervals else None
 
     def join_guard_scalar_facts(self, values, conditions=()):
         first = values[0]
         if all(self.same_guard_scalar_fact(first, value) for value in values[1:]):
             return first
-        # Literal and range-based comparisons can agree without carrying the same schema.
-        if type(first.constant) is bool and all(value.complete and not value.uninitialized
-                                                and value.constant is first.constant for value in values):
-            return _Value(first.constant, spec=['BOOLEAN'])
-        spec = first.spec
-        if not spec or spec[0] not in INTEGRAL_TYPES or any(value.spec != spec for value in values):
-            raise _TaskOrderUnknown()
+        # A literal comparison result may carry a Boolean value without an explicit schema.
+        boolean = all(value.spec == ['BOOLEAN'] or not value.spec and type(value.constant) is bool
+                      for value in values)
+        spec = ['BOOLEAN'] if boolean else first.spec
+        if not boolean:
+            if not spec or spec[0] not in INTEGRAL_TYPES or any(value.spec != spec for value in values):
+                raise _TaskOrderUnknown()
         choices = merge_scalar_choices(scalar_options(value) for value in values)
-        if not choices or any(type(choice) is not int for choice in choices):
+        expected = bool if boolean else int
+        if not choices or any(type(choice) is not expected for choice in choices):
             raise _TaskOrderUnknown()
         source = first.guard_index_source
         if any(value.guard_index_source != source for value in values[1:]):
             source = None
         if source is None:
-            source = self.task_guard_join_index_cases(values, conditions)
+            source = self.task_guard_join_result_cases(values, conditions)
         if len(choices) == 1:
             return _Value(choices[0], spec=spec, guard_index_source=source)
-        return _Value(spec=spec, scalar_choices=choices, integer_bounds=(min(choices), max(choices)),
-                      guard_index_source=source)
+        bounds = None if boolean else (min(choices), max(choices))
+        return _Value(spec=spec, scalar_choices=choices, integer_bounds=bounds, guard_index_source=source)
 
     @staticmethod
     def same_guard_scalar_fact(left, right):

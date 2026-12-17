@@ -1394,6 +1394,9 @@ An `IF` can also compare two values derived from the same argument.
 Discovery tracks integer offsets and reflections, values produced by the
 same rounding operation, and finite `CASE` results whose argument ranges
 overlap.
+Checked Boolean helpers can return the argument ranges for `TRUE` and
+`FALSE`. Assigning or forwarding that result preserves those ranges,
+so an `IF` or `SELECT` can use them to narrow the FILE selection.
 Checked `WHILE` and `REPEAT` tests can split those ranges as well.
 Each exit keeps its local values and argument range while other paths
 continue. Branches that return from the loop retain the same proof.
