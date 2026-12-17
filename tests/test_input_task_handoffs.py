@@ -10975,6 +10975,76 @@ ROUTINE matches(n:INTEGER):BOOLEAN BEGIN RETURN (n<>5) OR (10 DIV (n-4)=10) END 
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('zero', result['error']['message'].lower())
 
+    def test_file_helper_preserves_mapped_case_labels_through_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,cursor,result,fallback:INTEGER bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(value:INTEGER):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor=(supplied AND 1023)+4
+  ready=NOT UNINIT(bank[slot_for(cursor)])
+  PAUSE
+  IF ready THEN READ bank[slot_for(cursor)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(value:INTEGER):INTEGER BEGIN
+  {dispatch}
+END slot_for
+ROUTINE pick(value:INTEGER):INTEGER BEGIN
+  IF value=5 THEN RETURN 1 ELSE RETURN 2 ENDIF
+END pick
+BEGIN END LIB"""
+        boolean_labels = """SELECT TRUE OF
+    CASE(value=5): RETURN value-4
+    CASE((value>=5) AND (value<8)): IF value=5 THEN RETURN 99 ELSE RETURN 3 ENDIF
+    ELSE: RETURN 3
+  ENDSELECT"""
+        shared_boolean = """SELECT value=5 OF
+    CASE(value<>5): RETURN 99
+    CASE(value=5): IF value=5 THEN RETURN 1 ELSE RETURN 3 ENDIF
+    ELSE: RETURN 99
+  ENDSELECT"""
+        shared_integer = """SELECT pick(value) OF
+    CASE(3-pick(value)): RETURN 99
+    CASE(1): RETURN value-4
+    ELSE: RETURN 3
+  ENDSELECT"""
+        files = {'data': {'hex': '29000000'}}
+        for dispatch, samples in ((boolean_labels, ((0, 17), (1, 41), (2, 17), (4, 17))),
+                                  (shared_boolean, ((1, 41), (2, 17))),
+                                  (shared_integer, ((1, 41), (2, 17)))):
+            lib = library.format(dispatch=dispatch)
+            for supplied, expected in samples:
+                with self.subTest(selector=dispatch.splitlines()[0], supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', child), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        late_failure = """SELECT TRUE OF
+    CASE(TRUE): RETURN 1
+    CASE(10 DIV (value-5)=10): RETURN 3
+    ELSE: RETURN 3
+  ENDSELECT"""
+        lib = library.format(dispatch=late_failure)
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=1)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', child), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('zero', result['error']['message'].lower())
+
     def test_file_helper_keeps_by_value_boolean_expressions_through_pause(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

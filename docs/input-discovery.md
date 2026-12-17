@@ -1406,6 +1406,10 @@ Comparing a Boolean expression with a Boolean literal preserves those
 decisions, including when the comparison reverses the result. A checked
 `SELECT` can dispatch directly on a short-circuit expression and use
 its narrowed argument ranges in the selected arm.
+When a varying Boolean or finite numeric `CASE` label shares the selector's
+argument ranges, discovery follows the first matching arm for each feasible
+combination. This also works with a constant selector and labels that share
+one source. Every label is still checked, including labels after a match.
 Checked `WHILE` and `REPEAT` tests can split those ranges as well.
 Each exit keeps its local values and argument range while other paths
 continue. Branches that return from the loop retain the same proof.

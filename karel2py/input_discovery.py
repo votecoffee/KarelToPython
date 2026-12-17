@@ -66,7 +66,9 @@ from .queue_operations import (
     QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
 )
 from .input_robot_tables import RobotTableFacts
-from .input_select_cases import RealLabelRange, SelectPath, integer_affine_projection, project_integer_labels, select_paths
+from .input_select_cases import (
+    RealLabelRange, SelectPath, integer_affine_projection, mapped_select_paths, project_integer_labels, select_paths,
+)
 from .input_robot_transfers import inspect_robot_variable, transfer_robot_variable
 from .input_robot_values import (
     CONFIG_TEXT_CONVERSIONS, GEOMETRY_FUNCTIONS, POSE_CONSTRUCTORS, ROBOT_CONVERSIONS, ROBOT_RANGE_QUERIES,
@@ -8593,8 +8595,16 @@ class _Analyzer(TeachDiscovery):
 
     def task_guard_select(self, node, value, routine, bindings, calls, condition):
         sources = tuple(label for _, label in select_case_labels(node))
-        values = tuple(self.task_guard_routine_operand(label, bindings, calls, condition) for label in sources)
+        operand = (self.task_guard_boolean_value if self.task_select_kind(value) == 'BOOLEAN'
+                   else self.task_guard_routine_operand)
+        values = tuple(operand(label, bindings, calls, condition) for label in sources)
+        # Check all labels before using first-match order to dispatch.
         checked = self.checked_task_select_labels(node, value, iter(values))
+        alternate = node['alternate'] if node['has_else'] else None
+        mapped = self.task_guard_mapped_select(value, values, checked)
+        if mapped is not None:
+            bodies = tuple(alternate if arm is None else node['args'][1][arm][2] for arm in mapped)
+            return self.task_guard_join_branches(bodies, tuple(mapped.values()), routine, bindings, calls, condition)
 
         def source_key(source):
             return self.task_guard_select_source_key(source, bindings)
@@ -8623,7 +8633,6 @@ class _Analyzer(TeachDiscovery):
                 group.append(path)
         if not arms or len(arms) > MAX_SERVICE_CASES:
             raise _TaskOrderUnknown()
-        alternate = node['alternate'] if node['has_else'] else None
         bodies = tuple(alternate if arm is None else node['args'][1][arm][2] for arm in arms)
         if len(bodies) == 1 and bodies[0] is not None:
             return self.task_guard_routine_body(bodies[0], routine, bindings, calls, condition)
@@ -8631,6 +8640,33 @@ class _Analyzer(TeachDiscovery):
         if count <= MAX_SERVICE_CASES:
             conditions = self.task_guard_select_conditions(value, bindings, selector_key, affine is not None, arms)
         return self.task_guard_join_branches(bodies, conditions, routine, bindings, calls, condition)
+
+    def task_guard_mapped_select(self, selector, labels, checked):
+        if all(label.constant is not UNKNOWN for label in labels):
+            return None
+        location = None
+        operands = []
+        for fact in (selector, *labels):
+            if fact.constant is not UNKNOWN:
+                operands.append(((fact.constant, None),))
+                continue
+            source = fact.guard_index_source
+            if not isinstance(source, _GuardResultCases) or (location is not None and location.key != source.location.key):
+                return None
+            pairs = source.result_ranges(scalar_options(fact, real=True))
+            if not pairs:
+                return None
+            location = source.location
+            operands.append(pairs)
+        cases = ((arm, pairs) for (arm, _), pairs in zip(checked, operands[1:], strict=True))
+        paths = mapped_select_paths(operands[0], cases, limit=MAX_SERVICE_CASES, tick=self.tick)
+        if not paths:
+            return None
+        arms = {}
+        for arm, _, interval in paths:
+            arms.setdefault(arm, {})[interval] = None
+        return {arm: _GuardArgumentRange(location, tuple(intervals)) if None not in intervals else None
+                for arm, intervals in arms.items()}
 
     def task_guard_select_conditions(self, value, bindings, selector_key, source_coordinates, arms):
         source = value.guard_index_source

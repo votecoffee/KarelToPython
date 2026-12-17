@@ -72,6 +72,34 @@ def project_real_labels(bounds, selectors):
     return (*choices, miss) if miss <= upper else choices
 
 
+def mapped_select_paths(selector, labels, *, limit, tick):
+    """Dispatch finite values whose intervals use one shared source."""
+    paths = dict.fromkeys((None, value, interval) for value, interval in selector)
+    for arm, cases in labels:
+        continued = {}
+        for match, value, active in paths:
+            if match is not None:
+                continued[match, value, active] = None
+                continue
+            for label, interval in cases:
+                tick()
+                if active is None or interval is None:
+                    overlap = interval if active is None else active
+                else:
+                    low, high = max(active[0], interval[0]), min(active[1], interval[1])
+                    if low > high:
+                        continue
+                    overlap = (low, high)
+                first = arm if value == label else None
+                continued[first, value, overlap] = None
+                if len(continued) > limit:
+                    return None
+        if len(continued) > limit:
+            return None
+        paths = continued
+    return tuple(paths)
+
+
 def first_match_arms(labels):
     """Track possible first matches without expanding every combination of labels."""
     possible = {}
