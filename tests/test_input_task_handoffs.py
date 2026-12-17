@@ -8611,6 +8611,86 @@ BEGIN END LIB"""
                 self.assertEqual(result['status'], 'failed', result['error'])
                 self.assertIn(error, result['error']['message'])
 
+    def test_file_helper_reuses_bounded_numeric_selectors_after_pause(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[{shape}] OF FILE gate:ARRAY[2] OF FILE mapping:ARRAY[8] OF INTEGER
+    cursor:{kind} supplied,result,next_value,file_pos,fallback,wrong:INTEGER ready:BOOLEAN
+ROUTINE choose_gate(value:{kind}):INTEGER FROM LIB
+ROUTINE take_value(stream:FILE; value:INTEGER) FROM LIB
+BEGIN
+  OPEN FILE gate[1]('RB','gate')
+  {opened}
+  cursor={source}
+  {prepare}
+  ready=NOT UNINIT(gate[choose_gate((cursor))])
+  PAUSE
+  IF ready THEN
+    {read}
+    READ bank[{index}](next_value)
+    file_pos=GET_FILE_POS(bank[{index}])
+    IF file_pos<>8 THEN result=wrong ENDIF
+  ELSE
+    result=fallback
+  ENDIF
+  {closed}
+  CLOSE FILE gate[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE choose_gate(value:{kind}):INTEGER BEGIN
+  IF value<9 THEN RETURN 1 ELSE RETURN 2 ENDIF
+END choose_gate
+ROUTINE take_value(stream:FILE; value:INTEGER) BEGIN READ stream(value) END take_value
+BEGIN END LIB"""
+        files = {f'row{i}': {'hex': f'{i:02x}00000005000000'} for i in range(1, 9)}
+        files['gate'] = {'hex': '00'}
+
+        def run(kind, source, index, supplied, *, rank=1, linked=False, prepare='', missing=None):
+            coords = [(str(i) if rank == 1 else f'{i},{9-i}', f'row{i}')
+                      for i in range(1, 9) if i != missing]
+            opened = '\n  '.join(f"OPEN FILE bank[{cell}]('RB','{name}')" for cell, name in coords)
+            closed = '\n  '.join(f'CLOSE FILE bank[{cell}]' for cell, _ in coords)
+            read = f'take_value(bank[{index}],result)' if linked else f'READ bank[{index}](result)'
+            program = child.format(shape='8' if rank == 1 else '8,8', kind=kind, source=source, index=index,
+                                   prepare=prepare, read=read, opened=opened, closed=closed)
+            variables = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                         for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+            return self.prepare([('MAIN', main), ('CHILD', program), ('LIB', library.format(kind=kind))],
+                                files=files, variables=variables)
+
+        real_source = '(supplied AND 255)/16.0+1.0'
+        int_source = '(supplied AND 15)+1'
+        mapping = '\n  '.join(f'mapping[{i}]={i}' for i in range(1, 9))
+        cases = (
+            ('REAL', real_source, 'TRUNC(cursor)', 1, False, '', (0, 112, 128)),
+            ('INTEGER', int_source, 'cursor,9-cursor', 2, False, '', (0, 7, 8)),
+            ('REAL', real_source, 'TRUNC(cursor),9-TRUNC(cursor)', 2, True, '', (0, 112, 128)),
+            ('REAL', real_source, 'mapping[TRUNC(cursor)],9-TRUNC(cursor)', 2, False, mapping, (0, 112, 128)),
+        )
+        for kind, source, index, rank, linked, prepare, samples in cases:
+            for supplied, expected in zip(samples, (1, 8, 17), strict=True):
+                with self.subTest(index=index, supplied=supplied):
+                    report, result = run(kind, source, index, supplied, rank=rank, linked=linked, prepare=prepare)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+
+        for index, supplied, missing, error in (
+            ('TRUNC(cursor)+1', 112, None, 'Array index 9'),
+            ('TRUNC(cursor)', 32, 3, 'FILE is not open'),
+        ):
+            with self.subTest(index=index, invalid=error):
+                report, result = run('REAL', real_source, index, supplied, missing=missing)
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn(error, result['error']['message'])
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+
     def test_direct_rounded_file_receivers_survive_pausing_operands(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

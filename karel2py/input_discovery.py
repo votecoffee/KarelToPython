@@ -13443,9 +13443,8 @@ class _Analyzer(TeachDiscovery):
         return False
 
     def task_guard_file_index_values(self, operand, flow):
-        """Evaluate a read-only operand with the live rounding and address facts."""
-        rounding_sources = {key for key, window in flow.real_bounds.items() if isinstance(window, RoundTruncRange)}
-        if not rounding_sources:
+        """Evaluate a read-only operand with the live numeric and address facts."""
+        if not (flow.integer_bounds or flow.real_bounds or flow.scalar_choices):
             return ()
         checked = self.task_guard_indices((operand,))
         if checked is None:
@@ -13458,17 +13457,13 @@ class _Analyzer(TeachDiscovery):
                 (operand,), plan, calls, projections, flow.copy(), set(), keep_numeric_bounds=True,
             )
             cases = []
-            used_rounding = False
             for (value,), branch, required, ranges in paths:
                 if integer_value_bounds(value) is None or len(cases) == MAX_SERVICE_CASES:
                     return ()
                 cases.append((value, branch, required, ranges))
-                # Selecting an inner address can reduce a rounding condition
-                # to an ordinary contiguous interval for that source.
-                used_rounding |= not rounding_sources.isdisjoint(ranges)
         except (_TaskOrderUnknown, _GuardReadPending, _GuardSplitPending):
             return ()
-        return cases if used_rounding else ()
+        return cases
 
     def checked_task_file_indices(self, blocks, selection, operands):
         count = len(selection.indices)
