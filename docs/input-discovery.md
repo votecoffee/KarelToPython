@@ -1402,6 +1402,10 @@ When the short-circuit decisions have disjoint ranges for the same source,
 discovery splits the ranges before requesting a new read. Skipped paths
 keep their input state, and reached paths use the narrowed range to resolve
 the address. Overlapping or unrelated ranges leave the selector unresolved.
+Comparing a Boolean expression with a Boolean literal preserves those
+decisions, including when the comparison reverses the result. A checked
+`SELECT` can dispatch directly on a short-circuit expression and use
+its narrowed argument ranges in the selected arm.
 Checked `WHILE` and `REPEAT` tests can split those ranges as well.
 Each exit keeps its local values and argument range while other paths
 continue. Branches that return from the loop retain the same proof.

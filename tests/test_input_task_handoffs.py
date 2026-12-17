@@ -7901,7 +7901,8 @@ ROUTINE file_cell(v:INTEGER):INTEGER FROM LIB
 BEGIN
   OPEN FILE bank[1]('RB','payload')
   IF choose THEN row_id=1 ELSE row_id=2 ENDIF
-  flags[row_id]=prefs[row_id].enabled AND (prefs[row_id].slot_id>=1) AND (2>=prefs[row_id].slot_id) AND NOT UNINIT(bank[file_cell(prefs[row_id].slot_id)])
+  flags[row_id]=FALSE <> (prefs[row_id].enabled AND (prefs[row_id].slot_id>=1) AND
+                        (2>=prefs[row_id].slot_id) AND NOT UNINIT(bank[file_cell(prefs[row_id].slot_id)]))
   PAUSE
   IF flags[row_id] THEN READ bank[file_cell(prefs[row_id].slot_id)](result) ELSE result=fallback ENDIF
   CLOSE FILE bank[1]
@@ -11096,6 +11097,10 @@ BEGIN END LIB"""
             ('reached-false', and_test, 1, 1, False, 17),
             ('skip-outer-or', or_test, 0, 1023, None, 41),
             ('skip-inner-or', or_test, 1, 1023, None, 17),
+            ('skip-wrapped-equality', f'({and_test}=TRUE)', 0, 1023, None, 17),
+            ('reach-wrapped-inequality', f'(FALSE<>{or_test})', 1, 1, True, 41),
+            ('invert-wrapped-equality', f'(FALSE={and_test})', 0, 1023, None, 41),
+            ('invert-wrapped-inequality', f'({or_test}<>TRUE)', 1, 1, True, 17),
         )
         files = {'data': {'hex': '29000000'}}
         missing_gates = [{'uninitialized': True} for _ in range(4)]
@@ -11111,6 +11116,28 @@ BEGIN END LIB"""
                                               variables=values, files=files)
                 self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
                                             for path in ('SUPPLIED', 'OTHER', 'GATES[5]', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        lib = """PROGRAM LIB
+ROUTINE slot_for(value:INTEGER):INTEGER BEGIN
+  SELECT (value=5) AND (value<6) OF
+    CASE(TRUE): RETURN value-4
+    ELSE: RETURN 3
+  ENDSELECT
+END slot_for
+BEGIN END LIB"""
+        source = child.format(predicate='(cursor)', after_pause='').replace(
+            'slot_for(flag:BOOLEAN)', 'slot_for(value:INTEGER)')
+        for supplied, expected in ((0, 17), (1, 41)):
+            with self.subTest(select_argument=supplied):
+                values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                          for path, value in (('SUPPLIED', supplied), ('OTHER', 1023), ('FALLBACK', 17))]
+                report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                              variables=values, files=files)
+                self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                            for path in ('SUPPLIED', 'OTHER', 'FALLBACK')])
                 self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
                 self.assertEqual(result['status'], 'completed', result['error'])
                 self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)

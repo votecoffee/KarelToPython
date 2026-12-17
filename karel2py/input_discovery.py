@@ -7563,7 +7563,7 @@ class _Analyzer(TeachDiscovery):
             self.start_task_statement(blocks, child, scope, node)
         return None
 
-    def task_guard_literal(self, node, scope):
+    def task_guard_literal(self, node, scope=None):
         while node['kind'] == 'group':
             node = node['args'][0]
         kind, value = node['kind'], node['value']
@@ -7571,7 +7571,7 @@ class _Analyzer(TeachDiscovery):
             return value
         if kind == 'predefined':
             return PREDEFINED_CONSTANTS.get(value, UNKNOWN)
-        if kind == 'name' and value not in scope.types:
+        if kind == 'name' and scope is not None and value not in scope.types:
             return self.constant(value)
         if kind == 'real_literal':
             return float(value)
@@ -7716,10 +7716,7 @@ class _Analyzer(TeachDiscovery):
                     variable = variable['args'][0]
                 limit = self.task_guard_literal(constant, scope)
                 if type(limit) is bool and comparison in ('=', '<>'):
-                    if self.task_uninit_guard_operand(variable, scope) is not None:
-                        test = GuardRead(variable)
-                    else:
-                        test = self.task_guard_scalar_reference(variable, scope)
+                    test = self.task_guard(variable, scope, depth + 1)
                     if test is not None:
                         return test if limit == (comparison == '=') else GuardLogic('NOT', test)
                 elif type(limit) is str:
@@ -8232,7 +8229,15 @@ class _Analyzer(TeachDiscovery):
             elif kind == 'if':
                 paths = self.task_guard_routine_if(statement, routine, bindings, calls, condition)
             elif kind == 'select':
-                value = self.task_guard_routine_operand(args[0], bindings, calls, condition)
+                selector = args[0]
+                test = selector
+                while test['kind'] == 'group' or test['kind'] == 'unary' and test['value'] == 'NOT':
+                    test = test['args'][0]
+                operand = self.task_guard_routine_operand
+                if test['kind'] == 'binary' and (test.get('evaluation') == 'short-circuit'
+                                                or test['value'] in REVERSED_COMPARISONS):
+                    operand = self.task_guard_boolean_value
+                value = operand(selector, bindings, calls, condition)
                 paths = self.task_guard_select(statement, value, routine, bindings, calls, condition)
             else:
                 local = args[0]['value'] if kind == 'assign' else None
@@ -8317,6 +8322,15 @@ class _Analyzer(TeachDiscovery):
                             raise _GuardSplitPending(self.task_guard_short_circuit_ranges(cases, stop)) from None
                         raise
             return
+        if kind == 'binary' and operator in ('=', '<>'):
+            left, right = node['args']
+            for predicate, literal in ((left, right), (right, left)):
+                limit = self.task_guard_literal(literal)
+                if type(limit) is bool:
+                    same = limit == (operator == '=')
+                    for selected, active in self.task_guard_routine_test(predicate, evaluate, condition, request_reads):
+                        yield selected == same, active
+                    return
 
         result = evaluate(node, condition)
         if type(result.constant) is bool:
