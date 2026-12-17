@@ -10974,6 +10974,92 @@ ROUTINE matches(n:INTEGER):BOOLEAN BEGIN RETURN (n<>5) OR (10 DIV (n-4)=10) END 
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('zero', result['error']['message'].lower())
 
+    def test_file_helper_keeps_by_value_boolean_expressions_through_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,cursor,result,fallback:INTEGER bank:ARRAY[3] OF FILE ready,enabled:BOOLEAN
+ROUTINE slot_for({formals}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for({actual})])
+  PAUSE
+  IF ready THEN READ bank[slot_for({actual})](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for({formals}):INTEGER {body}
+BEGIN END LIB"""
+        nested = """BEGIN RETURN choose_slot((arg=5)) END slot_for
+ROUTINE choose_slot(flag:BOOLEAN):INTEGER BEGIN
+  IF flag THEN RETURN 1 ELSE RETURN 3 ENDIF
+END choose_slot"""
+        pick = """BEGIN
+  SELECT flag OF CASE(TRUE): RETURN 1 ELSE: RETURN 3 ENDSELECT
+END slot_for"""
+        cursor = '(supplied AND 1023)+4'
+        staged = '((cursor=5) AND (10 DIV (cursor-4)=10))'
+        files = {'data': {'hex': '29000000'}}
+        cases = (
+            ('nested', 'arg:INTEGER', 'cursor', nested),
+            ('direct', 'flag:BOOLEAN', '(cursor=5)', pick),
+            ('short-circuit', 'flag:BOOLEAN', staged, pick),
+        )
+        for mode, formals, actual, body in cases:
+            source = child.format(formals=formals, cursor=cursor, actual=actual)
+            lib = library.format(formals=formals, body=body)
+            for supplied, expected in ((1, 41), (0, 17)):
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        lib = library.format(formals='flag:BOOLEAN', body=pick)
+        optional_guard = '((cursor=5) AND enabled)'
+        source = child.format(formals='flag:BOOLEAN', cursor='4', actual=optional_guard)
+        values = [dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assert_inputs(report, [('variable', 'CHILD', 'FALLBACK', 'conditional')])
+        self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 17)
+
+        source = child.format(formals='flag:BOOLEAN', cursor='5', actual=optional_guard)
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=[*values, dict(program='CHILD', path='ENABLED',
+                                                              type='BOOLEAN', value=True)], files=files)
+        self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional') for path in ('ENABLED', 'FALLBACK')])
+        self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 41)
+
+        source = child.format(formals='flag:BOOLEAN', cursor=cursor, actual=optional_guard)
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=[*values, dict(program='CHILD', path='SUPPLIED',
+                                                              type='INTEGER', value=0)], files=files)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 17)
+
+        source = child.format(formals='flag:BOOLEAN', cursor=cursor, actual=staged.replace('cursor-4', 'cursor-5'))
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=[dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=1)],
+                                      files=files)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('zero', result['error']['message'].lower())
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

@@ -1397,6 +1397,9 @@ overlap.
 Checked Boolean helpers can return the argument ranges for `TRUE` and
 `FALSE`. Assigning or forwarding that result preserves those ranges,
 so an `IF` or `SELECT` can use them to narrow the FILE selection.
+Passing a Boolean expression directly by value preserves the same ranges.
+Discovery skips short-circuited operands and leaves the selector unresolved
+if a new read is required on only some of the tracked cases.
 Checked `WHILE` and `REPEAT` tests can split those ranges as well.
 Each exit keeps its local values and argument range while other paths
 continue. Branches that return from the loop retain the same proof.
