@@ -198,7 +198,16 @@ class _GuardIndexSource:
     operation: str | None = None
     offset: int = 0
 
+    @property
+    def integral_result(self):
+        return self.operation is not None or self.location.spec[0] in INTEGRAL_TYPES
+
     def argument_interval(self, low, high):
+        if self.integral_result:
+            # Widened integers occupy only the whole-number points of a REAL interval.
+            low, high = math.ceil(low), math.floor(high)
+            if low > high:
+                return None
         low, high = low - self.offset, high - self.offset
         if self.operation is not None:
             low = rounded_index_range(self.operation, low)[0]
@@ -8027,8 +8036,7 @@ class _Analyzer(TeachDiscovery):
                     first, second = second, first
                 source = first.guard_index_source
                 if (source is not None and type(second.constant) is int and
-                        (isinstance(source, _GuardIndexCases) or source.operation is not None
-                         or source.location.spec[0] in INTEGRAL_TYPES)):
+                        (isinstance(source, _GuardIndexCases) or source.integral_result)):
                     delta = second.constant if value == '+' else -second.constant
                     return replace(result, guard_index_source=replace(source, offset=source.offset + delta))
             return result
@@ -8039,12 +8047,11 @@ class _Analyzer(TeachDiscovery):
             args = []
             for index, arg in enumerate(node['args']):
                 operand = self.task_guard_index_value(arg, names, calls, samples, request_reads=request_reads)
-                args.append(self.checked_task_builtin_argument(node, index, operand))
+                converted = self.checked_task_builtin_argument(node, index, operand)
+                args.append(self.keep_guard_index_source(operand, converted))
             result = self.checked_task_builtin(node, args)
             if value in ('ROUND', 'TRUNC') and result.spec == ['INTEGER']:
-                source = args[0].guard_index_source
-                if isinstance(source, _GuardIndexSource) and source.operation is None:
-                    return replace(result, guard_index_source=replace(source, operation=value))
+                return self.keep_guard_index_source(args[0], result, rounding=value)
             return result
         if kind == 'real_literal':
             return _Value(float(value))
@@ -8067,17 +8074,19 @@ class _Analyzer(TeachDiscovery):
         return paths.returned
 
     @staticmethod
-    def keep_guard_index_source(value, converted):
+    def keep_guard_index_source(value, converted, *, rounding='TRUNC'):
         source = value.guard_index_source
-        if source is None or not converted.complete or converted.uninitialized:
+        if converted is value or source is None or not converted.complete or converted.uninitialized:
             return converted
         if value.spec == converted.spec:
             return replace(converted, guard_index_source=source)
-        if converted.spec[0] in INTEGRAL_TYPES:
-            if value.spec == ['REAL'] and isinstance(source, _GuardIndexSource) and source.operation is None:
-                return replace(converted, guard_index_source=replace(source, operation='TRUNC'))
-            if value.spec and value.spec[0] in INTEGRAL_TYPES:
-                return replace(converted, guard_index_source=source)
+        target = converted.spec[0]
+        if value.spec and value.spec[0] in INTEGRAL_TYPES and target in ('REAL', *INTEGRAL_TYPES):
+            return replace(converted, guard_index_source=source)
+        if value.spec == ['REAL'] and target in INTEGRAL_TYPES:
+            if isinstance(source, _GuardIndexSource) and not source.integral_result:
+                source = replace(source, operation=rounding)
+            return replace(converted, guard_index_source=source)
         return converted
 
     @staticmethod
@@ -8104,7 +8113,7 @@ class _Analyzer(TeachDiscovery):
                 convert = round if source.operation == 'ROUND' else math.trunc
                 low, high = convert(low), convert(high)
             low, high = max(bounds[0], low + source.offset), min(bounds[1], high + source.offset)
-            if not real:
+            if not real or source.integral_result:
                 low, high = math.ceil(low), math.floor(high)
             if low > high:
                 return None
@@ -8238,7 +8247,10 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 intervals = tuple(interval for _, interval in pairs)
             else:
-                intervals = (source.argument_interval(low, high),)
+                interval = source.argument_interval(low, high)
+                if interval is None:
+                    continue
+                intervals = (interval,)
             active = self.intersect_guard_argument_ranges(condition, _GuardArgumentRange(source.location, intervals))
             if active.intervals:
                 yield selected, active
@@ -8422,7 +8434,8 @@ class _Analyzer(TeachDiscovery):
             if interval is None:
                 return None
             low, high = interval
-        return (source.argument_interval(low, high),)
+        interval = source.argument_interval(low, high)
+        return (interval,) if interval is not None else ()
 
     def task_guard_join_branches(self, bodies, conditions, routine, bindings, calls, incoming):
         # These arms execute only checked expressions and write only local bindings.

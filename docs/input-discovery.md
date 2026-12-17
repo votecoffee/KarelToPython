@@ -1387,6 +1387,10 @@ them through either branch or an early return. They can compare the argument,
 a rounded or truncated value, or a finite result from an earlier branch
 with a known number. Boolean `AND` and `OR` test the right operand only on
 paths where Pythonic execution reaches it.
+Widening an integer to `REAL` in a checked helper keeps its connection to the
+original argument through by-value calls, local copies, and return values.
+Fractional `CASE` labels cannot match a widened integer. Converting that
+value back to an integer preserves any earlier rounding or finite case mapping.
 The same proof applies to file service operands. `COMPARE_FILE` can retain a
 selected report descriptor and its count destination, `FILE_LIST` can retain a
 selected catalog row, and file procedures such as `BYTES_AHEAD` can retain a

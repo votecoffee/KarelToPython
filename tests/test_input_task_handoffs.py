@@ -10494,6 +10494,81 @@ BEGIN END LIB"""
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('zero', result['error']['message'].lower())
 
+    def test_file_helper_keeps_integer_ranges_through_real_widening(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback:INTEGER cursor:{kind} bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(arg:{kind}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for(cursor)])
+  PAUSE
+  IF ready THEN READ bank[slot_for(cursor)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(arg:{kind}):INTEGER {body}
+BEGIN END LIB"""
+        forwarded = """BEGIN RETURN choose_slot((arg)) END slot_for
+  ROUTINE choose_slot(wide:REAL):INTEGER BEGIN
+    IF wide=5.5 THEN RETURN 99 ENDIF
+    IF wide=5.0 THEN RETURN 1 ELSE RETURN 3 ENDIF
+  END choose_slot"""
+        returned = """BEGIN
+    SELECT as_real(arg) OF
+      CASE(5.5): RETURN 99
+      CASE(5.0): RETURN 1
+      ELSE: RETURN 3
+    ENDSELECT
+  END slot_for
+  ROUTINE as_real(narrow:INTEGER):REAL BEGIN RETURN narrow END as_real"""
+        rounded = """VAR wide:REAL BEGIN
+    wide=ROUND(arg)
+    IF wide=1.5 THEN RETURN 99 ENDIF
+    IF TRUNC(wide)=2 THEN
+      IF arg>=1.5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE RETURN 3 ENDIF
+  END slot_for"""
+        mapped = """VAR picked:INTEGER wide:REAL BEGIN
+    SELECT arg OF CASE(5,7): picked=1 ELSE: picked=3 ENDSELECT
+    wide=picked
+    RETURN TRUNC(wide)
+  END slot_for"""
+        int_cursor = '(supplied AND 1023)+4'
+        cases = (
+            ('by-value', 'INTEGER', int_cursor, forwarded, ((1, 41), (2, 17))),
+            ('return', 'INTEGER', int_cursor, returned, ((1, 41), (2, 17))),
+            ('round-trip', 'REAL', '(supplied AND 255)/256.0+1.0', rounded, ((128, 41), (127, 17))),
+            ('finite-map', 'INTEGER', int_cursor, mapped, ((1, 41), (3, 41), (2, 17))),
+        )
+        for mode, kind, cursor, body, scenarios in cases:
+            source = child.format(kind=kind, cursor=cursor)
+            lib = library.format(kind=kind, body=body)
+            for supplied, expected in scenarios:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files={'data': {'hex': '29000000'}})
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        source = child.format(kind='INTEGER', cursor=int_cursor).replace('  PAUSE\n', '  PAUSE\n  cursor=6\n')
+        lib = library.format(kind='INTEGER', body=forwarded)
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=1)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)], variables=values,
+                                      files={'data': {'hex': '29000000'}})
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER
