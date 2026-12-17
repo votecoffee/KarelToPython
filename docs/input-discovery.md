@@ -1392,6 +1392,11 @@ Each exit keeps its local values and argument range while other paths
 continue. Branches that return from the loop retain the same proof.
 `REPEAT` keeps its first `EVAL` samples for later tests. Discovery leaves
 a loop unresolved when a feasible path exceeds the analysis iteration limit.
+Checked `FOR` loops follow bounded alternatives for the first and final
+values in either direction. The final bound sees the initialized counter,
+including on paths that run zero iterations. After the loop, discovery keeps
+locals initialized on every continuing path and relates their values to the
+argument ranges at those exits.
 Widening an integer to `REAL` in a checked helper keeps its connection to the
 original argument through by-value calls, local copies, and return values.
 Fractional `CASE` labels cannot match a widened integer. Converting that

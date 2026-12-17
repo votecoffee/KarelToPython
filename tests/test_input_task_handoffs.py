@@ -10644,6 +10644,100 @@ BEGIN END LIB"""
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('budget', result['error']['message'].lower())
 
+    def test_file_helper_keeps_argument_ranges_through_for_bounds(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback:INTEGER cursor:{kind} bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(arg:{kind}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for(cursor)])
+  PAUSE
+  IF ready THEN READ bank[slot_for(cursor)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(arg:{kind}):INTEGER {body}
+END slot_for
+BEGIN END LIB"""
+        finite_stop = """VAR i,length,turns:INTEGER BEGIN
+  SELECT arg OF CASE(5): length=1 ELSE: length=2 ENDSELECT
+  turns=0
+  FOR i=1 TO length DO turns=turns+1 ENDFOR
+  RETURN turns"""
+        descending = """VAR i,edge,chosen,scratch:INTEGER BEGIN
+  SELECT arg OF CASE(5): edge=3 ELSE: edge=4 ENDSELECT
+  chosen=3
+  FOR i=edge DOWNTO i+edge-3 DO
+    scratch=i-2
+    chosen=scratch
+  ENDFOR
+  RETURN chosen"""
+        small_range = """VAR i,turns:INTEGER BEGIN
+  IF arg<7 THEN
+    turns=0
+    FOR i=4 TO arg DO turns=turns+1 ENDFOR
+    RETURN turns
+  ENDIF
+  RETURN 3"""
+        rounded_stop = """VAR i:INTEGER BEGIN
+  FOR i=2 TO ROUND(arg) DO RETURN 1 ENDFOR
+  RETURN 3"""
+        int_cursor = '(supplied AND 1023)+4'
+        cases = (
+            ('finite-stop', 'INTEGER', int_cursor, finite_stop, ((1, 41), (2, 17))),
+            ('descending', 'INTEGER', int_cursor, descending, ((1, 41), (2, 17))),
+            ('small-range', 'INTEGER', int_cursor, small_range, ((0, 41), (1, 17), (3, 17))),
+            ('rounded-stop', 'REAL', '(supplied AND 255)/256.0+1.0', rounded_stop, ((128, 41), (127, 17))),
+        )
+        files = {'data': {'hex': '29000000'}}
+        for mode, kind, cursor, body, scenarios in cases:
+            source = child.format(kind=kind, cursor=cursor)
+            lib = library.format(kind=kind, body=body)
+            for supplied, expected in scenarios:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        invalid_stop = """VAR i:BYTE last:INTEGER BEGIN
+  SELECT arg OF CASE(5): last=2 ELSE: last=256 ENDSELECT
+  FOR i=3 TO last DO RETURN 1 ENDFOR
+  RETURN 3"""
+        reserved = """VAR i,saved:INTEGER BEGIN
+  saved=arg
+  FOR i=MAXINT-1 TO MAXINT DO
+    IF saved=5 THEN RETURN 1 ENDIF
+  ENDFOR
+  RETURN 3"""
+        reserved_start = """VAR i,saved:INTEGER BEGIN
+  saved=arg
+  FOR i=MAXINT TO 1 DO RETURN 1 ENDFOR
+  IF saved=5 THEN RETURN 1 ELSE RETURN 3 ENDIF"""
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=2)]
+        source = child.format(kind='INTEGER', cursor=int_cursor)
+        failures = (('byte-stop', invalid_stop, 'BYTE FOR bounds'), ('reserved-step', reserved, 'MAXINT'),
+                    ('reserved-start', reserved_start, 'MAXINT'))
+        for mode, body, error in failures:
+            with self.subTest(mode=mode):
+                lib = library.format(kind='INTEGER', body=body)
+                report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                              variables=values, files=files)
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn(error, result['error']['message'])
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

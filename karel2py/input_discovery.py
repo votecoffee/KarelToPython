@@ -8302,28 +8302,64 @@ class _Analyzer(TeachDiscovery):
         counter, initial, final, direction = node['args']
         name = counter['value']
         spec = routine.local_types[name]
-        try:
-            first = self.task_guard_routine_operand(initial, bindings, calls, condition).constant
-            start = rt.for_bound(tuple(spec), first, initial.get('line'))
-            bindings[name] = _Value(start, spec=spec)
-            last = self.task_guard_routine_operand(final, bindings, calls, condition).constant
-            stop = rt.for_bound(tuple(spec), last, final.get('line'))
-        except rt.KarelRuntimeError:
-            raise _TaskOrderUnknown() from None
         step = 1 if direction == 'TO' else -1
+        headers = []
+        for start, active in self.task_guard_for_bound_cases(initial, spec, bindings, calls, condition):
+            captured = bindings.copy()
+            # The final bound reads the counter after the initial value has been stored.
+            captured[name] = self.checked_task_scalar(spec, _Value(start), counter)
+            for stop, selected in self.task_guard_for_bound_cases(final, spec, captured, calls, active):
+                if len(headers) == MAX_SERVICE_CASES:
+                    raise _TaskOrderUnknown()
+                headers.append((captured, range(start, stop + step, step), selected))
+
         returned = None
-        for iterations, value in enumerate(range(start, stop + step, step)):
+        exits, exit_conditions = [], []
+        for captured, sequence, active in headers:
+            candidate = captured.copy()
+            for iterations, value in enumerate(sequence):
+                self.tick()
+                if iterations == MAX_LOOP_ITERATIONS:
+                    raise _TaskOrderUnknown()
+                candidate[name] = self.checked_task_scalar(spec, _Value(value), counter)
+                paths = self.task_guard_routine_body(node['body'], routine, candidate, calls, active)
+                returned = self.join_guard_returns(returned, paths.returned)
+                if not paths.continues:
+                    break
+                active = paths.condition
+            else:
+                del candidate[name]
+                exits.append(candidate)
+                exit_conditions.append(active)
+        return self.task_guard_join_continuations(bindings, exits, exit_conditions, returned)
+
+    def task_guard_for_bound_cases(self, node, spec, bindings, calls, condition):
+        fact = self.task_guard_routine_operand(node, bindings, calls, condition)
+        source = fact.guard_index_source
+        for choice, in self.bounded_task_operand_cases((fact,)):
             self.tick()
-            if iterations == MAX_LOOP_ITERATIONS:
+            if type(choice) is not int:
                 raise _TaskOrderUnknown()
-            bindings[name] = _Value(value, spec=spec)
-            paths = self.task_guard_routine_body(node['body'], routine, bindings, calls, condition)
-            returned = self.join_guard_returns(returned, paths.returned)
-            if not paths.continues:
-                return _GuardRoutinePaths(returned, False)
-            condition = paths.condition
-        del bindings[name]
-        return _GuardRoutinePaths(returned, True, condition)
+            active = condition
+            if source is not None and fact.constant is UNKNOWN:
+                if isinstance(source, _GuardIndexCases):
+                    pairs = source.result_ranges((choice,))
+                    if not pairs:
+                        raise _TaskOrderUnknown()
+                    intervals = tuple(interval for _, interval in pairs)
+                else:
+                    interval = source.argument_interval(choice, choice)
+                    if interval is None:
+                        continue
+                    intervals = (interval,)
+                active = self.intersect_guard_argument_ranges(condition, _GuardArgumentRange(source.location, intervals))
+                if not active.intervals:
+                    continue
+            try:
+                bound = rt.for_bound(tuple(spec), choice, node.get('line'))
+            except rt.KarelRuntimeError:
+                raise _TaskOrderUnknown() from None
+            yield bound, active
 
     def checked_task_select_labels(self, node, value, label_values):
         kind = self.task_select_kind(value)
@@ -8470,10 +8506,10 @@ class _Analyzer(TeachDiscovery):
             if returned is None:
                 raise _TaskOrderUnknown()
             return _GuardRoutinePaths(returned, False)
-        if any(candidate.keys() != continuing[0].keys() for candidate in continuing):
-            raise _TaskOrderUnknown()
+        # Only locals available on every path can be read after the join.
+        available = set(continuing[0]).intersection(*continuing[1:])
         joined = {name: self.join_guard_scalar_facts([candidate[name] for candidate in continuing], local_conditions)
-                  for name in continuing[0]}
+                  for name in continuing[0] if name in available}
         bindings.clear()
         bindings.update(joined)
         condition = self.union_guard_argument_ranges(local_conditions)
