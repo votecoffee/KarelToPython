@@ -1637,6 +1637,10 @@ integer result. Discovery uses the captured result when checking the
 remaining subscripts, including for queries, output arguments and
 borrowed FILE references. A possible out-of-range result leaves the
 address unresolved even when a particular replay chooses a valid cell.
+For ordinary arrays of records, FILE output arguments also retain the
+selected record while later field and array selectors run. This covers
+scalar destinations such as a byte count or copy status and array
+destinations such as a `FILE_LIST` buffer.
 
 Selector helpers can open, read, write, and close explicit memory-backed
 FILEs, including local and borrowed handles. Discovery uses bytes

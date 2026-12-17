@@ -13321,9 +13321,10 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 selection = replace(selection, path_generation=generation)
                 blocks[-1] = selection
-            if (rules is not None and self.checked_child_segment and not tail and len(blocks) - 2 >= stop_depth
-                    and any(value.constant is UNKNOWN for value in selection.indices)
-                    and self.task_file_selection_operand(selection)
+            file_operand = self.checked_child_segment and self.task_file_selection_operand(selection)
+            file_split = (file_operand and rules is not None and len(blocks) - 2 >= stop_depth
+                          and (not tail or location.spec[0] == 'ARRAY' and task_data_storage(location.spec)))
+            if (file_split and any(value.constant is UNKNOWN for value in selection.indices)
                     and self.resumable_task_path(blocks[:-2])):
                 plan = self.checked_task_file_indices(blocks, selection, operands) if not stop_depth else None
                 if plan is not None:
@@ -13346,14 +13347,14 @@ class _Analyzer(TeachDiscovery):
             if len(selection.indices) < len(operands):
                 operand = operands[len(selection.indices)]
                 value = None
-                if self.checked_child_segment and self.task_file_selection_operand(selection):
+                if file_operand:
                     cases = self.task_guard_file_index_values(operand, flow)
                     if cases:
                         if len(cases) == 1 and type(cases[0][0].constant) is int:
                             (value, branch, required, _), = cases
                             self.require_task_branch_inputs(required)
                             flow.take(branch)
-                        elif (rules is not None and not tail and len(blocks) - 2 >= stop_depth
+                        elif (file_split
                               and all(type(index.constant) is int for index in selection.indices)
                               and self.resumable_task_path(blocks[:-2])):
                             return self.run_task_file_index_value_paths(
@@ -13535,13 +13536,19 @@ class _Analyzer(TeachDiscovery):
         selection = self.stage_task_file_selection(selection, blocks[-2])
         pending = selection.consumer
         complete = rank == len(node['args']) - 1
+        tail = selection.selectors[1:]
         for cell, branch, required in paths:
             if len(cases) == MAX_SERVICE_CASES:
                 raise _TaskOrderUnknown()
             captured = [pending]
             if complete:
-                bound = replace(selection, location=cell, selectors=(), indices=())
-                self.finish_task_selection(captured, branch, bound)
+                bound = replace(selection, location=cell, selectors=tail, indices=())
+                if tail:
+                    # A record field or inner array is still to be selected.
+                    # Keep the outer cell while those selectors run.
+                    captured.append(bound)
+                else:
+                    self.finish_task_selection(captured, branch, bound)
             else:
                 # A flat index list selects storage only after all its
                 # expressions have run. Retain the number, not a row reference.

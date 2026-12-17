@@ -8973,6 +8973,95 @@ BEGIN END LIB"""
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 41)
 
+    def test_file_outputs_keep_nested_record_addresses_across_pauses(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+  {second}
+END MAIN"""
+        template = """PROGRAM CHILD
+TYPE row_t=STRUCTURE counts:ARRAY[2] OF INTEGER names:ARRAY[2] OF STRING[20] ENDSTRUCTURE
+VAR rows:ARRAY[2] OF row_t states:ARRAY[2] OF INTEGER handle:FILE
+    cursor:REAL supplied,result,visits,unused,status,total:INTEGER dest:STRING[16]
+ROUTINE row_number:INTEGER VAR captured:INTEGER BEGIN
+  captured=TRUNC(cursor)
+  visits=visits+1
+  PAUSE
+  RETURN captured
+END row_number
+ROUTINE column_number:INTEGER BEGIN
+  cursor=2.75
+  dest='changed'
+  rows[1].counts[1]=55
+  visits=visits+1
+  PAUSE
+  RETURN 2
+END column_number
+BEGIN
+  visits=0
+  dest='original'
+  cursor=(supplied AND 255)/256.0+{offset}
+  rows[1].counts[2]=77
+  rows[2].counts[2]=77
+  {body}
+  IF visits<>{visits} THEN result=unused ENDIF
+END CHILD"""
+        count = """OPEN FILE handle('RB','source')
+  BYTES_AHEAD(handle,rows[row_number()].counts[column_number()],status)
+  IF status<>0 THEN result=unused ENDIF
+  CLOSE FILE handle"""
+        copy = """COPY_FILE('source',dest,FALSE,FALSE,rows[row_number()].counts[column_number()])"""
+        outcomes = """
+  IF (rows[1].counts[2]={code}) AND (rows[2].counts[2]=77) THEN
+    result=1
+  ELSE
+    IF (rows[1].counts[2]=77) AND (rows[2].counts[2]={code}) THEN result=2 ELSE result=unused ENDIF
+  ENDIF"""
+        listing = """rows[1].names[1]='first'
+  rows[2].names[1]='second'
+  states[1]=77
+  FILE_LIST('jobs/*.kl',0,3,rows[TRUNC(cursor)].names,total,states[column_number()])
+  IF (total<>1) OR (states[1]<>77) OR (states[2]<>0) THEN result=unused ENDIF
+  IF (rows[1].names[1]='a.kl') AND (rows[2].names[1]='second') THEN
+    result=1
+  ELSE
+    IF (rows[1].names[1]='first') AND (rows[2].names[1]='a.kl') THEN result=2 ELSE result=unused ENDIF
+  ENDIF"""
+        files = {'source': {'hex': '29000000'}, 'jobs/a.kl': 'a'}
+
+        def run(body, supplied, *, visits=2, offset='1.5'):
+            second = "WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" if visits == 2 else ''
+            values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            child = template.format(offset=offset, body=body, visits=visits)
+            return self.prepare([('MAIN', main.format(second=second)), ('CHILD', child)],
+                                variables=values, files=files)
+
+        count += outcomes.format(code=4)
+        for operation, body, visits in (('count', count, 2), ('copy', copy + outcomes.format(code=0), 2),
+                                         ('listing', listing, 1)):
+            for supplied, expected in ((64, 1), (192, 2)):
+                with self.subTest(operation=operation, supplied=supplied):
+                    report, result = run(body, supplied, visits=visits)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual((actual['RESULT'], actual['VISITS'], actual['CURSOR']), (expected, visits, 2.75))
+                    self.assertEqual(actual['ROWS'][0]['COUNTS'][0], 55)
+                    if operation == 'copy':
+                        self.assertEqual(result['context']['files']['original'], files['source'])
+                        self.assertNotIn('changed', result['context']['files'])
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * visits)
+
+        for supplied, status in ((64, 'failed'), (192, 'completed')):
+            report, result = run(count, supplied, offset='0.5')
+            self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+            self.assertEqual(result['status'], status, result['error'])
+            if status == 'failed':
+                self.assertIn('Array index 0', result['error']['message'])
+            else:
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 1)
+
     def test_rounded_file_query_index_survives_a_later_pausing_index(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
