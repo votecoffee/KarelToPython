@@ -8460,6 +8460,82 @@ BEGIN END LIB"""
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('FILE is not open', result['error']['message'])
 
+    def test_file_helper_resumes_with_several_feasible_rounded_receivers(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[{shape}] OF FILE gate:ARRAY[2] OF FILE
+    cursor:REAL supplied,result,next_value,file_pos,fallback,wrong:INTEGER ready:BOOLEAN
+ROUTINE row_number(value:REAL):INTEGER FROM LIB
+BEGIN
+  OPEN FILE gate[1]('RB','gate')
+  {opened}
+  cursor=(supplied AND 127)/16.0+1.0
+  ready=NOT UNINIT(gate[1+ROUND(cursor)-TRUNC(cursor)])
+  PAUSE
+  {before_read}
+  IF ready THEN
+    READ bank[{indexes}](result)
+    READ bank[{indexes}](next_value)
+    file_pos=GET_FILE_POS(bank[{indexes}])
+    IF file_pos<>8 THEN result=wrong ENDIF
+  ELSE
+    result=fallback
+  ENDIF
+  {closed}
+  CLOSE FILE gate[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE row_number(value:REAL):INTEGER BEGIN RETURN TRUNC(value) END row_number
+BEGIN END LIB"""
+        files = {f'row{i}': {'hex': '4900000005000000' if i == 8 else '2900000005000000'}
+                 for i in range(1, 9)}
+        files['gate'] = {'hex': '00'}
+
+        def run(shape, indexes, coordinates, supplied, *, before_read=''):
+            opened = '\n  '.join(f"OPEN FILE bank[{cell}]('RB','{name}')" for cell, name in coordinates)
+            closed = '\n  '.join(f'CLOSE FILE bank[{cell}]' for cell, _ in coordinates)
+            source = child.format(shape=shape, indexes=indexes, opened=opened, closed=closed, before_read=before_read)
+            variables = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                         for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+            return self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)], files=files,
+                                variables=variables)
+
+        rows = [(str(i), f'row{i}') for i in range(1, 9)]
+        reflected_rows = [(f'{i},{9-i}', f'row{i}') for i in range(1, 9)]
+        cases = (
+            ('8', 'TRUNC(cursor)', rows),
+            ('8', 'row_number((cursor))', rows),
+            ('8,8', 'TRUNC(cursor),9-TRUNC(cursor)', reflected_rows),
+        )
+        for shape, indexes, coordinates in cases:
+            for supplied, expected in ((0, 41), (112, 73), (8, 17)):
+                with self.subTest(shape=shape, indexes=indexes, supplied=supplied):
+                    report, result = run(shape, indexes, coordinates, supplied)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        report, result = run('8', 'TRUNC(cursor)+1', rows, 112)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 9', result['error']['message'])
+
+        report, result = run('8', 'TRUNC(cursor)', rows[:2] + rows[3:], 32)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('FILE is not open', result['error']['message'])
+
+        report, result = run('8', 'TRUNC(cursor)', rows, 0, before_read='cursor=9.0')
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 9', result['error']['message'])
+
     def test_direct_rounded_file_receivers_survive_pausing_operands(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

@@ -7448,7 +7448,7 @@ class _Analyzer(TeachDiscovery):
                 continue
             if isinstance(frame, _TaskSelection):
                 result = self.next_task_selection(
-                    blocks, child, scope, frame, boundary_rules=rules if stop_depth == 0 else None,
+                    blocks, child, scope, frame, rules=rules, stop_depth=stop_depth,
                 )
                 if result is not None:
                     return result
@@ -13296,7 +13296,7 @@ class _Analyzer(TeachDiscovery):
         blocks.append(_TaskSelection(node, loc, tuple(reversed(selectors)), consumer,
                                      reading=reading, assignment=assignment, checked_file_receiver=checked_file_receiver))
 
-    def next_task_selection(self, blocks, flow, scope, selection, *, boundary_rules=None):
+    def next_task_selection(self, blocks, flow, scope, selection, *, rules=None, stop_depth=0):
         self.tick()
         if not selection.selectors:
             blocks.pop()
@@ -13321,7 +13321,7 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 selection = replace(selection, path_generation=generation)
                 blocks[-1] = selection
-            if (boundary_rules is not None and self.checked_child_segment and not tail
+            if (rules is not None and stop_depth == 0 and self.checked_child_segment and not tail
                     and any(value.constant is UNKNOWN for value in selection.indices)
                     and self.task_file_selection_operand(selection)
                     and self.resumable_task_path(blocks[:-2])):
@@ -13329,13 +13329,23 @@ class _Analyzer(TeachDiscovery):
                 if plan is not None:
                     checked, captured = plan
                     return self.run_task_file_selection_paths(
-                        blocks, flow, boundary_rules, selection, node, checked, captured,
+                        blocks, flow, rules, selection, node, checked, captured,
                     )
             if len(selection.indices) < len(operands):
                 operand = operands[len(selection.indices)]
                 value = None
                 if self.checked_child_segment and self.task_file_selection_operand(selection):
-                    value = self.task_guard_known_file_index(operand, flow)
+                    checked = self.task_guard_known_file_index(operand, flow)
+                    if checked is not None:
+                        known, ranges = checked
+                        if type(known.constant) is int:
+                            value = known
+                        elif (rules is not None and not tail and len(blocks) - 2 >= stop_depth
+                              and all(type(index.constant) is int for index in selection.indices)
+                              and self.resumable_task_path(blocks[:-2])):
+                            return self.run_task_known_file_index_paths(
+                                blocks, flow, rules, selection, node, known, ranges, stop_depth,
+                            )
                 if value is None:
                     value = self.task_operand(operand, flow, scope, blocks, selection)
                 if value is not None:
@@ -13432,7 +13442,7 @@ class _Analyzer(TeachDiscovery):
         return False
 
     def task_guard_known_file_index(self, operand, flow):
-        """Use a checked expression when live scalar facts prove one index."""
+        """Use a checked expression when live scalar facts bound its indexes."""
         if not any(isinstance(window, RoundTruncRange) for window in flow.real_bounds.values()):
             return None
         checked = self.task_guard_indices((operand,))
@@ -13462,7 +13472,7 @@ class _Analyzer(TeachDiscovery):
             value = self.task_guard_index_value(operand, bindings, calls, evaluation=_GuardEvaluation(ranges))
         except (_TaskOrderUnknown, _GuardReadPending, _GuardSplitPending):
             return None
-        return value if type(value.constant) is int else None
+        return (value, ranges) if integer_value_bounds(value) is not None else None
 
     def checked_task_file_indices(self, blocks, selection, operands):
         count = len(selection.indices)
@@ -13495,14 +13505,30 @@ class _Analyzer(TeachDiscovery):
         return replace(selection, consumer=pending)
 
     def run_task_file_selection_paths(self, blocks, flow, rules, selection, node, checked, prefix):
-        cases = []
-        selection = self.stage_task_file_selection(selection, blocks[-2])
-        pending = selection.consumer
         rank = len(selection.indices)
-        complete = rank == len(node['args']) - 1
         paths = self.task_guard_array_paths(
             selection.location, node, flow, set(), checked=checked, captured=prefix, rank=rank,
         )
+        return self.run_task_file_selection_cases(blocks, flow, rules, selection, node, paths, rank, prefix)
+
+    def run_task_known_file_index_paths(self, blocks, flow, rules, selection, node, value, ranges, stop_depth):
+        prefix = selection.indices
+        rank = len(prefix) + 1
+        root = selection.location
+        shape = self.array_selection_shape(root, rank, allow_aggregate=True)
+        if shape is None:
+            raise _TaskOrderUnknown()
+        paths = ((cell, branch, set()) for cell, branch, _ in self.task_guard_index_choices(
+            root, shape, (*prefix, value), node, flow, ranges))
+        return self.run_task_file_selection_cases(
+            blocks, flow, rules, selection, node, paths, rank, prefix, stop_depth=stop_depth,
+        )
+
+    def run_task_file_selection_cases(self, blocks, flow, rules, selection, node, paths, rank, prefix, *, stop_depth=0):
+        cases = []
+        selection = self.stage_task_file_selection(selection, blocks[-2])
+        pending = selection.consumer
+        complete = rank == len(node['args']) - 1
         for cell, branch, required in paths:
             captured = [pending]
             if complete:
@@ -13521,6 +13547,11 @@ class _Analyzer(TeachDiscovery):
         del blocks[-2:]
         if len(cases) == 1:
             return self.run_task_outcomes(blocks, flow, rules, None, cases)
+        if stop_depth:
+            # The surrounding branch owns this continuation's stopping point.
+            self.run_task_branches(blocks, flow, rules, cases, stop_depth=stop_depth)
+            del blocks[stop_depth:]
+            return None
         return self.run_task_paths_to_boundary(blocks, flow, rules, cases)
 
     def select_task_path_record(self, path, index, node, flow, *, archived, borrow):
