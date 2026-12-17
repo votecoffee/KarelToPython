@@ -1419,6 +1419,10 @@ path keeps the rounding condition across the full range of `x`.
 For checked multidimensional selectors, discovery applies shared-source
 constraints one dimension at a time. It counts feasible paths toward the
 case limit and keeps any reachable out-of-range coordinate unresolved.
+Checked integer expressions also preserve the relationship in
+`ROUND(x)-TRUNC(x)` and its offset or reflected forms. The difference
+selects from at most three values and carries the corresponding input
+ranges into later arguments. Each operand must pass its own range checks.
 Read-only selector helpers can also bind a scalar variable, array element,
 or record field by reference. Discovery checks the address at the call
 site, including computed subscripts, and reads the selected value only

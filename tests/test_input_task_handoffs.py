@@ -8295,6 +8295,96 @@ BEGIN END LIB"""
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('Array index 9', result['error']['message'])
 
+    def test_file_helper_keeps_correlated_rounding_differences_in_subscripts(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[3] OF FILE labels:ARRAY[3] OF INTEGER cursor,peer:REAL
+    supplied,other,result,fallback:INTEGER ready:BOOLEAN
+ROUTINE reflected(value:REAL):INTEGER FROM LIB
+ROUTINE choose(label_code:INTEGER; value:REAL):INTEGER FROM LIB
+ROUTINE take_selected(stream:FILE; destination,backup:INTEGER) FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','first')
+  OPEN FILE bank[3]('RB','last')
+  labels[1]=1
+  labels[2]=2
+  labels[3]=3
+  cursor=(supplied AND 1023)/16.0-32.0
+  {prepare}
+  {action}
+  CLOSE FILE bank[1]
+  CLOSE FILE bank[3]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE reflected(value:REAL):INTEGER BEGIN
+  RETURN (5-ROUND(value))+(TRUNC(value)-3)
+END reflected
+ROUTINE choose(label_code:INTEGER; value:REAL):INTEGER VAR code_copy:INTEGER BEGIN
+  code_copy=label_code
+  IF ROUND(value)<TRUNC(value) THEN RETURN 1 DIV (2-code_copy) ENDIF
+  IF ROUND(value)>TRUNC(value) THEN RETURN 3 DIV (code_copy-2) ENDIF
+  RETURN 2
+END choose
+ROUTINE take_selected(stream:FILE; destination,backup:INTEGER) BEGIN
+  PAUSE
+  IF UNINIT(stream) THEN destination=backup ELSE READ stream(destination) ENDIF
+END take_selected
+BEGIN END LIB"""
+        files = {'first': {'hex': '29000000'}, 'last': {'hex': '49000000'}}
+
+        def run(index, supplied, *, other=None, captured=True):
+            prepare = 'peer=(other AND 1023)/16.0-32.0' if other is not None else ''
+            if captured:
+                action = f'take_selected(bank[{index}],result,fallback)'
+            else:
+                action = f"""ready=NOT UNINIT(bank[{index}])
+  PAUSE
+  IF ready THEN READ bank[1](result) ELSE result=fallback ENDIF"""
+            inputs = [('SUPPLIED', supplied), ('FALLBACK', 17)]
+            if other is not None:
+                inputs.append(('OTHER', other))
+            variables = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                         for path, value in inputs]
+            source = child.format(action=action, prepare=prepare)
+            return self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)], files=files,
+                                variables=variables)
+
+        delta = '2+ROUND(cursor)-TRUNC(cursor)'
+        cases = (
+            ('difference', delta, (41, 73, 17)),
+            ('reflected-addition', 'reflected((cursor))', (73, 41, 17)),
+            ('earlier-indexed-argument', f'choose(labels[{delta}],(cursor))', (41, 41, 17)),
+            ('same-operation', '(ROUND(cursor)+5)-(ROUND(cursor)+4)', (41, 41, 41)),
+        )
+        for shape, index, outcomes in cases:
+            paths = ('SUPPLIED', 'FALLBACK') if 17 in outcomes else ('SUPPLIED',)
+            for supplied, expected in zip((488, 536, 552), outcomes, strict=True):
+                with self.subTest(shape=shape, supplied=supplied):
+                    report, result = run(index, supplied, captured=shape != 'earlier-indexed-argument')
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional') for path in paths])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        report, result = run('2+ROUND(cursor)-TRUNC(peer)', 536, other=536)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 73)
+
+        report, result = run('ROUND(cursor)-TRUNC(cursor)', 488)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index -1', result['error']['message'])
+
+        report, result = run('(ROUND(cursor)+2147483646)-(TRUNC(cursor)+2147483644)', 536)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('INTEGER overflow', result['error']['message'])
+
     def test_direct_rounded_file_receivers_survive_pausing_operands(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

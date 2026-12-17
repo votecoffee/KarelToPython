@@ -24,7 +24,9 @@ from .file_io import (
 from .fileops import NAMED_FILE_SIGNATURES, check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
-from .input_guard_ranges import GuardInterval, guard_interval_bounds, intersect_guard_intervals
+from .input_guard_ranges import (
+    GuardInterval, guard_interval_bounds, intersect_guard_intervals, round_trunc_difference_range,
+)
 from .input_guards import (
     GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
     affine_comparison_paths, comparison_paths, guard_index_names, guard_index_routine, guard_integer_index_key,
@@ -8214,8 +8216,13 @@ class _Analyzer(TeachDiscovery):
                                                condition=condition)
                     for arg in node['args']]
             result = self.checked_task_operator(node, args)
-            if value in ('+', '-') and result.spec == ['INTEGER'] and result.constant is UNKNOWN:
-                return self.task_guard_affine_result(result, value, args)
+            if value in ('+', '-') and result.constant is UNKNOWN:
+                if kind == 'binary':
+                    correlated = self.task_guard_cancelling_result(value, *args)
+                    if correlated is not None:
+                        return correlated
+                if result.spec == ['INTEGER']:
+                    return self.task_guard_affine_result(result, value, args)
             return result
         if kind == 'call':
             routine = calls.get(id(node))
@@ -8253,6 +8260,37 @@ class _Analyzer(TeachDiscovery):
         if source is not None and (isinstance(source, _GuardResultCases) or source.integral_result):
             return replace(result, guard_index_source=source.transformed(direction, offset))
         return result
+
+    def task_guard_cancelling_result(self, operator, first, second):
+        """Evaluate checked INTEGER projections whose varying terms cancel."""
+        left, right = first.guard_index_source, second.guard_index_source
+        sign = -1 if operator == '-' else 1
+        if (not isinstance(left, _GuardIndexSource) or not isinstance(right, _GuardIndexSource)
+                or left.location.key != right.location.key or left.direction != -sign * right.direction
+                or not left.integral_result or not right.integral_result
+                or not first.spec or first.spec[0] not in INTEGRAL_TYPES
+                or not second.spec or second.spec[0] not in INTEGRAL_TYPES
+                or integer_value_bounds(first) is None or integer_value_bounds(second) is None):
+            return None
+        offset = left.offset + sign * right.offset
+        lower, upper = INTEGER_DOMAINS['INTEGER']
+        if left.operation == right.operation:
+            return _Value(offset, spec=['INTEGER']) if lower <= offset <= upper else None
+        if {left.operation, right.operation} != {'ROUND', 'TRUNC'}:
+            return None
+        bounds = self.task_guard_projection_overlap(first, second)
+        if bounds is None:
+            return None
+        direction = left.direction if left.operation == 'ROUND' else -left.direction
+        cases = tuple((offset + direction * difference, window) for difference in (-1, 0, 1)
+                      if (window := round_trunc_difference_range(bounds, difference)) is not None)
+        choices = tuple(sorted({value for value, _ in cases}))
+        if not choices or choices[0] < lower or choices[-1] > upper:
+            return None
+        if len(choices) == 1:
+            return _Value(choices[0], spec=['INTEGER'])
+        return _Value(spec=['INTEGER'], scalar_choices=choices, integer_bounds=(choices[0], choices[-1]),
+                      guard_index_source=_GuardResultCases(left.location, cases))
 
     def task_guard_index_call(self, node, names, calls, routine, samples, *, evaluation, condition):
         bindings = {name: _Value(value) for name, value in routine.constants.items()}
@@ -8629,14 +8667,17 @@ class _Analyzer(TeachDiscovery):
                 return left.location, self.task_guard_mapped_comparison_paths(operator, left_cases, right_cases)
         if (isinstance(left, _GuardIndexSource) and isinstance(right, _GuardIndexSource)
                 and {left.operation, right.operation} == {'ROUND', 'TRUNC'}):
-            left_bounds, right_bounds = real_value_bounds(first), real_value_bounds(second)
-            left_interval = left.argument_interval(*left_bounds) if left_bounds is not None else None
-            right_interval = right.argument_interval(*right_bounds) if right_bounds is not None else None
-            if left_interval is not None and right_interval is not None:
-                bounds = (max(left_interval[0], right_interval[0]), min(left_interval[1], right_interval[1]))
-                if bounds[0] <= bounds[1]:
-                    return left.location, round_trunc_comparison_paths(bounds, operator, left.projection, right.projection)
+            bounds = self.task_guard_projection_overlap(first, second)
+            if bounds is not None:
+                return left.location, round_trunc_comparison_paths(bounds, operator, left.projection, right.projection)
         return None
+
+    @staticmethod
+    def task_guard_projection_overlap(first, second):
+        left_bounds, right_bounds = real_value_bounds(first), real_value_bounds(second)
+        left = first.guard_index_source.argument_interval(*left_bounds) if left_bounds is not None else None
+        right = second.guard_index_source.argument_interval(*right_bounds) if right_bounds is not None else None
+        return intersect_guard_intervals(left, right) if left is not None and right is not None else None
 
     @staticmethod
     def task_guard_finite_cases(fact):
