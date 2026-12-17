@@ -148,6 +148,11 @@ class _GuardReadPending(Exception):
     source: dict
 
 
+@dataclass
+class _GuardSplitPending(Exception):
+    argument: '_GuardArgumentRange'
+
+
 @dataclass(frozen=True)
 class _PathRecordSlot:
     path: '_Location'
@@ -7920,17 +7925,40 @@ class _Analyzer(TeachDiscovery):
                 # Repeat the checked computation with the next reached read bound.
                 if missing.key not in reads:
                     raise _TaskOrderUnknown() from None
-                next_paths = []
-                for value, candidate, inputs in self.task_guard_read_paths(
-                        missing.key, missing.source, calls, projections, branch, observed,
-                        keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads):
-                    next_paths.append((bindings | {missing.key: value}, candidate, inputs))
-                    if completed + len(pending) + len(next_paths) > MAX_SERVICE_CASES:
-                        raise _TaskOrderUnknown() from None
-                pending.extend(reversed(next_paths))
+                key = missing.key
+                paths = ((bindings | {key: value}, candidate, inputs)
+                         for value, candidate, inputs in self.task_guard_read_paths(
+                             key, missing.source, calls, projections, branch, observed,
+                             keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads))
+            except _GuardSplitPending as split:
+                paths = self.task_guard_split_paths(split.argument, bindings, branch, observed)
             else:
                 completed += 1
                 yield values, branch, observed
+                continue
+            remaining = MAX_SERVICE_CASES - completed - len(pending)
+            next_paths = tuple(islice(paths, remaining + 1))
+            if len(next_paths) > remaining:
+                raise _TaskOrderUnknown()
+            pending.extend(reversed(next_paths))
+
+    def task_guard_split_paths(self, argument, bindings, flow, required):
+        location = argument.location
+        original = self.storage_read_fact(location, flow, True)
+        related = {key: value for key, value in bindings.items()
+                   if value.guard_index_source is not None and value.guard_index_source.location.key == location.key}
+        for interval in argument.intervals:
+            branch = self.task_narrow_guard_index_source(location, interval, flow)
+            if branch is None:
+                continue
+            narrowed = {key: self.refine_guard_argument_binding(value, interval) for key, value in related.items()}
+            if any(value is None for value in narrowed.values()):
+                continue
+            fact = self.storage_read_fact(location, branch, True)
+            if (self.same_guard_scalar_fact(original, fact)
+                    and all(self.same_guard_scalar_fact(related[key], value) for key, value in narrowed.items())):
+                raise _TaskOrderUnknown()
+            yield bindings | narrowed, branch, required
 
     def task_guard_array_paths(self, root, node, flow, required, *, checked=None, captured=(), rank=None):
         if rank is None:
@@ -8283,11 +8311,10 @@ class _Analyzer(TeachDiscovery):
                 else:
                     try:
                         yield from self.task_guard_routine_test(right, evaluate, active, request_reads)
-                    except _GuardReadPending:
-                        # A pending read restarts the whole expression on the current flow.
-                        # It cannot bind a read that only some of these cases reach.
+                    except (_GuardReadPending, _GuardSplitPending):
+                        # Partition the outer test before resuming anything reached only on its right.
                         if skips_right:
-                            raise _TaskOrderUnknown() from None
+                            raise _GuardSplitPending(self.task_guard_short_circuit_ranges(cases, stop)) from None
                         raise
             return
 
@@ -8359,6 +8386,18 @@ class _Analyzer(TeachDiscovery):
             active = self.intersect_guard_argument_ranges(condition, _GuardArgumentRange(location, (interval,)))
             if active.intervals:
                 yield selected, active
+
+    def task_guard_short_circuit_ranges(self, cases, stop):
+        skipped = self.union_guard_argument_ranges([active for selected, active in cases if selected == stop])
+        reached = self.union_guard_argument_ranges([active for selected, active in cases if selected != stop])
+        combined = self.union_guard_argument_ranges((skipped, reached))
+        if combined is None:
+            raise _TaskOrderUnknown()
+        for left, right in product(skipped.intervals, reached.intervals):
+            self.tick()
+            if max(left[0], right[0]) <= min(left[1], right[1]):
+                raise _TaskOrderUnknown()
+        return combined
 
     def task_guard_shared_comparison(self, operator, first, second):
         left, right = first.guard_index_source, second.guard_index_source

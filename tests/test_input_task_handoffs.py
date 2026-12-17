@@ -11048,7 +11048,9 @@ END slot_for"""
         report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
                                       variables=[*values, dict(program='CHILD', path='SUPPLIED',
                                                               type='INTEGER', value=0)], files=files)
-        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                    for path in ('SUPPLIED', 'ENABLED', 'FALLBACK')])
+        self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 17)
 
@@ -11059,6 +11061,91 @@ END slot_for"""
         self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('zero', result['error']['message'].lower())
+
+    def test_file_helper_splits_staged_short_circuit_addresses_across_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,other,cursor,peer,result,fallback:INTEGER
+    gates:ARRAY[5] OF BOOLEAN bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(flag:BOOLEAN):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor=(supplied AND 1023)+4
+  peer=(other AND 1023)+4
+  ready=NOT UNINIT(bank[slot_for({predicate})])
+  PAUSE
+  {after_pause}
+  IF ready THEN READ bank[slot_for({predicate})](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(flag:BOOLEAN):INTEGER BEGIN
+  IF flag THEN RETURN 1 ELSE RETURN 3 ENDIF
+END slot_for
+BEGIN END LIB"""
+        and_test = '((cursor=5) AND ((peer=5) AND gates[peer]))'
+        or_test = '((cursor<>5) OR ((peer=5) AND gates[peer]))'
+        cases = (
+            ('skip-outer-and', and_test, 0, 1023, None, 17),
+            ('skip-inner-and', and_test, 1, 1023, None, 17),
+            ('reached-true', and_test, 1, 1, True, 41),
+            ('reached-false', and_test, 1, 1, False, 17),
+            ('skip-outer-or', or_test, 0, 1023, None, 41),
+            ('skip-inner-or', or_test, 1, 1023, None, 17),
+        )
+        files = {'data': {'hex': '29000000'}}
+        missing_gates = [{'uninitialized': True} for _ in range(4)]
+        for mode, predicate, supplied, other, enabled, expected in cases:
+            with self.subTest(mode=mode):
+                source = child.format(predicate=predicate, after_pause='')
+                values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                          for path, value in (('SUPPLIED', supplied), ('OTHER', other), ('FALLBACK', 17))]
+                if enabled is not None:
+                    values.append(dict(program='CHILD', path='GATES', type=['ARRAY', 5, ['BOOLEAN']],
+                                       value=[*missing_gates, enabled]))
+                report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                              variables=values, files=files)
+                self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                            for path in ('SUPPLIED', 'OTHER', 'GATES[5]', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        source = child.format(predicate=and_test, after_pause='peer=6')
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=1),
+                  dict(program='CHILD', path='OTHER', type='INTEGER', value=1),
+                  dict(program='CHILD', path='GATES', type=['ARRAY', 5, ['BOOLEAN']],
+                       value=[*missing_gates, True])]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                      variables=values, files=files)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('FILE is not open', result['error']['message'])
+
+        source = child.format(predicate='(matches((cursor),(peer)) AND gates[5])', after_pause='')
+        source = source.replace('ROUTINE slot_for(flag:BOOLEAN):INTEGER FROM LIB',
+                                'ROUTINE slot_for(flag:BOOLEAN):INTEGER FROM LIB\n'
+                                'ROUTINE matches(first,second:INTEGER):BOOLEAN FROM LIB')
+        lib = library.replace('BEGIN END LIB', """ROUTINE matches(first,second:INTEGER):BOOLEAN BEGIN
+  IF first=5 THEN
+    IF second=5 THEN RETURN TRUE ELSE RETURN FALSE ENDIF
+  ELSE RETURN FALSE ENDIF
+END matches
+BEGIN END LIB""")
+        values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                  for path, value in (('SUPPLIED', 1), ('OTHER', 2), ('FALLBACK', 17))]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        for row in report['inputs']:
+            if row['path'] == 'GATES[5]':
+                self.assertEqual(row['certainty'], 'conditional')
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 17)
 
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
