@@ -1641,6 +1641,10 @@ For ordinary arrays of records, FILE output arguments also retain the
 selected record while later field and array selectors run. This covers
 scalar destinations such as a byte count or copy status and array
 destinations such as a `FILE_LIST` buffer.
+Text and binary `READ` also keep bounded ordinary array and record
+destinations with the earlier fields of the same transfer. A later
+subscript or binary format expression can pause after that destination
+has been selected.
 
 Selector helpers can open, read, write, and close explicit memory-backed
 FILEs, including local and borrowed handles. Discovery uses bytes

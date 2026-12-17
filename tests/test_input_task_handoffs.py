@@ -5859,6 +5859,102 @@ END CHILD
         self.assertEqual(values['LAST'],265)
         self.assertEqual(result['context']['files'],{'in':{'hex':'070901'}})
 
+    def test_file_read_keeps_bounded_nested_destinations_across_pauses(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        template = """PROGRAM CHILD
+TYPE row_t=STRUCTURE numbers:ARRAY[2] OF INTEGER ENDSTRUCTURE
+VAR rows:ARRAY[2] OF row_t flat:ARRAY[2] OF INTEGER stream:FILE
+    cursor:REAL supplied,first,last,selected,unused,visits:INTEGER
+    wrote_first,wrote_second:BOOLEAN
+ROUTINE row_number:INTEGER VAR captured:INTEGER BEGIN
+  captured=TRUNC(cursor)
+  visits=visits+1
+  PAUSE
+  RETURN captured
+END row_number
+ROUTINE column_number:INTEGER BEGIN
+  cursor=2.75
+  rows[1].numbers[1]=55
+  visits=visits+1
+  PAUSE
+  RETURN 2
+END column_number
+ROUTINE byte_width:INTEGER BEGIN
+  cursor=1.75
+  rows[2].numbers[1]=66
+  visits=visits+1
+  PAUSE
+  RETURN 1
+END byte_width
+BEGIN
+  cursor=(supplied AND 255)/256.0+{offset}
+  visits=0
+  {first_cell}=77
+  {second_cell}=77
+  OPEN FILE stream('{write_mode}','input')
+  WRITE stream({payload})
+  CLOSE FILE stream
+  OPEN FILE stream('{mode}','input')
+  READ stream({fields})
+  wrote_first=({first_cell}=7) AND ({second_cell}=77)
+  wrote_second=({first_cell}=77) AND ({second_cell}=7)
+  IF wrote_first AND NOT wrote_second THEN
+    selected=1
+  ELSE
+    IF wrote_second AND NOT wrote_first THEN selected=2 ELSE selected=unused ENDIF
+  ENDIF
+  IF visits<>{pauses} THEN selected=unused ENDIF
+  {check_position}
+  CLOSE FILE stream
+END CHILD"""
+        capture = ('RB', 'first::1,rows[row_number()].numbers[column_number()]::byte_width(),last::2',
+                   'rows[1].numbers[2]', 'rows[2].numbers[2]', 3)
+        flat = ('RB', 'first::1,flat[row_number()]::byte_width(),last::2', 'flat[1]', 'flat[2]', 2)
+        text = ('RO', 'first,rows[TRUNC(cursor)].numbers[column_number()],last',
+                'rows[1].numbers[2]', 'rows[2].numbers[2]', 1)
+
+        def run(case, supplied, offset='1.5'):
+            mode, fields, first_cell, second_cell, pauses = case
+            handoffs = "\n  ".join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            binary = mode == 'RB'
+            check_position = 'IF GET_FILE_POS(stream)<>4 THEN selected=unused ENDIF' if binary else ''
+            child = template.format(mode=mode, fields=fields, first_cell=first_cell, second_cell=second_cell,
+                                    offset=offset, pauses=pauses, check_position=check_position,
+                                    write_mode='WB' if binary else 'WO',
+                                    payload='9::1,7::1,265::2' if binary else "'9 7 265',CR")
+            variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            return self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', child)],
+                                variables=variables, files={})
+
+        for shape, case in (('binary-record', capture), ('binary-array', flat), ('text-record', text)):
+            for supplied, selected in ((64, 1), (192, 2)):
+                with self.subTest(shape=shape, supplied=supplied):
+                    report, result = run(case, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((values['FIRST'], values['LAST'], values['SELECTED'], values['VISITS']),
+                                     (9, 265, selected, case[-1]))
+                    if shape == 'binary-array':
+                        cell = values['FLAT'][selected-1]
+                    else:
+                        cell = values['ROWS'][selected-1]['NUMBERS'][1]
+                        self.assertEqual(values['ROWS'][0]['NUMBERS'][0], 55)
+                    self.assertEqual(cell, 7)
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * case[-1])
+
+        for supplied, status in ((64, 'failed'), (192, 'completed')):
+            report, result = run(capture, supplied, offset='0.5')
+            self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+            self.assertEqual(result['status'], status, result['error'])
+            if status == 'failed':
+                self.assertIn('Array index 0', result['error']['message'])
+            else:
+                self.assertEqual(result['programs']['CHILD']['values']['SELECTED'], 1)
+
     def test_default_text_file_read_captures_record_and_selects_saved_cursor(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

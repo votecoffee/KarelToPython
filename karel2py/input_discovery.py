@@ -10829,12 +10829,8 @@ class _Analyzer(TeachDiscovery):
                                    _TaskFile, _TaskArguments, _TaskSelect))
                     and self.resumable_task_operand(block)):
                 continue
-            if isinstance(block, _TaskRead):
-                # Composite validators can share mutable publication state.
-                self.tick(len(block.leaves) + len(block.fields))
-                fields = chain(block.leaves, (field for field, _ in block.fields))
-                if all(isinstance(field, _TaskReadField) and type(field.target) is rt.Reference for field in fields):
-                    continue
+            if isinstance(block, _TaskRead) and self.resumable_task_read(block):
+                continue
             if isinstance(block, _TaskRoutine) and block.return_cases is None:
                 result, consumer = block.frame['result'], block.consumer
                 if result is None and consumer is None:
@@ -10843,6 +10839,12 @@ class _Analyzer(TeachDiscovery):
                     continue
             return False
         return True
+
+    def resumable_task_read(self, read):
+        # Composite validators can share mutable publication state.
+        self.tick(len(read.leaves) + len(read.fields))
+        fields = chain(read.leaves, (field for field, _ in read.fields))
+        return all(isinstance(field, _TaskReadField) and type(field.target) is rt.Reference for field in fields)
 
     def resumable_task_operand(self, consumer, *, result_spec=None):
         result_kind = result_spec[0] if result_spec else None
@@ -10875,13 +10877,15 @@ class _Analyzer(TeachDiscovery):
             location, target = consumer.location, consumer.consumer
             path_bank = (isinstance(target, _TaskPathService) and location.spec[0] == 'ARRAY'
                          and path_task_storage(location.spec) and consumer.path_generation is None)
-            if (not isinstance(target, (_TaskArguments, _TaskServiceCall, _TaskFile, _TaskPathService))
+            if (not isinstance(target, (_TaskArguments, _TaskServiceCall, _TaskFile, _TaskPathService, _TaskRead))
                     or consumer.reading
                     or consumer.assignment is not None or location.path_slot is not None
                     or location.retains_path_record or path_task_storage(location.root_spec) and not path_bank):
                 return False
             if isinstance(target, _TaskArguments):
                 return file_task_storage(location.spec) and self.resumable_task_arguments(target)
+            if isinstance(target, _TaskRead) and not task_data_storage(location.root_spec):
+                return False
             consumer = target
         if isinstance(consumer, _TaskFile):
             if consumer.result_cases is not None:
@@ -10900,8 +10904,10 @@ class _Analyzer(TeachDiscovery):
             signature, index = consumer.signature, len(consumer.actuals)
         elif isinstance(consumer, _TaskPathService):
             signature, index = consumer.signature, len(consumer.operands)
+        elif isinstance(consumer, _TaskRead):
+            return not needs_value_operand and self.resumable_task_read(consumer)
         else:
-            return not needs_value_operand and isinstance(consumer, (_TaskRead, _TaskWrite))
+            return not needs_value_operand and isinstance(consumer, _TaskWrite)
         if not needs_value_operand:
             return True
         if index >= len(signature):
@@ -13442,6 +13448,8 @@ class _Analyzer(TeachDiscovery):
         if selection.reading:
             return False
         consumer = selection.consumer
+        if isinstance(consumer, _TaskRead):
+            return task_data_storage(selection.location.root_spec) and self.resumable_task_read(consumer)
         if isinstance(consumer, _TaskFile):
             if consumer.key is None:
                 return selection.checked_file_receiver or consumer.result_cases is None
