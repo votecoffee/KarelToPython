@@ -1408,6 +1408,10 @@ expression reads the current values, including writes after a pause.
 Computed subscripts can use the captured conditions. A checked helper can
 use proven ranges from several by-value arguments in its branches and loop bounds,
 and forward those ranges to another checked helper.
+When resolving a later indexed argument narrows a source shared with an
+earlier scalar argument, discovery applies the narrower range to both.
+This also applies when passing the indexed argument by reference or
+forwarding the arguments to another checked routine.
 Read-only selector helpers can also bind a scalar variable, array element,
 or record field by reference. Discovery checks the address at the call
 site, including computed subscripts, and reads the selected value only

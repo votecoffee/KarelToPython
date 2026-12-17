@@ -7921,16 +7921,59 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             yield _GuardReference(key, source, location), branch, observed
 
+    def task_guard_refine_bindings(self, bindings, flow, selected, staged_ranges):
+        """Keep earlier scalar arguments consistent with a selected operand's source."""
+        if selected is flow:
+            return bindings, staged_ranges
+        bounds, updates, ranges = {}, {}, {}
+        for key, value in bindings.items():
+            source = value.guard_index_source if isinstance(value, _Value) else None
+            if source is None:
+                continue
+            self.tick()
+            location = source.location
+            origin = location.key
+            if origin not in bounds:
+                interval_of = real_value_bounds if location.spec == ['REAL'] else integer_value_bounds
+                before = interval_of(self.storage_read_fact(location, flow, True))
+                after = interval_of(self.storage_read_fact(location, selected, True))
+                bounds[origin] = None
+                if before is not None and after is not None and before != after:
+                    interval = intersect_guard_intervals(before, after)
+                    if interval is None:
+                        return None
+                    if interval != before:
+                        active = self.intersect_guard_argument_ranges(
+                            staged_ranges.get(origin), _GuardArgumentRange(location, (interval,)))
+                        if not active.intervals:
+                            return None
+                        bounds[origin] = interval
+                        ranges[origin] = active
+            if bounds[origin] is not None:
+                narrowed = self.refine_guard_argument_binding(value, bounds[origin])
+                if narrowed is None:
+                    return None
+                updates[key] = narrowed
+        return (bindings | updates, staged_ranges | ranges) if updates else (bindings, staged_ranges)
+
+    def task_guard_bind_paths(self, key, operands, bindings, flow, staged_ranges):
+        for operand, branch, observed in operands:
+            refined = self.task_guard_refine_bindings(bindings, flow, branch, staged_ranges)
+            if refined is not None:
+                values, ranges = refined
+                yield values | {key: operand}, branch, observed, ranges
+
     def task_guard_binding_paths(self, reads, calls, projections, flow, required, *,
                                  keep_numeric_bounds=False, private_reads=False):
-        paths = [({}, flow, required)]
+        paths = [({}, flow, required, {})]
         for key, source in reads.items():
             expanded = []
-            for bindings, branch, observed in paths:
-                for value, candidate, inputs in self.task_guard_read_paths(
-                        key, source, calls, projections, branch, observed,
-                        keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads):
-                    expanded.append((bindings | {key: value}, candidate, inputs))
+            for bindings, branch, observed, ranges in paths:
+                operands = self.task_guard_read_paths(
+                    key, source, calls, projections, branch, observed,
+                    keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads, staged_ranges=ranges)
+                for path in self.task_guard_bind_paths(key, operands, bindings, branch, ranges):
+                    expanded.append(path)
                     if len(expanded) > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown()
             paths = expanded
@@ -7940,10 +7983,12 @@ class _Analyzer(TeachDiscovery):
                                     keep_numeric_bounds=False, private_reads=False, staged_ranges=None):
         reads, short_circuit = plan
         if not short_circuit and not staged_ranges:
-            for bindings, branch, observed in self.task_guard_binding_paths(
+            for bindings, branch, observed, ranges in self.task_guard_binding_paths(
                     reads, calls, projections, flow, required,
                     keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads):
-                values = tuple(self.task_guard_index_value(expr, bindings, calls) for expr in expressions)
+                evaluation = _GuardEvaluation(ranges) if ranges else None
+                values = tuple(self.task_guard_index_value(expr, bindings, calls, evaluation=evaluation)
+                               for expr in expressions)
                 yield values, branch, observed
             return
 
@@ -7955,24 +8000,21 @@ class _Analyzer(TeachDiscovery):
                 evaluation = _GuardEvaluation(staged_ranges, allow_pending_reads=True)
                 values = tuple(self.task_guard_index_value(expr, bindings, calls, evaluation=evaluation)
                                for expr in expressions)
-            except _GuardReferencePending as pending_reference:
-                key = pending_reference.key
+            except _GuardReadPending as operand:
+                # Replay with the next reached address or scalar value bound.
+                key = operand.key
                 if key not in reads:
                     raise _TaskOrderUnknown() from None
-                paths = ((bindings | {key: reference}, candidate, inputs, staged_ranges)
-                         for reference, candidate, inputs in self.task_guard_capture_operand(
-                             key, pending_reference.source, calls, projections, branch, observed,
-                             private_reads=private_reads, staged_ranges=staged_ranges))
-            except _GuardReadPending as missing:
-                # Repeat the checked computation with the next reached read bound.
-                if missing.key not in reads:
-                    raise _TaskOrderUnknown() from None
-                key = missing.key
-                paths = ((bindings | {key: value}, candidate, inputs, staged_ranges)
-                         for value, candidate, inputs in self.task_guard_read_paths(
-                             key, missing.source, calls, projections, branch, observed,
-                             keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads,
-                             staged_ranges=staged_ranges, captured=missing.location))
+                if isinstance(operand, _GuardReferencePending):
+                    operands = self.task_guard_capture_operand(
+                        key, operand.source, calls, projections, branch, observed,
+                        private_reads=private_reads, staged_ranges=staged_ranges)
+                else:
+                    operands = self.task_guard_read_paths(
+                        key, operand.source, calls, projections, branch, observed,
+                        keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads,
+                        staged_ranges=staged_ranges, captured=operand.location)
+                paths = self.task_guard_bind_paths(key, operands, bindings, branch, staged_ranges)
             except _GuardSplitPending as split:
                 paths = self.task_guard_split_paths(split.argument, bindings, branch, observed, staged_ranges)
             else:

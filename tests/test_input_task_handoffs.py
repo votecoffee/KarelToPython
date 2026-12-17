@@ -11851,6 +11851,85 @@ BEGIN END LIB"""
         self.assertEqual(result['programs']['CHILD']['values']['INDEX_CALLS'], 1)
         self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 17)
 
+    def test_projected_file_helper_arguments_keep_shared_selector_ranges(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback:INTEGER cursor:{kind} ready:BOOLEAN
+    labels:ARRAY[2] OF INTEGER flags:ARRAY[2] OF BOOLEAN
+    gates:ARRAY[5] OF BOOLEAN bank:ARRAY[3] OF FILE
+ROUTINE slot_for(flag:BOOLEAN):INTEGER FROM LIB
+ROUTINE label_index(first:REAL):INTEGER FROM LIB
+ROUTINE route(first:REAL; label_code:INTEGER; enabled:BOOLEAN):INTEGER FROM LIB
+ROUTINE forward_route(first:REAL; enabled:BOOLEAN; label_code:INTEGER):INTEGER FROM LIB
+ROUTINE route_read(first:REAL; label_code:INTEGER):INTEGER FROM LIB
+BEGIN
+  labels[1]=1
+  labels[2]=2
+  OPEN FILE bank[1]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for(gates[{call}])])
+  PAUSE
+  IF ready THEN READ bank[1](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(flag:BOOLEAN):INTEGER BEGIN
+  IF flag THEN RETURN 1 ELSE RETURN 3 ENDIF
+END slot_for
+ROUTINE label_index(first:REAL):INTEGER BEGIN
+  IF first>={boundary} THEN RETURN 2 ELSE RETURN 1 ENDIF
+END label_index
+ROUTINE route(first:REAL; label_code:INTEGER; enabled:BOOLEAN):INTEGER VAR code_copy:INTEGER BEGIN
+  code_copy=label_code
+  IF first>={boundary} THEN RETURN 3 DIV (code_copy-1) ENDIF
+  IF enabled THEN RETURN 5 ELSE RETURN 3 ENDIF
+END route
+ROUTINE forward_route(first:REAL; enabled:BOOLEAN; label_code:INTEGER):INTEGER BEGIN
+  RETURN route((first),label_code,enabled)
+END forward_route
+ROUTINE route_read(first:REAL; label_code:INTEGER):INTEGER VAR code_copy:INTEGER BEGIN
+  code_copy=label_code
+  IF first>={boundary} THEN RETURN 3 DIV (code_copy-1) ENDIF
+  RETURN 5
+END route_read
+BEGIN END LIB"""
+        files = {'data': {'hex': '29000000'}}
+        missing = {'uninitialized': True}
+        cases = (
+            ('linked-index', 'REAL', '(supplied AND 1023)/16.0+1.0', '2.0', 'label_index((cursor))', 7, 16),
+            ('rounded-index', 'REAL', '(supplied AND 31)/32.0+1.0', '1.5', 'ROUND(cursor)', 15, 16),
+            ('widened-integer', 'INTEGER', '(supplied AND 1023)+1', '2.0', 'label_index((cursor))', 0, 1),
+        )
+        for shape, kind, cursor, boundary, index, low, high in cases:
+            label, flag = f'labels[{index}]', f'flags[{index}]'
+            calls = ((f'route((cursor),{label},{flag})', True),
+                     (f'forward_route((cursor),{flag},{label})', True),
+                     (f'route_read((cursor),{label})', False))
+            for call, reads_flag in calls:
+                for supplied, enabled, expected in ((low, True, 41), (high, None, 17)):
+                    with self.subTest(shape=shape, call=call, supplied=supplied):
+                        variables = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                                     for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                        variables.append(dict(program='CHILD', path='GATES', type=['ARRAY', 5, ['BOOLEAN']],
+                                              value=[missing, missing, False, missing, True]))
+                        if reads_flag and enabled is not None:
+                            variables.append(dict(program='CHILD', path='FLAGS', type=['ARRAY', 2, ['BOOLEAN']],
+                                                  value=[enabled, missing]))
+                        project = [('MAIN', main), ('CHILD', child.format(kind=kind, cursor=cursor, call=call)),
+                                   ('LIB', library.format(boundary=boundary))]
+                        report, result = self.prepare(project, variables=variables, files=files)
+                        paths = ('SUPPLIED', 'GATES[3]', 'GATES[5]', 'FALLBACK')
+                        if reads_flag:
+                            paths += ('FLAGS[1]',)
+                        self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional') for path in paths])
+                        self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                        self.assertEqual(result['status'], 'completed', result['error'])
+                        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER
