@@ -11466,6 +11466,8 @@ END MAIN"""
 VAR supplied,other,result,fallback:INTEGER cursor,peer:REAL
     gates:ARRAY[5] OF BOOLEAN bank:ARRAY[3] OF FILE ready:BOOLEAN
 ROUTINE slot_for(flag:BOOLEAN):INTEGER FROM LIB
+ROUTINE gate_cell(value:REAL):INTEGER FROM LIB
+ROUTINE forward_gate(value:REAL):INTEGER FROM LIB
 BEGIN
   OPEN FILE bank[1]('RB','data')
   cursor=(supplied AND 1023)/16.0+1.0
@@ -11479,11 +11481,19 @@ END CHILD"""
 ROUTINE slot_for(flag:BOOLEAN):INTEGER BEGIN
   IF flag THEN RETURN 1 ELSE RETURN 3 ENDIF
 END slot_for
+ROUTINE gate_cell(value:REAL):INTEGER BEGIN
+  IF ROUND(value)=TRUNC(value) THEN RETURN 5 ELSE RETURN 6 ENDIF
+END gate_cell
+ROUTINE forward_gate(value:REAL):INTEGER BEGIN RETURN gate_cell(value) END forward_gate
 BEGIN END LIB"""
         and_test = '((ROUND(cursor)=TRUNC(cursor)) AND gates[5])'
         or_test = '((ROUND(cursor)<>TRUNC(cursor)) OR gates[5])'
         two_sources = '((ROUND(cursor)=TRUNC(cursor)) AND ((ROUND(peer)=TRUNC(peer)) AND gates[5]))'
         projected = '((ROUND(cursor)=TRUNC(cursor)) AND ((cursor<2.0) AND gates[TRUNC(cursor)+4]))'
+        nested_flag = '((ROUND(cursor)=TRUNC(cursor)) AND gates[slot_for(ROUND(cursor)=TRUNC(cursor))+4])'
+        nested_helper = '((ROUND(cursor)=TRUNC(cursor)) AND gates[gate_cell(cursor)])'
+        forwarded = nested_helper.replace('gate_cell(cursor)', 'forward_gate(cursor)')
+        nested_sources = two_sources.replace('gates[5]', 'gates[gate_cell(cursor)+gate_cell(peer)-5]')
         cases = (
             ('skip-and-at-tie', and_test, 8, 0, None, 17),
             ('skip-or-at-tie', or_test, 8, 0, None, 41),
@@ -11494,6 +11504,11 @@ BEGIN END LIB"""
             ('reach-inner-periodic', two_sources, 7, 7, True, 41),
             ('skip-projected', projected, 16, 0, None, 17),
             ('reach-projected', projected, 7, 0, True, 41),
+            ('nested-boolean-address', nested_flag, 7, 0, True, 41),
+            ('skip-nested-helper', nested_helper, 8, 0, None, 17),
+            ('reach-nested-helper', nested_helper, 7, 0, True, 41),
+            ('forwarded-helper', forwarded, 7, 0, True, 41),
+            ('nested-address-two-sources', nested_sources, 7, 7, True, 41),
         )
         files = {'data': {'hex': '29000000'}}
         for mode, predicate, supplied, other, enabled, expected in cases:
@@ -11515,6 +11530,14 @@ BEGIN END LIB"""
         source = child.format(predicate=and_test.replace('gates[5]', 'gates[TRUNC(cursor)+4]'))
         values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
                   for path, value in (('SUPPLIED', 16), ('OTHER', 0), ('FALLBACK', 17))]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                      variables=values, files=files)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 6', result['error']['message'])
+
+        source = child.format(predicate=nested_helper.replace('ROUND(cursor)=', 'ROUND(cursor)<>'))
+        values[0] = dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=8)
         report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
                                       variables=values, files=files)
         self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})

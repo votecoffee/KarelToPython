@@ -1405,6 +1405,8 @@ the address. Discovery keeps each source's exact condition while evaluating
 the staged expression. Reached and skipped paths can have overlapping
 scalar bounds when their rounding conditions make them disjoint. A fresh
 expression reads the current values, including writes after a pause.
+Computed subscripts can use the captured conditions. A checked helper can
+also carry one proven source range into another routine it calls.
 Comparing a Boolean expression with a Boolean literal preserves those
 decisions, including when the comparison reverses the result. A checked
 `SELECT` can dispatch directly on a short-circuit expression and use
