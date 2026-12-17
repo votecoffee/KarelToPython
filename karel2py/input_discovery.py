@@ -13321,15 +13321,27 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 selection = replace(selection, path_generation=generation)
                 blocks[-1] = selection
-            if (rules is not None and stop_depth == 0 and self.checked_child_segment and not tail
+            if (rules is not None and self.checked_child_segment and not tail and len(blocks) - 2 >= stop_depth
                     and any(value.constant is UNKNOWN for value in selection.indices)
                     and self.task_file_selection_operand(selection)
                     and self.resumable_task_path(blocks[:-2])):
-                plan = self.checked_task_file_indices(blocks, selection, operands)
+                plan = self.checked_task_file_indices(blocks, selection, operands) if not stop_depth else None
                 if plan is not None:
                     checked, captured = plan
                     return self.run_task_file_selection_paths(
                         blocks, flow, rules, selection, node, checked, captured,
+                    )
+                prefix = selection.indices[:-1]
+                value = selection.indices[-1]
+                if (value.constant is UNKNOWN and integer_value_bounds(value) is not None
+                        and all(type(index.constant) is int for index in prefix)
+                        and self.resumable_task_operand(self.stage_task_file_selection(selection, blocks[-2]))):
+                    # A helper may have written or paused before returning this
+                    # value. Its captured range does not refine current storage.
+                    captured = replace(value, guard_index_source=None)
+                    return self.run_task_file_index_value_paths(
+                        blocks, flow, rules, selection, node, ((captured, flow.copy(), set(), {}),),
+                        prefix=prefix, stop_depth=stop_depth,
                     )
             if len(selection.indices) < len(operands):
                 operand = operands[len(selection.indices)]
@@ -13345,7 +13357,8 @@ class _Analyzer(TeachDiscovery):
                               and all(type(index.constant) is int for index in selection.indices)
                               and self.resumable_task_path(blocks[:-2])):
                             return self.run_task_file_index_value_paths(
-                                blocks, flow, rules, selection, node, cases, stop_depth,
+                                blocks, flow, rules, selection, node, cases,
+                                prefix=selection.indices, stop_depth=stop_depth,
                             )
                 if value is None:
                     value = self.task_operand(operand, flow, scope, blocks, selection)
@@ -13502,8 +13515,7 @@ class _Analyzer(TeachDiscovery):
         )
         return self.run_task_file_selection_cases(blocks, flow, rules, selection, node, paths, rank, prefix)
 
-    def run_task_file_index_value_paths(self, blocks, flow, rules, selection, node, cases, stop_depth):
-        prefix = selection.indices
+    def run_task_file_index_value_paths(self, blocks, flow, rules, selection, node, cases, *, prefix, stop_depth):
         rank = len(prefix) + 1
         root = selection.location
         shape = self.array_selection_shape(root, rank, allow_aggregate=True)

@@ -1632,6 +1632,12 @@ example, a guard can compare a `BYTES_AHEAD` result with a later
 `BYTES_LEFT` query through the same recomputed subscript. A position
 query on a closed descriptor leaves discovery partial.
 
+A checked subscript helper that writes or pauses can return a bounded
+integer result. Discovery uses the captured result when checking the
+remaining subscripts, including for queries, output arguments and
+borrowed FILE references. A possible out-of-range result leaves the
+address unresolved even when a particular replay chooses a valid cell.
+
 Selector helpers can open, read, write, and close explicit memory-backed
 FILEs, including local and borrowed handles. Discovery uses bytes
 written by the program to follow later selector reads. It tracks

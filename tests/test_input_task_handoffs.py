@@ -8884,6 +8884,95 @@ END CHILD
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['CHILD']['values']['OUTCOME'], 1)
 
+    def test_file_indices_use_captured_results_of_effectful_helpers(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+END MAIN"""
+        template = """PROGRAM CHILD
+VAR bank:ARRAY[2,2] OF FILE handle:FILE counts:ARRAY[2,2] OF INTEGER
+    cursor:REAL supplied,result,visits,unused,status,available:INTEGER
+ROUTINE take_value(stream:FILE; value:INTEGER) FROM LIB
+ROUTINE row_number:INTEGER VAR captured:INTEGER BEGIN
+  captured=TRUNC(cursor)
+  cursor=2.75
+  visits=visits+1
+  PAUSE
+  RETURN captured
+END row_number
+ROUTINE column_number:INTEGER BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN 2
+END column_number
+BEGIN
+  visits=0
+  cursor=(supplied AND 255)/256.0+{offset}
+  {body}
+  IF visits<>2 THEN result=unused ENDIF
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE take_value(stream:FILE; value:INTEGER) BEGIN READ stream(value) END take_value
+BEGIN END LIB"""
+        read = """OPEN FILE bank[1,2]('RB','first')
+  OPEN FILE bank[2,2]('RB','second')
+  READ bank[row_number(),column_number()](result)
+  CLOSE FILE bank[1,2]
+  CLOSE FILE bank[2,2]"""
+        query = """OPEN FILE bank[2,1]('RB','first')
+  OPEN FILE bank[2,2]('RB','second')
+  available=BYTES_LEFT(bank[column_number()][row_number()])
+  IF available=4 THEN
+    result=41
+  ELSE
+    IF available=8 THEN result=73 ELSE result=unused ENDIF
+  ENDIF
+  CLOSE FILE bank[2,1]
+  CLOSE FILE bank[2,2]"""
+        output = """counts[1,2]=77
+  counts[2,2]=77
+  OPEN FILE handle('RB','first')
+  BYTES_AHEAD(handle,counts[row_number(),column_number()],status)
+  IF (status=0) AND (counts[1,2]=4) AND (counts[2,2]=77) THEN
+    result=41
+  ELSE
+    IF (status=0) AND (counts[1,2]=77) AND (counts[2,2]=4) THEN result=73 ELSE result=unused ENDIF
+  ENDIF
+  CLOSE FILE handle"""
+        files = {'first': {'hex': '29000000'}, 'second': {'hex': '4900000001000000'}}
+
+        def run(body, supplied, offset='1.5'):
+            values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            child = template.format(body=body, offset=offset)
+            return self.prepare([('MAIN', main), ('CHILD', child), ('LIB', library)], variables=values, files=files)
+
+        borrowed = read.replace('READ bank[row_number(),column_number()](result)',
+                                'take_value(bank[row_number(),column_number()],result)')
+        for operation, body in (('read', read), ('query', query), ('output', output), ('borrowed', borrowed)):
+            for supplied, expected in ((64, 41), (192, 73)):
+                with self.subTest(operation=operation, supplied=supplied):
+                    report, result = run(body, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    actual = result['programs']['CHILD']['values']
+                    self.assertEqual(actual['RESULT'], expected)
+                    self.assertEqual(actual['VISITS'], 2)
+                    self.assertEqual(actual['CURSOR'], 2.75)
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+
+        report, result = run(read, 64, offset='0.5')
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 0', result['error']['message'])
+
+        report, result = run(read, 192, offset='0.5')
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 41)
+
     def test_rounded_file_query_index_survives_a_later_pausing_index(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
