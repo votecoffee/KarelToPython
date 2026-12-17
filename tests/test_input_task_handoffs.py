@@ -10852,6 +10852,16 @@ BEGIN END LIB"""
   left_value=ROUND(arg)+1
   right_value=4-ROUND(arg)
   IF left_value<right_value THEN RETURN 1 ELSE RETURN 3 ENDIF"""
+        mixed_rounding = """BEGIN
+  IF ROUND(arg)<>TRUNC(arg) THEN RETURN 3 ENDIF
+  IF arg<1.5 THEN RETURN 1 ENDIF
+  IF arg>=2.0 THEN RETURN 3 ENDIF
+  RETURN 99"""
+        ordered_rounding = """BEGIN
+  IF ROUND(arg)<TRUNC(arg) THEN RETURN 3 ENDIF
+  IF arg<= -2.0 THEN RETURN 3 ENDIF
+  IF arg> -1.5 THEN RETURN 1 ENDIF
+  RETURN 99"""
         mapped = """VAR left_value,right_value:INTEGER BEGIN
   SELECT arg OF
     CASE(5,7): left_value=1 right_value=2
@@ -10865,6 +10875,9 @@ BEGIN END LIB"""
             ('parallel', 'INTEGER', int_cursor, parallel, ((1, 41), (2, 17))),
             ('crossing', 'INTEGER', int_cursor, crossing, ((0, 41), (1, 41), (2, 17))),
             ('rounded', 'REAL', '(supplied AND 255)/256.0+1.0', rounded, ((127, 41), (128, 17))),
+            ('mixed-rounding', 'REAL', '(supplied AND 511)/256.0+1.0', mixed_rounding,
+             ((127, 41), (128, 17), (384, 17))),
+            ('ordered-rounding', 'REAL', '(supplied AND 511)/256.0-3.0', ordered_rounding, ((384, 17), (385, 41))),
             ('mapped', 'INTEGER', int_cursor, mapped, ((1, 41), (3, 41), (2, 17))),
         )
         files = {'data': {'hex': '29000000'}}
@@ -11042,8 +11055,21 @@ BEGIN END LIB"""
     CASE(2): RETURN 99
     ELSE: RETURN 3
   ENDSELECT"""
+        mixed_rounding = """SELECT rounded(value) OF
+    CASE(pick_real(value)): RETURN 1
+    CASE(TRUNC(value)+1): IF value>=2.0 THEN RETURN 3 ELSE RETURN 99 ENDIF
+    ELSE: RETURN 3
+  ENDSELECT"""
+        reflected_rounding = """SELECT 2-ROUND(value) OF
+    CASE(2-TRUNC(value)):
+      IF value> -1.5 THEN RETURN 1 ENDIF
+      IF value<= -2.0 THEN RETURN 3 ENDIF
+      RETURN 99
+    ELSE: RETURN 3
+  ENDSELECT"""
         int_cursor = '(supplied AND 1023)+4'
         real_cursor = '(supplied AND 255)/256.0+1.0'
+        mixed_cursor = '(supplied AND 511)/256.0+1.0'
         files = {'data': {'hex': '29000000'}}
         cases = (
             ('INTEGER', int_cursor, reflected, ((0, 17), (1, 41), (2, 17))),
@@ -11053,6 +11079,8 @@ BEGIN END LIB"""
             ('INTEGER', int_cursor, mapped_label, ((1, 41), (2, 17))),
             ('INTEGER', int_cursor, mapped_selector, ((1, 41), (2, 17))),
             ('REAL', real_cursor, mapped_rounded, ((127, 41), (128, 17), (224, 17))),
+            ('REAL', mixed_cursor, mixed_rounding, ((127, 41), (128, 17), (384, 17))),
+            ('REAL', '(supplied AND 511)/256.0-3.0', reflected_rounding, ((128, 17), (384, 17), (385, 41))),
         )
         for kind, cursor, dispatch, samples in cases:
             source = child.format(kind=kind, cursor=cursor)
@@ -11084,8 +11112,16 @@ BEGIN END LIB"""
     CASE(TRUNC(value)+1): RETURN 99
     ELSE: RETURN 3
   ENDSELECT"""
-        source = child.format(kind='REAL', cursor='(supplied AND 511)/256.0+1.0')
+        source = child.format(kind='REAL', cursor=mixed_cursor)
         lib = library.format(kind='REAL', dispatch=dispatch)
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 41)
+
+        source = child.format(kind='REAL', cursor='(supplied AND 1023)/16.0+1.0')
+        lib = library.format(kind='REAL', dispatch=mixed_rounding)
         report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
                                       variables=values, files=files)
         self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})

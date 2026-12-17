@@ -8416,13 +8416,32 @@ class _Analyzer(TeachDiscovery):
                 operator, (left.direction, left.offset), (right.direction, right.offset),
             )
             return left.location, ((selected, left.argument_interval(*interval)) for selected, interval in cases)
-        if (isinstance(left, _GuardResultCases) and isinstance(right, _GuardResultCases)
-                and first.spec != ['BOOLEAN'] and second.spec != ['BOOLEAN']):
-            left_cases = left.result_ranges(scalar_options(first, real=True))
-            right_cases = right.result_ranges(scalar_options(second, real=True))
+        if first.spec != ['BOOLEAN'] and second.spec != ['BOOLEAN']:
+            left_cases = self.task_guard_finite_cases(first)
+            right_cases = self.task_guard_finite_cases(second)
             if left_cases and right_cases:
                 return left.location, self.task_guard_mapped_comparison_paths(operator, left_cases, right_cases)
         return None
+
+    @staticmethod
+    def task_guard_finite_cases(fact):
+        """Map bounded operand results back to intervals of their source."""
+        source = fact.guard_index_source
+        choices = scalar_options(fact, real=True)
+        if isinstance(source, _GuardResultCases):
+            return source.result_ranges(choices)
+        if not isinstance(source, _GuardIndexSource) or not source.integral_result:
+            return None
+        if not choices:
+            bounds = real_value_bounds(fact)
+            if bounds is None:
+                return None
+            low, high = math.ceil(bounds[0]), math.floor(bounds[1])
+            if low > high or high - low >= MAX_SERVICE_CASES:
+                return None
+            choices = range(low, high + 1)
+        pairs = tuple((choice, source.argument_interval(choice, choice)) for choice in choices)
+        return pairs if all(interval is not None for _, interval in pairs) else None
 
     def task_guard_mapped_comparison_paths(self, operator, left_cases, right_cases):
         for (left_value, left), (right_value, right) in product(left_cases, right_cases):
@@ -8682,13 +8701,16 @@ class _Analyzer(TeachDiscovery):
     def task_guard_mapped_select(self, selector, labels, checked):
         if all(label.constant is not UNKNOWN for label in labels):
             return None
-        if not any(fact.constant is UNKNOWN and isinstance(fact.guard_index_source, _GuardResultCases)
-                   for fact in (selector, *labels)):
+        facts = (selector, *labels)
+        sources = tuple(fact.guard_index_source for fact in facts if fact.constant is UNKNOWN)
+        operations = {source.operation for source in sources if isinstance(source, _GuardIndexSource)}
+        mixed_rounding = len(operations) > 1
+        if not mixed_rounding and not any(isinstance(source, _GuardResultCases) for source in sources):
             return None
         location = None
         origin = None
         operands = []
-        for fact in (selector, *labels):
+        for fact in facts:
             if fact.constant is not UNKNOWN:
                 operands.append(((fact.constant, None),))
                 continue
@@ -8696,13 +8718,11 @@ class _Analyzer(TeachDiscovery):
             if source is None or (location is not None and location.key != source.location.key):
                 return None
             location = source.location
-            if isinstance(source, _GuardResultCases):
-                pairs = source.result_ranges(scalar_options(fact, real=True))
+            if mixed_rounding or isinstance(source, _GuardResultCases):
+                pairs = self.task_guard_finite_cases(fact)
             elif isinstance(source, _GuardIndexSource) and source.integral_result:
                 if origin is None:
                     origin = replace(source, offset=0, direction=1)
-                elif origin.operation != source.operation:
-                    return None
                 options = scalar_options(fact, real=True)
                 bounds = real_value_bounds(fact)
                 if bounds is None:
