@@ -72,9 +72,25 @@ def project_real_labels(bounds, selectors):
     return (*choices, miss) if miss <= upper else choices
 
 
+def affine_equality_coordinate(left, right):
+    """Compare integer projections or numeric constants at a shared integer point.
+
+    A varying projection has an integer offset; a constant may be fractional.
+    Return a Boolean when the equality holds at every or no point.
+    """
+    direction, offset = left
+    label_direction, label_offset = right
+    difference = direction - label_direction
+    if difference == 0:
+        return offset == label_offset
+    if int(label_offset) != label_offset or int(offset) != offset:
+        return False
+    point, remainder = divmod(int(label_offset) - int(offset), difference)
+    return point if remainder == 0 else False
+
+
 def affine_select_paths(selector, labels, *, bounds, choices=(), tick):
     """Solve ordered label equalities in the shared integer coordinates."""
-    direction, offset = selector
     equalities = []
     shared_label = False
     default_arm = None
@@ -82,24 +98,20 @@ def affine_select_paths(selector, labels, *, bounds, choices=(), tick):
         tick()
         if projection is None:
             return None
-        label_direction, label_offset = projection
-        shared_label |= label_direction != 0
-        difference = direction - label_direction
-        if difference == 0:
-            if label_offset == offset:
-                default_arm = arm
-                break
-        elif int(label_offset) == label_offset and int(offset) == offset:
-            delta = int(label_offset) - int(offset)
-            if delta % difference == 0:
-                equalities.append((arm, (delta // difference,)))
+        shared_label |= projection[0] != 0
+        coordinate = affine_equality_coordinate(selector, projection)
+        if coordinate is True:
+            default_arm = arm
+            break
+        if coordinate is not False:
+            equalities.append((arm, (coordinate,)))
     if not shared_label:
         return None
     return select_paths(equalities, choices=choices, bounds=bounds, tick=tick), default_arm
 
 
-def mapped_select_paths(selector, labels, *, limit, tick):
-    """Dispatch finite values whose intervals use one shared source."""
+def mapped_select_paths(selector, labels, *, limit, tick, compare=None):
+    """Dispatch values with shared source intervals and optional interval comparisons."""
     paths = dict.fromkeys((None, value, interval) for value, interval in selector)
     for arm, cases in labels:
         continued = {}
@@ -116,10 +128,12 @@ def mapped_select_paths(selector, labels, *, limit, tick):
                     if low > high:
                         continue
                     overlap = (low, high)
-                first = arm if value == label else None
-                continued[first, value, overlap] = None
-                if len(continued) > limit:
-                    return None
+                matches = ((value == label, overlap),) if compare is None else compare(value, label, overlap)
+                for selected, covered in matches:
+                    first = arm if selected else None
+                    continued[first, value, covered] = None
+                    if len(continued) > limit:
+                        return None
         if len(continued) > limit:
             return None
         paths = continued

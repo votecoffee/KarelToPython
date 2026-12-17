@@ -10999,6 +10999,12 @@ END slot_for
 ROUTINE shift(value:INTEGER):INTEGER BEGIN RETURN value+1 END shift
 ROUTINE rounded(value:REAL):REAL BEGIN RETURN ROUND(value)+1 END rounded
 ROUTINE truncated(value:REAL):INTEGER BEGIN RETURN TRUNC(value)+1 END truncated
+ROUTINE pick(value:INTEGER):INTEGER BEGIN
+  IF value=5 THEN RETURN 6 ELSE RETURN 5000 ENDIF
+END pick
+ROUTINE pick_real(value:REAL):INTEGER BEGIN
+  IF value<1.75 THEN RETURN 2 ELSE RETURN 5000 ENDIF
+END pick_real
 BEGIN END LIB"""
         reflected = """SELECT shift(value) OF
     CASE(value+2,10-value): RETURN 99
@@ -11020,6 +11026,22 @@ BEGIN END LIB"""
     CASE(-1-TRUNC(value)): IF value> -2.0 THEN RETURN 1 ELSE RETURN 99 ENDIF
     ELSE: RETURN 3
   ENDSELECT"""
+        mapped_label = """SELECT shift(value) OF
+    CASE(value+2): RETURN 99
+    CASE(pick(value)): RETURN value-4
+    CASE(11-value): RETURN 99
+    ELSE: RETURN 3
+  ENDSELECT"""
+        mapped_selector = """SELECT pick(value) OF
+    CASE(shift(value)): RETURN value-4
+    CASE(6): RETURN 99
+    ELSE: RETURN 3
+  ENDSELECT"""
+        mapped_rounded = """SELECT rounded(value) OF
+    CASE(pick_real(value)): IF value<1.5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    CASE(2): RETURN 99
+    ELSE: RETURN 3
+  ENDSELECT"""
         int_cursor = '(supplied AND 1023)+4'
         real_cursor = '(supplied AND 255)/256.0+1.0'
         files = {'data': {'hex': '29000000'}}
@@ -11028,6 +11050,9 @@ BEGIN END LIB"""
             ('INTEGER', int_cursor, fixed, ((1, 41), (2, 17))),
             ('REAL', real_cursor, rounded, ((127, 41), (128, 17))),
             ('REAL', '(supplied AND 255)/256.0-2.0', truncated, ((0, 17), (1, 41))),
+            ('INTEGER', int_cursor, mapped_label, ((1, 41), (2, 17))),
+            ('INTEGER', int_cursor, mapped_selector, ((1, 41), (2, 17))),
+            ('REAL', real_cursor, mapped_rounded, ((127, 41), (128, 17), (224, 17))),
         )
         for kind, cursor, dispatch, samples in cases:
             source = child.format(kind=kind, cursor=cursor)
@@ -11053,6 +11078,19 @@ BEGIN END LIB"""
         self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('Array index 99', result['error']['message'])
+
+        dispatch = """SELECT rounded(value) OF
+    CASE(pick_real(value)): RETURN 1
+    CASE(TRUNC(value)+1): RETURN 99
+    ELSE: RETURN 3
+  ENDSELECT"""
+        source = child.format(kind='REAL', cursor='(supplied AND 511)/256.0+1.0')
+        lib = library.format(kind='REAL', dispatch=dispatch)
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 41)
 
     def test_file_helper_preserves_mapped_case_labels_through_pause(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN

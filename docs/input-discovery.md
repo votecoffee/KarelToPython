@@ -1415,6 +1415,9 @@ source coordinates, including values returned by helpers and integers widened
 to `REAL`. Operands derived from the same `ROUND` or `TRUNC` result are
 compared in that integer domain, then converted back to argument ranges for
 the selected arm. Different rounding operations keep their separate ranges.
+Finite helper results can be compared with these offsets, reflections, or
+rounded values in the same `SELECT`. A match narrows the shared source for
+the selected arm, and a miss passes the remaining ranges to the next label.
 Checked `WHILE` and `REPEAT` tests can split those ranges as well.
 Each exit keeps its local values and argument range while other paths
 continue. Branches that return from the loop retain the same proof.

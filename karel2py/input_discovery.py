@@ -67,8 +67,8 @@ from .queue_operations import (
 )
 from .input_robot_tables import RobotTableFacts
 from .input_select_cases import (
-    RealLabelRange, SelectPath, affine_select_paths, integer_affine_projection, mapped_select_paths,
-    project_integer_labels, select_paths,
+    RealLabelRange, SelectPath, affine_equality_coordinate, affine_select_paths, integer_affine_projection,
+    mapped_select_paths, project_integer_labels, select_paths,
 )
 from .input_robot_transfers import inspect_robot_variable, transfer_robot_variable
 from .input_robot_values import (
@@ -8682,22 +8682,47 @@ class _Analyzer(TeachDiscovery):
     def task_guard_mapped_select(self, selector, labels, checked):
         if all(label.constant is not UNKNOWN for label in labels):
             return None
+        if not any(fact.constant is UNKNOWN and isinstance(fact.guard_index_source, _GuardResultCases)
+                   for fact in (selector, *labels)):
+            return None
         location = None
+        origin = None
         operands = []
         for fact in (selector, *labels):
             if fact.constant is not UNKNOWN:
                 operands.append(((fact.constant, None),))
                 continue
             source = fact.guard_index_source
-            if not isinstance(source, _GuardResultCases) or (location is not None and location.key != source.location.key):
-                return None
-            pairs = source.result_ranges(scalar_options(fact, real=True))
-            if not pairs:
+            if source is None or (location is not None and location.key != source.location.key):
                 return None
             location = source.location
+            if isinstance(source, _GuardResultCases):
+                pairs = source.result_ranges(scalar_options(fact, real=True))
+            elif isinstance(source, _GuardIndexSource) and source.integral_result:
+                if origin is None:
+                    origin = replace(source, offset=0, direction=1)
+                elif origin.operation != source.operation:
+                    return None
+                options = scalar_options(fact, real=True)
+                bounds = real_value_bounds(fact)
+                if bounds is None:
+                    return None
+                ranges = ((item, item) for item in options) if options else (bounds,)
+                projection = source.direction, source.offset
+                pairs = tuple((projection, interval) for low, high in ranges
+                              if (interval := source.argument_interval(low, high)) is not None)
+            else:
+                return None
+            if not pairs:
+                return None
             operands.append(pairs)
+
+        def compare(first, second, interval):
+            return self.task_guard_affine_case_matches(first, second, interval, origin)
+
         cases = ((arm, pairs) for (arm, _), pairs in zip(checked, operands[1:], strict=True))
-        paths = mapped_select_paths(operands[0], cases, limit=MAX_SERVICE_CASES, tick=self.tick)
+        paths = mapped_select_paths(operands[0], cases, limit=MAX_SERVICE_CASES, tick=self.tick,
+                                    compare=compare if origin is not None else None)
         if not paths:
             return None
         arms = {}
@@ -8705,6 +8730,34 @@ class _Analyzer(TeachDiscovery):
             arms.setdefault(arm, {})[interval] = None
         return {arm: _GuardArgumentRange(location, tuple(intervals)) if None not in intervals else None
                 for arm, intervals in arms.items()}
+
+    @staticmethod
+    def task_guard_affine_case_matches(first, second, bounds, origin):
+        if not isinstance(first, tuple) and not isinstance(second, tuple):
+            yield first == second, bounds
+            return
+        left = first if isinstance(first, tuple) else (0, first)
+        right = second if isinstance(second, tuple) else (0, second)
+        coordinate = affine_equality_coordinate(left, right)
+        if type(coordinate) is bool:
+            yield coordinate, bounds
+            return
+        first, last = bounds
+        low, high = origin.result_interval(first, last)
+        if not low <= coordinate <= high:
+            yield False, bounds
+            return
+        low, high = origin.argument_interval(coordinate, coordinate)
+        low, high = max(first, low), min(last, high)
+        if low > high:
+            yield False, bounds
+            return
+        yield True, (low, high)
+        real = origin.location.spec == ['REAL']
+        if first < low:
+            yield False, (first, math.nextafter(low, -math.inf) if real else low - 1)
+        if high < last:
+            yield False, (math.nextafter(high, math.inf) if real else high + 1, last)
 
     def task_guard_select_conditions(self, value, bindings, selector_key, source_coordinates, arms):
         source = value.guard_index_source
