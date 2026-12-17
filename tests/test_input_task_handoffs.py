@@ -11678,34 +11678,73 @@ END CHILD"""
 ROUTINE slot_for(flag:BOOLEAN):INTEGER BEGIN
   IF flag THEN RETURN 1 ELSE RETURN 3 ENDIF
 END slot_for
-ROUTINE route(first,second:REAL; enabled:BOOLEAN):INTEGER BEGIN
+ROUTINE route(first,second:REAL; enabled:BOOLEAN):INTEGER VAR i,turns,edge:INTEGER BEGIN
   IF (ROUND(first)<>TRUNC(first)) OR (ROUND(second)<>TRUNC(second)) THEN RETURN 6 ENDIF
-  IF first>=2.0 THEN RETURN 3 ENDIF
-  IF enabled THEN RETURN 5 ELSE RETURN 3 ENDIF
+  {body}
+  RETURN 3
 END route
 ROUTINE forward_route(first,second:REAL; enabled:BOOLEAN):INTEGER BEGIN
   RETURN route((first),(second),enabled)
 END forward_route
+ROUTINE stop_at(start:INTEGER; enabled:BOOLEAN):INTEGER BEGIN
+  IF start=1 THEN IF enabled THEN RETURN 1 ENDIF ENDIF
+  RETURN 0
+END stop_at
 BEGIN END LIB"""
+        bodies = (
+            ('early-return', """IF first>=2.0 THEN RETURN 3 ENDIF
+  IF enabled THEN RETURN 5 ENDIF"""),
+            ('while-exit', """turns=0
+  WHILE (turns=0) OR ((first<2.0) AND (turns=1)) DO
+    turns=turns+1
+    IF turns=2 THEN IF enabled THEN RETURN 5 ENDIF ENDIF
+  ENDWHILE"""),
+            ('while-test', """turns=0
+  WHILE (turns=0) OR ((first<2.0) AND (turns=1)) OR ((turns=2) AND enabled) DO
+    turns=turns+1
+    IF turns=3 THEN RETURN 5 ENDIF
+  ENDWHILE"""),
+            ('repeat-return', """turns=0
+  REPEAT
+    turns=turns+1
+    IF turns=1 THEN
+      IF first>=2.0 THEN RETURN 3 ENDIF
+    ELSE
+      IF enabled THEN RETURN 5 ENDIF
+    ENDIF
+  UNTIL turns=2"""),
+            ('repeat-capture', """turns=0
+  REPEAT
+    IF first>=2.0 THEN RETURN 3 ENDIF
+    turns=turns+1
+  UNTIL (turns=2) OR EVAL(enabled)
+  IF turns=1 THEN RETURN 5 ENDIF"""),
+            ('for-body', """IF first>=2.0 THEN edge=0 ELSE edge=1 ENDIF
+  FOR i=1 TO edge DO IF enabled THEN RETURN 5 ENDIF ENDFOR"""),
+            ('for-final-bound', """IF first>=2.0 THEN edge=2 ELSE edge=1 ENDIF
+  FOR i=edge TO stop_at((i),enabled) DO RETURN 5 ENDFOR"""),
+        )
         files = {'data': {'hex': '29000000'}}
         gates = [{'uninitialized': True}, {'uninitialized': True}, False, {'uninitialized': True}, True]
         cases = (('route', 16, None, 17), ('route', 7, True, 41),
                  ('forward_route', 16, None, 17), ('forward_route', 7, False, 17))
-        for routine, supplied, gate, expected in cases:
-            with self.subTest(routine=routine, supplied=supplied, gate=gate):
-                source = child.format(routine=routine)
-                values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
-                          for path, value in (('SUPPLIED', supplied), ('OTHER', 7), ('FALLBACK', 17))]
-                values.append(dict(program='CHILD', path='GATES', type=['ARRAY', 5, ['BOOLEAN']], value=gates))
-                if gate is not None:
-                    values.append(dict(program='CHILD', path='GATE', type='BOOLEAN', value=gate))
-                report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
-                                              variables=values, files=files)
-                self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
-                                            for path in ('SUPPLIED', 'OTHER', 'GATE', 'GATES[3]', 'GATES[5]', 'FALLBACK')])
-                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
-                self.assertEqual(result['status'], 'completed', result['error'])
-                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+        for shape, body in bodies:
+            lib = library.format(body=body)
+            for routine, supplied, gate, expected in cases:
+                with self.subTest(shape=shape, routine=routine, supplied=supplied, gate=gate):
+                    source = child.format(routine=routine)
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('OTHER', 7), ('FALLBACK', 17))]
+                    values.append(dict(program='CHILD', path='GATES', type=['ARRAY', 5, ['BOOLEAN']], value=gates))
+                    if gate is not None:
+                        values.append(dict(program='CHILD', path='GATE', type='BOOLEAN', value=gate))
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'OTHER', 'GATE', 'GATES[3]', 'GATES[5]', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN

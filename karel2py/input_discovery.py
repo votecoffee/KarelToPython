@@ -8305,15 +8305,8 @@ class _Analyzer(TeachDiscovery):
             self.tick()
             try:
                 paths = self.task_guard_routine_statement(statement, routine, bindings, calls, condition, evaluation)
-            except (_GuardReadPending, _GuardSplitPending):
-                if returned is None:
-                    raise
-                source = returned.guard_index_source
-                if not isinstance(source, _GuardResultCases):
-                    raise _TaskOrderUnknown() from None
-                completed = _GuardArgumentRange(source.location, tuple(interval for _, interval in source.intervals))
-                cases = ((False, completed), (True, condition))
-                raise _GuardSplitPending(self.task_guard_disjoint_ranges(cases, False)) from None
+            except (_GuardReadPending, _GuardSplitPending) as pending:
+                self.task_guard_replay_read(pending, condition, returned=returned)
             returned = self.join_guard_returns(returned, paths.returned)
             if not paths.continues:
                 return _GuardRoutinePaths(returned, False)
@@ -8323,11 +8316,7 @@ class _Analyzer(TeachDiscovery):
     def task_guard_routine_statement(self, statement, routine, bindings, calls, condition, evaluation):
         kind, args = statement['kind'], statement['args']
         if kind in STRUCTURED_LOOPS:
-            try:
-                return self.task_guard_routine_loop(statement, routine, bindings, calls, condition, evaluation)
-            except (_GuardReadPending, _GuardSplitPending):
-                # Loop exits can precede a deferred read in a later iteration.
-                raise _TaskOrderUnknown() from None
+            return self.task_guard_routine_loop(statement, routine, bindings, calls, condition, evaluation)
         if kind == 'if':
             return self.task_guard_routine_if(statement, routine, bindings, calls, condition, evaluation)
         if kind == 'select':
@@ -8521,6 +8510,20 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
         return combined
 
+    def task_guard_replay_read(self, pending, condition, skipped=(), *, returned=None):
+        """Partition the paths before replaying a read reached on only some of them."""
+        if returned is not None:
+            source = returned.guard_index_source
+            if not isinstance(source, _GuardResultCases):
+                raise _TaskOrderUnknown() from None
+            completed = _GuardArgumentRange(source.location, tuple(interval for _, interval in source.intervals))
+            skipped = (*skipped, completed)
+        if not skipped:
+            raise pending
+        cases = [(False, active) for active in skipped]
+        cases.append((True, condition))
+        raise _GuardSplitPending(self.task_guard_disjoint_ranges(cases, False)) from None
+
     def task_guard_shared_comparison(self, operator, first, second):
         left, right = first.guard_index_source, second.guard_index_source
         if left is None or right is None or left.location.key != right.location.key:
@@ -8588,37 +8591,40 @@ class _Analyzer(TeachDiscovery):
         exits, exit_conditions = [], []
         samples = None
         returned = None
-        # The last test can exit just after the final permitted iteration.
-        for iterations in range(MAX_LOOP_ITERATIONS + 1):
-            self.tick()
-            if repeat and iterations == 1:
-                samples = {}
-                for capture in guard_repeat_captures(predicate, self.tick):
-                    operand, = capture['args']
-                    value = self.task_guard_routine_operand(operand, bindings, calls, condition, samples,
-                                                            evaluation=evaluation)
-                    if not value.complete or value.uninitialized or value.constant is UNKNOWN:
-                        raise _TaskOrderUnknown()
-                    samples[id(capture)] = value
-            if not repeat or iterations:
-                outcomes = self.task_guard_test_conditions(predicate, bindings, calls, condition, samples,
-                                                           evaluation=evaluation)
-                if repeat in outcomes:
-                    # Exited paths retain their local values while other paths iterate.
-                    exits.append(bindings.copy())
-                    exit_conditions.append(outcomes[repeat])
-                continues_on = not repeat
-                if continues_on not in outcomes:
+        try:
+            # The last test can exit just after the final permitted iteration.
+            for iterations in range(MAX_LOOP_ITERATIONS + 1):
+                self.tick()
+                if repeat and iterations == 1:
+                    samples = {}
+                    for capture in guard_repeat_captures(predicate, self.tick):
+                        operand, = capture['args']
+                        value = self.task_guard_routine_operand(operand, bindings, calls, condition, samples,
+                                                                evaluation=evaluation)
+                        if not value.complete or value.uninitialized or value.constant is UNKNOWN:
+                            raise _TaskOrderUnknown()
+                        samples[id(capture)] = value
+                if not repeat or iterations:
+                    outcomes = self.task_guard_test_conditions(predicate, bindings, calls, condition, samples,
+                                                               evaluation=evaluation)
+                    if repeat in outcomes:
+                        # Exited paths retain their local values while other paths iterate.
+                        exits.append(bindings.copy())
+                        exit_conditions.append(outcomes[repeat])
+                    continues_on = not repeat
+                    if continues_on not in outcomes:
+                        break
+                    condition = outcomes[continues_on]
+                if iterations == MAX_LOOP_ITERATIONS:
+                    raise _TaskOrderUnknown()
+                paths = self.task_guard_routine_body(node['body'], routine, bindings, calls, condition,
+                                                     evaluation=evaluation)
+                returned = self.join_guard_returns(returned, paths.returned)
+                if not paths.continues:
                     break
-                condition = outcomes[continues_on]
-            if iterations == MAX_LOOP_ITERATIONS:
-                raise _TaskOrderUnknown()
-            paths = self.task_guard_routine_body(node['body'], routine, bindings, calls, condition,
-                                                 evaluation=evaluation)
-            returned = self.join_guard_returns(returned, paths.returned)
-            if not paths.continues:
-                break
-            condition = paths.condition
+                condition = paths.condition
+        except (_GuardReadPending, _GuardSplitPending) as pending:
+            self.task_guard_replay_read(pending, condition, exit_conditions, returned=returned)
         return self.task_guard_join_continuations(bindings, exits, exit_conditions, returned)
 
     def task_guard_routine_for(self, node, routine, bindings, calls, condition, evaluation):
@@ -8627,26 +8633,35 @@ class _Analyzer(TeachDiscovery):
         spec = routine.local_types[name]
         step = 1 if direction == 'TO' else -1
         headers = []
-        for start, active in self.task_guard_for_bound_cases(initial, spec, bindings, calls, condition, evaluation):
+        starts = tuple(self.task_guard_for_bound_cases(initial, spec, bindings, calls, condition, evaluation))
+        for index, (start, active) in enumerate(starts):
             captured = bindings.copy()
             # The final bound reads the counter after the initial value has been stored.
             captured[name] = self.checked_task_scalar(spec, _Value(start), counter)
-            for stop, selected in self.task_guard_for_bound_cases(final, spec, captured, calls, active, evaluation):
-                if len(headers) == MAX_SERVICE_CASES:
-                    raise _TaskOrderUnknown()
-                headers.append((captured, range(start, stop + step, step), selected))
+            try:
+                for stop, selected in self.task_guard_for_bound_cases(final, spec, captured, calls, active, evaluation):
+                    if len(headers) == MAX_SERVICE_CASES:
+                        raise _TaskOrderUnknown()
+                    headers.append((captured, range(start, stop + step, step), selected))
+            except (_GuardReadPending, _GuardSplitPending) as pending:
+                skipped = [other for position, (_, other) in enumerate(starts) if position != index]
+                self.task_guard_replay_read(pending, active, skipped)
 
         returned = None
         exits, exit_conditions = [], []
-        for captured, sequence, active in headers:
+        for index, (captured, sequence, active) in enumerate(headers):
             candidate = captured.copy()
             for iterations, value in enumerate(sequence):
                 self.tick()
                 if iterations == MAX_LOOP_ITERATIONS:
                     raise _TaskOrderUnknown()
                 candidate[name] = self.checked_task_scalar(spec, _Value(value), counter)
-                paths = self.task_guard_routine_body(node['body'], routine, candidate, calls, active,
-                                                     evaluation=evaluation)
+                try:
+                    paths = self.task_guard_routine_body(node['body'], routine, candidate, calls, active,
+                                                         evaluation=evaluation)
+                except (_GuardReadPending, _GuardSplitPending) as pending:
+                    skipped = [other for position, (_, _, other) in enumerate(headers) if position != index]
+                    self.task_guard_replay_read(pending, active, skipped, returned=returned)
                 returned = self.join_guard_returns(returned, paths.returned)
                 if not paths.continues:
                     break
@@ -8976,11 +8991,9 @@ class _Analyzer(TeachDiscovery):
             candidate = bindings.copy()
             try:
                 paths = self.task_guard_routine_body(body, routine, candidate, calls, condition, evaluation=evaluation)
-            except (_GuardReadPending, _GuardSplitPending):
-                if len(feasible) == 1:
-                    raise
-                cases = tuple((position == index, active) for position, (_, active) in enumerate(feasible))
-                raise _GuardSplitPending(self.task_guard_disjoint_ranges(cases, False)) from None
+            except (_GuardReadPending, _GuardSplitPending) as pending:
+                skipped = [other for position, (_, other) in enumerate(feasible) if position != index]
+                self.task_guard_replay_read(pending, condition, skipped)
             returned = self.join_guard_returns(returned, paths.returned)
             if paths.continues:
                 continuing.append(candidate)
