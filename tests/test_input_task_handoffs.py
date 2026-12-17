@@ -11468,6 +11468,9 @@ VAR supplied,other,result,fallback:INTEGER cursor,peer:REAL
 ROUTINE slot_for(flag:BOOLEAN):INTEGER FROM LIB
 ROUTINE gate_cell(value:REAL):INTEGER FROM LIB
 ROUTINE forward_gate(value:REAL):INTEGER FROM LIB
+ROUTINE both_gate(first,second:REAL):INTEGER FROM LIB
+ROUTINE forward_pair(first,second:REAL):INTEGER FROM LIB
+ROUTINE loop_gate(first,second:REAL):INTEGER FROM LIB
 BEGIN
   OPEN FILE bank[1]('RB','data')
   cursor=(supplied AND 1023)/16.0+1.0
@@ -11485,6 +11488,20 @@ ROUTINE gate_cell(value:REAL):INTEGER BEGIN
   IF ROUND(value)=TRUNC(value) THEN RETURN 5 ELSE RETURN 6 ENDIF
 END gate_cell
 ROUTINE forward_gate(value:REAL):INTEGER BEGIN RETURN gate_cell(value) END forward_gate
+ROUTINE both_gate(first,second:REAL):INTEGER BEGIN
+  IF ROUND(first)<>TRUNC(first) THEN RETURN 6 ENDIF
+  SELECT ROUND(second) OF
+    CASE(TRUNC(second)): RETURN 5
+    ELSE: RETURN 6
+  ENDSELECT
+END both_gate
+ROUTINE forward_pair(first,second:REAL):INTEGER BEGIN RETURN both_gate((first),(second)) END forward_pair
+ROUTINE loop_gate(first,second:REAL):INTEGER VAR chosen,counter:INTEGER BEGIN
+  chosen=5
+  WHILE ROUND(first)<>TRUNC(first) DO RETURN 6 ENDWHILE
+  FOR counter=1 TO gate_cell(second)-5 DO chosen=6 ENDFOR
+  RETURN chosen
+END loop_gate
 BEGIN END LIB"""
         and_test = '((ROUND(cursor)=TRUNC(cursor)) AND gates[5])'
         or_test = '((ROUND(cursor)<>TRUNC(cursor)) OR gates[5])'
@@ -11494,6 +11511,9 @@ BEGIN END LIB"""
         nested_helper = '((ROUND(cursor)=TRUNC(cursor)) AND gates[gate_cell(cursor)])'
         forwarded = nested_helper.replace('gate_cell(cursor)', 'forward_gate(cursor)')
         nested_sources = two_sources.replace('gates[5]', 'gates[gate_cell(cursor)+gate_cell(peer)-5]')
+        joined_sources = two_sources.replace('gates[5]', 'gates[both_gate((cursor),(peer))]')
+        forwarded_sources = joined_sources.replace('both_gate(', 'forward_pair(')
+        loop_sources = joined_sources.replace('both_gate(', 'loop_gate(')
         cases = (
             ('skip-and-at-tie', and_test, 8, 0, None, 17),
             ('skip-or-at-tie', or_test, 8, 0, None, 41),
@@ -11509,6 +11529,10 @@ BEGIN END LIB"""
             ('reach-nested-helper', nested_helper, 7, 0, True, 41),
             ('forwarded-helper', forwarded, 7, 0, True, 41),
             ('nested-address-two-sources', nested_sources, 7, 7, True, 41),
+            ('single-helper-two-sources', joined_sources, 7, 7, True, 41),
+            ('skip-single-helper-two-sources', joined_sources, 7, 8, None, 17),
+            ('forward-two-sources', forwarded_sources, 7, 7, False, 17),
+            ('loop-two-sources', loop_sources, 7, 7, True, 41),
         )
         files = {'data': {'hex': '29000000'}}
         for mode, predicate, supplied, other, enabled, expected in cases:
@@ -11538,6 +11562,15 @@ BEGIN END LIB"""
 
         source = child.format(predicate=nested_helper.replace('ROUND(cursor)=', 'ROUND(cursor)<>'))
         values[0] = dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=8)
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                      variables=values, files=files)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 6', result['error']['message'])
+
+        source = child.format(predicate=joined_sources.replace('ROUND(peer)=', 'ROUND(peer)<>'))
+        values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                  for path, value in (('SUPPLIED', 7), ('OTHER', 8), ('FALLBACK', 17))]
         report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
                                       variables=values, files=files)
         self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
