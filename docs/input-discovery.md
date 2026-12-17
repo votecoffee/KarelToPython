@@ -1408,8 +1408,10 @@ expression reads the current values, including writes after a pause.
 Computed subscripts can use the captured conditions. A checked helper can
 use proven ranges from several by-value arguments in its branches and loop bounds,
 and forward those ranges to another checked helper.
-Read-only selector helpers can also bind a named scalar by reference and
-read its value only when control reaches a use. Checked `IF`, `SELECT`,
+Read-only selector helpers can also bind a scalar variable, array element,
+or record field by reference. Discovery checks the address at the call
+site, including computed subscripts, and reads the selected value only
+when control reaches a use. Checked `IF`, `SELECT`,
 early returns and bounded `WHILE`, `REPEAT`, and `FOR` loops can defer reads
 when proven argument ranges separate the reached and skipped paths.
 The analysis also preserves the capture order of `EVAL` in a `REPEAT` test

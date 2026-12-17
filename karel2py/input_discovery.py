@@ -154,15 +154,13 @@ class _GuardReadPending(Exception):
     location: '_Location | None' = None
 
 
-@dataclass
-class _GuardReferencePending(Exception):
-    key: str
-    source: dict
+class _GuardReferencePending(_GuardReadPending):
+    """The checked operand needs its address bound before its value is used."""
 
 
 @dataclass(frozen=True)
 class _GuardReference:
-    key: str
+    key: str | int
     source: dict
     location: '_Location'
 
@@ -7869,14 +7867,12 @@ class _Analyzer(TeachDiscovery):
                         value = selected.constant
                         if type(value) is int:
                             choices = ((self.child(parent, kind, value, source), candidate),)
-                        elif selected.guard_index_source is not None or scalar_options(selected):
+                        else:
                             shape = (self.array_selection_shape(parent, 1, allow_aggregate=True)
                                      if parent.spec[0] == 'ARRAY' else (parent.spec[1],))
-                            if shape is None:
+                            if shape is None or type(shape[0]) is not int:
                                 raise _TaskOrderUnknown()
                             choices = self.task_guard_index_choices(parent, shape, (selected,), source, candidate)
-                        else:
-                            raise _TaskOrderUnknown()
                         for cell, selected_flow in choices:
                             expanded.append((cell, selected_flow, inputs))
                             if len(expanded) > MAX_SERVICE_CASES:
@@ -7888,28 +7884,42 @@ class _Analyzer(TeachDiscovery):
             paths = expanded
         return paths
 
-    def task_guard_read_paths(self, key, source, calls, projections, flow, required, *,
-                              keep_numeric_bounds=False, private_reads=False, staged_ranges=None, captured=None):
-        if captured is not None:
-            paths = ((captured, flow, required),)
-        elif key in projections:
-            paths = self.task_guard_projected_paths(projections[key], source, calls, projections,
+    def task_guard_operand_locations(self, key, source, calls, projections, flow, required, *,
+                                     private_reads=False, staged_ranges=None):
+        if key in projections:
+            return self.task_guard_projected_paths(projections[key], source, calls, projections,
                                                     flow, required, private_reads=private_reads,
                                                     staged_ranges=staged_ranges)
-        else:
-            location = self.task_select_location(source, flow)
+        return ((self.task_select_location(source, flow), flow, required),)
+
+    def task_guard_read_paths(self, key, source, calls, projections, flow, required, *,
+                              keep_numeric_bounds=False, private_reads=False, staged_ranges=None, captured=None):
+        paths = ((captured, flow, required),) if captured is not None else self.task_guard_operand_locations(
+            key, source, calls, projections, flow, required, private_reads=private_reads, staged_ranges=staged_ranges)
+        for location, branch, observed in paths:
             if location is None:
                 constant = self.task_guard_named_constant(key)
                 if constant is None:
                     raise _TaskOrderUnknown()
-                yield constant, flow, required
-                return
-            paths = ((location, flow, required),)
-        for location, branch, observed in paths:
+                yield constant, branch, observed
+                continue
             if private_reads and self.shared_named_storage().shares_cell(location.key):
                 raise _TaskOrderUnknown()
             yield from self.task_guard_scalar_paths(
                 location, source, branch, observed, keep_numeric_bounds=keep_numeric_bounds)
+
+    def task_guard_capture_operand(self, key, source, calls, projections, flow, required, *,
+                                   private_reads, staged_ranges):
+        # Evaluating a reference argument consumes its subscripts at the call site.
+        locations = self.task_guard_operand_locations(
+            key, source, calls, projections, flow, required, private_reads=private_reads, staged_ranges=staged_ranges)
+        for location, branch, observed in locations:
+            if (location is None or location.kind not in ('local', 'variable') or location.named_data
+                    or location.path_slot is not None or location.retains_path_record
+                    or location.spec[0] not in INDEX_SCALAR_TYPES
+                    or private_reads and self.shared_named_storage().shares_cell(location.key)):
+                raise _TaskOrderUnknown()
+            yield _GuardReference(key, source, location), branch, observed
 
     def task_guard_binding_paths(self, reads, calls, projections, flow, required, *,
                                  keep_numeric_bounds=False, private_reads=False):
@@ -7949,13 +7959,10 @@ class _Analyzer(TeachDiscovery):
                 key = pending_reference.key
                 if key not in reads:
                     raise _TaskOrderUnknown() from None
-                location = self.task_select_location(pending_reference.source, branch)
-                if (location is None or location.named_data or location.spec[0] not in INDEX_SCALAR_TYPES
-                        or private_reads and self.shared_named_storage().shares_cell(location.key)):
-                    raise _TaskOrderUnknown() from None
-                reference = _GuardReference(key, pending_reference.source, location)
-                pending.append((bindings | {key: reference}, branch, observed, staged_ranges))
-                continue
+                paths = ((bindings | {key: reference}, candidate, inputs, staged_ranges)
+                         for reference, candidate, inputs in self.task_guard_capture_operand(
+                             key, pending_reference.source, calls, projections, branch, observed,
+                             private_reads=private_reads, staged_ranges=staged_ranges))
             except _GuardReadPending as missing:
                 # Repeat the checked computation with the next reached read bound.
                 if missing.key not in reads:
@@ -8045,11 +8052,9 @@ class _Analyzer(TeachDiscovery):
                     interval = source.argument_interval(index, index)
                     limits = (interval,) if interval is not None else ()
                 else:
-                    # Finite helper results still identify safe cells, even without
-                    # a relation that narrows the original argument.
-                    if scalar_options(value):
-                        continue
-                    raise _TaskOrderUnknown()
+                    # The checked cell list already bounds this index. Keep the
+                    # original facts when the index has no invertible source map.
+                    continue
                 # Several indexes can read the same source. Intersect each
                 # constraint with the live range from the earlier indexes.
                 narrowed = (candidate for branch in branches for limit in limits
@@ -8178,10 +8183,11 @@ class _Analyzer(TeachDiscovery):
             if formal in routine.optional_references:
                 while actual['kind'] == 'group':
                     actual = actual['args'][0]
-                value = names.get(actual['value'])
+                key = actual['value'] if actual['kind'] == 'name' else id(actual)
+                value = names.get(key)
                 if value is None:
                     if evaluation is not None and evaluation.allow_pending_reads:
-                        raise _GuardReferencePending(actual['value'], actual)
+                        raise _GuardReferencePending(key, actual)
                     raise _TaskOrderUnknown()
             elif mode == 'value' and spec == ['BOOLEAN']:
                 value = self.task_guard_boolean_value(actual, names, calls, condition, samples,

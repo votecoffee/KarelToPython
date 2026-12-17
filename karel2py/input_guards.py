@@ -352,10 +352,6 @@ def guard_index_routine(call, plan, linked_plans, pure_builtins, active, check_r
             if actual['kind'] not in ('name', 'field', 'index'):
                 return None
             if formal not in reads:
-                # Optional arguments can defer a named cell's value. A
-                # projected reference still needs its address checked eagerly.
-                if actual['kind'] != 'name':
-                    return None
                 optional_references.add(formal)
         elif mode != 'value':
             return None

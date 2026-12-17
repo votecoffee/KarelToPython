@@ -11746,6 +11746,111 @@ BEGIN END LIB"""
                     self.assertEqual(result['status'], 'completed', result['error'])
                     self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_nested_file_subscript_captures_optional_projected_reference(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE pref_t=STRUCTURE enabled:BOOLEAN unused_flag:BOOLEAN ENDSTRUCTURE
+VAR supplied,other,seed,result,fallback,index_calls:INTEGER cursor,peer:REAL
+    ready:BOOLEAN gates:ARRAY[5] OF BOOLEAN bank:ARRAY[3] OF FILE
+    prefs:pref_t flags:ARRAY[2] OF BOOLEAN rows:ARRAY[2] OF pref_t
+ROUTINE slot_for(flag:BOOLEAN):INTEGER FROM LIB
+ROUTINE route(first,second:REAL; enabled:BOOLEAN):INTEGER FROM LIB
+ROUTINE forward_route(first,second:REAL; enabled:BOOLEAN):INTEGER FROM LIB
+ROUTINE next_index:INTEGER BEGIN
+  index_calls=index_calls+1
+  RETURN 1
+END next_index
+BEGIN
+  index_calls=0
+  OPEN FILE bank[1]('RB','data')
+  cursor=(supplied AND 1023)/16.0+1.0
+  peer=(other AND 1023)/16.0+1.0
+  ready=NOT UNINIT(bank[slot_for((ROUND(cursor)=TRUNC(cursor)) AND
+          ((ROUND(peer)=TRUNC(peer)) AND gates[{routine}((cursor),(peer),{argument})]))])
+  PAUSE
+  IF ready THEN READ bank[1](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(flag:BOOLEAN):INTEGER BEGIN
+  IF flag THEN RETURN 1 ELSE RETURN 3 ENDIF
+END slot_for
+ROUTINE route(first,second:REAL; enabled:BOOLEAN):INTEGER VAR i:INTEGER BEGIN
+  IF (ROUND(first)<>TRUNC(first)) OR (ROUND(second)<>TRUNC(second)) THEN RETURN 6 ENDIF
+  IF first>=2.0 THEN RETURN 3 ENDIF
+  FOR i=1 TO 1 DO IF enabled THEN RETURN 5 ENDIF ENDFOR
+  RETURN 3
+END route
+ROUTINE forward_route(first,second:REAL; enabled:BOOLEAN):INTEGER BEGIN
+  RETURN route((first),(second),enabled)
+END forward_route
+BEGIN END LIB"""
+        files = {'data': {'hex': '29000000'}}
+        missing = {'uninitialized': True}
+        gates = [missing, missing, False, missing, True]
+        record = ['STRUCTURE', 'PREF_T', [['ENABLED', ['BOOLEAN']], ['UNUSED_FLAG', ['BOOLEAN']]]]
+
+        def variable(path, spec, value):
+            return dict(program='CHILD', path=path, type=spec, value=value)
+
+        def run(argument, supplied, seed=None, extras=(), routine='route'):
+            source = child.format(routine=routine, argument=argument)
+            values = [variable(path, 'INTEGER', value)
+                      for path, value in (('SUPPLIED', supplied), ('OTHER', 7), ('FALLBACK', 17))]
+            values.append(variable('GATES', ['ARRAY', 5, ['BOOLEAN']], gates))
+            if seed is not None:
+                values.append(variable('SEED', 'INTEGER', seed))
+            return self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                variables=values + list(extras), files=files)
+
+        selections = (
+            ('prefs.enabled', ('PREFS.ENABLED',), None, [
+                variable('PREFS', record, {'ENABLED': True, 'UNUSED_FLAG': missing})]),
+            ('flags[(seed AND 1)+1]', ('SEED', 'FLAGS[1]', 'FLAGS[2]'), 1, [
+                variable('FLAGS', ['ARRAY', 2, ['BOOLEAN']], [missing, True])]),
+            ('rows[(seed AND 1)+1].enabled', ('SEED', 'ROWS[1].ENABLED', 'ROWS[2].ENABLED'), 1, [
+                variable('ROWS', ['ARRAY', 2, record], [
+                    {'ENABLED': missing, 'UNUSED_FLAG': missing}, {'ENABLED': True, 'UNUSED_FLAG': missing}])]),
+        )
+        for argument, inputs, seed, extras in selections:
+            for supplied, given, routine, expected in ((16, (), 'route', 17),
+                                                        (7, extras, 'forward_route', 41)):
+                with self.subTest(argument=argument, supplied=supplied, routine=routine):
+                    report, result = run(argument, supplied, seed, given, routine)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                               for path in ('SUPPLIED', 'OTHER', *inputs,
+                                                            'GATES[3]', 'GATES[5]', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        argument = 'flags[(seed AND 1)+1]'
+        _, result = run(argument, 16)
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('uninitialized', result['error']['message'].lower())
+        _, result = run(argument, 8)
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 17)
+
+        _, result = run('(prefs.enabled)', 16)
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('uninitialized', result['error']['message'].lower())
+
+        report, result = run('flags[(seed AND 1)+2]', 16, 1)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 3', result['error']['message'])
+
+        report, result = run('flags[next_index()]', 16)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['INDEX_CALLS'], 1)
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 17)
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER
