@@ -10569,6 +10569,81 @@ BEGIN END LIB"""
         self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
         self.assertEqual(result['status'], 'failed', result['error'])
 
+    def test_file_helper_keeps_argument_ranges_from_while_and_repeat(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback:INTEGER cursor:{kind} bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(arg:{kind}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for(cursor)])
+  PAUSE
+  IF ready THEN READ bank[slot_for(cursor)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(arg:{kind}):INTEGER {body}
+END slot_for
+BEGIN END LIB"""
+        while_exits = """VAR turns:INTEGER BEGIN
+  turns=0
+  WHILE ((arg<>5) OR (turns=0)) AND (turns<2) DO
+    turns=turns+1
+  ENDWHILE
+  RETURN turns"""
+        while_return = """BEGIN
+  WHILE arg=1.5 DO
+    IF arg>1.25 THEN RETURN 1 ELSE RETURN 99 ENDIF
+  ENDWHILE
+  RETURN 3"""
+        repeat_exits = """VAR turns,pinned:INTEGER BEGIN
+  turns=0
+  pinned=2
+  REPEAT
+    turns=turns+1
+    IF turns=2 THEN pinned=4 ENDIF
+  UNTIL ((arg=5) AND (turns=EVAL(pinned))) OR (turns=3)
+  RETURN turns-1"""
+        int_cursor = '(supplied AND 1023)+4'
+        cases = (
+            ('while-exits', 'INTEGER', int_cursor, while_exits, ((1, 41), (0, 17), (2, 17))),
+            ('while-return', 'REAL', '(supplied AND 255)/256.0+1.0', while_return, ((128, 41), (127, 17))),
+            ('repeat-capture', 'INTEGER', int_cursor, repeat_exits, ((1, 41), (0, 17), (2, 17))),
+        )
+        files = {'data': {'hex': '29000000'}}
+        for mode, kind, cursor, body, scenarios in cases:
+            source = child.format(kind=kind, cursor=cursor)
+            lib = library.format(kind=kind, body=body)
+            for supplied, expected in scenarios:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        unbounded = """VAR turns:INTEGER BEGIN
+  turns=0
+  WHILE arg<>5 DO turns=turns+1 ENDWHILE
+  RETURN 1"""
+        source = child.format(kind='INTEGER', cursor=int_cursor)
+        lib = library.format(kind='INTEGER', body=unbounded)
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=2)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('budget', result['error']['message'].lower())
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

@@ -8186,44 +8186,49 @@ class _Analyzer(TeachDiscovery):
 
     def task_guard_routine_if(self, node, routine, bindings, calls, condition):
         predicate, = node['args']
-        cases = tuple(islice(self.task_guard_routine_test(predicate, bindings, calls, condition),
-                             MAX_SERVICE_CASES + 1))
+        outcomes = self.task_guard_test_conditions(predicate, bindings, calls, condition)
+        bodies = tuple(node['body'] if selected else node['alternate'] for selected in outcomes)
+        conditions = tuple(outcomes.values())
+        if len(bodies) == 1:
+            return self.task_guard_routine_body(bodies[0], routine, bindings, calls, conditions[0])
+        return self.task_guard_join_branches(bodies, conditions, routine, bindings, calls, None)
+
+    def task_guard_test_conditions(self, predicate, bindings, calls, condition, samples=None):
+        tests = self.task_guard_routine_test(predicate, bindings, calls, condition, samples)
+        cases = tuple(islice(tests, MAX_SERVICE_CASES + 1))
         if not cases or len(cases) > MAX_SERVICE_CASES:
             raise _TaskOrderUnknown()
         outcomes = {}
         for selected, active in cases:
             outcomes.setdefault(selected, []).append(active)
-        bodies = tuple(node['body'] if selected else node['alternate'] for selected in outcomes)
-        conditions = tuple(self.union_guard_argument_ranges(ranges) for ranges in outcomes.values())
-        if len(bodies) == 1:
-            return self.task_guard_routine_body(bodies[0], routine, bindings, calls, conditions[0])
-        return self.task_guard_join_branches(bodies, conditions, routine, bindings, calls, None)
+        return {selected: self.union_guard_argument_ranges(ranges) for selected, ranges in outcomes.items()}
 
-    def task_guard_routine_test(self, node, bindings, calls, condition):
+    def task_guard_routine_test(self, node, bindings, calls, condition, samples):
         self.tick()
         while node['kind'] == 'group':
             node = node['args'][0]
         kind, operator = node['kind'], node['value']
         if kind == 'unary' and operator == 'NOT':
-            for selected, active in self.task_guard_routine_test(node['args'][0], bindings, calls, condition):
+            for selected, active in self.task_guard_routine_test(node['args'][0], bindings, calls, condition, samples):
                 yield not selected, active
             return
         if kind == 'binary' and node.get('evaluation') == 'short-circuit':
             left, right = node['args']
-            for selected, active in self.task_guard_routine_test(left, bindings, calls, condition):
+            for selected, active in self.task_guard_routine_test(left, bindings, calls, condition, samples):
                 if selected == (operator == 'OR'):
                     yield selected, active
                 else:
-                    yield from self.task_guard_routine_test(right, bindings, calls, active)
+                    yield from self.task_guard_routine_test(right, bindings, calls, active, samples)
             return
 
-        result = self.task_guard_routine_operand(node, bindings, calls, condition)
+        result = self.task_guard_routine_operand(node, bindings, calls, condition, samples)
         if type(result.constant) is bool:
             yield result.constant, condition
             return
         if kind != 'binary' or operator not in REVERSED_COMPARISONS:
             raise _TaskOrderUnknown()
-        first, second = (self.task_guard_routine_operand(arg, bindings, calls, condition) for arg in node['args'])
+        first, second = (self.task_guard_routine_operand(arg, bindings, calls, condition, samples)
+                         for arg in node['args'])
         if second.guard_index_source is not None and type(first.constant) in (int, float):
             first, second = second, first
             operator = REVERSED_COMPARISONS[operator]
@@ -8260,6 +8265,7 @@ class _Analyzer(TeachDiscovery):
             return self.task_guard_routine_for(node, routine, bindings, calls, condition)
         repeat = node['kind'] == 'repeat'
         predicate, = node['args']
+        exits, exit_conditions = [], []
         samples = None
         returned = None
         # The last test can exit just after the final permitted iteration.
@@ -8274,18 +8280,23 @@ class _Analyzer(TeachDiscovery):
                         raise _TaskOrderUnknown()
                     samples[id(capture)] = value
             if not repeat or iterations:
-                value = self.task_guard_routine_operand(predicate, bindings, calls, condition, samples).constant
-                if type(value) is not bool:
-                    raise _TaskOrderUnknown()
-                if value == repeat:
-                    return _GuardRoutinePaths(returned, True, condition)
+                outcomes = self.task_guard_test_conditions(predicate, bindings, calls, condition, samples)
+                if repeat in outcomes:
+                    # Exited paths retain their local values while other paths iterate.
+                    exits.append(bindings.copy())
+                    exit_conditions.append(outcomes[repeat])
+                continues_on = not repeat
+                if continues_on not in outcomes:
+                    break
+                condition = outcomes[continues_on]
             if iterations == MAX_LOOP_ITERATIONS:
                 raise _TaskOrderUnknown()
             paths = self.task_guard_routine_body(node['body'], routine, bindings, calls, condition)
             returned = self.join_guard_returns(returned, paths.returned)
             if not paths.continues:
-                return _GuardRoutinePaths(returned, False)
+                break
             condition = paths.condition
+        return self.task_guard_join_continuations(bindings, exits, exit_conditions, returned)
 
     def task_guard_routine_for(self, node, routine, bindings, calls, condition):
         counter, initial, final, direction = node['args']
@@ -8452,6 +8463,9 @@ class _Analyzer(TeachDiscovery):
             if paths.continues:
                 continuing.append(candidate)
                 local_conditions.append(paths.condition)
+        return self.task_guard_join_continuations(bindings, continuing, local_conditions, returned)
+
+    def task_guard_join_continuations(self, bindings, continuing, local_conditions, returned):
         if not continuing:
             if returned is None:
                 raise _TaskOrderUnknown()

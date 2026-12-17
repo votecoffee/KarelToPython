@@ -1387,6 +1387,11 @@ them through either branch or an early return. They can compare the argument,
 a rounded or truncated value, or a finite result from an earlier branch
 with a known number. Boolean `AND` and `OR` test the right operand only on
 paths where Pythonic execution reaches it.
+Checked `WHILE` and `REPEAT` tests can split those ranges as well.
+Each exit keeps its local values and argument range while other paths
+continue. Branches that return from the loop retain the same proof.
+`REPEAT` keeps its first `EVAL` samples for later tests. Discovery leaves
+a loop unresolved when a feasible path exceeds the analysis iteration limit.
 Widening an integer to `REAL` in a checked helper keeps its connection to the
 original argument through by-value calls, local copies, and return values.
 Fractional `CASE` labels cannot match a widened integer. Converting that
