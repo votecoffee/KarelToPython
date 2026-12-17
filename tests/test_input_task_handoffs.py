@@ -10421,6 +10421,79 @@ BEGIN END LIB
         self.assertIn('file-transport', {item['code'] for item in report['unresolved']})
         self.assertEqual(result['status'], 'failed', result['error'])
 
+    def test_file_helper_if_keeps_argument_ranges_through_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback:INTEGER cursor:{kind} bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(arg:{kind}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for(cursor)])
+  PAUSE
+  IF ready THEN READ bank[slot_for(cursor)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(arg:{kind}):INTEGER {body}
+END slot_for
+BEGIN END LIB"""
+        real_compare = """BEGIN
+  IF 1.5>arg THEN
+    IF arg>=1.5 THEN RETURN 99 ELSE RETURN 1 ENDIF
+  ENDIF
+  IF arg>=1.5 THEN RETURN 3 ELSE RETURN 99 ENDIF"""
+        rounded = """BEGIN
+  IF NOT (TRUNC(arg)<>2) THEN
+    IF arg>=2.0 THEN RETURN 1 ELSE RETURN 99 ENDIF
+  ELSE RETURN 3 ENDIF"""
+        finite = """VAR chosen:INTEGER BEGIN
+  SELECT arg OF CASE(5,7): chosen=2 ELSE: chosen=3 ENDSELECT
+  IF chosen=2 THEN
+    IF arg<>6 THEN RETURN 1 ELSE RETURN 99 ENDIF
+  ELSE RETURN 3 ENDIF"""
+        lazy = """BEGIN
+  IF (arg<>5) OR (10 DIV (arg-4)=10) THEN
+    IF (4.5<arg) AND (arg<5.5) THEN RETURN 1 ELSE RETURN 3 ENDIF
+  ELSE RETURN 99 ENDIF"""
+        int_cursor = '(supplied AND 1023)+4'
+        cases = (
+            ('reversed-real', 'REAL', '(supplied AND 255)/256.0+1.0', real_compare, ((64, 41), (128, 17))),
+            ('truncated-real', 'REAL', '(supplied AND 255)/256.0+1.5', rounded, ((128, 41), (127, 17))),
+            ('finite-map', 'INTEGER', int_cursor, finite, ((1, 41), (3, 41), (2, 17))),
+            ('short-circuit', 'INTEGER', int_cursor, lazy, ((1, 41), (0, 17))),
+        )
+        files = {'data': {'hex': '29000000'}}
+        for mode, kind, cursor, body, scenarios in cases:
+            source = child.format(kind=kind, cursor=cursor)
+            lib = library.format(kind=kind, body=body)
+            for supplied, expected in scenarios:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        # The right operand runs when arg is 5. Its error must remain visible.
+        bad = lazy.replace('arg-4', 'arg-5')
+        source = child.format(kind='INTEGER', cursor=int_cursor)
+        lib = library.format(kind='INTEGER', body=bad)
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=1)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('zero', result['error']['message'].lower())
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

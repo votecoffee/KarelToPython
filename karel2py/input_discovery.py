@@ -198,6 +198,13 @@ class _GuardIndexSource:
     operation: str | None = None
     offset: int = 0
 
+    def argument_interval(self, low, high):
+        low, high = low - self.offset, high - self.offset
+        if self.operation is not None:
+            low = rounded_index_range(self.operation, low)[0]
+            high = rounded_index_range(self.operation, high)[1]
+        return low, high
+
 
 @dataclass(frozen=True)
 class _GuardIndexCases:
@@ -8145,6 +8152,8 @@ class _Analyzer(TeachDiscovery):
             kind, args = statement['kind'], statement['args']
             if kind in STRUCTURED_LOOPS:
                 paths = self.task_guard_routine_loop(statement, routine, bindings, calls, condition)
+            elif kind == 'if':
+                paths = self.task_guard_routine_if(statement, routine, bindings, calls, condition)
             else:
                 source = args[0] if kind == 'select' else args[-1]
                 value = self.task_guard_routine_operand(source, bindings, calls, condition)
@@ -8158,18 +8167,81 @@ class _Analyzer(TeachDiscovery):
                     converted = self.checked_task_scalar(routine.local_types[local], value, statement)
                     bindings[local] = self.keep_guard_index_source(value, converted)
                     continue
-                elif kind == 'select':
-                    paths = self.task_guard_select(statement, value, routine, bindings, calls, condition)
                 else:
-                    if type(value.constant) is not bool:
-                        raise _TaskOrderUnknown()
-                    branch = statement['body'] if value.constant else statement['alternate']
-                    paths = self.task_guard_routine_body(branch, routine, bindings, calls, condition)
+                    paths = self.task_guard_select(statement, value, routine, bindings, calls, condition)
             returned = self.join_guard_returns(returned, paths.returned)
             if not paths.continues:
                 return _GuardRoutinePaths(returned, False)
             condition = paths.condition
         return _GuardRoutinePaths(returned, True, condition)
+
+    def task_guard_routine_if(self, node, routine, bindings, calls, condition):
+        predicate, = node['args']
+        cases = tuple(islice(self.task_guard_routine_test(predicate, bindings, calls, condition),
+                             MAX_SERVICE_CASES + 1))
+        if not cases or len(cases) > MAX_SERVICE_CASES:
+            raise _TaskOrderUnknown()
+        outcomes = {}
+        for selected, active in cases:
+            outcomes.setdefault(selected, []).append(active)
+        bodies = tuple(node['body'] if selected else node['alternate'] for selected in outcomes)
+        conditions = tuple(self.union_guard_argument_ranges(ranges) for ranges in outcomes.values())
+        if len(bodies) == 1:
+            return self.task_guard_routine_body(bodies[0], routine, bindings, calls, conditions[0])
+        return self.task_guard_join_branches(bodies, conditions, routine, bindings, calls, None)
+
+    def task_guard_routine_test(self, node, bindings, calls, condition):
+        self.tick()
+        while node['kind'] == 'group':
+            node = node['args'][0]
+        kind, operator = node['kind'], node['value']
+        if kind == 'unary' and operator == 'NOT':
+            for selected, active in self.task_guard_routine_test(node['args'][0], bindings, calls, condition):
+                yield not selected, active
+            return
+        if kind == 'binary' and node.get('evaluation') == 'short-circuit':
+            left, right = node['args']
+            for selected, active in self.task_guard_routine_test(left, bindings, calls, condition):
+                if selected == (operator == 'OR'):
+                    yield selected, active
+                else:
+                    yield from self.task_guard_routine_test(right, bindings, calls, active)
+            return
+
+        result = self.task_guard_routine_operand(node, bindings, calls, condition)
+        if type(result.constant) is bool:
+            yield result.constant, condition
+            return
+        if kind != 'binary' or operator not in REVERSED_COMPARISONS:
+            raise _TaskOrderUnknown()
+        first, second = (self.task_guard_routine_operand(arg, bindings, calls, condition) for arg in node['args'])
+        if second.guard_index_source is not None and type(first.constant) in (int, float):
+            first, second = second, first
+            operator = REVERSED_COMPARISONS[operator]
+        source = first.guard_index_source
+        limit = second.constant
+        if (source is None or not second.complete or second.uninitialized
+                or type(limit) not in (int, float) or not math.isfinite(limit)):
+            raise _TaskOrderUnknown()
+        real = first.spec == ['REAL']
+        bounds = real_value_bounds(first) if real else integer_value_bounds(first)
+        if bounds is None:
+            raise _TaskOrderUnknown()
+        options = scalar_options(first, real=real)
+        for selected, (low, high) in comparison_paths(bounds, operator, limit, real=real):
+            choices = tuple(choice for choice in options if low <= choice <= high)
+            if options and not choices:
+                continue
+            if isinstance(source, _GuardIndexCases):
+                pairs = source.result_ranges(choices)
+                if not pairs:
+                    raise _TaskOrderUnknown()
+                intervals = tuple(interval for _, interval in pairs)
+            else:
+                intervals = (source.argument_interval(low, high),)
+            active = self.intersect_guard_argument_ranges(condition, _GuardArgumentRange(source.location, intervals))
+            if active.intervals:
+                yield selected, active
 
     def task_guard_routine_loop(self, node, routine, bindings, calls, condition):
         if node['kind'] == 'for':
@@ -8314,7 +8386,7 @@ class _Analyzer(TeachDiscovery):
         conditions = (None,) * len(bodies)
         if count <= MAX_SERVICE_CASES:
             conditions = self.task_guard_select_conditions(value, bindings, selector_key, affine is not None, arms)
-        return self.task_guard_select_join(bodies, conditions, routine, bindings, calls, condition)
+        return self.task_guard_join_branches(bodies, conditions, routine, bindings, calls, condition)
 
     def task_guard_select_conditions(self, value, bindings, selector_key, source_coordinates, arms):
         source = value.guard_index_source
@@ -8350,13 +8422,9 @@ class _Analyzer(TeachDiscovery):
             if interval is None:
                 return None
             low, high = interval
-        low, high = low - source.offset, high - source.offset
-        if source.operation is not None:
-            low = rounded_index_range(source.operation, low)[0]
-            high = rounded_index_range(source.operation, high)[1]
-        return ((low, high),)
+        return (source.argument_interval(low, high),)
 
-    def task_guard_select_join(self, bodies, conditions, routine, bindings, calls, incoming):
+    def task_guard_join_branches(self, bodies, conditions, routine, bindings, calls, incoming):
         # These arms execute only checked expressions and write only local bindings.
         returned, continuing, local_conditions = None, [], []
         for body, condition in zip(bodies, conditions, strict=True):
@@ -8704,12 +8772,9 @@ class _Analyzer(TeachDiscovery):
         bounds = integer_value_bounds(fact)
         if bounds is None:
             raise _TaskOrderUnknown()
-        if type(limit) is float:
-            # Pythonic REAL represents every KAREL INTEGER exactly.
-            if operator in ('=', '<>') and not limit.is_integer():
-                yield operator == '<>', flow.copy(), required
-                return
-            limit = math.ceil(limit) if operator in ('<', '>=') else math.floor(limit)
+        if type(limit) is float and operator in ('=', '<>') and not limit.is_integer():
+            yield operator == '<>', flow.copy(), required
+            return
         for selected, interval in comparison_paths(bounds, operator, limit):
             lower, upper = interval
             choices = tuple(item for item in known if lower <= item <= upper)

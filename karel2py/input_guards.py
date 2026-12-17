@@ -349,6 +349,12 @@ def guard_index_routine(call, plan, linked_plans, pure_builtins, active, check_r
 
 def comparison_paths(bounds, operator, limit, *, real=False):
     """Yield feasible truth values and inclusive numeric intervals."""
+    if not real and type(limit) is float:
+        # Pythonic REAL represents every KAREL INTEGER exactly.
+        if operator in ('=', '<>') and not limit.is_integer():
+            yield operator == '<>', bounds
+            return
+        limit = math.ceil(limit) if operator in ('<', '>=') else math.floor(limit)
     lower, upper = bounds
     before = math.nextafter(limit, -math.inf) if real else limit - 1
     after = math.nextafter(limit, math.inf) if real else limit + 1

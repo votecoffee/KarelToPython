@@ -1382,6 +1382,11 @@ A later `SELECT` can also dispatch on a finite integer result from an earlier
 argument ranges for that result, including separate ranges that produce the
 same result. Checked integer offsets and reflected expressions such as
 `10-chosen` can use the same proof.
+Numeric `IF` comparisons can split the same argument ranges and carry
+them through either branch or an early return. They can compare the argument,
+a rounded or truncated value, or a finite result from an earlier branch
+with a known number. Boolean `AND` and `OR` test the right operand only on
+paths where Pythonic execution reaches it.
 The same proof applies to file service operands. `COMPARE_FILE` can retain a
 selected report descriptor and its count destination, `FILE_LIST` can retain a
 selected catalog row, and file procedures such as `BYTES_AHEAD` can retain a
