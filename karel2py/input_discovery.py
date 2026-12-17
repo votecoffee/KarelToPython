@@ -24,6 +24,7 @@ from .file_io import (
 from .fileops import NAMED_FILE_SIGNATURES, check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
+from .input_guard_ranges import GuardInterval, guard_interval_bounds, intersect_guard_intervals
 from .input_guards import (
     GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
     affine_comparison_paths, comparison_paths, guard_index_names, guard_index_routine, guard_integer_index_key,
@@ -250,7 +251,7 @@ class _GuardIndexSource:
 @dataclass(frozen=True)
 class _GuardResultCases:
     location: _Location
-    intervals: tuple[tuple[int | bool, tuple[int | float, int | float]], ...]
+    intervals: tuple[tuple[int | bool, GuardInterval], ...]
 
     def transformed(self, direction, offset):
         return replace(self, intervals=tuple((direction * index + offset, interval)
@@ -268,7 +269,7 @@ class _GuardResultCases:
 @dataclass(frozen=True)
 class _GuardArgumentRange:
     location: _Location
-    intervals: tuple[tuple[int | float, int | float], ...]
+    intervals: tuple[GuardInterval, ...]
 
 
 @dataclass(frozen=True)
@@ -8021,13 +8022,18 @@ class _Analyzer(TeachDiscovery):
         bounds = real_value_bounds(fact) if real else integer_value_bounds(fact)
         if bounds is None:
             raise _TaskOrderUnknown()
-        low, high = max(bounds[0], interval[0]), min(bounds[1], interval[1])
+        interval = intersect_guard_intervals(bounds, interval)
+        if interval is None:
+            return None
+        # Flow storage keeps scalar bounds, so retain the enclosing interval here.
+        low, high = guard_interval_bounds(interval)
         if not real:
             low, high = math.ceil(low), math.floor(high)
         if low > high:
             return None
         options = scalar_options(fact, real=real)
-        choices = tuple(value for value in options if low <= value <= high)
+        choices = tuple(value for value in options if low <= value <= high
+                        and intersect_guard_intervals(interval, (value, value)) is not None)
         if options and not choices:
             return None
         branch = flow.copy()
@@ -8152,12 +8158,12 @@ class _Analyzer(TeachDiscovery):
         source = value.guard_index_source
         real = value.spec == ['REAL']
         options = scalar_options(value, real=real)
-        low, high = interval
+        low, high = guard_interval_bounds(interval)
         if isinstance(source, _GuardResultCases):
             pairs = source.result_ranges(options)
             if not pairs:
                 return value
-            selected = {index for index, (start, end) in pairs if start <= high and low <= end}
+            selected = {index for index, window in pairs if intersect_guard_intervals(interval, window) is not None}
             choices = tuple(option for option in options if option in selected)
             if not choices:
                 return None
@@ -8402,7 +8408,8 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         for left, right in product(skipped.intervals, reached.intervals):
             self.tick()
-            if max(left[0], right[0]) <= min(left[1], right[1]):
+            # The staged read uses scalar flow bounds to restart the expression.
+            if intersect_guard_intervals(guard_interval_bounds(left), guard_interval_bounds(right)) is not None:
                 raise _TaskOrderUnknown()
         return combined
 
@@ -8460,10 +8467,10 @@ class _Analyzer(TeachDiscovery):
     def task_guard_mapped_comparison_paths(self, operator, left_cases, right_cases):
         for (left_value, left), (right_value, right) in product(left_cases, right_cases):
             self.tick()
-            low, high = max(left[0], right[0]), min(left[1], right[1])
-            if low <= high:
+            interval = intersect_guard_intervals(left, right)
+            if interval is not None:
                 selected, _ = next(comparison_paths((left_value, left_value), operator, right_value))
-                yield selected, (low, high)
+                yield selected, interval
 
     def task_guard_routine_loop(self, node, routine, bindings, calls, condition):
         if node['kind'] == 'for':
@@ -8875,9 +8882,9 @@ class _Analyzer(TeachDiscovery):
         intervals = {}
         for first, second in product(incoming.intervals, selected.intervals):
             self.tick()
-            low, high = max(first[0], second[0]), min(first[1], second[1])
-            if low <= high:
-                intervals[low, high] = None
+            interval = intersect_guard_intervals(first, second)
+            if interval is not None:
+                intervals[interval] = None
                 if len(intervals) > MAX_SERVICE_CASES:
                     return incoming
         return _GuardArgumentRange(incoming.location, tuple(intervals))

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import math
 
 from .compiler_language import INTEGRAL_TYPES
+from .input_guard_ranges import round_trunc_cell, round_trunc_difference_range, rounded_index_range
 from .input_task_segments import resolve_routine, select_case_labels
 
 
@@ -427,26 +428,10 @@ def real_pair_comparison_paths(left, operator, right):
                 yield selected, first, second
 
 
-def rounded_index_range(operation, index):
-    """Return the finite REAL interval mapped to this Pythonic integer."""
-    if operation == 'ROUND':
-        lower, upper = index - .5, index + .5
-        if index % 2:
-            return math.nextafter(lower, math.inf), math.nextafter(upper, -math.inf)
-        return lower, upper
-    # TRUNC and implicit REAL narrowing discard the fraction toward zero.
-    lower = float(index) if index > 0 else math.nextafter(index - 1., math.inf)
-    upper = float(index) if index < 0 else math.nextafter(index + 1., -math.inf)
-    return lower, upper
-
-
 def _round_trunc_sum_interval(total):
     """Invert ROUND(x) + TRUNC(x) at one integer sum."""
     truncated = total // 2 if total >= 0 else -(-total // 2)
-    rounded = total - truncated
-    round_low, round_high = rounded_index_range('ROUND', rounded)
-    trunc_low, trunc_high = rounded_index_range('TRUNC', truncated)
-    return max(round_low, trunc_low), min(round_high, trunc_high)
+    return round_trunc_cell(truncated, total - truncated)
 
 
 def round_trunc_comparison_paths(bounds, operator, left, right):
@@ -474,9 +459,17 @@ def round_trunc_comparison_paths(bounds, operator, left, right):
     zero = (max(lower, -0.5), min(upper, 0.5))
     positive = (max(lower, math.nextafter(0.5, math.inf)), upper)
     for interval, differences in ((negative, (-1, 0)), (zero, (0, 0)), (positive, (0, 1))):
-        if interval[0] <= interval[1]:
-            for selected, _ in comparison_paths(differences, comparison, direction * offset):
-                yield selected, interval
+        if interval[0] > interval[1]:
+            continue
+        cases = tuple(comparison_paths(differences, comparison, direction * offset))
+        if all(selected == cases[0][0] for selected, _ in cases):
+            yield cases[0][0], interval
+            continue
+        for selected, (first, last) in cases:
+            for difference in range(first, last + 1):
+                feasible = round_trunc_difference_range(interval, difference)
+                if feasible is not None:
+                    yield selected, feasible
 
 
 def guard_paths(guard, flow, required, read, tick):

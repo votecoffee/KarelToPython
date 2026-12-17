@@ -10869,6 +10869,15 @@ BEGIN END LIB"""
     IF arg>=2.0 THEN RETURN 3 ELSE RETURN 99 ENDIF
   ENDIF
   IF arg<2.0 THEN RETURN 1 ELSE RETURN 99 ENDIF"""
+        alternating_rounding = """VAR equal:BOOLEAN BEGIN
+  equal=ROUND(arg)=TRUNC(arg)
+  IF equal THEN
+    IF (arg>=1.5) AND (arg<2.0) THEN RETURN 99 ENDIF
+    IF arg<1.5 THEN RETURN 1 ENDIF
+  ELSE
+    IF arg=2.5 THEN RETURN 99 ENDIF
+  ENDIF
+  RETURN 3"""
         mapped = """VAR left_value,right_value:INTEGER BEGIN
   SELECT arg OF
     CASE(5,7): left_value=1 right_value=2
@@ -10886,6 +10895,8 @@ BEGIN END LIB"""
              ((127, 41), (128, 17), (384, 17))),
             ('ordered-rounding', 'REAL', '(supplied AND 511)/256.0-3.0', ordered_rounding, ((384, 17), (385, 41))),
             ('wide-rounding', 'REAL', '(supplied AND 1023)/16.0+1.0', wide_rounding, ((15, 41), (16, 17))),
+            ('alternating-rounding', 'REAL', '(supplied AND 1023)/16.0+1.0', alternating_rounding,
+             ((7, 41), (8, 17), (24, 17))),
             ('mapped', 'INTEGER', int_cursor, mapped, ((1, 41), (3, 41), (2, 17))),
         )
         files = {'data': {'hex': '29000000'}}
@@ -11088,6 +11099,20 @@ BEGIN END LIB"""
       IF (value> -2.0) AND (value<= -1.5) THEN RETURN 1 ELSE RETURN 99 ENDIF
     ELSE: RETURN 3
   ENDSELECT"""
+        alternating_positive = """SELECT rounded(value) OF
+    CASE(TRUNC(value)+1):
+      IF (value>=1.5) AND (value<2.0) THEN RETURN 99 ENDIF
+      IF value<1.5 THEN RETURN 1 ELSE RETURN 3 ENDIF
+    CASE(3): IF value=2.5 THEN RETURN 99 ELSE RETURN 3 ENDIF
+    ELSE: RETURN 3
+  ENDSELECT"""
+        alternating_negative = """SELECT 2-ROUND(value) OF
+    CASE(2-TRUNC(value)):
+      IF (value> -2.0) AND (value<= -1.5) THEN RETURN 99 ENDIF
+      IF value> -1.5 THEN RETURN 1 ELSE RETURN 3 ENDIF
+    CASE(4): IF value= -2.5 THEN RETURN 99 ELSE RETURN 3 ENDIF
+    ELSE: RETURN 3
+  ENDSELECT"""
         int_cursor = '(supplied AND 1023)+4'
         real_cursor = '(supplied AND 255)/256.0+1.0'
         mixed_cursor = '(supplied AND 511)/256.0+1.0'
@@ -11104,6 +11129,8 @@ BEGIN END LIB"""
             ('REAL', '(supplied AND 511)/256.0-3.0', reflected_rounding, ((128, 17), (384, 17), (385, 41))),
             ('REAL', '(supplied AND 1023)/16.0+1.0', wide_positive, ((7, 17), (8, 41), (15, 41), (16, 17))),
             ('REAL', '(supplied AND 1023)/16.0-64.0', wide_negative, ((992, 17), (993, 41), (1000, 41), (1001, 17))),
+            ('REAL', '(supplied AND 1023)/16.0+1.0', alternating_positive, ((7, 41), (8, 17), (24, 17))),
+            ('REAL', '(supplied AND 1023)/16.0-64.0', alternating_negative, ((984, 17), (1000, 17), (1001, 41))),
         )
         for kind, cursor, dispatch, samples in cases:
             source = child.format(kind=kind, cursor=cursor)
@@ -11145,6 +11172,15 @@ BEGIN END LIB"""
 
         source = child.format(kind='REAL', cursor='(supplied AND 1023)/16.0+1.0')
         lib = library.format(kind='REAL', dispatch=mixed_rounding)
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 41)
+
+        dispatch = 'SELECT rounded(value) OF CASE(TRUNC(value)+1): RETURN 99 ELSE: RETURN 1 ENDSELECT'
+        lib = library.format(kind='REAL', dispatch=dispatch)
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=8)]
         report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
                                       variables=values, files=files)
         self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})

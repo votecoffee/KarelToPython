@@ -4,6 +4,8 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 import math
 
+from .input_guard_ranges import guard_interval_bounds, intersect_guard_intervals
+
 
 @dataclass(frozen=True)
 class SelectPath:
@@ -121,15 +123,16 @@ def mapped_select_paths(selector, labels, *, limit, tick, compare=None):
                 continue
             for label, interval in cases:
                 tick()
-                if active is None or interval is None:
-                    overlap = interval if active is None else active
-                else:
-                    low, high = max(active[0], interval[0]), min(active[1], interval[1])
-                    if low > high:
-                        continue
-                    overlap = (low, high)
-                matches = ((value == label, overlap),) if compare is None else compare(value, label, overlap)
+                overlap = intersect_guard_intervals(active, interval)
+                if overlap is None and active is not None and interval is not None:
+                    continue
+                matches = (((value == label, overlap),) if compare is None
+                           else compare(value, label, guard_interval_bounds(overlap)))
                 for selected, covered in matches:
+                    if compare is not None and overlap is not None:
+                        covered = intersect_guard_intervals(overlap, covered)
+                        if covered is None:
+                            continue
                     first = arm if selected else None
                     continued[first, value, covered] = None
                     if len(continued) > limit:

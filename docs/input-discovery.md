@@ -1401,7 +1401,8 @@ Passing a Boolean expression directly by value preserves the same ranges.
 When the short-circuit decisions have disjoint ranges for the same source,
 discovery splits the ranges before requesting a new read. Skipped paths
 keep their input state, and reached paths use the narrowed range to resolve
-the address. Overlapping or unrelated ranges leave the selector unresolved.
+the address. Resuming a staged read requires disjoint scalar bounds for
+the reached and skipped paths.
 Comparing a Boolean expression with a Boolean literal preserves those
 decisions, including when the comparison reverses the result. A checked
 `SELECT` can dispatch directly on a short-circuit expression and use
@@ -1421,7 +1422,9 @@ can rule out comparisons using the one-unit difference between the
 operations. Opposite signs compare the sum of the two rounded values
 against a threshold and recover its argument bounds without enumerating
 the whole range. This preserves ties in `ROUND` and truncation toward zero.
-Comparisons that depend on many alternating matches can remain unresolved.
+Alternating matches retain their allowed rounding difference through
+Boolean assignments. Later comparisons and `CASE` labels can narrow
+those ranges without expanding every interval.
 Finite helper results can be compared with these offsets, reflections, or
 rounded values in the same `SELECT`. A match narrows the shared source for
 the selected arm, and a miss passes the remaining ranges to the next label.
