@@ -1412,6 +1412,10 @@ When resolving a later indexed argument narrows a source shared with an
 earlier scalar argument, discovery applies the narrower range to both.
 This also applies when passing the indexed argument by reference or
 forwarding the arguments to another checked routine.
+A subscript selected earlier in the expression also passes its exact
+source windows to later subscripts and scalar arguments. For example,
+if `ROUND(x)=TRUNC(x)` selects an array element, a later test on that
+path keeps the rounding condition across the full range of `x`.
 Read-only selector helpers can also bind a scalar variable, array element,
 or record field by reference. Discovery checks the address at the call
 site, including computed subscripts, and reads the selected value only

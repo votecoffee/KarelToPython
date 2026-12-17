@@ -6138,13 +6138,13 @@ class _Analyzer(TeachDiscovery):
     def task_handoff_destination_paths(self, destination, branch, required):
         target, direct, checked = destination
         if checked is None:
-            paths = ((direct, branch, required),)
+            paths = ((direct, branch, required, {}),)
         else:
             _, calls, projections = checked
             paths = self.task_guard_projected_paths(projections[id(target)], target, calls, projections,
                                                     branch, required, private_reads=True)
         shared = self.shared_named_storage()
-        for location, selected, inputs in paths:
+        for location, selected, inputs, _ in paths:
             if (selected.stopped or selected.opaque or selected.task_order_unknown
                     or not location.spec or location.spec[0] not in SCALARS or shared.shares_cell(location.key)):
                 raise _TaskOrderUnknown()
@@ -6160,7 +6160,7 @@ class _Analyzer(TeachDiscovery):
         for branch, required in cases:
             paths = self.task_guard_expression_paths((source,), plan, calls, projections, branch, required,
                                                      private_reads=True, keep_numeric_bounds=True)
-            for (value,), candidate, observed in paths:
+            for (value,), candidate, observed, _ in paths:
                 self.checked_handoff_scalar(value)
                 # KAREL evaluates the source before the destination subscripts.
                 yield from self.task_handoff_store_paths(destination, value, step, candidate, observed)
@@ -6182,7 +6182,7 @@ class _Analyzer(TeachDiscovery):
                 expressions, plan, calls, projections, branch, required,
                 keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads,
             )
-            for values, candidate, observed in paths:
+            for values, candidate, observed, _ in paths:
                 if (candidate.stopped or candidate.opaque or candidate.task_order_unknown
                         or any(not fact.complete or fact.uninitialized for fact in values)):
                     raise _TaskOrderUnknown()
@@ -6783,7 +6783,7 @@ class _Analyzer(TeachDiscovery):
         for flow, required in cases:
             paths = self.task_guard_expression_paths((target,), plan, calls, projections, flow.copy(), required,
                                                      private_reads=private_reads, keep_numeric_bounds=True)
-            for (value,), branch, observed in paths:
+            for (value,), branch, observed, _ in paths:
                 count += 1
                 if (count > MAX_SERVICE_CASES or branch.stopped or branch.opaque or branch.task_order_unknown
                         or not value.complete or value.uninitialized or type(value.constant) is not int):
@@ -7830,8 +7830,8 @@ class _Analyzer(TeachDiscovery):
                 keep_numeric_bounds=projection.index_key is not None, private_reads=private_reads,
                 staged_ranges=staged_ranges)
             paths = (
-                (self.task_port_location(projection.port, number), branch, observed)
-                for (value,), branch, observed in addresses
+                (self.task_port_location(projection.port, number), branch, observed, ranges)
+                for (value,), branch, observed, ranges in addresses
                 for number, in self.bounded_task_operand_cases((value,))
             )
             checked = list(islice(paths, MAX_SERVICE_CASES + 1))
@@ -7851,35 +7851,36 @@ class _Analyzer(TeachDiscovery):
             location = self.task_select_location(root, flow)
         if location is None or location.named_data:
             raise _TaskOrderUnknown()
-        paths = [(location, flow, required)]
+        paths = [(location, flow, required, staged_ranges or {})]
         for kind, operand in selectors:
             expanded = []
-            for parent, branch, observed in paths:
+            for parent, branch, observed, ranges in paths:
                 self.tick()
                 if kind == 'field' and parent.spec[0] in rt.RECORD_TYPES:
                     cell = self.child(parent, kind, operand, source)
-                    expanded.append((cell, branch, observed))
+                    expanded.append((cell, branch, observed, ranges))
                 elif kind == 'index' and parent.spec[0] in ('ARRAY', 'JOINTPOS'):
                     index, plan = operand
-                    for (selected,), candidate, inputs in self.task_guard_expression_paths(
+                    for (selected,), candidate, inputs, index_ranges in self.task_guard_expression_paths(
                             (index,), plan, calls, projections, branch, observed,
-                            keep_numeric_bounds=True, private_reads=private_reads, staged_ranges=staged_ranges):
+                            keep_numeric_bounds=True, private_reads=private_reads, staged_ranges=ranges):
                         value = selected.constant
                         if type(value) is int:
-                            choices = ((self.child(parent, kind, value, source), candidate),)
+                            choices = ((self.child(parent, kind, value, source), candidate, index_ranges),)
                         else:
                             shape = (self.array_selection_shape(parent, 1, allow_aggregate=True)
                                      if parent.spec[0] == 'ARRAY' else (parent.spec[1],))
                             if shape is None or type(shape[0]) is not int:
                                 raise _TaskOrderUnknown()
-                            choices = self.task_guard_index_choices(parent, shape, (selected,), source, candidate)
-                        for cell, selected_flow in choices:
-                            expanded.append((cell, selected_flow, inputs))
+                            choices = self.task_guard_index_choices(
+                                parent, shape, (selected,), source, candidate, index_ranges)
+                        for cell, selected_flow, selected_ranges in choices:
+                            expanded.append((cell, selected_flow, inputs, selected_ranges))
                             if len(expanded) > MAX_SERVICE_CASES:
                                 raise _TaskOrderUnknown()
                 else:
                     raise _TaskOrderUnknown()
-            if any(cell is None for cell, _, _ in expanded):
+            if any(cell is None for cell, _, _, _ in expanded):
                 raise _TaskOrderUnknown()
             paths = expanded
         return paths
@@ -7890,36 +7891,40 @@ class _Analyzer(TeachDiscovery):
             return self.task_guard_projected_paths(projections[key], source, calls, projections,
                                                     flow, required, private_reads=private_reads,
                                                     staged_ranges=staged_ranges)
-        return ((self.task_select_location(source, flow), flow, required),)
+        return ((self.task_select_location(source, flow), flow, required, staged_ranges or {}),)
 
     def task_guard_read_paths(self, key, source, calls, projections, flow, required, *,
                               keep_numeric_bounds=False, private_reads=False, staged_ranges=None, captured=None):
-        paths = ((captured, flow, required),) if captured is not None else self.task_guard_operand_locations(
-            key, source, calls, projections, flow, required, private_reads=private_reads, staged_ranges=staged_ranges)
-        for location, branch, observed in paths:
+        if captured is None:
+            paths = self.task_guard_operand_locations(
+                key, source, calls, projections, flow, required, private_reads=private_reads, staged_ranges=staged_ranges)
+        else:
+            paths = ((captured, flow, required, staged_ranges or {}),)
+        for location, branch, observed, ranges in paths:
             if location is None:
                 constant = self.task_guard_named_constant(key)
                 if constant is None:
                     raise _TaskOrderUnknown()
-                yield constant, branch, observed
+                yield constant, branch, observed, ranges
                 continue
             if private_reads and self.shared_named_storage().shares_cell(location.key):
                 raise _TaskOrderUnknown()
-            yield from self.task_guard_scalar_paths(
-                location, source, branch, observed, keep_numeric_bounds=keep_numeric_bounds)
+            for value, candidate, inputs in self.task_guard_scalar_paths(
+                    location, source, branch, observed, keep_numeric_bounds=keep_numeric_bounds):
+                yield value, candidate, inputs, ranges
 
     def task_guard_capture_operand(self, key, source, calls, projections, flow, required, *,
                                    private_reads, staged_ranges):
         # Evaluating a reference argument consumes its subscripts at the call site.
         locations = self.task_guard_operand_locations(
             key, source, calls, projections, flow, required, private_reads=private_reads, staged_ranges=staged_ranges)
-        for location, branch, observed in locations:
+        for location, branch, observed, ranges in locations:
             if (location is None or location.kind not in ('local', 'variable') or location.named_data
                     or location.path_slot is not None or location.retains_path_record
                     or location.spec[0] not in INDEX_SCALAR_TYPES
                     or private_reads and self.shared_named_storage().shares_cell(location.key)):
                 raise _TaskOrderUnknown()
-            yield _GuardReference(key, source, location), branch, observed
+            yield _GuardReference(key, source, location), branch, observed, ranges
 
     def task_guard_refine_bindings(self, bindings, flow, selected, staged_ranges):
         """Keep earlier scalar arguments consistent with a selected operand's source."""
@@ -7956,9 +7961,9 @@ class _Analyzer(TeachDiscovery):
                 updates[key] = narrowed
         return (bindings | updates, staged_ranges | ranges) if updates else (bindings, staged_ranges)
 
-    def task_guard_bind_paths(self, key, operands, bindings, flow, staged_ranges):
-        for operand, branch, observed in operands:
-            refined = self.task_guard_refine_bindings(bindings, flow, branch, staged_ranges)
+    def task_guard_bind_paths(self, key, operands, bindings, flow):
+        for operand, branch, observed, ranges in operands:
+            refined = self.task_guard_refine_bindings(bindings, flow, branch, ranges)
             if refined is not None:
                 values, ranges = refined
                 yield values | {key: operand}, branch, observed, ranges
@@ -7972,7 +7977,7 @@ class _Analyzer(TeachDiscovery):
                 operands = self.task_guard_read_paths(
                     key, source, calls, projections, branch, observed,
                     keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads, staged_ranges=ranges)
-                for path in self.task_guard_bind_paths(key, operands, bindings, branch, ranges):
+                for path in self.task_guard_bind_paths(key, operands, bindings, branch):
                     expanded.append(path)
                     if len(expanded) > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown()
@@ -7989,7 +7994,7 @@ class _Analyzer(TeachDiscovery):
                 evaluation = _GuardEvaluation(ranges) if ranges else None
                 values = tuple(self.task_guard_index_value(expr, bindings, calls, evaluation=evaluation)
                                for expr in expressions)
-                yield values, branch, observed
+                yield values, branch, observed, ranges
             return
 
         pending = [({}, flow, required, staged_ranges or {})]
@@ -8014,12 +8019,12 @@ class _Analyzer(TeachDiscovery):
                         key, operand.source, calls, projections, branch, observed,
                         keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads,
                         staged_ranges=staged_ranges, captured=operand.location)
-                paths = self.task_guard_bind_paths(key, operands, bindings, branch, staged_ranges)
+                paths = self.task_guard_bind_paths(key, operands, bindings, branch)
             except _GuardSplitPending as split:
                 paths = self.task_guard_split_paths(split.argument, bindings, branch, observed, staged_ranges)
             else:
                 completed += 1
-                yield values, branch, observed
+                yield values, branch, observed, staged_ranges
                 continue
             remaining = MAX_SERVICE_CASES - completed - len(pending)
             next_paths = tuple(islice(paths, remaining + 1))
@@ -8064,9 +8069,9 @@ class _Analyzer(TeachDiscovery):
             paths = self.task_guard_expression_paths(
                 indices, plan, calls, projections, flow.copy(), required, keep_numeric_bounds=True,
             )
-            for indices_at_case, candidate, observed in paths:
+            for indices_at_case, candidate, observed, ranges in paths:
                 values = (*captured, *indices_at_case)
-                for cell, branch in self.task_guard_index_choices(root, shape, values, node, candidate):
+                for cell, branch, _ in self.task_guard_index_choices(root, shape, values, node, candidate, ranges):
                     count += 1
                     if count > MAX_SERVICE_CASES:
                         raise _TaskOrderUnknown()
@@ -8075,15 +8080,15 @@ class _Analyzer(TeachDiscovery):
             self.unresolved_at('dynamic-address', f'Computed index for {root.path} may fail or exceed analysis bounds', node)
             raise
 
-    def task_guard_index_choices(self, root, shape, indices, node, flow):
+    def task_guard_index_choices(self, root, shape, indices, node, flow, ranges):
         cells = self.array_choice_cells(root, shape, indices, node)
         if not cells:
             raise _TaskOrderUnknown()
         if len(cells) == 1:
-            yield cells[0], flow
+            yield cells[0], flow, ranges
             return
         for cell in cells:
-            branches = (flow,)
+            branches = ((flow, ranges),)
             for value, (_, index) in zip(indices, cell.parts[-len(indices):], strict=True):
                 if value.constant is not UNKNOWN:
                     continue
@@ -8099,17 +8104,28 @@ class _Analyzer(TeachDiscovery):
                     continue
                 # Several indexes can read the same source. Intersect each
                 # constraint with the live range from the earlier indexes.
-                narrowed = (candidate for branch in branches for limit in limits
-                            if (candidate := self.task_narrow_guard_index_source(source.location, limit, branch))
-                            is not None)
+                narrowed = (candidate for branch, known in branches
+                            for candidate in self.task_guard_index_source_paths(source.location, limits, branch, known))
                 branches = tuple(islice(narrowed, MAX_SERVICE_CASES + 1))
                 if len(branches) > MAX_SERVICE_CASES:
                     raise _TaskOrderUnknown()
                 if not branches:
                     break
             else:
-                for branch in branches:
-                    yield cell, branch.copy() if branch is flow else branch
+                for branch, known in branches:
+                    yield cell, branch.copy() if branch is flow else branch, known
+
+    def task_guard_index_source_paths(self, location, limits, flow, ranges):
+        # Flow stores an enclosing span. Keep the exact selected windows for
+        # later operands in this checked expression.
+        key = location.key
+        previous = ranges.get(key)
+        for limit in limits:
+            active = self.intersect_guard_argument_ranges(previous, _GuardArgumentRange(location, (limit,)))
+            for interval in active.intervals:
+                branch = self.task_narrow_guard_index_source(location, interval, flow)
+                if branch is not None:
+                    yield branch, ranges | {key: _GuardArgumentRange(location, (interval,))}
 
     def task_narrow_guard_index_source(self, location, interval, flow):
         self.tick()
@@ -9204,13 +9220,13 @@ class _Analyzer(TeachDiscovery):
     def task_guard_reference_paths(self, test, flow, required, *, addresses=None):
         captured = addresses.get(test.port_address_key) if addresses is not None else None
         if captured is not None:
-            paths = ((captured, flow, required),)
+            paths = ((captured, flow, required, {}),)
         elif test.projection is not None:
             projection, calls, projections = test.projection
             paths = self.task_guard_projected_paths(projection, test.source, calls, projections, flow, required)
         else:
-            paths = ((self.task_select_location(test.source, flow), flow, required),)
-        for location, branch, observed in paths:
+            paths = ((self.task_select_location(test.source, flow), flow, required, {}),)
+        for location, branch, observed, _ in paths:
             fact, inputs = self.task_guard_scalar_fact(location, test.source, branch, observed)
             yield location, fact, branch, inputs
 
