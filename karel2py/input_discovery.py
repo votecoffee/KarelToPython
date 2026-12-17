@@ -8081,51 +8081,70 @@ class _Analyzer(TeachDiscovery):
             raise
 
     def task_guard_index_choices(self, root, shape, indices, node, flow, ranges):
-        cells = self.array_choice_cells(root, shape, indices, node)
-        if not cells:
-            raise _TaskOrderUnknown()
-        if len(cells) == 1:
-            yield cells[0], flow, ranges
-            return
-        for cell in cells:
-            branches = ((flow, ranges),)
-            for value, (_, index) in zip(indices, cell.parts[-len(indices):], strict=True):
-                if value.constant is not UNKNOWN:
-                    continue
-                source = value.guard_index_source
-                if isinstance(source, _GuardResultCases):
-                    limits = tuple(bounds for choice, bounds in source.intervals if choice == index)
-                elif source is not None and source.integral_result:
-                    interval = source.argument_interval(index, index)
-                    limits = (interval,) if interval is not None else ()
-                else:
-                    # The checked cell list already bounds this index. Keep the
-                    # original facts when the index has no invertible source map.
-                    continue
-                # Several indexes can read the same source. Intersect each
-                # constraint with the live range from the earlier indexes.
-                narrowed = (candidate for branch, known in branches
-                            for candidate in self.task_guard_index_source_paths(source.location, limits, branch, known))
-                branches = tuple(islice(narrowed, MAX_SERVICE_CASES + 1))
-                if len(branches) > MAX_SERVICE_CASES:
-                    raise _TaskOrderUnknown()
-                if not branches:
-                    break
-            else:
-                for branch, known in branches:
-                    yield cell, branch.copy() if branch is flow else branch, known
+        paths = [(root, flow, ranges)]
+        for value, size in zip(indices, shape, strict=True):
+            expanded = []
+            for parent, branch, known in paths:
+                for index, selected, active in self.task_guard_subscript_cases(value, branch, known):
+                    self.tick()
+                    if type(index) is not int or not 1 <= index <= size:
+                        self.unresolved_at('dynamic-address', f'Possible indexes for {root.path} must fit 1..{size}', node)
+                        raise _TaskOrderUnknown()
+                    if len(expanded) == MAX_SERVICE_CASES:
+                        self.unresolved_at('dynamic-address', f'Too many possible index combinations for {root.path}', node)
+                        raise _TaskOrderUnknown()
+                    cell = self.child(parent, 'index', index, node)
+                    if cell is None:
+                        raise _TaskOrderUnknown()
+                    expanded.append((cell, selected, active))
+            paths = expanded
+        for cell, branch, known in paths:
+            yield cell, branch.copy() if len(paths) > 1 else branch, known
 
-    def task_guard_index_source_paths(self, location, limits, flow, ranges):
+    def task_guard_subscript_cases(self, value, flow, ranges):
+        source = value.guard_index_source
+        if value.constant is UNKNOWN and isinstance(source, _GuardResultCases):
+            choices = scalar_options(value)
+            pairs = source.result_ranges(choices) if choices else None
+            if pairs is not None:
+                for index, interval in pairs:
+                    for branch, known in self.task_guard_index_source_paths(source.location, interval, flow, ranges):
+                        yield index, branch, known
+                return
+        if value.constant is UNKNOWN and isinstance(source, _GuardIndexSource) and source.integral_result:
+            # Derive this axis from the source bounds left by previous axes.
+            location = source.location
+            fact = self.storage_read_fact(location, flow, True)
+            bounds = real_value_bounds(fact) if location.spec == ['REAL'] else integer_value_bounds(fact)
+            if bounds is None:
+                raise _TaskOrderUnknown()
+            active = self.intersect_guard_argument_ranges(
+                ranges.get(location.key), _GuardArgumentRange(location, (bounds,)))
+            for window in active.intervals:
+                narrowed = self.refine_guard_argument_binding(value, window)
+                if narrowed is None:
+                    continue
+                known = ranges | {location.key: _GuardArgumentRange(location, (window,))}
+                for index, in self.bounded_task_operand_cases((narrowed,)):
+                    if type(index) is not int:
+                        raise _TaskOrderUnknown()
+                    interval = source.argument_interval(index, index)
+                    if interval is not None:
+                        for branch, selected in self.task_guard_index_source_paths(location, interval, flow, known):
+                            yield index, branch, selected
+            return
+        for index, in self.bounded_task_operand_cases((value,)):
+            yield index, flow, ranges
+
+    def task_guard_index_source_paths(self, location, interval, flow, ranges):
         # Flow stores an enclosing span. Keep the exact selected windows for
         # later operands in this checked expression.
         key = location.key
-        previous = ranges.get(key)
-        for limit in limits:
-            active = self.intersect_guard_argument_ranges(previous, _GuardArgumentRange(location, (limit,)))
-            for interval in active.intervals:
-                branch = self.task_narrow_guard_index_source(location, interval, flow)
-                if branch is not None:
-                    yield branch, ranges | {key: _GuardArgumentRange(location, (interval,))}
+        active = self.intersect_guard_argument_ranges(ranges.get(key), _GuardArgumentRange(location, (interval,)))
+        for selected in active.intervals:
+            branch = self.task_narrow_guard_index_source(location, selected, flow)
+            if branch is not None:
+                yield branch, ranges | {key: _GuardArgumentRange(location, (selected,))}
 
     def task_narrow_guard_index_source(self, location, interval, flow):
         self.tick()

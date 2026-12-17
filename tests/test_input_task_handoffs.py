@@ -8220,6 +8220,81 @@ END CHILD
                     self.assertEqual(result['status'], 'completed', result['error'])
                     self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
 
+    def test_correlated_file_subscripts_budget_only_feasible_coordinates(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[{shape}] OF FILE cursor,peer:REAL
+    supplied,other,result,fallback:INTEGER ready:BOOLEAN
+ROUTINE map_slot(first:REAL):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[{first}]('RB','first')
+  OPEN FILE bank[{last}]('RB','last')
+  cursor=(supplied AND 127)/16.0+1.0
+  {prepare}
+  ready=NOT UNINIT(bank[{indexes}])
+  PAUSE
+  IF ready THEN READ bank[{indexes}](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[{first}]
+  CLOSE FILE bank[{last}]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE map_slot(first:REAL):INTEGER BEGIN
+  SELECT TRUNC(first) OF
+    CASE(1): RETURN 8
+    CASE(2): RETURN 7
+    CASE(3): RETURN 6
+    CASE(4): RETURN 5
+    CASE(5): RETURN 4
+    CASE(6): RETURN 3
+    CASE(7): RETURN 2
+    CASE(8): RETURN 1
+    ELSE: RETURN 9
+  ENDSELECT
+END map_slot
+BEGIN END LIB"""
+        files = {'first': {'hex': '29000000'}, 'last': {'hex': '49000000'}}
+
+        def run(shape, first, last, indexes, supplied, *, other=None):
+            prepare = 'peer=(other AND 127)/16.0+1.0' if other is not None else ''
+            inputs = [('SUPPLIED', supplied), ('FALLBACK', 17)]
+            if other is not None:
+                inputs.append(('OTHER', other))
+            variables = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                         for path, value in inputs]
+            source = child.format(shape=shape, first=first, last=last, prepare=prepare, indexes=indexes)
+            return self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)], files=files, variables=variables)
+
+        index = 'TRUNC(cursor)'
+        cases = (
+            ('8,8', '1,1', '8,8', f'{index},{index}'),
+            ('8,8', '1,8', '8,1', f'{index},9-{index}'),
+            ('8,8', '1,8', '8,1', f'{index},map_slot((cursor))'),
+            ('8,8,8', '1,8,1', '8,1,8', f'{index},9-{index},{index}'),
+        )
+        for shape, first, last, indexes in cases:
+            for supplied, expected in ((0, 41), (48, 17), (112, 73)):
+                with self.subTest(shape=shape, indexes=indexes, supplied=supplied):
+                    report, result = run(shape, first, last, indexes, supplied)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        report, result = run('8,8', '1,1', '8,8', f'{index},TRUNC(peer)', 0, other=0)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'completed', result['error'])
+        self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 41)
+
+        report, result = run('8,8', '1,2', '8,8', f'{index},{index}+1', 112)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 9', result['error']['message'])
+
     def test_direct_rounded_file_receivers_survive_pausing_operands(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
