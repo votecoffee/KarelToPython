@@ -72,6 +72,32 @@ def project_real_labels(bounds, selectors):
     return (*choices, miss) if miss <= upper else choices
 
 
+def affine_select_paths(selector, labels, *, bounds, choices=(), tick):
+    """Solve ordered label equalities in the shared integer coordinates."""
+    direction, offset = selector
+    equalities = []
+    shared_label = False
+    default_arm = None
+    for arm, projection in labels:
+        tick()
+        if projection is None:
+            return None
+        label_direction, label_offset = projection
+        shared_label |= label_direction != 0
+        difference = direction - label_direction
+        if difference == 0:
+            if label_offset == offset:
+                default_arm = arm
+                break
+        elif int(label_offset) == label_offset and int(offset) == offset:
+            delta = int(label_offset) - int(offset)
+            if delta % difference == 0:
+                equalities.append((arm, (delta // difference,)))
+    if not shared_label:
+        return None
+    return select_paths(equalities, choices=choices, bounds=bounds, tick=tick), default_arm
+
+
 def mapped_select_paths(selector, labels, *, limit, tick):
     """Dispatch finite values whose intervals use one shared source."""
     paths = dict.fromkeys((None, value, interval) for value, interval in selector)

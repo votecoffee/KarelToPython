@@ -10975,6 +10975,85 @@ ROUTINE matches(n:INTEGER):BOOLEAN BEGIN RETURN (n<>5) OR (10 DIV (n-4)=10) END 
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('zero', result['error']['message'].lower())
 
+    def test_file_helper_preserves_affine_case_labels_through_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback:INTEGER cursor:{kind} bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(value:{kind}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for(cursor)])
+  PAUSE
+  IF ready THEN READ bank[slot_for(cursor)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(value:{kind}):INTEGER BEGIN
+  {dispatch}
+END slot_for
+ROUTINE shift(value:INTEGER):INTEGER BEGIN RETURN value+1 END shift
+ROUTINE rounded(value:REAL):REAL BEGIN RETURN ROUND(value)+1 END rounded
+ROUTINE truncated(value:REAL):INTEGER BEGIN RETURN TRUNC(value)+1 END truncated
+BEGIN END LIB"""
+        reflected = """SELECT shift(value) OF
+    CASE(value+2,10-value): RETURN 99
+    CASE(11-value): RETURN value-4
+    CASE(6): RETURN 99
+    ELSE: RETURN 3
+  ENDSELECT"""
+        fixed = """SELECT 6.0 OF
+    CASE(shift(value)): RETURN value-4
+    CASE(11-value): RETURN 99
+    ELSE: RETURN 3
+  ENDSELECT"""
+        rounded = """SELECT rounded(value) OF
+    CASE(ROUND(value)+2,4-ROUND(value),2.5): RETURN 99
+    CASE(3-ROUND(value)): IF value<1.5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE: RETURN 3
+  ENDSELECT"""
+        truncated = """SELECT truncated(value) OF
+    CASE(-1-TRUNC(value)): IF value> -2.0 THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE: RETURN 3
+  ENDSELECT"""
+        int_cursor = '(supplied AND 1023)+4'
+        real_cursor = '(supplied AND 255)/256.0+1.0'
+        files = {'data': {'hex': '29000000'}}
+        cases = (
+            ('INTEGER', int_cursor, reflected, ((0, 17), (1, 41), (2, 17))),
+            ('INTEGER', int_cursor, fixed, ((1, 41), (2, 17))),
+            ('REAL', real_cursor, rounded, ((127, 41), (128, 17))),
+            ('REAL', '(supplied AND 255)/256.0-2.0', truncated, ((0, 17), (1, 41))),
+        )
+        for kind, cursor, dispatch, samples in cases:
+            source = child.format(kind=kind, cursor=cursor)
+            lib = library.format(kind=kind, dispatch=dispatch)
+            for supplied, expected in samples:
+                with self.subTest(selector=dispatch.splitlines()[0], supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        dispatch = 'SELECT ROUND(value) OF CASE(TRUNC(value)): RETURN 99 ELSE: RETURN 1 ENDSELECT'
+        source = child.format(kind='REAL', cursor=real_cursor)
+        lib = library.format(kind='REAL', dispatch=dispatch)
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=0)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 99', result['error']['message'])
+
     def test_file_helper_preserves_mapped_case_labels_through_pause(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

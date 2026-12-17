@@ -1410,6 +1410,11 @@ When a varying Boolean or finite numeric `CASE` label shares the selector's
 argument ranges, discovery follows the first matching arm for each feasible
 combination. This also works with a constant selector and labels that share
 one source. Every label is still checked, including labels after a match.
+Checked integer offsets and reflections can also be compared in their shared
+source coordinates, including values returned by helpers and integers widened
+to `REAL`. Operands derived from the same `ROUND` or `TRUNC` result are
+compared in that integer domain, then converted back to argument ranges for
+the selected arm. Different rounding operations keep their separate ranges.
 Checked `WHILE` and `REPEAT` tests can split those ranges as well.
 Each exit keeps its local values and argument range while other paths
 continue. Branches that return from the loop retain the same proof.

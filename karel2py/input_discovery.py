@@ -67,7 +67,8 @@ from .queue_operations import (
 )
 from .input_robot_tables import RobotTableFacts
 from .input_select_cases import (
-    RealLabelRange, SelectPath, integer_affine_projection, mapped_select_paths, project_integer_labels, select_paths,
+    RealLabelRange, SelectPath, affine_select_paths, integer_affine_projection, mapped_select_paths,
+    project_integer_labels, select_paths,
 )
 from .input_robot_transfers import inspect_robot_variable, transfer_robot_variable
 from .input_robot_values import (
@@ -226,7 +227,7 @@ class _GuardIndexSource:
             low, high = -high, -low
         return low + self.offset, high + self.offset
 
-    def argument_interval(self, low, high):
+    def argument_interval(self, low, high, *, invert_rounding=True):
         if self.integral_result:
             # Widened integers occupy only the whole-number points of a REAL interval.
             low, high = math.ceil(low), math.floor(high)
@@ -235,7 +236,7 @@ class _GuardIndexSource:
         low, high = low - self.offset, high - self.offset
         if self.direction == -1:
             low, high = -high, -low
-        if self.operation is not None:
+        if invert_rounding and self.operation is not None:
             low = rounded_index_range(self.operation, low)[0]
             high = rounded_index_range(self.operation, high)[1]
         return low, high
@@ -6433,37 +6434,22 @@ class _Analyzer(TeachDiscovery):
         bounds = integer_value_bounds(fact)
         if bounds is None:
             return None
-        selector_source, (direction, offset) = selector_key
-        equalities = []
-        shared_label = False
-        default_arm = None
-        for label, value, (arm, _) in zip(labels, values, checked, strict=True):
-            self.tick()
-            if value.constant is UNKNOWN:
+        selector_source, projection = selector_key
+
+        def projections():
+            for label, value, (arm, _) in zip(labels, values, checked, strict=True):
+                if value.constant is not UNKNOWN:
+                    yield arm, (0, value.constant)
+                    continue
                 key = source_key(label)
                 if (key is None or key[0] != selector_source or value.spec is None
                         or value.spec[0] not in INTEGRAL_TYPES):
-                    return None
-                label_direction, label_offset = key[1]
-                shared_label = True
-            else:
-                constant = value.constant
-                if type(constant) is float and not constant.is_integer():
-                    continue
-                label_direction, label_offset = 0, int(constant)
+                    yield arm, None
+                else:
+                    yield arm, key[1]
 
-            # Solve equality in source coordinates, so earlier misses also constrain later labels.
-            difference = direction - label_direction
-            delta = label_offset - offset
-            if difference == 0:
-                if delta == 0:
-                    default_arm = arm
-                    break
-            elif delta % difference == 0:
-                equalities.append((arm, (delta // difference,)))
-        if not shared_label:
-            return None
-        return select_paths(equalities, choices=scalar_options(fact), bounds=bounds, tick=self.tick), default_arm
+        return affine_select_paths(projection, projections(), bounds=bounds,
+                                   choices=scalar_options(fact), tick=self.tick)
 
     def task_handoff_select_value_paths(self, value, location, projection, labels, values, checked, flow):
         if value.constant is not UNKNOWN:
@@ -8602,6 +8588,8 @@ class _Analyzer(TeachDiscovery):
         checked = self.checked_task_select_labels(node, value, iter(values))
         alternate = node['alternate'] if node['has_else'] else None
         mapped = self.task_guard_mapped_select(value, values, checked)
+        if mapped is None:
+            mapped = self.task_guard_affine_select(value, values, checked)
         if mapped is not None:
             bodies = tuple(alternate if arm is None else node['args'][1][arm][2] for arm in mapped)
             return self.task_guard_join_branches(bodies, tuple(mapped.values()), routine, bindings, calls, condition)
@@ -8640,6 +8628,56 @@ class _Analyzer(TeachDiscovery):
         if count <= MAX_SERVICE_CASES:
             conditions = self.task_guard_select_conditions(value, bindings, selector_key, affine is not None, arms)
         return self.task_guard_join_branches(bodies, conditions, routine, bindings, calls, condition)
+
+    def task_guard_affine_select(self, selector, labels, checked):
+        if all(label.constant is not UNKNOWN for label in labels):
+            return None
+        origin, bounds = None, None
+        choices = None
+        projections = []
+        for fact in (selector, *labels):
+            if fact.constant is not UNKNOWN:
+                if type(fact.constant) not in (int, float):
+                    return None
+                projections.append((0, fact.constant))
+                continue
+            source = fact.guard_index_source
+            if not isinstance(source, _GuardIndexSource) or not source.integral_result:
+                return None
+            if origin is None:
+                origin = replace(source, direction=1, offset=0)
+            if source.location.key != origin.location.key or source.operation != origin.operation:
+                return None
+            limits = real_value_bounds(fact)
+            interval = source.argument_interval(*limits, invert_rounding=False) if limits is not None else None
+            if interval is None:
+                return None
+            low, high = interval if bounds is None else (max(bounds[0], interval[0]), min(bounds[1], interval[1]))
+            if low > high:
+                return None
+            bounds = low, high
+            options = scalar_options(fact, real=True)
+            if options:
+                projected = {source.direction * (int(item) - source.offset) for item in options if int(item) == item}
+                choices = projected if choices is None else choices & projected
+            projections.append((source.direction, source.offset))
+        finite = ()
+        if choices is not None:
+            finite = tuple(sorted(item for item in choices if bounds[0] <= item <= bounds[1]))
+            if not finite:
+                return None
+        cases = ((arm, projection) for (arm, _), projection in zip(checked, projections[1:], strict=True))
+        dispatched = affine_select_paths(projections[0], cases, bounds=bounds, choices=finite, tick=self.tick)
+        if dispatched is None:
+            return None
+        paths, default_arm = dispatched
+        arms = {}
+        for path in islice(paths, MAX_SERVICE_CASES + 1):
+            arm = path.arm if path.arm is not None else default_arm
+            arms.setdefault(arm, []).extend(self.task_guard_case_source_ranges(path, origin, None))
+        if not arms or sum(map(len, arms.values())) > MAX_SERVICE_CASES:
+            return None
+        return {arm: _GuardArgumentRange(origin.location, tuple(intervals)) for arm, intervals in arms.items()}
 
     def task_guard_mapped_select(self, selector, labels, checked):
         if all(label.constant is not UNKNOWN for label in labels):
