@@ -1381,7 +1381,10 @@ A later `SELECT` can also dispatch on a finite integer result from an earlier
 `SELECT` assignment or a checked helper call. Each arm recovers the original
 argument ranges for that result, including separate ranges that produce the
 same result. Checked integer offsets and reflected expressions such as
-`10-chosen` can use the same proof.
+`10-chosen` can use the same proof through local assignments, returns,
+and loop bounds. Unary negation and subtraction from a constant preserve
+the case mapping for rounded or truncated values, with integer overflow
+checked before discovery uses that mapping.
 Numeric `IF` comparisons can split the same argument ranges and carry
 them through either branch or an early return. They can compare the argument,
 a rounded or truncated value, or a finite result from an earlier branch

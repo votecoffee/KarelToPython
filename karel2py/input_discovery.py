@@ -197,10 +197,22 @@ class _GuardIndexSource:
     location: _Location
     operation: str | None = None
     offset: int = 0
+    direction: int = 1
 
     @property
     def integral_result(self):
         return self.operation is not None or self.location.spec[0] in INTEGRAL_TYPES
+
+    def transformed(self, direction, offset):
+        return replace(self, direction=direction * self.direction, offset=direction * self.offset + offset)
+
+    def result_interval(self, low, high):
+        if self.operation is not None:
+            convert = round if self.operation == 'ROUND' else math.trunc
+            low, high = convert(low), convert(high)
+        if self.direction == -1:
+            low, high = -high, -low
+        return low + self.offset, high + self.offset
 
     def argument_interval(self, low, high):
         if self.integral_result:
@@ -209,6 +221,8 @@ class _GuardIndexSource:
             if low > high:
                 return None
         low, high = low - self.offset, high - self.offset
+        if self.direction == -1:
+            low, high = -high, -low
         if self.operation is not None:
             low = rounded_index_range(self.operation, low)[0]
             high = rounded_index_range(self.operation, high)[1]
@@ -219,13 +233,15 @@ class _GuardIndexSource:
 class _GuardIndexCases:
     location: _Location
     intervals: tuple[tuple[int, tuple[int | float, int | float]], ...]
-    offset: int = 0
+
+    def transformed(self, direction, offset):
+        return replace(self, intervals=tuple((direction * index + offset, interval)
+                                             for index, interval in self.intervals))
 
     def result_ranges(self, choices):
         """Return the mapped ranges only when every requested result is covered."""
         choices = set(choices)
-        pairs = tuple((index + self.offset, interval) for index, interval in self.intervals
-                      if index + self.offset in choices)
+        pairs = tuple((index, interval) for index, interval in self.intervals if index in choices)
         return pairs if {index for index, _ in pairs} == choices else None
 
 
@@ -7949,9 +7965,10 @@ class _Analyzer(TeachDiscovery):
                     continue
                 source = value.guard_index_source
                 if isinstance(source, _GuardIndexCases):
-                    limits = tuple(bounds for choice, bounds in source.intervals if choice == index - source.offset)
-                elif source is not None and source.operation is not None:
-                    limits = (rounded_index_range(source.operation, index - source.offset),)
+                    limits = tuple(bounds for choice, bounds in source.intervals if choice == index)
+                elif source is not None and source.integral_result:
+                    interval = source.argument_interval(index, index)
+                    limits = (interval,) if interval is not None else ()
                 else:
                     # Finite helper results still identify safe cells, even without
                     # a relation that narrows the original argument.
@@ -8030,15 +8047,8 @@ class _Analyzer(TeachDiscovery):
             args = [self.task_guard_index_value(arg, names, calls, samples, request_reads=request_reads)
                     for arg in node['args']]
             result = self.checked_task_operator(node, args)
-            if result.spec == ['INTEGER'] and kind == 'binary' and value in ('+', '-'):
-                first, second = args
-                if value == '+' and type(first.constant) is int:
-                    first, second = second, first
-                source = first.guard_index_source
-                if (source is not None and type(second.constant) is int and
-                        (isinstance(source, _GuardIndexCases) or source.integral_result)):
-                    delta = second.constant if value == '+' else -second.constant
-                    return replace(result, guard_index_source=replace(source, offset=source.offset + delta))
+            if value in ('+', '-') and result.spec == ['INTEGER'] and result.constant is UNKNOWN:
+                return self.task_guard_affine_result(result, value, args)
             return result
         if kind == 'call':
             routine = calls.get(id(node))
@@ -8056,6 +8066,24 @@ class _Analyzer(TeachDiscovery):
         if kind == 'real_literal':
             return _Value(float(value))
         return _Value(PREDEFINED_CONSTANTS.get(value, UNKNOWN) if kind == 'predefined' else value)
+
+    @staticmethod
+    def task_guard_affine_result(result, operator, operands):
+        sign = -1 if operator == '-' else 1
+        first = operands[0]
+        if len(operands) == 1:
+            source, direction, offset = first.guard_index_source, sign, 0
+        else:
+            second = operands[1]
+            if first.guard_index_source is not None and type(second.constant) is int:
+                source, direction, offset = first.guard_index_source, 1, sign * second.constant
+            elif type(first.constant) is int:
+                source, direction, offset = second.guard_index_source, sign, first.constant
+            else:
+                return result
+        if source is not None and (isinstance(source, _GuardIndexCases) or source.integral_result):
+            return replace(result, guard_index_source=source.transformed(direction, offset))
+        return result
 
     def task_guard_index_call(self, node, names, calls, routine, samples, *, request_reads):
         bindings = {name: _Value(value) for name, value in routine.constants.items()}
@@ -8109,10 +8137,8 @@ class _Analyzer(TeachDiscovery):
                 return None
             low, high = min(choices), max(choices)
         else:
-            if source.operation is not None:
-                convert = round if source.operation == 'ROUND' else math.trunc
-                low, high = convert(low), convert(high)
-            low, high = max(bounds[0], low + source.offset), min(bounds[1], high + source.offset)
+            low, high = source.result_interval(low, high)
+            low, high = max(bounds[0], low), min(bounds[1], high)
             if not real or source.integral_result:
                 low, high = math.ceil(low), math.floor(high)
             if low > high:

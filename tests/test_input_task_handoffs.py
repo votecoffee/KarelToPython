@@ -10738,6 +10738,81 @@ BEGIN END LIB"""
                 self.assertEqual(result['status'], 'failed', result['error'])
                 self.assertIn(error, result['error']['message'])
 
+    def test_file_helper_keeps_argument_ranges_through_integer_reflection(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback:INTEGER cursor:{kind} bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(arg:{kind}):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor={cursor}
+  ready=NOT UNINIT(bank[slot_for(cursor)])
+  PAUSE
+  IF ready THEN READ bank[slot_for(cursor)](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(arg:{kind}):INTEGER {body}
+END slot_for
+BEGIN END LIB"""
+        reflected = """VAR mirrored:INTEGER BEGIN
+  mirrored=10-arg
+  IF mirrored=5 THEN
+    IF arg=5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+  ELSE
+    IF arg<>5 THEN RETURN 3 ELSE RETURN 99 ENDIF
+  ENDIF"""
+        composed = """VAR shifted,negated,mirrored:INTEGER BEGIN
+  shifted=arg+2
+  negated=-shifted
+  mirrored=100-negated
+  IF mirrored=107 THEN
+    IF arg=5 THEN RETURN 1 ELSE RETURN 99 ENDIF
+  ELSE RETURN 3 ENDIF"""
+        finite_map = """VAR chosen:INTEGER BEGIN
+  SELECT arg OF CASE(5,7): chosen=1 ELSE: chosen=3 ENDSELECT
+  RETURN 4-chosen"""
+        reflected_bound = """VAR i:INTEGER BEGIN
+  FOR i=2 TO 3-TRUNC(arg) DO RETURN 3 ENDFOR
+  RETURN 1"""
+        int_cursor = '(supplied AND 1023)+4'
+        real_cursor = '(supplied AND 255)/256.0+1.5'
+        cases = (
+            ('reflected-local', 'INTEGER', int_cursor, reflected, ((1, 41), (0, 17), (2, 17))),
+            ('composed', 'INTEGER', int_cursor, composed, ((1, 41), (2, 17))),
+            ('finite-map', 'INTEGER', int_cursor, finite_map, ((1, 17), (3, 17), (2, 41))),
+            ('rounded-reflection', 'REAL', real_cursor, 'BEGIN RETURN 3-TRUNC(arg)', ((128, 41), (127, 17))),
+            ('reflected-bound', 'REAL', real_cursor, reflected_bound, ((128, 41), (127, 17))),
+        )
+        files = {'data': {'hex': '29000000'}}
+        for mode, kind, cursor, body, scenarios in cases:
+            source = child.format(kind=kind, cursor=cursor)
+            lib = library.format(kind=kind, body=body)
+            for supplied, expected in scenarios:
+                with self.subTest(mode=mode, supplied=supplied):
+                    values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                              for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        source = child.format(kind='INTEGER', cursor='(supplied AND 255)+(-2147483647-1)')
+        lib = library.format(kind='INTEGER', body='VAR negated:INTEGER BEGIN negated=-arg RETURN negated')
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=0)]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', lib)],
+                                      variables=values, files=files)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('overflow', result['error']['message'].lower())
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER
