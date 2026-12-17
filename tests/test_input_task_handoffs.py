@@ -8385,6 +8385,81 @@ BEGIN END LIB"""
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('INTEGER overflow', result['error']['message'])
 
+    def test_file_helper_reselects_rounded_receivers_after_pause(self):
+        main = """PROGRAM MAIN VAR s,entry_id:INTEGER replacement:REAL BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  {parent_write}
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[3] OF FILE cursor,peer:REAL supplied,other,result,fallback:INTEGER ready,decision:BOOLEAN
+ROUTINE reflected(value:REAL):INTEGER FROM LIB
+ROUTINE reset_cursor(target:REAL; source:INTEGER) FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','first')
+  OPEN FILE bank[3]('RB','last')
+  cursor=(supplied AND 1023)/16.0-32.0
+  ready=NOT UNINIT(bank[{index}])
+  PAUSE
+  {update}
+  IF {guard} THEN READ bank[{index}](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+  CLOSE FILE bank[3]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE reflected(value:REAL):INTEGER BEGIN
+  RETURN (5-ROUND(value))+(TRUNC(value)-3)
+END reflected
+ROUTINE reset_cursor(target:REAL; source:INTEGER) BEGIN
+  target=(source AND 1023)/16.0-32.0
+END reset_cursor
+BEGIN END LIB"""
+        files = {'first': {'hex': '29000000'}, 'last': {'hex': '49000000'}}
+        delta = '2+ROUND(cursor)-TRUNC(cursor)'
+
+        def run(index, supplied, *, update='', guard='ready', other=None, decision=None, parent_write=''):
+            inputs = [('SUPPLIED', supplied), ('FALLBACK', 17)]
+            if other is not None:
+                inputs.append(('OTHER', other))
+            variables = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                         for path, value in inputs]
+            if decision is not None:
+                variables.append(dict(program='CHILD', path='DECISION', type='BOOLEAN', value=decision))
+            source = child.format(index=index, update=update, guard=guard)
+            return self.prepare([('MAIN', main.format(parent_write=parent_write)), ('CHILD', source), ('LIB', library)],
+                                files=files, variables=variables)
+
+        cases = (
+            ('unchanged', delta, '', 'ready', None, (41, 73, 17)),
+            ('unrelated-write', 'reflected((cursor))', 'peer=2.5', 'ready', None, (73, 41, 17)),
+            ('branch-merge', delta, 'IF decision THEN peer=1.5 ELSE peer=2.5 ENDIF', 'ready', True, (41, 73, 17)),
+            ('source-test', delta, '', 'ready AND (cursor<0.0)', None, (41, 17, 17)),
+            ('known-replacement', delta, 'cursor=1.5', 'ready', None, (73, 73, 17)),
+        )
+        for shape, index, update, guard, decision, outcomes in cases:
+            for supplied, expected in zip((488, 536, 552), outcomes, strict=True):
+                with self.subTest(shape=shape, supplied=supplied):
+                    report, result = run(index, supplied, update=update, guard=guard, decision=decision)
+                    paths = ('SUPPLIED', 'FALLBACK') if decision is None else ('SUPPLIED', 'FALLBACK', 'DECISION')
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in paths])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        for update in ('cursor=(other AND 1023)/16.0-32.0', 'reset_cursor(cursor,other)'):
+            with self.subTest(update=update):
+                report, result = run(delta, 488, update=update, other=552)
+                self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('FILE is not open', result['error']['message'])
+
+        report, result = run(delta, 488, parent_write="replacement=2.5 SET_VAR(entry_id,'CHILD','cursor',replacement,s)")
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('FILE is not open', result['error']['message'])
+
     def test_direct_rounded_file_receivers_survive_pausing_operands(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

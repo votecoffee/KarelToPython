@@ -25,7 +25,7 @@ from .fileops import NAMED_FILE_SIGNATURES, check_name
 from .input_contract import extract, InputContractError
 from .input_file_output import EditableAggregateWrite, FileKey, MemoryOutputs, UnknownFileBytes, editable_binary_piece
 from .input_guard_ranges import (
-    GuardInterval, guard_interval_bounds, intersect_guard_intervals, round_trunc_difference_range,
+    GuardInterval, RoundTruncRange, guard_interval_bounds, intersect_guard_intervals, round_trunc_difference_range,
 )
 from .input_guards import (
     GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
@@ -368,7 +368,7 @@ class _SelectSnapshot:
     integer_bounds: tuple[int, int] | None
     string_exclusions: frozenset[str]
     string_range: tuple[str, str] | None
-    real_bounds: tuple[float, float] | None
+    real_bounds: GuardInterval | None
 
 
 @dataclass(frozen=True)
@@ -824,7 +824,7 @@ class _Flow:
     joined_paths: dict[tuple, _JoinedPath] = field(default_factory=dict)
     # Each matrix is stored once, at the NORMAL.X address of its POSITION.
     position_bases: dict = field(default_factory=dict)
-    real_bounds: dict = field(default_factory=dict)
+    real_bounds: dict[tuple, GuardInterval] = field(default_factory=dict)
 
     def copy(self):
         return _Flow(self.defined.copy(),self.assigned.copy(),self.maybe.copy(),
@@ -967,7 +967,14 @@ def _merge(flows):
                 break
             limits.append(bound)
         else:
-            real_bounds[key] = (min(lower for lower, _ in limits), max(upper for _, upper in limits))
+            span = (min(lower for lower, _ in limits), max(upper for _, upper in limits))
+            restriction = first.real_bounds.get(key)
+            if isinstance(restriction, RoundTruncRange) and all(
+                    isinstance(window := flow.real_bounds.get(key), RoundTruncRange)
+                    and window.difference == restriction.difference for flow in live[1:]):
+                real_bounds[key] = RoundTruncRange(span, restriction.difference)
+            else:
+                real_bounds[key] = span
     handlers = {}
     for flow in live:
         for key, definitions in flow.handlers.items():
@@ -7913,7 +7920,15 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             for value, candidate, inputs in self.task_guard_scalar_paths(
                     location, source, branch, observed, keep_numeric_bounds=keep_numeric_bounds):
-                yield value, candidate, inputs, ranges
+                known = ranges
+                if isinstance(value.real_bounds, RoundTruncRange) and value.guard_index_source is not None:
+                    key = location.key
+                    active = self.intersect_guard_argument_ranges(
+                        ranges.get(key), _GuardArgumentRange(location, (value.real_bounds,)))
+                    if not active.intervals:
+                        continue
+                    known = ranges | {key: active}
+                yield value, candidate, inputs, known
 
     def task_guard_capture_operand(self, key, source, calls, projections, flow, required, *,
                                    private_reads, staged_ranges):
@@ -8155,10 +8170,10 @@ class _Analyzer(TeachDiscovery):
         bounds = real_value_bounds(fact) if real else integer_value_bounds(fact)
         if bounds is None:
             raise _TaskOrderUnknown()
-        interval = intersect_guard_intervals(bounds, interval)
+        known = fact.real_bounds if isinstance(fact.real_bounds, RoundTruncRange) else bounds
+        interval = intersect_guard_intervals(known, interval)
         if interval is None:
             return None
-        # Flow storage keeps scalar bounds, so retain the enclosing interval here.
         low, high = guard_interval_bounds(interval)
         if not real:
             low, high = math.ceil(low), math.floor(high)
@@ -8170,7 +8185,7 @@ class _Analyzer(TeachDiscovery):
         if options and not choices:
             return None
         branch = flow.copy()
-        self.refine_task_branch_value(branch, location, choices, (low, high))
+        self.refine_task_branch_value(branch, location, choices, interval if real else (low, high))
         return branch
 
     def task_guard_index_value(self, node, names, calls, samples=None, *, evaluation=None, condition=None):
@@ -8218,7 +8233,8 @@ class _Analyzer(TeachDiscovery):
             result = self.checked_task_operator(node, args)
             if value in ('+', '-') and result.constant is UNKNOWN:
                 if kind == 'binary':
-                    correlated = self.task_guard_cancelling_result(value, *args)
+                    correlated = self.task_guard_cancelling_result(
+                        value, *args, evaluation=evaluation, condition=condition)
                     if correlated is not None:
                         return correlated
                 if result.spec == ['INTEGER']:
@@ -8261,7 +8277,7 @@ class _Analyzer(TeachDiscovery):
             return replace(result, guard_index_source=source.transformed(direction, offset))
         return result
 
-    def task_guard_cancelling_result(self, operator, first, second):
+    def task_guard_cancelling_result(self, operator, first, second, *, evaluation, condition):
         """Evaluate checked INTEGER projections whose varying terms cancel."""
         left, right = first.guard_index_source, second.guard_index_source
         sign = -1 if operator == '-' else 1
@@ -8281,16 +8297,28 @@ class _Analyzer(TeachDiscovery):
         bounds = self.task_guard_projection_overlap(first, second)
         if bounds is None:
             return None
+        active = _GuardArgumentRange(left.location, (bounds,))
+        if evaluation is not None:
+            active = self.intersect_guard_argument_ranges(evaluation.ranges.get(left.location.key), active)
+        if condition is not None and condition.location.key == left.location.key:
+            active = self.intersect_guard_argument_ranges(condition, active)
         direction = left.direction if left.operation == 'ROUND' else -left.direction
-        cases = tuple((offset + direction * difference, window) for difference in (-1, 0, 1)
-                      if (window := round_trunc_difference_range(bounds, difference)) is not None)
+        cases = {}
+        for difference in (-1, 0, 1):
+            window = round_trunc_difference_range(bounds, difference)
+            if window is None:
+                continue
+            for interval in active.intervals:
+                selected = intersect_guard_intervals(interval, window)
+                if selected is not None:
+                    cases[offset + direction * difference, selected] = None
         choices = tuple(sorted({value for value, _ in cases}))
-        if not choices or choices[0] < lower or choices[-1] > upper:
+        if not choices or len(cases) > MAX_SERVICE_CASES or choices[0] < lower or choices[-1] > upper:
             return None
         if len(choices) == 1:
             return _Value(choices[0], spec=['INTEGER'])
         return _Value(spec=['INTEGER'], scalar_choices=choices, integer_bounds=(choices[0], choices[-1]),
-                      guard_index_source=_GuardResultCases(left.location, cases))
+                      guard_index_source=_GuardResultCases(left.location, tuple(cases)))
 
     def task_guard_index_call(self, node, names, calls, routine, samples, *, evaluation, condition):
         bindings = {name: _Value(value) for name, value in routine.constants.items()}
@@ -9476,6 +9504,10 @@ class _Analyzer(TeachDiscovery):
         if bounds is None:
             raise _TaskOrderUnknown()
         for selected, interval in comparison_paths(bounds, operator, float(limit), real=True):
+            if isinstance(fact.real_bounds, RoundTruncRange):
+                interval = intersect_guard_intervals(interval, fact.real_bounds)
+                if interval is None:
+                    continue
             branch = flow.copy()
             self.refine_task_branch_value(branch, loc, (), interval)
             yield selected, branch, required
@@ -9815,7 +9847,7 @@ class _Analyzer(TeachDiscovery):
         flow.constants.pop(key, None)
         flow.scalar_choices.pop(key, None)
         flow.integer_bounds.pop(key, None)
-        flow.real_bounds.pop(key, None)
+        previous = flow.real_bounds.pop(key, None)
         flow.string_exclusions.pop(key, None)
         if len(choices) == 1:
             flow.constants[key] = choices[0]
@@ -9823,6 +9855,8 @@ class _Analyzer(TeachDiscovery):
             flow.scalar_choices[key] = choices
         elif location.spec == ['REAL']:
             # A zero-width range can contain either sign of zero.
+            if isinstance(previous, RoundTruncRange) and interval is not None:
+                interval = intersect_guard_intervals(previous, interval) or interval
             flow.real_bounds[key] = interval
         elif interval[0] == interval[1]:
             flow.constants[key] = interval[0]
@@ -13299,7 +13333,11 @@ class _Analyzer(TeachDiscovery):
                     )
             if len(selection.indices) < len(operands):
                 operand = operands[len(selection.indices)]
-                value = self.task_operand(operand, flow, scope, blocks, selection)
+                value = None
+                if self.checked_child_segment and self.task_file_selection_operand(selection):
+                    value = self.task_guard_known_file_index(operand, flow)
+                if value is None:
+                    value = self.task_operand(operand, flow, scope, blocks, selection)
                 if value is not None:
                     self.consume_task_value(blocks, flow, selection, value)
                 return
@@ -13392,6 +13430,39 @@ class _Analyzer(TeachDiscovery):
             _, spec = routine['parameters'][len(consumer.actuals)]
             return rt.file_storage_type(tuple_spec(spec))
         return False
+
+    def task_guard_known_file_index(self, operand, flow):
+        """Use a checked expression when live scalar facts prove one index."""
+        if not any(isinstance(window, RoundTruncRange) for window in flow.real_bounds.values()):
+            return None
+        checked = self.task_guard_indices((operand,))
+        if checked is None:
+            return None
+        (reads, _), calls, projections = checked
+        if projections:
+            return None
+        bindings, ranges = {}, {}
+        for key, source in reads.items():
+            location = self.task_select_location(source, flow)
+            if location is None:
+                value = self.task_guard_named_constant(key)
+                if value is None:
+                    return None
+            else:
+                if location.key not in flow.defined or location.key in flow.uninitialized:
+                    return None
+                value = self.storage_read_fact(location, flow, True)
+                if isinstance(value.real_bounds, RoundTruncRange):
+                    value = replace(value, guard_index_source=_GuardIndexSource(location))
+                    ranges[location.key] = _GuardArgumentRange(location, (value.real_bounds,))
+            bindings[key] = value
+        if not ranges:
+            return None
+        try:
+            value = self.task_guard_index_value(operand, bindings, calls, evaluation=_GuardEvaluation(ranges))
+        except (_TaskOrderUnknown, _GuardReadPending, _GuardSplitPending):
+            return None
+        return value if type(value.constant) is int else None
 
     def checked_task_file_indices(self, blocks, selection, operands):
         count = len(selection.indices)

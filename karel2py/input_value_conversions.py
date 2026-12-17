@@ -7,6 +7,7 @@ import sys
 
 from . import runtime as rt
 from .extended import _variable_compatible
+from .input_guard_ranges import GuardInterval, guard_interval_bounds
 from .record_schemas import _record_pair
 from .storage import list_spec, tuple_spec
 
@@ -36,7 +37,7 @@ class Value:
     scalar_choices: tuple = ()
     integer_bounds: tuple[int, int] | None = None
     position_bases: tuple | None = None  # Empty means a validated but variable basis.
-    real_bounds: tuple[float, float] | None = None
+    real_bounds: GuardInterval | None = None
     guard_index_source: object | None = None  # Transient proof for checked, read-only selectors.
 
 
@@ -134,7 +135,7 @@ def real_value_bounds(value):
         if choices and all(type(item) is float and math.isfinite(item) for item in choices):
             bounds = (min(choices), max(choices))
         else:
-            bounds = value.real_bounds
+            bounds = guard_interval_bounds(value.real_bounds) if value.real_bounds is not None else None
     else:
         return None
     if bounds is not None and all(math.isfinite(item) for item in bounds):

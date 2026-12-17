@@ -1423,6 +1423,11 @@ Checked integer expressions also preserve the relationship in
 `ROUND(x)-TRUNC(x)` and its offset or reflected forms. The difference
 selects from at most three values and carries the corresponding input
 ranges into later arguments. Each operand must pass its own range checks.
+When a checked FILE guard narrows a REAL with a rounding condition, the
+condition stays with that value across a synchronized pause. A later
+read-only subscript can use the condition to resolve one index. Writes to
+the source, including through a reference, replace its facts before
+the next subscript is evaluated.
 Read-only selector helpers can also bind a scalar variable, array element,
 or record field by reference. Discovery checks the address at the call
 site, including computed subscripts, and reads the selected value only
