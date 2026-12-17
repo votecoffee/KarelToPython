@@ -440,6 +440,45 @@ def rounded_index_range(operation, index):
     return lower, upper
 
 
+def _round_trunc_sum_interval(total):
+    """Invert ROUND(x) + TRUNC(x) at one integer sum."""
+    truncated = total // 2 if total >= 0 else -(-total // 2)
+    rounded = total - truncated
+    round_low, round_high = rounded_index_range('ROUND', rounded)
+    trunc_low, trunc_high = rounded_index_range('TRUNC', truncated)
+    return max(round_low, trunc_low), min(round_high, trunc_high)
+
+
+def round_trunc_comparison_paths(bounds, operator, left, right):
+    """Compare offsets or reflections of ROUND and TRUNC of the same REAL."""
+    left_operation, left_sign, left_offset = left
+    _, right_sign, right_offset = right
+    lower, upper = bounds
+    offset = right_offset - left_offset
+    if left_sign != right_sign:
+        # Reflections compare the monotone integer sum to a fixed threshold.
+        comparison = operator if left_sign == 1 else REVERSED_COMPARISONS[operator]
+        sums = (round(lower) + math.trunc(lower), round(upper) + math.trunc(upper))
+        for selected, (first, last) in comparison_paths(sums, comparison, left_sign * offset):
+            low = max(lower, _round_trunc_sum_interval(first)[0])
+            high = min(upper, _round_trunc_sum_interval(last)[1])
+            if low <= high:
+                yield selected, (low, high)
+        return
+
+    # Both operations give zero through the half-unit ties around zero.
+    # Outside that interval, their difference is at most one toward the argument's sign.
+    direction = left_sign if left_operation == 'ROUND' else -left_sign
+    comparison = operator if direction == 1 else REVERSED_COMPARISONS[operator]
+    negative = (lower, min(upper, math.nextafter(-0.5, -math.inf)))
+    zero = (max(lower, -0.5), min(upper, 0.5))
+    positive = (max(lower, math.nextafter(0.5, math.inf)), upper)
+    for interval, differences in ((negative, (-1, 0)), (zero, (0, 0)), (positive, (0, 1))):
+        if interval[0] <= interval[1]:
+            for selected, _ in comparison_paths(differences, comparison, direction * offset):
+                yield selected, interval
+
+
 def guard_paths(guard, flow, required, read, tick):
     """Yield each feasible path and the inputs its evaluated operands read."""
     # Keep checked address captures inside one read-only guard. Branch code

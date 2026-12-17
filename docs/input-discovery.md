@@ -1416,8 +1416,12 @@ to `REAL`. Operands derived from the same `ROUND` or `TRUNC` result are
 compared in that integer domain, then converted back to argument ranges for
 the selected arm. When `ROUND` and `TRUNC` use the same argument, a
 comparison in `IF` or `SELECT` can intersect their source ranges if both
-sets of results fit the analysis budget. This preserves ties in `ROUND`
-and truncation toward zero. Wider result sets can remain unresolved.
+sets of results fit the analysis budget. For wider ranges, matching signs
+can rule out comparisons using the one-unit difference between the
+operations. Opposite signs compare the sum of the two rounded values
+against a threshold and recover its argument bounds without enumerating
+the whole range. This preserves ties in `ROUND` and truncation toward zero.
+Comparisons that depend on many alternating matches can remain unresolved.
 Finite helper results can be compared with these offsets, reflections, or
 rounded values in the same `SELECT`. A match narrows the shared source for
 the selected arm, and a miss passes the remaining ranges to the next label.

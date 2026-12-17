@@ -28,7 +28,8 @@ from .input_guards import (
     GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
     affine_comparison_paths, comparison_paths, guard_index_names, guard_index_routine, guard_integer_index_key,
     guard_paths, guard_reads_call,
-    guard_reads_port, guard_repeat_captures, real_pair_comparison_paths, rounded_index_range, storage_projection,
+    guard_reads_port, guard_repeat_captures, real_pair_comparison_paths, round_trunc_comparison_paths,
+    rounded_index_range, storage_projection,
 )
 from .input_model_transfers import evaluate_model_paths, evaluate_model_variables
 from .input_position_values import (
@@ -215,6 +216,10 @@ class _GuardIndexSource:
     @property
     def integral_result(self):
         return self.operation is not None or self.location.spec[0] in INTEGRAL_TYPES
+
+    @property
+    def projection(self):
+        return self.operation, self.direction, self.offset
 
     def transformed(self, direction, offset):
         return replace(self, direction=direction * self.direction, offset=direction * self.offset + offset)
@@ -8421,6 +8426,15 @@ class _Analyzer(TeachDiscovery):
             right_cases = self.task_guard_finite_cases(second)
             if left_cases and right_cases:
                 return left.location, self.task_guard_mapped_comparison_paths(operator, left_cases, right_cases)
+        if (isinstance(left, _GuardIndexSource) and isinstance(right, _GuardIndexSource)
+                and {left.operation, right.operation} == {'ROUND', 'TRUNC'}):
+            left_bounds, right_bounds = real_value_bounds(first), real_value_bounds(second)
+            left_interval = left.argument_interval(*left_bounds) if left_bounds is not None else None
+            right_interval = right.argument_interval(*right_bounds) if right_bounds is not None else None
+            if left_interval is not None and right_interval is not None:
+                bounds = (max(left_interval[0], right_interval[0]), min(left_interval[1], right_interval[1]))
+                if bounds[0] <= bounds[1]:
+                    return left.location, round_trunc_comparison_paths(bounds, operator, left.projection, right.projection)
         return None
 
     @staticmethod
@@ -8718,9 +8732,10 @@ class _Analyzer(TeachDiscovery):
             if source is None or (location is not None and location.key != source.location.key):
                 return None
             location = source.location
+            pairs = None
             if mixed_rounding or isinstance(source, _GuardResultCases):
                 pairs = self.task_guard_finite_cases(fact)
-            elif isinstance(source, _GuardIndexSource) and source.integral_result:
+            if pairs is None and isinstance(source, _GuardIndexSource) and source.integral_result:
                 if origin is None:
                     origin = replace(source, offset=0, direction=1)
                 options = scalar_options(fact, real=True)
@@ -8728,11 +8743,8 @@ class _Analyzer(TeachDiscovery):
                 if bounds is None:
                     return None
                 ranges = ((item, item) for item in options) if options else (bounds,)
-                projection = source.direction, source.offset
-                pairs = tuple((projection, interval) for low, high in ranges
+                pairs = tuple((source.projection, interval) for low, high in ranges
                               if (interval := source.argument_interval(low, high)) is not None)
-            else:
-                return None
             if not pairs:
                 return None
             operands.append(pairs)
@@ -8756,9 +8768,17 @@ class _Analyzer(TeachDiscovery):
         if not isinstance(first, tuple) and not isinstance(second, tuple):
             yield first == second, bounds
             return
-        left = first if isinstance(first, tuple) else (0, first)
-        right = second if isinstance(second, tuple) else (0, second)
-        coordinate = affine_equality_coordinate(left, right)
+        left_operation, left_sign, left_offset = first if isinstance(first, tuple) else (None, 0, first)
+        right_operation, right_sign, right_offset = second if isinstance(second, tuple) else (None, 0, second)
+        if left_sign and right_sign and left_operation != right_operation:
+            if {left_operation, right_operation} != {'ROUND', 'TRUNC'}:
+                raise _TaskOrderUnknown()
+            yield from round_trunc_comparison_paths(bounds, '=', first, second)
+            return
+        operation = left_operation if left_sign else right_operation
+        if operation != origin.operation:
+            origin = replace(origin, operation=operation)
+        coordinate = affine_equality_coordinate((left_sign, left_offset), (right_sign, right_offset))
         if type(coordinate) is bool:
             yield coordinate, bounds
             return

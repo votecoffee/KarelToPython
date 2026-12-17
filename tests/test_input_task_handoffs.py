@@ -10862,6 +10862,13 @@ BEGIN END LIB"""
   IF arg<= -2.0 THEN RETURN 3 ENDIF
   IF arg> -1.5 THEN RETURN 1 ENDIF
   RETURN 99"""
+        wide_rounding = """BEGIN
+  IF ROUND(arg)<TRUNC(arg) THEN RETURN 99 ENDIF
+  IF ROUND(arg)>=TRUNC(arg)+2 THEN RETURN 99 ENDIF
+  IF 4-TRUNC(arg)<=ROUND(arg) THEN
+    IF arg>=2.0 THEN RETURN 3 ELSE RETURN 99 ENDIF
+  ENDIF
+  IF arg<2.0 THEN RETURN 1 ELSE RETURN 99 ENDIF"""
         mapped = """VAR left_value,right_value:INTEGER BEGIN
   SELECT arg OF
     CASE(5,7): left_value=1 right_value=2
@@ -10878,6 +10885,7 @@ BEGIN END LIB"""
             ('mixed-rounding', 'REAL', '(supplied AND 511)/256.0+1.0', mixed_rounding,
              ((127, 41), (128, 17), (384, 17))),
             ('ordered-rounding', 'REAL', '(supplied AND 511)/256.0-3.0', ordered_rounding, ((384, 17), (385, 41))),
+            ('wide-rounding', 'REAL', '(supplied AND 1023)/16.0+1.0', wide_rounding, ((15, 41), (16, 17))),
             ('mapped', 'INTEGER', int_cursor, mapped, ((1, 41), (3, 41), (2, 17))),
         )
         files = {'data': {'hex': '29000000'}}
@@ -11067,6 +11075,19 @@ BEGIN END LIB"""
       RETURN 99
     ELSE: RETURN 3
   ENDSELECT"""
+        wide_positive = """SELECT rounded(value) OF
+    CASE(TRUNC(value)): RETURN 99
+    CASE(4-TRUNC(value)):
+      IF (value>=1.5) AND (value<2.0) THEN RETURN 1 ELSE RETURN 99 ENDIF
+    CASE(4-TRUNC(value)): RETURN 99
+    ELSE: RETURN 3
+  ENDSELECT"""
+        wide_negative = """SELECT 2-ROUND(value) OF
+    CASE(1-TRUNC(value)): RETURN 99
+    CASE(5+TRUNC(value)):
+      IF (value> -2.0) AND (value<= -1.5) THEN RETURN 1 ELSE RETURN 99 ENDIF
+    ELSE: RETURN 3
+  ENDSELECT"""
         int_cursor = '(supplied AND 1023)+4'
         real_cursor = '(supplied AND 255)/256.0+1.0'
         mixed_cursor = '(supplied AND 511)/256.0+1.0'
@@ -11081,6 +11102,8 @@ BEGIN END LIB"""
             ('REAL', real_cursor, mapped_rounded, ((127, 41), (128, 17), (224, 17))),
             ('REAL', mixed_cursor, mixed_rounding, ((127, 41), (128, 17), (384, 17))),
             ('REAL', '(supplied AND 511)/256.0-3.0', reflected_rounding, ((128, 17), (384, 17), (385, 41))),
+            ('REAL', '(supplied AND 1023)/16.0+1.0', wide_positive, ((7, 17), (8, 41), (15, 41), (16, 17))),
+            ('REAL', '(supplied AND 1023)/16.0-64.0', wide_negative, ((992, 17), (993, 41), (1000, 41), (1001, 17))),
         )
         for kind, cursor, dispatch, samples in cases:
             source = child.format(kind=kind, cursor=cursor)
