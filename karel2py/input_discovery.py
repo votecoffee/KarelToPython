@@ -13335,16 +13335,17 @@ class _Analyzer(TeachDiscovery):
                 operand = operands[len(selection.indices)]
                 value = None
                 if self.checked_child_segment and self.task_file_selection_operand(selection):
-                    checked = self.task_guard_known_file_index(operand, flow)
-                    if checked is not None:
-                        known, ranges = checked
-                        if type(known.constant) is int:
-                            value = known
+                    cases = self.task_guard_file_index_values(operand, flow)
+                    if cases:
+                        if len(cases) == 1 and type(cases[0][0].constant) is int:
+                            (value, branch, required, _), = cases
+                            self.require_task_branch_inputs(required)
+                            flow.take(branch)
                         elif (rules is not None and not tail and len(blocks) - 2 >= stop_depth
                               and all(type(index.constant) is int for index in selection.indices)
                               and self.resumable_task_path(blocks[:-2])):
-                            return self.run_task_known_file_index_paths(
-                                blocks, flow, rules, selection, node, known, ranges, stop_depth,
+                            return self.run_task_file_index_value_paths(
+                                blocks, flow, rules, selection, node, cases, stop_depth,
                             )
                 if value is None:
                     value = self.task_operand(operand, flow, scope, blocks, selection)
@@ -13441,38 +13442,33 @@ class _Analyzer(TeachDiscovery):
             return rt.file_storage_type(tuple_spec(spec))
         return False
 
-    def task_guard_known_file_index(self, operand, flow):
-        """Use a checked expression when live scalar facts bound its indexes."""
-        if not any(isinstance(window, RoundTruncRange) for window in flow.real_bounds.values()):
-            return None
+    def task_guard_file_index_values(self, operand, flow):
+        """Evaluate a read-only operand with the live rounding and address facts."""
+        rounding_sources = {key for key, window in flow.real_bounds.items() if isinstance(window, RoundTruncRange)}
+        if not rounding_sources:
+            return ()
         checked = self.task_guard_indices((operand,))
         if checked is None:
-            return None
-        (reads, _), calls, projections = checked
-        if projections:
-            return None
-        bindings, ranges = {}, {}
-        for key, source in reads.items():
-            location = self.task_select_location(source, flow)
-            if location is None:
-                value = self.task_guard_named_constant(key)
-                if value is None:
-                    return None
-            else:
-                if location.key not in flow.defined or location.key in flow.uninitialized:
-                    return None
-                value = self.storage_read_fact(location, flow, True)
-                if isinstance(value.real_bounds, RoundTruncRange):
-                    value = replace(value, guard_index_source=_GuardIndexSource(location))
-                    ranges[location.key] = _GuardArgumentRange(location, (value.real_bounds,))
-            bindings[key] = value
-        if not ranges:
-            return None
+            return ()
+        plan, calls, projections = checked
+        if not plan[0]:
+            return ()
         try:
-            value = self.task_guard_index_value(operand, bindings, calls, evaluation=_GuardEvaluation(ranges))
+            paths = self.task_guard_expression_paths(
+                (operand,), plan, calls, projections, flow.copy(), set(), keep_numeric_bounds=True,
+            )
+            cases = []
+            used_rounding = False
+            for (value,), branch, required, ranges in paths:
+                if integer_value_bounds(value) is None or len(cases) == MAX_SERVICE_CASES:
+                    return ()
+                cases.append((value, branch, required, ranges))
+                # Selecting an inner address can reduce a rounding condition
+                # to an ordinary contiguous interval for that source.
+                used_rounding |= not rounding_sources.isdisjoint(ranges)
         except (_TaskOrderUnknown, _GuardReadPending, _GuardSplitPending):
-            return None
-        return (value, ranges) if integer_value_bounds(value) is not None else None
+            return ()
+        return cases if used_rounding else ()
 
     def checked_task_file_indices(self, blocks, selection, operands):
         count = len(selection.indices)
@@ -13511,15 +13507,18 @@ class _Analyzer(TeachDiscovery):
         )
         return self.run_task_file_selection_cases(blocks, flow, rules, selection, node, paths, rank, prefix)
 
-    def run_task_known_file_index_paths(self, blocks, flow, rules, selection, node, value, ranges, stop_depth):
+    def run_task_file_index_value_paths(self, blocks, flow, rules, selection, node, cases, stop_depth):
         prefix = selection.indices
         rank = len(prefix) + 1
         root = selection.location
         shape = self.array_selection_shape(root, rank, allow_aggregate=True)
         if shape is None:
             raise _TaskOrderUnknown()
-        paths = ((cell, branch, set()) for cell, branch, _ in self.task_guard_index_choices(
-            root, shape, (*prefix, value), node, flow, ranges))
+        paths = (
+            (cell, branch, required)
+            for value, candidate, required, ranges in cases
+            for cell, branch, _ in self.task_guard_index_choices(root, shape, (*prefix, value), node, candidate, ranges)
+        )
         return self.run_task_file_selection_cases(
             blocks, flow, rules, selection, node, paths, rank, prefix, stop_depth=stop_depth,
         )
@@ -13530,6 +13529,8 @@ class _Analyzer(TeachDiscovery):
         pending = selection.consumer
         complete = rank == len(node['args']) - 1
         for cell, branch, required in paths:
+            if len(cases) == MAX_SERVICE_CASES:
+                raise _TaskOrderUnknown()
             captured = [pending]
             if complete:
                 bound = replace(selection, location=cell, selectors=(), indices=())

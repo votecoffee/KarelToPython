@@ -8536,6 +8536,81 @@ BEGIN END LIB"""
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('Array index 9', result['error']['message'])
 
+    def test_file_helper_resumes_with_projected_rounding_sources(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE sample_t=STRUCTURE reading:REAL ENDSTRUCTURE
+VAR sample:sample_t samples:ARRAY[4] OF sample_t
+    bank:ARRAY[4,4] OF FILE gate:ARRAY[2] OF FILE
+    supplied,result,again,cursor,fallback,wrong:INTEGER ready:BOOLEAN
+ROUTINE row_number(value:REAL):INTEGER FROM LIB
+BEGIN
+  OPEN FILE gate[1]('RB','gate')
+  {opened}
+  {projection}=(supplied AND 63)/16.0+1.0
+  {prepare}
+  ready=NOT UNINIT(gate[1+ROUND({projection})-TRUNC({projection})])
+  PAUSE
+  {update}
+  IF ready THEN
+    READ bank[{index},5-TRUNC({projection})](result)
+    READ bank[{index},5-TRUNC({projection})](again)
+    cursor=GET_FILE_POS(bank[{index},5-TRUNC({projection})])
+    IF cursor<>8 THEN result=wrong ENDIF
+  ELSE
+    result=fallback
+  ENDIF
+  {closed}
+  CLOSE FILE gate[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE row_number(value:REAL):INTEGER BEGIN RETURN TRUNC(value) END row_number
+BEGIN END LIB"""
+        files = {f'row{i}': {'hex': f'{i:02x}00000005000000'} for i in range(1, 5)}
+        files['gate'] = {'hex': '00'}
+        opened = '\n  '.join(f"OPEN FILE bank[{i},{5-i}]('RB','row{i}')" for i in range(1, 5))
+        closed = '\n  '.join(f'CLOSE FILE bank[{i},{5-i}]' for i in range(1, 5))
+
+        def run(projection, index, supplied, *, prepare='', update=''):
+            variables = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                         for path, value in (('SUPPLIED', supplied), ('FALLBACK', 17))]
+            source = child.format(projection=projection, index=index, prepare=prepare, update=update,
+                                  opened=opened, closed=closed)
+            return self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)], files=files,
+                                variables=variables)
+
+        rows = '\n  '.join(f'samples[{i}].reading={i}.0' for i in range(1, 5))
+        cases = (
+            ('sample.reading', 'TRUNC(sample.reading)', ''),
+            ('samples[1].reading', 'row_number((samples[1].reading))', ''),
+            ('sample.reading', 'TRUNC(samples[TRUNC(sample.reading)].reading)', rows),
+        )
+        for projection, index, prepare in cases:
+            for supplied, expected in ((0, 1), (48, 4), (8, 17)):
+                with self.subTest(index=index, supplied=supplied):
+                    report, result = run(projection, index, supplied, prepare=prepare)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        failed = (
+            ('TRUNC(samples[TRUNC(sample.reading)+1].reading)', '', 'Array index 5'),
+            ('TRUNC(sample.reading)', 'sample.reading=5.0', 'Array index 5'),
+        )
+        for index, update, error in failed:
+            with self.subTest(index=index, update=update):
+                report, result = run('sample.reading', index, 48, prepare=rows, update=update)
+                self.assertTrue({'dynamic-address', 'selection', 'file-transport'} &
+                                {row['code'] for row in report['unresolved']}, report['unresolved'])
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn(error, result['error']['message'])
+
     def test_direct_rounded_file_receivers_survive_pausing_operands(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)

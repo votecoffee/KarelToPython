@@ -1426,9 +1426,11 @@ ranges into later arguments. Each operand must pass its own range checks.
 When a checked FILE guard narrows a REAL with a rounding condition, the
 condition stays with that value across a synchronized pause. A later
 read-only subscript can use the condition to resolve a bounded set of
-indices. Discovery follows each selected file and its cursor through the
-current continuation. Writes to the source, including through a reference,
-replace its facts before the next subscript is evaluated.
+indices from a scalar variable, record field, or array element. A nested
+lookup carries the bounds from its selected cell into the remaining FILE
+subscripts. Discovery follows each selected file and its cursor through
+the current continuation. Writes to the source, including through a
+reference, replace its facts before the next subscript is evaluated.
 Read-only selector helpers can also bind a scalar variable, array element,
 or record field by reference. Discovery checks the address at the call
 site, including computed subscripts, and reads the selected value only
