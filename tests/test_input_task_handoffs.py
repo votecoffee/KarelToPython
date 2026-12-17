@@ -11456,6 +11456,82 @@ BEGIN END LIB""")
         self.assertEqual(result['status'], 'completed', result['error'])
         self.assertEqual(result['programs']['CHILD']['values']['RESULT'], 17)
 
+    def test_file_helper_splits_staged_rounding_reads_across_pause(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,other,result,fallback:INTEGER cursor,peer:REAL
+    gates:ARRAY[5] OF BOOLEAN bank:ARRAY[3] OF FILE ready:BOOLEAN
+ROUTINE slot_for(flag:BOOLEAN):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor=(supplied AND 1023)/16.0+1.0
+  peer=(other AND 1023)/16.0+1.0
+  ready=NOT UNINIT(bank[slot_for({predicate})])
+  PAUSE
+  IF ready THEN READ bank[1](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(flag:BOOLEAN):INTEGER BEGIN
+  IF flag THEN RETURN 1 ELSE RETURN 3 ENDIF
+END slot_for
+BEGIN END LIB"""
+        and_test = '((ROUND(cursor)=TRUNC(cursor)) AND gates[5])'
+        or_test = '((ROUND(cursor)<>TRUNC(cursor)) OR gates[5])'
+        two_sources = '((ROUND(cursor)=TRUNC(cursor)) AND ((ROUND(peer)=TRUNC(peer)) AND gates[5]))'
+        projected = '((ROUND(cursor)=TRUNC(cursor)) AND ((cursor<2.0) AND gates[TRUNC(cursor)+4]))'
+        cases = (
+            ('skip-and-at-tie', and_test, 8, 0, None, 17),
+            ('skip-or-at-tie', or_test, 8, 0, None, 41),
+            ('reach-and-true', and_test, 7, 0, True, 41),
+            ('reach-and-false', and_test, 7, 0, False, 17),
+            ('reach-or-false', or_test, 7, 0, False, 17),
+            ('skip-inner-periodic', two_sources, 7, 8, None, 17),
+            ('reach-inner-periodic', two_sources, 7, 7, True, 41),
+            ('skip-projected', projected, 16, 0, None, 17),
+            ('reach-projected', projected, 7, 0, True, 41),
+        )
+        files = {'data': {'hex': '29000000'}}
+        for mode, predicate, supplied, other, enabled, expected in cases:
+            with self.subTest(mode=mode):
+                values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                          for path, value in (('SUPPLIED', supplied), ('OTHER', other), ('FALLBACK', 17))]
+                if enabled is not None:
+                    values.append(dict(program='CHILD', path='GATES', type=['ARRAY', 5, ['BOOLEAN']],
+                                       value=[{'uninitialized': True} for _ in range(4)] + [enabled]))
+                source = child.format(predicate=predicate)
+                report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                              variables=values, files=files)
+                self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                            for path in ('SUPPLIED', 'OTHER', 'GATES[5]', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        source = child.format(predicate=and_test.replace('gates[5]', 'gates[TRUNC(cursor)+4]'))
+        values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                  for path, value in (('SUPPLIED', 16), ('OTHER', 0), ('FALLBACK', 17))]
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                      variables=values, files=files)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 6', result['error']['message'])
+
+        source = child.format(predicate=and_test).replace(
+            '  IF ready THEN READ bank[1]', f'  cursor=1.5\n  IF ready THEN READ bank[slot_for({and_test})]')
+        values[0] = dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=7)
+        values.append(dict(program='CHILD', path='GATES', type=['ARRAY', 5, ['BOOLEAN']],
+                           value=[{'uninitialized': True} for _ in range(4)] + [True]))
+        report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                      variables=values, files=files)
+        self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('FILE is not open', result['error']['message'])
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

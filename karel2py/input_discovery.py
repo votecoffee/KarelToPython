@@ -7905,24 +7905,24 @@ class _Analyzer(TeachDiscovery):
                 yield values, branch, observed
             return
 
-        pending = [({}, flow, required)]
+        pending = [({}, flow, required, {})]
         completed = 0
         while pending:
-            bindings, branch, observed = pending.pop()
+            bindings, branch, observed, staged_ranges = pending.pop()
             try:
-                values = tuple(self.task_guard_index_value(expr, bindings, calls, request_reads=True)
+                values = tuple(self.task_guard_index_value(expr, bindings, calls, staged_ranges=staged_ranges)
                                for expr in expressions)
             except _GuardReadPending as missing:
                 # Repeat the checked computation with the next reached read bound.
                 if missing.key not in reads:
                     raise _TaskOrderUnknown() from None
                 key = missing.key
-                paths = ((bindings | {key: value}, candidate, inputs)
+                paths = ((bindings | {key: value}, candidate, inputs, staged_ranges)
                          for value, candidate, inputs in self.task_guard_read_paths(
                              key, missing.source, calls, projections, branch, observed,
                              keep_numeric_bounds=keep_numeric_bounds, private_reads=private_reads))
             except _GuardSplitPending as split:
-                paths = self.task_guard_split_paths(split.argument, bindings, branch, observed)
+                paths = self.task_guard_split_paths(split.argument, bindings, branch, observed, staged_ranges)
             else:
                 completed += 1
                 yield values, branch, observed
@@ -7933,8 +7933,10 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             pending.extend(reversed(next_paths))
 
-    def task_guard_split_paths(self, argument, bindings, flow, required):
+    def task_guard_split_paths(self, argument, bindings, flow, required, staged_ranges):
         location = argument.location
+        previous = staged_ranges.get(location.key)
+        argument = self.intersect_guard_argument_ranges(previous, argument)
         original = self.storage_read_fact(location, flow, True)
         related = {key: value for key, value in bindings.items()
                    if value.guard_index_source is not None and value.guard_index_source.location.key == location.key}
@@ -7946,10 +7948,11 @@ class _Analyzer(TeachDiscovery):
             if any(value is None for value in narrowed.values()):
                 continue
             fact = self.storage_read_fact(location, branch, True)
-            if (self.same_guard_scalar_fact(original, fact)
+            active = _GuardArgumentRange(location, (interval,))
+            if (active == previous and self.same_guard_scalar_fact(original, fact)
                     and all(self.same_guard_scalar_fact(related[key], value) for key, value in narrowed.items())):
                 raise _TaskOrderUnknown()
-            yield bindings | narrowed, branch, required
+            yield bindings | narrowed, branch, required, staged_ranges | {location.key: active}
 
     def task_guard_array_paths(self, root, node, flow, required, *, checked=None, captured=(), rank=None):
         if rank is None:
@@ -8040,7 +8043,7 @@ class _Analyzer(TeachDiscovery):
         self.refine_task_branch_value(branch, location, choices, (low, high))
         return branch
 
-    def task_guard_index_value(self, node, names, calls, samples=None, *, request_reads=False):
+    def task_guard_index_value(self, node, names, calls, samples=None, *, staged_ranges=None):
         self.tick()
         while node['kind'] == 'group':
             node = node['args'][0]
@@ -8049,7 +8052,7 @@ class _Analyzer(TeachDiscovery):
             key = value if kind == 'name' else id(node)
             binding = names.get(key)
             if binding is None:
-                if request_reads:
+                if staged_ranges is not None:
                     raise _GuardReadPending(key, node)
                 raise _TaskOrderUnknown()
             return binding
@@ -8065,17 +8068,17 @@ class _Analyzer(TeachDiscovery):
             return replace(sampled, guard_index_source=None) if sampled.guard_index_source is not None else sampled
         if kind == 'binary' and node.get('evaluation') == 'short-circuit':
             left, right = node['args']
-            first = self.task_guard_index_value(left, names, calls, samples, request_reads=request_reads)
+            first = self.task_guard_index_value(left, names, calls, samples, staged_ranges=staged_ranges)
             if type(first.constant) is not bool:
                 raise _TaskOrderUnknown()
             if first.constant == (value == 'OR'):
                 return first
-            second = self.task_guard_index_value(right, names, calls, samples, request_reads=request_reads)
+            second = self.task_guard_index_value(right, names, calls, samples, staged_ranges=staged_ranges)
             if type(second.constant) is not bool:
                 raise _TaskOrderUnknown()
             return second
         if kind in ('unary', 'binary'):
-            args = [self.task_guard_index_value(arg, names, calls, samples, request_reads=request_reads)
+            args = [self.task_guard_index_value(arg, names, calls, samples, staged_ranges=staged_ranges)
                     for arg in node['args']]
             result = self.checked_task_operator(node, args)
             if value in ('+', '-') and result.spec == ['INTEGER'] and result.constant is UNKNOWN:
@@ -8084,10 +8087,10 @@ class _Analyzer(TeachDiscovery):
         if kind == 'call':
             routine = calls.get(id(node))
             if routine is not None:
-                return self.task_guard_index_call(node, names, calls, routine, samples, request_reads=request_reads)
+                return self.task_guard_index_call(node, names, calls, routine, samples, staged_ranges=staged_ranges)
             args = []
             for index, arg in enumerate(node['args']):
-                operand = self.task_guard_index_value(arg, names, calls, samples, request_reads=request_reads)
+                operand = self.task_guard_index_value(arg, names, calls, samples, staged_ranges=staged_ranges)
                 converted = self.checked_task_builtin_argument(node, index, operand)
                 args.append(self.keep_guard_index_source(operand, converted))
             result = self.checked_task_builtin(node, args)
@@ -8116,14 +8119,14 @@ class _Analyzer(TeachDiscovery):
             return replace(result, guard_index_source=source.transformed(direction, offset))
         return result
 
-    def task_guard_index_call(self, node, names, calls, routine, samples, *, request_reads):
+    def task_guard_index_call(self, node, names, calls, routine, samples, *, staged_ranges):
         bindings = {name: _Value(value) for name, value in routine.constants.items()}
         for (formal, spec), mode, actual in zip(routine.parameters.items(), node['passing'], node['args'], strict=True):
             if mode == 'value' and spec == ['BOOLEAN']:
                 value = self.task_guard_boolean_value(actual, names, calls, None, samples,
-                                                      request_reads=request_reads)
+                                                      staged_ranges=staged_ranges)
             else:
-                value = self.task_guard_index_value(actual, names, calls, samples, request_reads=request_reads)
+                value = self.task_guard_index_value(actual, names, calls, samples, staged_ranges=staged_ranges)
             if mode == 'reference':
                 if not value.spec or not rt.parameter_accepts(tuple_spec(spec), tuple_spec(value.spec)):
                     raise _TaskOrderUnknown()
@@ -8194,7 +8197,7 @@ class _Analyzer(TeachDiscovery):
         constant = low if low == high else UNKNOWN
         return replace(value, constant=constant, scalar_choices=choices, integer_bounds=(low, high))
 
-    def task_guard_routine_operand(self, node, bindings, calls, condition, samples=None, *, request_reads=False):
+    def task_guard_routine_operand(self, node, bindings, calls, condition, samples=None, *, staged_ranges=None):
         if condition is not None:
             related = {name: value for name, value in bindings.items()
                        if value.guard_index_source is not None
@@ -8207,7 +8210,7 @@ class _Analyzer(TeachDiscovery):
                                 for name, value in related.items()}
                     if all(value is not None for value in narrowed.values()):
                         values.append(self.task_guard_index_value(
-                            node, bindings | narrowed, calls, samples, request_reads=request_reads))
+                            node, bindings | narrowed, calls, samples, staged_ranges=staged_ranges))
                         slices.append(_GuardArgumentRange(condition.location, (interval,)))
                 if not values:
                     raise _TaskOrderUnknown()
@@ -8216,7 +8219,7 @@ class _Analyzer(TeachDiscovery):
                 except _TaskOrderUnknown:
                     # The existing widened evaluator can still handle some unmergeable results.
                     pass
-        return self.task_guard_index_value(node, bindings, calls, samples, request_reads=request_reads)
+        return self.task_guard_index_value(node, bindings, calls, samples, staged_ranges=staged_ranges)
 
     def task_guard_routine_body(self, body, routine, bindings, calls, condition=None):
         returned = None
@@ -8256,14 +8259,14 @@ class _Analyzer(TeachDiscovery):
             condition = paths.condition
         return _GuardRoutinePaths(returned, True, condition)
 
-    def task_guard_boolean_value(self, node, bindings, calls, condition, samples=None, *, request_reads=False):
+    def task_guard_boolean_value(self, node, bindings, calls, condition, samples=None, *, staged_ranges=None):
         try:
             outcomes = self.task_guard_test_conditions(node, bindings, calls, condition, samples,
-                                                        request_reads=request_reads)
+                                                        staged_ranges=staged_ranges)
         except _GuardPredicateUnmapped:
             # Keep the ordinary scalar value when its truth-to-argument relation is unknown.
             return self.task_guard_routine_operand(node, bindings, calls, condition, samples,
-                                                   request_reads=request_reads)
+                                                   staged_ranges=staged_ranges)
         values = tuple(_Value(flag, spec=['BOOLEAN']) for flag in outcomes)
         return self.join_guard_scalar_facts(values, tuple(outcomes.values()))
 
@@ -8276,12 +8279,12 @@ class _Analyzer(TeachDiscovery):
             return self.task_guard_routine_body(bodies[0], routine, bindings, calls, conditions[0])
         return self.task_guard_join_branches(bodies, conditions, routine, bindings, calls, None)
 
-    def task_guard_test_conditions(self, predicate, bindings, calls, condition, samples=None, *, request_reads=False):
+    def task_guard_test_conditions(self, predicate, bindings, calls, condition, samples=None, *, staged_ranges=None):
         def evaluate(node, active):
             return self.task_guard_routine_operand(node, bindings, calls, active, samples,
-                                                   request_reads=request_reads)
+                                                   staged_ranges=staged_ranges)
 
-        tests = self.task_guard_routine_test(predicate, evaluate, condition, request_reads)
+        tests = self.task_guard_routine_test(predicate, evaluate, condition, staged_ranges)
         cases = tuple(islice(tests, MAX_SERVICE_CASES + 1))
         if not cases or len(cases) > MAX_SERVICE_CASES:
             raise _TaskOrderUnknown()
@@ -8290,21 +8293,21 @@ class _Analyzer(TeachDiscovery):
             outcomes.setdefault(selected, []).append(active)
         return {selected: self.union_guard_argument_ranges(ranges) for selected, ranges in outcomes.items()}
 
-    def task_guard_routine_test(self, node, evaluate, condition, request_reads):
+    def task_guard_routine_test(self, node, evaluate, condition, staged_ranges):
         self.tick()
         while node['kind'] == 'group':
             node = node['args'][0]
         kind, operator = node['kind'], node['value']
         if kind == 'unary' and operator == 'NOT':
-            for selected, active in self.task_guard_routine_test(node['args'][0], evaluate, condition, request_reads):
+            for selected, active in self.task_guard_routine_test(node['args'][0], evaluate, condition, staged_ranges):
                 yield not selected, active
             return
         if kind == 'binary' and node.get('evaluation') == 'short-circuit':
             left, right = node['args']
             stop = operator == 'OR'
-            cases = self.task_guard_routine_test(left, evaluate, condition, request_reads)
+            cases = self.task_guard_routine_test(left, evaluate, condition, staged_ranges)
             skips_right = False
-            if request_reads:
+            if staged_ranges is not None:
                 cases = tuple(islice(cases, MAX_SERVICE_CASES + 1))
                 if len(cases) > MAX_SERVICE_CASES:
                     raise _TaskOrderUnknown()
@@ -8314,7 +8317,7 @@ class _Analyzer(TeachDiscovery):
                     yield selected, active
                 else:
                     try:
-                        yield from self.task_guard_routine_test(right, evaluate, active, request_reads)
+                        yield from self.task_guard_routine_test(right, evaluate, active, staged_ranges)
                     except (_GuardReadPending, _GuardSplitPending):
                         # Partition the outer test before resuming anything reached only on its right.
                         if skips_right:
@@ -8327,7 +8330,7 @@ class _Analyzer(TeachDiscovery):
                 limit = self.task_guard_literal(literal)
                 if type(limit) is bool:
                     same = limit == (operator == '=')
-                    for selected, active in self.task_guard_routine_test(predicate, evaluate, condition, request_reads):
+                    for selected, active in self.task_guard_routine_test(predicate, evaluate, condition, staged_ranges):
                         yield selected == same, active
                     return
 
@@ -8340,7 +8343,7 @@ class _Analyzer(TeachDiscovery):
             pairs = source.result_ranges(scalar_options(result))
             if not pairs:
                 raise _TaskOrderUnknown()
-            yield from self.task_guard_condition_paths(source.location, pairs, condition)
+            yield from self.task_guard_condition_paths(source.location, pairs, condition, staged_ranges)
             return
         if kind != 'binary' or operator not in REVERSED_COMPARISONS:
             raise _GuardPredicateUnmapped()
@@ -8349,7 +8352,7 @@ class _Analyzer(TeachDiscovery):
             shared = self.task_guard_shared_comparison(operator, first, second)
             if shared is not None:
                 location, ranges = shared
-                yield from self.task_guard_condition_paths(location, ranges, condition)
+                yield from self.task_guard_condition_paths(location, ranges, condition, staged_ranges)
                 return
         if second.guard_index_source is not None and type(first.constant) in (bool, int, float):
             first, second = second, first
@@ -8365,7 +8368,7 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             equal = operator == '='
             cases = (((flag is limit) == equal, interval) for flag, interval in pairs)
-            yield from self.task_guard_condition_paths(source.location, cases, condition)
+            yield from self.task_guard_condition_paths(source.location, cases, condition, staged_ranges)
             return
         if source is None or type(limit) not in (int, float) or not math.isfinite(limit):
             raise _GuardPredicateUnmapped()
@@ -8388,16 +8391,29 @@ class _Analyzer(TeachDiscovery):
                 if interval is None:
                     continue
                 intervals = (interval,)
-            active = self.intersect_guard_argument_ranges(condition, _GuardArgumentRange(source.location, intervals))
-            if active.intervals:
+            active = self.task_guard_comparison_range(source.location, intervals, condition, staged_ranges)
+            if active is None or active.intervals:
                 yield selected, active
 
-    def task_guard_condition_paths(self, location, cases, condition):
+    def task_guard_comparison_range(self, location, intervals, condition, staged_ranges):
+        selected = _GuardArgumentRange(location, intervals)
+        if staged_ranges is not None:
+            captured = staged_ranges.get(location.key)
+            selected = self.intersect_guard_argument_ranges(captured, selected)
+            if not selected.intervals:
+                return selected
+            if selected == captured:
+                # The saved constraint already establishes this outcome. Leave
+                # the condition available for a later test on another source.
+                return condition
+        return self.intersect_guard_argument_ranges(condition, selected)
+
+    def task_guard_condition_paths(self, location, cases, condition, staged_ranges):
         for selected, interval in cases:
             if interval is None:
                 continue
-            active = self.intersect_guard_argument_ranges(condition, _GuardArgumentRange(location, (interval,)))
-            if active.intervals:
+            active = self.task_guard_comparison_range(location, (interval,), condition, staged_ranges)
+            if active is None or active.intervals:
                 yield selected, active
 
     def task_guard_short_circuit_ranges(self, cases, stop):
@@ -8408,8 +8424,7 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         for left, right in product(skipped.intervals, reached.intervals):
             self.tick()
-            # The staged read uses scalar flow bounds to restart the expression.
-            if intersect_guard_intervals(guard_interval_bounds(left), guard_interval_bounds(right)) is not None:
+            if intersect_guard_intervals(left, right) is not None:
                 raise _TaskOrderUnknown()
         return combined
 
