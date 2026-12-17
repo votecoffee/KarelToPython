@@ -1408,6 +1408,11 @@ expression reads the current values, including writes after a pause.
 Computed subscripts can use the captured conditions. A checked helper can
 use proven ranges from several by-value arguments in its branches and loop bounds,
 and forward those ranges to another checked helper.
+Read-only selector helpers can also bind a named scalar by reference and
+read its value only when control reaches a use. Checked `IF`, `SELECT`,
+and early-return paths can defer the read when their argument ranges
+separate the reached and skipped paths. Deferred reads reached inside a
+loop remain unresolved.
 Comparing a Boolean expression with a Boolean literal preserves those
 decisions, including when the comparison reverses the result. A checked
 `SELECT` can dispatch directly on a short-circuit expression and use

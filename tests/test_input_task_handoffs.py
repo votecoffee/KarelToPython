@@ -11588,6 +11588,125 @@ BEGIN END LIB"""
         self.assertEqual(result['status'], 'failed', result['error'])
         self.assertIn('FILE is not open', result['error']['message'])
 
+    def test_file_helper_defers_optional_named_reference_reads(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,result,fallback:INTEGER cursor:REAL gate,ready:BOOLEAN bank:ARRAY[3] OF FILE
+ROUTINE guarded_slot(flag,enabled:BOOLEAN):INTEGER FROM LIB
+ROUTINE early_slot(flag,enabled:BOOLEAN):INTEGER FROM LIB
+ROUTINE case_slot(flag,enabled:BOOLEAN):INTEGER FROM LIB
+ROUTINE forward_slot(flag,enabled:BOOLEAN):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor=(supplied AND 1023)/16.0+1.0
+  ready=NOT UNINIT(bank[{routine}(ROUND(cursor)=TRUNC(cursor),{gate})])
+  PAUSE
+  IF ready THEN READ bank[1](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE guarded_slot(flag,enabled:BOOLEAN):INTEGER BEGIN
+  IF flag THEN IF enabled THEN RETURN 1 ENDIF ENDIF
+  RETURN 3
+END guarded_slot
+ROUTINE early_slot(flag,enabled:BOOLEAN):INTEGER BEGIN
+  IF NOT flag THEN RETURN 3 ENDIF
+  IF enabled THEN RETURN 1 ELSE RETURN 3 ENDIF
+END early_slot
+ROUTINE case_slot(flag,enabled:BOOLEAN):INTEGER BEGIN
+  SELECT flag OF
+    CASE(TRUE): IF enabled THEN RETURN 1 ELSE RETURN 3 ENDIF
+    ELSE: RETURN 3
+  ENDSELECT
+END case_slot
+ROUTINE forward_slot(flag,enabled:BOOLEAN):INTEGER BEGIN
+  RETURN guarded_slot(flag,enabled)
+END forward_slot
+BEGIN END LIB"""
+        files = {'data': {'hex': '29000000'}}
+        for routine in ('guarded_slot', 'early_slot', 'case_slot', 'forward_slot'):
+            source = child.format(routine=routine, gate='gate')
+            for supplied, enabled, expected in ((8, None, 17), (7, True, 41), (7, False, 17)):
+                with self.subTest(routine=routine, supplied=supplied, enabled=enabled):
+                    values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                              dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+                    if enabled is not None:
+                        values.append(dict(program='CHILD', path='GATE', type='BOOLEAN', value=enabled))
+                    report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                                  variables=values, files=files)
+                    self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                                for path in ('SUPPLIED', 'GATE', 'FALLBACK')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
+        source = child.format(routine='guarded_slot', gate='(gate)')
+        values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=8),
+                  dict(program='CHILD', path='FALLBACK', type='INTEGER', value=17)]
+        _, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                 variables=values, files=files)
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('uninitialized', result['error']['message'].lower())
+
+    def test_nested_file_subscript_defers_optional_named_reference(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',s)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR supplied,other,result,fallback:INTEGER cursor,peer:REAL
+    gate,ready:BOOLEAN gates:ARRAY[5] OF BOOLEAN bank:ARRAY[3] OF FILE
+ROUTINE slot_for(flag:BOOLEAN):INTEGER FROM LIB
+ROUTINE route(first,second:REAL; enabled:BOOLEAN):INTEGER FROM LIB
+ROUTINE forward_route(first,second:REAL; enabled:BOOLEAN):INTEGER FROM LIB
+BEGIN
+  OPEN FILE bank[1]('RB','data')
+  cursor=(supplied AND 1023)/16.0+1.0
+  peer=(other AND 1023)/16.0+1.0
+  ready=NOT UNINIT(bank[slot_for((ROUND(cursor)=TRUNC(cursor)) AND
+          ((ROUND(peer)=TRUNC(peer)) AND gates[{routine}((cursor),(peer),gate)]))])
+  PAUSE
+  IF ready THEN READ bank[1](result) ELSE result=fallback ENDIF
+  CLOSE FILE bank[1]
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE slot_for(flag:BOOLEAN):INTEGER BEGIN
+  IF flag THEN RETURN 1 ELSE RETURN 3 ENDIF
+END slot_for
+ROUTINE route(first,second:REAL; enabled:BOOLEAN):INTEGER BEGIN
+  IF (ROUND(first)<>TRUNC(first)) OR (ROUND(second)<>TRUNC(second)) THEN RETURN 6 ENDIF
+  IF first>=2.0 THEN RETURN 3 ENDIF
+  IF enabled THEN RETURN 5 ELSE RETURN 3 ENDIF
+END route
+ROUTINE forward_route(first,second:REAL; enabled:BOOLEAN):INTEGER BEGIN
+  RETURN route((first),(second),enabled)
+END forward_route
+BEGIN END LIB"""
+        files = {'data': {'hex': '29000000'}}
+        gates = [{'uninitialized': True}, {'uninitialized': True}, False, {'uninitialized': True}, True]
+        cases = (('route', 16, None, 17), ('route', 7, True, 41),
+                 ('forward_route', 16, None, 17), ('forward_route', 7, False, 17))
+        for routine, supplied, gate, expected in cases:
+            with self.subTest(routine=routine, supplied=supplied, gate=gate):
+                source = child.format(routine=routine)
+                values = [dict(program='CHILD', path=path, type='INTEGER', value=value)
+                          for path, value in (('SUPPLIED', supplied), ('OTHER', 7), ('FALLBACK', 17))]
+                values.append(dict(program='CHILD', path='GATES', type=['ARRAY', 5, ['BOOLEAN']], value=gates))
+                if gate is not None:
+                    values.append(dict(program='CHILD', path='GATE', type='BOOLEAN', value=gate))
+                report, result = self.prepare([('MAIN', main), ('CHILD', source), ('LIB', library)],
+                                              variables=values, files=files)
+                self.assert_inputs(report, [('variable', 'CHILD', path, 'conditional')
+                                            for path in ('SUPPLIED', 'OTHER', 'GATE', 'GATES[3]', 'GATES[5]', 'FALLBACK')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['CHILD']['values']['RESULT'], expected)
+
     def test_unproved_case_label_before_pause_wait_stays_unresolved(self):
         main = """PROGRAM MAIN
 VAR supplied,s,wanted:INTEGER

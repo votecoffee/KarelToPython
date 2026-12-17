@@ -61,6 +61,7 @@ class GuardIndexRoutine:
     constants: dict
     local_types: dict
     body: list
+    optional_references: frozenset[str]
 
 
 def guard_reads(guard, matches):
@@ -152,11 +153,18 @@ def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, chec
             continue
         elif kind == 'call':
             if value in routines:
-                if checked_routine is None or not checked_routine(node):
+                routine = checked_routine(node) if checked_routine is not None else None
+                if routine is None:
                     return None
-            elif pure_builtins.get(value) != len(node['args']):
-                return None
-            pending.extend((child, depth + 1, always) for child in reversed(node['args']))
+                if short_circuits is not None and routine.optional_references:
+                    short_circuits.add(id(node))
+                arguments = tuple(zip(routine.parameters, node['args'], strict=True))
+                pending.extend((child, depth + 1, always and name not in routine.optional_references)
+                               for name, child in reversed(arguments))
+            else:
+                if pure_builtins.get(value) != len(node['args']):
+                    return None
+                pending.extend((child, depth + 1, always) for child in reversed(node['args']))
         elif kind == 'wait_sample' and allow_samples:
             continue
         elif kind == 'repeat_eval' and repeat_condition:
@@ -336,16 +344,22 @@ def guard_index_routine(call, plan, linked_plans, pure_builtins, active, check_r
     falls_through, _, reads = paths
     if falls_through is not None or reads is None:
         return None
+    optional_references = set()
     for formal, mode, actual in zip(parameters, modes, call['args'], strict=True):
         if mode == 'reference':
             while actual['kind'] == 'group':
                 actual = actual['args'][0]
-            # Argument analysis checks that resolving the cell has no effects.
-            if actual['kind'] not in ('name', 'field', 'index') or formal not in reads:
+            if actual['kind'] not in ('name', 'field', 'index'):
                 return None
+            if formal not in reads:
+                # Optional arguments can defer a named cell's value. A
+                # projected reference still needs its address checked eagerly.
+                if actual['kind'] != 'name':
+                    return None
+                optional_references.add(formal)
         elif mode != 'value':
             return None
-    return GuardIndexRoutine(parameters, routine['result'], constants, locals_, body)
+    return GuardIndexRoutine(parameters, routine['result'], constants, locals_, body, frozenset(optional_references))
 
 
 def comparison_paths(bounds, operator, limit, *, real=False):
