@@ -4934,6 +4934,119 @@ END CHILD
         self.assertEqual(result['programs']['CHILD']['values']['LEFT_BUF'],[7,9])
         self.assertEqual(result['programs']['CHILD']['values']['RIGHT_BUF'],[11,0])
 
+    def test_write_captures_whole_collections_selected_from_bounded_banks(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        template = """PROGRAM CHILD
+{types}
+VAR bank:ARRAY[2,2] OF {storage} stream:FILE
+    left_buf,right_buf:ARRAY[3] OF INTEGER
+    supplied,choice,visits,status,left_id,right_id,extra,first,second,tail,unused:INTEGER
+ROUTINE row_number:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END row_number
+ROUTINE column_number:INTEGER BEGIN
+  choice=99
+  visits=visits+1
+  PAUSE
+  RETURN 1
+END column_number
+ROUTINE format_width:INTEGER BEGIN
+  {edit}
+  visits=visits+1
+  PAUSE
+  RETURN {width}
+END format_width
+BEGIN
+  choice=(supplied AND 1)+1
+  visits=0
+  {prepare}
+  {body}
+  IF visits<>{pauses} THEN WRITE(unused) ENDIF
+END CHILD"""
+        queue_prepare = """INIT_QUEUE(bank[1,2])
+  INIT_QUEUE(bank[2,1])
+  INIT_QUEUE(bank[2,2])
+  {left}
+  APPEND_QUEUE(8,bank[2,1],right_buf,right_id,status)
+  APPEND_QUEUE(9,bank[2,1],right_buf,extra,status)"""
+        queue_body = """OPEN FILE stream('RWB','out')
+  WRITE stream(bank[{index}]::format_width(),23)
+  IF GET_FILE_POS(stream)=8 THEN
+    SET_FILE_POS(stream,0,status)
+    READ stream(first,tail)
+    IF (first<>7) OR (tail<>23) THEN WRITE(unused) ENDIF
+  ELSE
+    SET_FILE_POS(stream,0,status)
+    READ stream(first,second,tail)
+    IF (first<>8) OR (second<>9) OR (tail<>23) THEN WRITE(unused) ENDIF
+  ENDIF
+  IF BYTES_LEFT(stream)<>0 THEN WRITE(unused) ENDIF
+  CLOSE FILE stream"""
+        path_prepare = """bank[1,1].total=70
+  bank[1,2].total=71
+  bank[2,1].total=80
+  bank[2,2].total=81
+  APPEND_NODE(bank[2,2],status)
+  bank[2,2,1].amount=42"""
+        path_body = """WRITE(bank[row_number()]::format_width(),'|',bank[1],'|',bank[2])
+  IF (bank[1,1].total<>77) OR (bank[2,2,1].amount<>88) THEN WRITE(unused) ENDIF"""
+
+        def run(shape, supplied, *, initialize_left=True):
+            path = shape == 'path-row'
+            pauses = {'queue-row': 1, 'queue-cell': 3, 'path-row': 2}[shape]
+            handoffs = "\n  ".join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
+                     "     header_t=STRUCTURE total:INTEGER ENDSTRUCTURE") if path else ''
+            storage = 'PATH NODEDATA=node_t PATHHEADER=header_t' if path else 'QUEUE_TYPE'
+            left = 'INIT_QUEUE(bank[1,1]) APPEND_QUEUE(7,bank[1,1],left_buf,left_id,status)' if initialize_left else ''
+            left_edit = 'MODIFY_QUEUE(77,left_id,bank[1,1],left_buf,status)' if initialize_left else ''
+            queue_edit = left_edit + ' MODIFY_QUEUE(88,right_id,bank[2,1],right_buf,status)'
+            edit = 'bank[1,1].total=77 bank[2,2,1].amount=88' if path else queue_edit
+            body = path_body if path else queue_body.format(index='choice' if shape == 'queue-row'
+                                                             else 'row_number(),column_number()')
+            child = template.format(types=types, storage=storage, edit=edit, body=body, pauses=pauses,
+                                    width=3 if path else 4,
+                                    prepare=path_prepare if path else queue_prepare.format(left=left))
+            values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            return self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', child)],
+                                variables=values, files={})
+
+        for shape in ('queue-row', 'queue-cell', 'path-row'):
+            for supplied in (0, 1):
+                with self.subTest(shape=shape, supplied=supplied):
+                    report, result = run(shape, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    if shape == 'path-row':
+                        emitted, live_left, live_right = (part.split() for part in result['text_output'].split('|'))
+                        self.assertEqual(emitted, ['70', '71'] if supplied == 0 else ['80', '81', '42'])
+                        self.assertEqual((live_left, live_right), (['77', '71'], ['80', '81', '88']))
+                    else:
+                        expected = (7, 23) if supplied == 0 else (8, 9, 23)
+                        self.assertEqual(result['context']['files']['out']['hex'],
+                                         ''.join(value.to_bytes(4, 'little').hex() for value in expected))
+                        self.assertEqual(values['LEFT_BUF'][0], 77)
+                        self.assertEqual(values['RIGHT_BUF'][:2], [88, 9])
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * values['VISITS'])
+
+        for supplied, expected_status in ((0, 'failed'), (1, 'completed')):
+            report, result = run('queue-row', supplied, initialize_left=False)
+            self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+            self.assertEqual(result['status'], expected_status, result['error'])
+            if expected_status == 'failed':
+                self.assertEqual(result['programs']['CHILD']['values']['STREAM']['position'], 0)
+                self.assertEqual(result['programs']['CHILD']['values']['VISITS'], 0)
+            else:
+                self.assertEqual(result['context']['files']['out']['hex'], '080000000900000017000000')
+
     def test_queue_write_captures_entries_before_pausing_edits(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

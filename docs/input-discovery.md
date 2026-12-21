@@ -1662,6 +1662,11 @@ PATH `WRITE` uses the same bounded endpoint evaluation for the console
 and explicit FILEs. It keeps the original descriptor if a bound replaces
 the live PATH. Selected fields and detached PATH results keep their
 values through later format expressions, including pauses.
+Whole PATH and QUEUE_TYPE cells and rows selected by bounded bank
+subscripts also keep their evaluated indexes across pauses. After the
+selection completes, `WRITE` captures the PATH fields or queue entries
+before formats run. A reachable uninitialized queue leaves the transfer
+unresolved.
 
 Selector helpers can open, read, write, and close explicit memory-backed
 FILEs, including local and borrowed handles. Discovery uses bytes

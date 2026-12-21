@@ -10850,9 +10850,11 @@ class _Analyzer(TeachDiscovery):
                    or isinstance(field, _TaskReadField) and type(field.target) is rt.Reference for field in fields)
 
     @staticmethod
-    def task_read_selection_storage(location):
-        return (task_data_storage(location.root_spec)
-                or location.spec[0] == 'ARRAY' and (queue_task_storage(location.spec) or path_task_storage(location.spec)))
+    def task_collection_bank_storage(spec):
+        return spec[0] == 'ARRAY' and (queue_task_storage(spec) or path_task_storage(spec))
+
+    def task_read_selection_storage(self, location):
+        return task_data_storage(location.root_spec) or self.task_collection_bank_storage(location.spec)
 
     def resumable_task_operand(self, consumer, *, result_spec=None):
         result_kind = result_spec[0] if result_spec else None
@@ -10897,7 +10899,7 @@ class _Analyzer(TeachDiscovery):
             if isinstance(target, _TaskPathRead):
                 return path_bank
             if isinstance(target, _TaskCollectionWrite):
-                return path_bank and bool(target.bounds)
+                return consumer.path_generation is None and self.task_collection_bank_storage(location.spec)
             if isinstance(target, _TaskRead) and not self.task_read_selection_storage(location):
                 return False
             consumer = target
@@ -10921,7 +10923,7 @@ class _Analyzer(TeachDiscovery):
         elif isinstance(consumer, _TaskRead):
             return not needs_value_operand and self.resumable_task_read(consumer)
         elif isinstance(consumer, _TaskCollectionWrite):
-            return not needs_value_operand and bool(consumer.bounds) and consumer.schema[0] == 'PATH'
+            return not needs_value_operand and (path_task_storage(consumer.schema) or queue_task_storage(consumer.schema))
         else:
             return not needs_value_operand and isinstance(consumer, (_TaskPathRead, _TaskWrite))
         if not needs_value_operand:
@@ -13488,10 +13490,11 @@ class _Analyzer(TeachDiscovery):
         consumer = selection.consumer
         if isinstance(consumer, _TaskRead):
             return self.task_read_selection_storage(selection.location) and self.resumable_task_read(consumer)
-        if (isinstance(consumer, _TaskPathRead)
-                or isinstance(consumer, _TaskCollectionWrite) and consumer.bounds):
+        if isinstance(consumer, _TaskPathRead):
             spec = selection.location.spec
             return spec[0] == 'ARRAY' and path_task_storage(spec)
+        if isinstance(consumer, _TaskCollectionWrite):
+            return self.task_collection_bank_storage(selection.location.spec)
         if isinstance(consumer, _TaskFile):
             if consumer.key is None:
                 return selection.checked_file_receiver or consumer.result_cases is None
