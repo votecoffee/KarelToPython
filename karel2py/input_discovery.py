@@ -10826,7 +10826,7 @@ class _Analyzer(TeachDiscovery):
             if isinstance(block, (tuple, TaskLoopFrame, TaskUsingFrame, _TaskWrite, _TaskServiceCall, _TaskPathService)):
                 continue
             if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection,
-                                   _TaskFile, _TaskArguments, _TaskSelect))
+                                   _TaskFile, _TaskArguments, _TaskSelect, _TaskPathRead))
                     and self.resumable_task_operand(block)):
                 continue
             if isinstance(block, _TaskRead) and self.resumable_task_read(block):
@@ -10882,15 +10882,18 @@ class _Analyzer(TeachDiscovery):
             if needs_value_operand:
                 return False
             location, target = consumer.location, consumer.consumer
-            path_bank = (isinstance(target, (_TaskPathService, _TaskRead)) and location.spec[0] == 'ARRAY'
+            path_bank = (isinstance(target, (_TaskPathService, _TaskRead, _TaskPathRead)) and location.spec[0] == 'ARRAY'
                          and path_task_storage(location.spec) and consumer.path_generation is None)
-            if (not isinstance(target, (_TaskArguments, _TaskServiceCall, _TaskFile, _TaskPathService, _TaskRead))
+            if (not isinstance(target, (_TaskArguments, _TaskServiceCall, _TaskFile, _TaskPathService,
+                                        _TaskRead, _TaskPathRead))
                     or consumer.reading
                     or consumer.assignment is not None or location.path_slot is not None
                     or location.retains_path_record or path_task_storage(location.root_spec) and not path_bank):
                 return False
             if isinstance(target, _TaskArguments):
                 return file_task_storage(location.spec) and self.resumable_task_arguments(target)
+            if isinstance(target, _TaskPathRead):
+                return path_bank
             if isinstance(target, _TaskRead) and not self.task_read_selection_storage(location):
                 return False
             consumer = target
@@ -10914,7 +10917,7 @@ class _Analyzer(TeachDiscovery):
         elif isinstance(consumer, _TaskRead):
             return not needs_value_operand and self.resumable_task_read(consumer)
         else:
-            return not needs_value_operand and isinstance(consumer, _TaskWrite)
+            return not needs_value_operand and isinstance(consumer, (_TaskPathRead, _TaskWrite))
         if not needs_value_operand:
             return True
         if index >= len(signature):
@@ -13457,6 +13460,9 @@ class _Analyzer(TeachDiscovery):
         consumer = selection.consumer
         if isinstance(consumer, _TaskRead):
             return self.task_read_selection_storage(selection.location) and self.resumable_task_read(consumer)
+        if isinstance(consumer, _TaskPathRead):
+            spec = selection.location.spec
+            return spec[0] == 'ARRAY' and path_task_storage(spec)
         if isinstance(consumer, _TaskFile):
             if consumer.key is None:
                 return selection.checked_file_receiver or consumer.result_cases is None

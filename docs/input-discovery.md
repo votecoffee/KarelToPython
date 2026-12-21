@@ -1650,6 +1650,10 @@ row and its field count together while later `READ` formats run or pause.
 The decoded fields and cursor position follow that layout, including
 when different rows consume different numbers of values. A queue that
 changes after capture still prevents the transfer.
+For a ranged or dynamically indexed PATH `READ`, discovery retains the
+selected bank cell while the bounds run or pause. It selects records
+using that cell's live topology after the bounds finish and retains the
+selected records while the format expressions run.
 
 Selector helpers can open, read, write, and close explicit memory-backed
 FILEs, including local and borrowed handles. Discovery uses bytes

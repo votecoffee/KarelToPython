@@ -6334,6 +6334,98 @@ END CHILD
         ])
         self.assertEqual(values['TAIL'],23)
 
+    def test_file_read_keeps_selected_path_across_range_and_format_pauses(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        template = """PROGRAM CHILD
+TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     header_t=STRUCTURE total:INTEGER ENDSTRUCTURE
+VAR routes:ARRAY[2] OF PATH NODEDATA=node_t PATHHEADER=header_t
+    stream:FILE seed:node_t supplied,choice,tail,selected,visits,status,unused:INTEGER
+ROUTINE row_number:INTEGER VAR captured:INTEGER BEGIN
+  captured=choice
+  visits=visits+1
+  PAUSE
+  RETURN captured
+END row_number
+ROUTINE first_bound:INTEGER BEGIN
+  choice=2
+  {grow}
+  visits=visits+1
+  PAUSE
+  RETURN {first}
+END first_bound
+ROUTINE field_width:INTEGER BEGIN
+  {shrink}
+  visits=visits+1
+  PAUSE
+  RETURN 4
+END field_width
+BEGIN
+  visits=0
+  choice=(supplied AND 1)+1
+  routes[1].total=70
+  routes[2].total=80
+  seed.amount=7
+  APPEND_NODE(routes[1],seed,status)
+  seed.amount=8
+  APPEND_NODE(routes[2],seed,status)
+  OPEN FILE stream('RWB','out')
+  WRITE stream({payload})
+  SET_FILE_POS(stream,0,status)
+  READ stream(routes[{selector}]::field_width(),tail)
+  IF (routes[1].total=14) AND (routes[2].total=80) THEN
+    selected=1
+  ELSE
+    IF (routes[1].total=70) AND (routes[2].total=14) THEN selected=2 ELSE selected=unused ENDIF
+  ENDIF
+  IF (tail<>23) OR (BYTES_LEFT(stream)<>0) OR (visits<>{pauses}) THEN selected=unused ENDIF
+  CLOSE FILE stream
+END CHILD"""
+
+        def run(shape, supplied, *, grow_first=True):
+            header = shape == 'header'
+            captured = shape == 'captured-range'
+            pauses = 3 if captured else 2
+            handoffs = "\n  ".join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            first = 'APPEND_NODE(routes[1],seed,status)' if grow_first else ''
+            grow = first + ' APPEND_NODE(routes[2],seed,status)' if not header else ''
+            first = 'DELETE_NODE(routes[1],2,status)' if grow_first else ''
+            shrink = first + ' DELETE_NODE(routes[2],2,status)' if not header else ''
+            selector = 'row_number()' if captured else 'choice'
+            selector += ',first_bound()' if header else ',first_bound()..0'
+            child = template.format(grow=grow, shrink=shrink, first=0 if header else 2, selector=selector,
+                                    pauses=pauses, payload='14,23' if header else '19,17,14,23')
+            values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            return self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', child)],
+                                variables=values, files={})
+
+        for shape in ('captured-range', 'live-range', 'header'):
+            for supplied in (0, 1):
+                with self.subTest(shape=shape, supplied=supplied):
+                    report, result = run(shape, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((values['CHOICE'], values['SELECTED'], values['TAIL']), (2, supplied + 1, 23))
+                    amounts = [7, 8]
+                    if shape != 'header':
+                        amounts[supplied] = 17
+                    self.assertEqual([path['nodes'] for path in values['ROUTES']],
+                                     [[{'AMOUNT': amount}] for amount in amounts])
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * values['VISITS'])
+
+        for supplied, expected_status in ((0, 'failed'), (1, 'completed')):
+            report, result = run('live-range', supplied, grow_first=False)
+            self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+            self.assertEqual(result['status'], expected_status, result['error'])
+            if supplied == 1:
+                self.assertEqual(result['programs']['CHILD']['values']['SELECTED'], 2)
+            else:
+                self.assertEqual(result['programs']['CHILD']['values']['STREAM']['position'], 0)
+
     def test_path_bank_binary_file_read_keeps_selected_row_and_dynamic_header(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
