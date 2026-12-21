@@ -524,6 +524,11 @@ initial numeric register read still offers INTEGER and REAL as editable
 alternatives. With a configured bank, discovery follows source writes into
 `GET_REG` and `GET_STR_REG`, including the selected numeric receiver and
 string truncation. A known range failure updates only status.
+In checked child tasks, bounded subscripts can select register and port
+outputs, including fields in ordinary array records. Each reference stays
+bound while later selectors pause. `GET_VAR` uses the same selection for
+ordinary array destinations, entry IDs, and status cells. `SET_VAR` also
+captures a selected source value before the status selector runs.
 
 `GET_PORT_VAL`, `SET_PORT_VAL` and the simulation calls use the saved
 `ports.type_codes` mapping. Direct and indirect accesses share one address in

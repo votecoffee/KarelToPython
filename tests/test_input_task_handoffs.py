@@ -15,7 +15,8 @@ class TaskHandoffTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root=Path(folder.name)
 
-    def prepare(self, sources, *, replay=True, callers=None, predefined_files=None, files=None, variables=None):
+    def prepare(self, sources, *, replay=True, callers=None, predefined_files=None, files=None, variables=None,
+                service_context=None):
         case_folder=Path(mkdtemp(dir=self.root))
         paths=[]
         for name, source in sources:
@@ -24,7 +25,7 @@ class TaskHandoffTests(unittest.TestCase):
             path.write_bytes(result.python_source.encode('utf-8'))
             paths.append(path)
         document=case_folder/'linked.run.json'
-        context={'teach_programs':{
+        context={**(service_context or {}), 'teach_programs':{
             'programs':{'Shared':{'string_registers':{'1':'ready'}}},
             'callers':{'MAIN':'Shared', **(callers or {})},
         }}
@@ -5259,6 +5260,120 @@ END CHILD"""
                     run(case, supplied)
         with self.subTest(reference='out-of-range status'):
             run('append', 0, invalid_status=True)
+
+    def test_bank_and_named_variable_services_keep_bounded_references_through_pauses(self):
+        main = """PROGRAM MAIN VAR status,published:INTEGER BEGIN
+  published=63
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)
+  WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE result_t=STRUCTURE int_value:INTEGER real_value:REAL text_value:STRING[3]
+    is_real:BOOLEAN is_sim:BOOLEAN var_entry:INTEGER result_code:INTEGER ENDSTRUCTURE
+VAR rows:ARRAY[2] OF result_t supplied,first_slot,value_slot,status_slot,visits,status,unused:INTEGER
+ROUTINE pick_value:INTEGER VAR captured:INTEGER BEGIN
+  captured=first_slot
+  first_slot=99
+  visits=visits+1
+  PAUSE
+  RETURN captured
+END pick_value
+ROUTINE pick_status:INTEGER VAR captured:INTEGER BEGIN
+  captured=status_slot
+  value_slot=99
+  {before_status}
+  visits=visits+1
+  PAUSE
+  RETURN captured
+END pick_status
+BEGIN
+  first_slot=1+(supplied AND 1)
+  value_slot=1+(supplied AND 1)
+  status_slot={status_limit}-(supplied AND 1)
+  visits=0
+  rows[1].int_value=51 rows[2].int_value=52
+  rows[1].real_value=8.5 rows[2].real_value=9.5
+  rows[1].text_value='old' rows[2].text_value='end'
+  rows[1].is_real=TRUE rows[2].is_real=TRUE
+  rows[1].is_sim=FALSE rows[2].is_sim=FALSE
+  rows[1].var_entry=71 rows[2].var_entry=72
+  rows[1].result_code=91 rows[2].result_code=92
+  {setup}
+  {operation}
+  IF visits<>2 THEN WRITE(unused) ENDIF
+  IF (rows[1].result_code<>91) AND (rows[1].result_code<>{code}) THEN WRITE(unused) ENDIF
+  IF (rows[2].result_code<>92) AND (rows[2].result_code<>{code}) THEN WRITE(unused) ENDIF
+END CHILD"""
+        status_ref = 'rows[pick_status()].result_code'
+        numeric_get = ('GET_REG(1,rows[pick_value()].is_real,rows[value_slot].int_value,'
+                       'rows[value_slot].real_value,' + status_ref + ')')
+        entry_ref = 'rows[value_slot].var_entry'
+        value_ref = 'rows[pick_value()].int_value'
+        operations = {
+            'integer': ('SET_INT_REG(1,42,status)', numeric_get),
+            'real': ('SET_REAL_REG(1,2.25,status)', numeric_get),
+            'string': ("SET_STR_REG(1,'ALPHA',status)", f'GET_STR_REG(1,rows[pick_value()].text_value,{status_ref})'),
+            'range': ('', f'GET_STR_REG(2,rows[pick_value()].text_value,{status_ref})'),
+            'port': ('SET_PORT_VAL(20,1,TRUE,status)', f'GET_PORT_VAL(20,1,{value_ref},{status_ref})'),
+            'simulation': ('SET_PORT_SIM(10,1,TRUE,status)', f'GET_PORT_SIM(10,1,rows[pick_value()].is_sim,{status_ref})'),
+            'get-var': ('', f"GET_VAR({entry_ref},'MAIN','published',{value_ref},{status_ref})"),
+            'set-var': ('', f"SET_VAR({entry_ref},'MAIN','published',{value_ref},{status_ref})"),
+        }
+        service_context = {
+            'numeric': {'count': 1, 'values': {}},
+            'strings': {'count': 1, 'capacity': 8, 'values': {}},
+            'ports': {'counts': {'DIN': 1, 'DOUT': 1}, 'type_codes': {'10': 'DIN', '20': 'DOUT'}},
+        }
+
+        def run(case, supplied, *, invalid_status=False):
+            setup, operation = operations[case]
+            before_status = 'rows[1].int_value=888 rows[2].int_value=999' if case == 'set-var' else ''
+            code = 2 if case == 'range' else 0
+            source = child.format(setup=setup, operation=operation, before_status=before_status, code=code,
+                                  status_limit=3 if invalid_status else 2)
+            variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            report, result = self.prepare([('MAIN', main), ('CHILD', source)], variables=variables,
+                                          service_context=service_context)
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], 2)
+            expected = [dict(INT_VALUE=51, REAL_VALUE=8.5, TEXT_VALUE='old', IS_REAL=True, IS_SIM=False,
+                             VAR_ENTRY=71, RESULT_CODE=91),
+                        dict(INT_VALUE=52, REAL_VALUE=9.5, TEXT_VALUE='end', IS_REAL=True, IS_SIM=False,
+                             VAR_ENTRY=72, RESULT_CODE=92)]
+            published = 63
+            if invalid_status:
+                self.assertNotEqual(result['status'], 'completed')
+                self.assertIn('Array index 3', str(result['error']))
+            else:
+                self.assertEqual(result['status'], 'completed', result['error'])
+                expected[1 - supplied]['RESULT_CODE'] = code
+                updates = {
+                    'integer': {'INT_VALUE': 42, 'IS_REAL': False},
+                    'real': {'REAL_VALUE': 2.25},
+                    'string': {'TEXT_VALUE': 'ALP'},
+                    'range': {},
+                    'port': {'INT_VALUE': 1},
+                    'simulation': {'IS_SIM': True},
+                    'get-var': {'INT_VALUE': 63, 'VAR_ENTRY': 1},
+                    'set-var': {'VAR_ENTRY': 1},
+                }
+                if case == 'set-var':
+                    published = expected[supplied]['INT_VALUE']
+                    expected[0]['INT_VALUE'], expected[1]['INT_VALUE'] = 888, 999
+                expected[supplied].update(updates[case])
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation',
+                                              'task-wait', 'task-continuation'])
+            self.assertEqual(values['ROWS'], expected)
+            self.assertEqual(result['programs']['MAIN']['values']['PUBLISHED'], published)
+
+        for case in operations:
+            for supplied in (0, 1):
+                with self.subTest(case=case, supplied=supplied):
+                    run(case, supplied)
+        with self.subTest(reference='out-of-range status'):
+            run('integer', 0, invalid_status=True)
 
     def test_queue_copy_and_empty_get_preserve_unwritten_outputs(self):
         main="""PROGRAM MAIN

@@ -13592,10 +13592,13 @@ class _Analyzer(TeachDiscovery):
             passing, kind = consumer.signature[len(consumer.actuals)]
             if name in NAMED_FILE_SIGNATURES:
                 return kind == 'FILE' or passing in ('o', 'r')
-            if name in QUEUE_SIGNATURES:
-                spec = selection.location.spec
-                if spec[0] == 'ARRAY' and passing in ('o', 'r'):
-                    return queue_task_storage(spec) if kind == 'QUEUE_TYPE' else task_data_storage(spec)
+            spec = selection.location.spec
+            if spec[0] != 'ARRAY':
+                return False
+            if name in QUEUE_SIGNATURES and passing in ('o', 'r'):
+                return queue_task_storage(spec) if kind == 'QUEUE_TYPE' else task_data_storage(spec)
+            if name in NAMED_VARIABLE_CALLS or (consumer.bank_inputs is not None and passing == 'o'):
+                return task_data_storage(spec)
         if isinstance(consumer, _TaskArguments):
             routine = self.plan['routines'][consumer.call['value']]
             _, spec = routine['parameters'][len(consumer.actuals)]

@@ -69,6 +69,8 @@ Live PATH bank sources and destinations and integer status outputs in
 ordinary arrays share staged reference selection with FILE operands.
 Queue procedures use that selection for queue cells, backing and copy rows,
 and integer outputs that are resolved across child pauses.
+Register, port, and named variable transfers share that bounded selection
+for ordinary array references, including output fields and SET_VAR sources.
 GET_VAR and SET_VAR use checked operand capture in
 synchronous entry flow and linked FILE selector routines. Synchronized
 child slices exchange declared scalar slots and bounded ordinary records
