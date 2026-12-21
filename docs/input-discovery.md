@@ -1667,6 +1667,10 @@ subscripts also keep their evaluated indexes across pauses. After the
 selection completes, `WRITE` captures the PATH fields or queue entries
 before formats run. A reachable uninitialized queue leaves the transfer
 unresolved.
+`WRITE` also supports a bounded cell or row selection from a detached
+PATH or QUEUE_TYPE array returned by a routine. Discovery keeps the
+returned array while later subscripts run or pause, then captures fields
+or entries from the selected value.
 
 Selector helpers can open, read, write, and close explicit memory-backed
 FILEs, including local and borrowed handles. Discovery uses bytes

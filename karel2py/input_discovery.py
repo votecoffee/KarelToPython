@@ -7455,7 +7455,11 @@ class _Analyzer(TeachDiscovery):
                     return result
                 continue
             if isinstance(frame, _TaskResultSelection):
-                self.next_task_result_selection(blocks, child, scope, frame)
+                suspension = self.next_task_result_selection(
+                    blocks, child, scope, frame, rules=rules, stop_depth=stop_depth,
+                )
+                if suspension is not None:
+                    return suspension
                 continue
             if isinstance(frame, _TaskArrayLength):
                 self.next_task_array_length(blocks, child, scope, frame)
@@ -10851,7 +10855,7 @@ class _Analyzer(TeachDiscovery):
 
     @staticmethod
     def task_collection_bank_storage(spec):
-        return spec[0] == 'ARRAY' and (queue_task_storage(spec) or path_task_storage(spec))
+        return bool(spec) and spec[0] == 'ARRAY' and (queue_task_storage(spec) or path_task_storage(spec))
 
     def task_read_selection_storage(self, location):
         return task_data_storage(location.root_spec) or self.task_collection_bank_storage(location.spec)
@@ -10871,8 +10875,9 @@ class _Analyzer(TeachDiscovery):
             return (result_kind is None or result_kind in SCALARS) and self.resumable_task_arguments(consumer)
         if isinstance(consumer, _TaskResultSelection):
             target = consumer.consumer
-            if (consumer.node['kind'] != 'index'
-                    or not isinstance(target, _TaskServiceCall) or not target.captures_variable_source):
+            collection_target = (isinstance(target, _TaskCollectionWrite)
+                                 or isinstance(target, _TaskServiceCall) and target.captures_variable_source)
+            if consumer.node['kind'] != 'index' or not collection_target:
                 return False
             if not consumer.values:
                 return result_kind is None or result_kind == 'ARRAY' and (
@@ -11189,18 +11194,13 @@ class _Analyzer(TeachDiscovery):
         can_split = (bool(pending.bounds) and self.checked_child_segment and rules is not None
                      and self.resumable_task_path(blocks[:-1]))
         if can_split and pending.values and pending.values[-1].constant is UNKNOWN:
-            # This bound has already run. Its old value cannot refine live storage.
-            captured = replace(pending.values[-1], guard_index_source=None)
-            remaining = replace(pending, values=pending.values[:-1])
-            return self.run_task_path_bound_cases(
-                blocks, flow, rules, remaining, ((captured, flow, set(), {}),), stop_depth=stop_depth,
-            )
+            return self.run_task_captured_index_cases(blocks, flow, rules, pending, stop_depth=stop_depth)
         if len(pending.values) < len(pending.bounds):
             operand = pending.bounds[len(pending.values)]
             if can_split:
                 cases = self.checked_task_index_values(operand, flow)
                 if cases:
-                    return self.run_task_path_bound_cases(blocks, flow, rules, pending, cases, stop_depth=stop_depth)
+                    return self.run_task_index_value_cases(blocks, flow, rules, pending, cases, stop_depth=stop_depth)
             value = self.task_operand(operand, flow, scope, blocks, pending)
             if value is not None:
                 self.consume_task_value(blocks, flow, pending, value)
@@ -11214,14 +11214,22 @@ class _Analyzer(TeachDiscovery):
         blocks.pop()
         self.capture_task_read_leaves(blocks, records, flow)
 
-    def run_task_path_bound_cases(self, blocks, flow, rules, pending, values, *, stop_depth):
+    def run_task_captured_index_cases(self, blocks, flow, rules, pending, *, stop_depth):
+        # This operand has already run. Its old value cannot refine live storage.
+        captured = replace(pending.values[-1], guard_index_source=None)
+        prefix = replace(pending, values=pending.values[:-1])
+        return self.run_task_index_value_cases(
+            blocks, flow, rules, prefix, ((captured, flow, set(), {}),), stop_depth=stop_depth,
+        )
+
+    def run_task_index_value_cases(self, blocks, flow, rules, pending, values, *, stop_depth):
         cases = []
         for value, candidate, required, ranges in values:
-            for bound, branch, _ in self.task_guard_subscript_cases(value, candidate, ranges):
+            for index, branch, _ in self.task_guard_subscript_cases(value, candidate, ranges):
                 self.tick()
-                if type(bound) is not int or len(cases) == MAX_SERVICE_CASES:
+                if type(index) is not int or len(cases) == MAX_SERVICE_CASES:
                     raise _TaskOrderUnknown()
-                selected = replace(pending, values=(*pending.values, _Value(bound, spec=['INTEGER'])))
+                selected = replace(pending, values=(*pending.values, _Value(index, spec=['INTEGER'])))
                 cases.append(((selected,), branch.copy(), required))
         if not cases:
             raise _TaskOrderUnknown()
@@ -13824,14 +13832,25 @@ class _Analyzer(TeachDiscovery):
                 self.checked_task_path_layout(root, consumer, flow)
             blocks.append(_TaskForHeader(consumer, loc))
 
-    def next_task_result_selection(self, blocks, flow, scope, selection):
+    def next_task_result_selection(self, blocks, flow, scope, selection, *, rules, stop_depth):
         self.tick()
         node, values = selection.node, selection.values
         operands = node['args']
         index = len(values)
+        can_split = (self.checked_child_segment and rules is not None and values
+                     and isinstance(selection.consumer, _TaskCollectionWrite)
+                     and self.task_collection_bank_storage(values[0].spec)
+                     and self.resumable_task_operand(selection)
+                     and self.resumable_task_path(blocks[:-1]))
+        if can_split and index > 1 and values[-1].constant is UNKNOWN:
+            return self.run_task_captured_index_cases(blocks, flow, rules, selection, stop_depth=stop_depth)
         if not values:
             value = self.task_data_operand(operands[0], flow, scope, blocks, selection)
         elif index < len(operands):
+            if can_split:
+                cases = self.checked_task_index_values(operands[index], flow)
+                if cases:
+                    return self.run_task_index_value_cases(blocks, flow, rules, selection, cases, stop_depth=stop_depth)
             value = self.task_operand(operands[index], flow, scope, blocks, selection)
         else:
             value = values[0]
