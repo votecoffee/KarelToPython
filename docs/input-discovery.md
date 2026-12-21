@@ -1192,6 +1192,11 @@ after another pause. Assignments and `PATH_LEN` or `NODE_SIZE` queries
 can select a cell from a detached PATH array with bounded subscripts,
 including inside a checked loop. A returned PATH can carry shaped records
 whose scalar fields are filled later by a FILE read.
+A routine's returned PATH can also supply a header or node selected by a
+bounded, pausing subscript. This works for scalar reads, `UNINIT`, and
+writable references to the returned record. Discovery retains the PATH
+snapshot before running the subscript, including when the PATH came from a
+forwarded array cell. Header index zero requires the checked header layout.
 
 Checked memory FILE reads cover writable CONFIG fields, VECTOR components,
 JOINTPOS axes, XYZWPR and XYZWPREXT records, and complete POSITION records.

@@ -18241,6 +18241,127 @@ END CHILD"""
                 self.assertEqual((values['ANSWER'], values['VISITS']), (91, visits))
                 self.assertIn('UNUSED', {row['path'] for row in report['inputs']})
 
+    def test_bounded_path_record_selection_keeps_the_returned_snapshot(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE item_t=STRUCTURE amount:INTEGER probe:SHORT ENDSTRUCTURE
+     route_t=PATH NODEDATA=item_t {header_type}
+VAR routes:ARRAY[2] OF route_t seed:item_t
+    supplied,row_choice,node_choice,answer,visits,status,unused:INTEGER other:BOOLEAN
+ROUTINE make_route:route_t BEGIN
+  visits=visits+1
+  IF other THEN PAUSE RETURN routes[2] ENDIF
+  PAUSE
+  RETURN routes[1]
+END make_route
+ROUTINE make_bank:ARRAY OF route_t BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN routes
+END make_bank
+ROUTINE forward(route:route_t):route_t BEGIN
+  RETURN route
+END forward
+ROUTINE row_number:INTEGER VAR saved:INTEGER BEGIN
+  saved=row_choice
+  row_choice=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END row_number
+ROUTINE record_number:INTEGER VAR saved:INTEGER BEGIN
+  saved=node_choice
+  node_choice=99
+  routes[1,1].amount=99
+  routes[2,1].amount=98
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END record_number
+ROUTINE later:INTEGER BEGIN
+  routes[2,2].amount=909
+  visits=visits+1
+  PAUSE
+  RETURN 10
+END later
+ROUTINE edit(cell,extra,answer:INTEGER) BEGIN
+  cell=cell+extra
+  answer=cell
+END edit
+BEGIN
+  visits=0
+  answer=91
+  row_choice=(supplied AND 1)+{row_offset}
+  node_choice=(supplied AND 1)+{node_offset}
+  {headers}
+  seed.probe=4
+  seed.amount=37
+  APPEND_NODE(routes[1],seed,status)
+  seed.amount=38
+  APPEND_NODE(routes[1],seed,status)
+  seed.amount=47
+  APPEND_NODE(routes[2],seed,status)
+  seed.amount=48
+  APPEND_NODE(routes[2],seed,status)
+  {operation}
+  IF (answer<{minimum}) OR (answer>{maximum}) THEN WRITE(unused) ENDIF
+END CHILD"""
+        cases = {
+            'direct-read': ('answer=make_route()[record_number()].amount', 2, 1, (37, 48)),
+            'direct-ref': ('edit(make_route()[record_number()].amount,later(),answer)', 3, 0, (17, 57)),
+            'direct-uninit': ('IF UNINIT(make_route()[record_number()].probe) THEN answer=1 ELSE answer=0 ENDIF',
+                              2, 0, (1, 0)),
+            'flat-bank': ('edit(make_bank()[row_number(),record_number()].amount,later(),answer)', 4, 1, (47, 58)),
+            'chained-bank': ('edit((make_bank()[row_number()])[record_number()].amount,later(),answer)', 4, 1, (47, 58)),
+            'forwarded-bank': ('edit(forward((make_bank()[row_number()]))[record_number()].amount,later(),answer)',
+                               4, 1, (47, 58)),
+        }
+
+        def run(case, supplied, *, row_offset=1, node_offset=None, header=True):
+            operation, pauses, start, expected = cases[case]
+            headers = ("routes[1].amount=7\n  routes[1].probe=32767\n"
+                       "  routes[2].amount=8\n  routes[2].probe=32767") if header else ''
+            source = child.format(header_type='PATHHEADER=item_t' if header else '', headers=headers,
+                                  row_offset=row_offset, node_offset=start if node_offset is None else node_offset,
+                                  operation=operation, minimum=min(expected), maximum=max(expected))
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional')]
+            if case.startswith('direct-'):
+                variables.append(dict(program='CHILD', path='OTHER', type='BOOLEAN', value=bool(supplied)))
+                inputs.append(('variable', 'CHILD', 'OTHER', 'conditional'))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)],
+                                          variables=variables)
+            return report, result, pauses, expected[supplied], inputs
+
+        for case in cases:
+            for supplied in (0, 1):
+                with self.subTest(case=case, supplied=supplied):
+                    report, result, pauses, expected, inputs = run(case, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((values['ANSWER'], values['VISITS']), (expected, pauses))
+                    self.assertEqual([route['nodes'][0]['AMOUNT'] for route in values['ROUTES']], [99, 98])
+                    self.assertEqual(values['ROUTES'][0]['data']['AMOUNT'], 7)
+                    self.assert_inputs(report, inputs)
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied, offsets, message, visits in (
+            ('flat-bank', 1, {'row_offset': 2}, 'Array index 3', 3),
+            ('chained-bank', 1, {'node_offset': 2}, 'PATH node index out of range', 3),
+            ('direct-read', 0, {'node_offset': 0, 'header': False}, 'PATH node index out of range', 2),
+        ):
+            with self.subTest(case=case, offsets=offsets):
+                report, result, _, _, _ = run(case, supplied, **offsets)
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn(message, result['error']['message'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['ANSWER'], values['VISITS']), (91, visits))
+                self.assertIn('UNUSED', {row['path'] for row in report['inputs']})
+
     def test_returned_queue_and_bank_write_binary_after_pausing_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

@@ -96,6 +96,8 @@ and writable references to scalar and aggregate result cells while later
 arguments pause. Scalar references retain initialization and STRING capacity.
 Nested fields of returned records and PATH headers or nodes reuse these
 bounded selections for references, scalar reads, and `UNINIT`.
+Bounded subscripts can also select a record from a direct or forwarded PATH
+result while later operands pause.
 Matching detached queue layouts keep their entry IDs after the branches join.
 A child resuming from the
 same handoff can recover its branch's queue payloads while the caller still

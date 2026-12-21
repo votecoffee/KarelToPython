@@ -10916,9 +10916,9 @@ class _Analyzer(TeachDiscovery):
             if consumer.node['kind'] != 'index':
                 return False
             if not consumer.values:
-                return (result_kind is None or self.task_collection_bank_storage(result_spec)
+                return (result_kind is None or result_kind == 'PATH' or self.task_collection_bank_storage(result_spec)
                         or data_target and result_kind == 'ARRAY' and task_data_storage(result_spec))
-            # The returned array is already detached when its subscript runs.
+            # The returned storage is already detached when its subscript runs.
             value = consumer.values[0]
             if needs_value_operand:
                 return False
@@ -13887,7 +13887,7 @@ class _Analyzer(TeachDiscovery):
         operands = node['args']
         index = len(values)
         can_split = (self.checked_child_segment and rules is not None and values
-                     and values[0].spec and values[0].spec[0] == 'ARRAY'
+                     and values[0].spec and values[0].spec[0] in ('ARRAY', 'PATH')
                      and self.resumable_task_operand(selection)
                      and self.resumable_task_path(blocks[:-1]))
         if can_split and index > 1 and values[-1].constant is UNKNOWN:
@@ -14202,8 +14202,8 @@ class _Analyzer(TeachDiscovery):
         value = _merged_value(values, spec)
         return self.checked_task_path_value(spec, value) if path_task_storage(spec) else value
 
-    def task_detached_array_reference(self, operand, expected):
-        # A routine ARRAY result owns its storage. Its selected cell has no caller alias.
+    def task_detached_result_reference(self, operand, expected):
+        # Routine ARRAY and PATH results own their selected storage.
         if operand['kind'] not in ('field', 'index') or not file_selector_result(expected):
             return False
         receiver = operand['args'][0]
@@ -14213,7 +14213,7 @@ class _Analyzer(TeachDiscovery):
         if receiver['kind'] not in ('name', 'call') or not self.selects_routine_result(receiver):
             return False
         result = self.plan['routines'].get(receiver['value'], {}).get('result')
-        return bool(result and result[0] == 'ARRAY' and file_selector_result(result))
+        return bool(result and result[0] in ('ARRAY', 'PATH') and file_selector_result(result))
 
     def start_task_arguments(self, blocks, call, consumer):
         routine = self.plan['routines'][call['value']]
@@ -14225,7 +14225,7 @@ class _Analyzer(TeachDiscovery):
         detached_references = frozenset(
             index for index, ((_, spec), passing, operand) in enumerate(
                 zip(routine['parameters'], call['passing'], call['args']))
-            if passing == 'reference' and self.task_detached_array_reference(operand, spec)
+            if passing == 'reference' and self.task_detached_result_reference(operand, spec)
         )
         detached_value_interface = (
             (not scalar_interface or bool(detached_references)) and (result is None or file_selector_result(result))
