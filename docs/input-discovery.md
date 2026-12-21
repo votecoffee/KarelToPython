@@ -1654,6 +1654,10 @@ For a ranged or dynamically indexed PATH `READ`, discovery retains the
 selected bank cell while the bounds run or pause. It selects records
 using that cell's live topology after the bounds finish and retains the
 selected records while the format expressions run.
+The start and end can each have a bounded set of integer values.
+Read-only bounds can narrow the inputs used by later expressions.
+A bound returned by a routine that writes or pauses keeps its captured
+value even if the routine changed the source variable.
 
 Selector helpers can open, read, write, and close explicit memory-backed
 FILEs, including local and borrowed handles. Discovery uses bytes

@@ -650,7 +650,7 @@ class _TaskPathRead:
     operand: dict
     bounds: tuple[dict, ...]
     location: _Location | None = None
-    values: tuple[object, ...] = ()
+    values: tuple[_Value, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -7431,7 +7431,9 @@ class _Analyzer(TeachDiscovery):
                 self.next_task_read_item(blocks, child, scope, frame)
                 continue
             if isinstance(frame, _TaskPathRead):
-                self.next_task_path_read(blocks, child, scope, frame)
+                suspension = self.next_task_path_read(blocks, child, scope, frame, rules=rules, stop_depth=stop_depth)
+                if suspension is not None:
+                    return suspension
                 continue
             if isinstance(frame, _TaskPathService):
                 self.next_task_path_service(blocks, child, scope, frame)
@@ -11176,19 +11178,47 @@ class _Analyzer(TeachDiscovery):
         offsets = (*read.field_offsets, len(captured)) if read.plan.line_breaks else read.field_offsets
         blocks[-1] = replace(read, index=read.index + 1, leaves=(), formats=(), fields=captured, field_offsets=offsets)
 
-    def next_task_path_read(self, blocks, flow, scope, pending):
+    def next_task_path_read(self, blocks, flow, scope, pending, *, rules, stop_depth):
         self.tick()
+        can_split = (self.checked_child_segment and rules is not None
+                     and self.resumable_task_path(blocks[:-1]))
+        if can_split and pending.values and pending.values[-1].constant is UNKNOWN:
+            # This bound has already run. Its old value cannot refine live storage.
+            captured = replace(pending.values[-1], guard_index_source=None)
+            remaining = replace(pending, values=pending.values[:-1])
+            return self.run_task_path_bound_cases(
+                blocks, flow, rules, remaining, ((captured, flow, set(), {}),), stop_depth=stop_depth,
+            )
         if len(pending.values) < len(pending.bounds):
             operand = pending.bounds[len(pending.values)]
+            if can_split:
+                cases = self.checked_task_index_values(operand, flow)
+                if cases:
+                    return self.run_task_path_bound_cases(blocks, flow, rules, pending, cases, stop_depth=stop_depth)
             value = self.task_operand(operand, flow, scope, blocks, pending)
             if value is not None:
                 self.consume_task_value(blocks, flow, pending, value)
             return
         # READ captures the receiver reference first, then selects records
         # from its current descriptor after both bounds have run.
-        records = self.task_path_range_records(pending.location, pending.operand, pending.values, flow)
+        bounds = tuple(value.constant for value in pending.values)
+        records = self.task_path_range_records(pending.location, pending.operand, bounds, flow)
         blocks.pop()
         self.capture_task_read_leaves(blocks, records, flow)
+
+    def run_task_path_bound_cases(self, blocks, flow, rules, pending, values, *, stop_depth):
+        cases = []
+        for value, candidate, required, ranges in values:
+            for bound, branch, _ in self.task_guard_subscript_cases(value, candidate, ranges):
+                self.tick()
+                if type(bound) is not int or len(cases) == MAX_SERVICE_CASES:
+                    raise _TaskOrderUnknown()
+                selected = replace(pending, values=(*pending.values, _Value(bound, spec=['INTEGER'])))
+                cases.append(((selected,), branch.copy(), required))
+        if not cases:
+            raise _TaskOrderUnknown()
+        blocks.pop()
+        return self.run_task_selection_continuations(blocks, flow, rules, cases, stop_depth=stop_depth)
 
     def new_task_using_frame(self, node, *, owner=None):
         captures = node.get('using_captures')
@@ -13364,7 +13394,7 @@ class _Analyzer(TeachDiscovery):
                 operand = operands[len(selection.indices)]
                 value = None
                 if file_operand:
-                    cases = self.task_guard_file_index_values(operand, flow)
+                    cases = self.checked_task_index_values(operand, flow)
                     if cases:
                         if len(cases) == 1 and type(cases[0][0].constant) is int:
                             (value, branch, required, _), = cases
@@ -13477,7 +13507,7 @@ class _Analyzer(TeachDiscovery):
             return rt.file_storage_type(tuple_spec(spec))
         return False
 
-    def task_guard_file_index_values(self, operand, flow):
+    def checked_task_index_values(self, operand, flow):
         """Evaluate a read-only operand with the live numeric and address facts."""
         if not (flow.integer_bounds or flow.real_bounds or flow.scalar_choices):
             return ()
@@ -13581,6 +13611,9 @@ class _Analyzer(TeachDiscovery):
         # Keep the selected descriptor or output cell paired with its flow
         # before any remaining operands run.
         del blocks[-2:]
+        return self.run_task_selection_continuations(blocks, flow, rules, cases, stop_depth=stop_depth)
+
+    def run_task_selection_continuations(self, blocks, flow, rules, cases, *, stop_depth):
         if len(cases) == 1:
             return self.run_task_outcomes(blocks, flow, rules, None, cases)
         if stop_depth:
@@ -14304,7 +14337,9 @@ class _Analyzer(TeachDiscovery):
             if not isinstance(pending, _TaskFile) or pending.node is not consumer.node:
                 raise _TaskOrderUnknown()
             blocks[-1] = replace(pending, key=key)
-        elif isinstance(consumer, (_TaskPathRead, _TaskFile)):
+        elif isinstance(consumer, _TaskPathRead):
+            blocks[-1] = replace(consumer, values=(*consumer.values, value))
+        elif isinstance(consumer, _TaskFile):
             blocks[-1] = replace(consumer, values=(*consumer.values, value.constant))
         elif isinstance(consumer, _TaskRead):
             blocks[-1] = replace(consumer, formats=(*consumer.formats, value.constant))

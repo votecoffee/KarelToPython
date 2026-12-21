@@ -6426,6 +6426,117 @@ END CHILD"""
             else:
                 self.assertEqual(result['programs']['CHILD']['values']['STREAM']['position'], 0)
 
+    def test_path_read_keeps_bounded_ends_in_source_order(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        template = """PROGRAM CHILD
+TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     header_t=STRUCTURE total:INTEGER ENDSTRUCTURE
+VAR route:PATH NODEDATA=node_t PATHHEADER=header_t
+    seed:node_t stream:FILE
+    supplied,choice,tail,selected,unused,status,visits,cursor:INTEGER
+ROUTINE start_bound:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END start_bound
+ROUTINE end_bound:INTEGER BEGIN
+  APPEND_NODE(route,seed,status)
+  visits=visits+1
+  PAUSE
+  RETURN 0
+END end_bound
+ROUTINE width_value:INTEGER BEGIN
+  {edit}
+  choice=99
+  visits=visits+1
+  PAUSE
+  RETURN 4
+END width_value
+BEGIN
+  visits=0
+  choice=(supplied AND 1)+{offset}
+  route.total=70
+  seed.amount=7
+  APPEND_NODE(route,seed,status)
+  {second}
+  OPEN FILE stream('RWB','out')
+  WRITE stream(19,17,14,23)
+  SET_FILE_POS(stream,0,status)
+  READ stream(route[{index}]::width_value(),tail)
+  cursor=GET_FILE_POS(stream)
+  {check}
+  IF visits<>{pauses} THEN selected=unused ENDIF
+  CLOSE FILE stream
+END CHILD"""
+        captured_check = """IF (route.total=17) AND (route[1].amount=19) AND (tail=14) AND (cursor=12) THEN
+    selected=1
+  ELSE
+    IF (route.total=14) AND (route[1].amount=17) AND (tail=23) AND (cursor=16) THEN
+      selected=2
+    ELSE
+      selected=unused
+    ENDIF
+  ENDIF"""
+        ending_check = """IF (route.total<>19) OR (route[1].amount<>17) THEN selected=unused ENDIF
+  IF (route[2].amount=7) AND (tail=14) AND (cursor=12) THEN
+    selected=1
+  ELSE
+    IF (route[2].amount=14) AND (tail=23) AND (cursor=16) THEN selected=2 ELSE selected=unused ENDIF
+  ENDIF"""
+        correlated_check = """IF (route.total<>70) OR (tail<>14) OR (cursor<>12) THEN selected=unused ENDIF
+  IF (route[1].amount=19) AND (route[2].amount=17) THEN
+    selected=1
+  ELSE
+    IF (route[1].amount=17) AND (route[2].amount=19) THEN selected=2 ELSE selected=unused ENDIF
+  ENDIF"""
+        header_check = """IF (tail<>17) OR (cursor<>8) THEN selected=unused ENDIF
+  IF (route.total=19) AND (route[1].amount=7) THEN
+    selected=1
+  ELSE
+    IF (route.total=70) AND (route[1].amount=19) THEN selected=2 ELSE selected=unused ENDIF
+  ENDIF"""
+        cases = {
+            'captured': ('start_bound()..end_bound()', '', 'DELETE_NODE(route,2,status)', captured_check, 3, 1),
+            'ending': ('0..start_bound()', 'APPEND_NODE(route,seed,status)', '', ending_check, 2, 1),
+            'correlated': ('choice..3-choice', 'APPEND_NODE(route,seed,status)', '', correlated_check, 1, 1),
+            'header': ('choice', '', '', header_check, 1, 0),
+        }
+
+        def run(shape, supplied, *, offset=None):
+            index, second, edit, check, pauses, default = cases[shape]
+            handoffs = "\n  ".join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            child = template.format(index=index, second=second, edit=edit, check=check, pauses=pauses,
+                                    offset=default if offset is None else offset)
+            values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            return self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', child)],
+                                variables=values, files={})
+
+        for shape, (_, _, _, _, pauses, _) in cases.items():
+            for supplied in (0, 1):
+                with self.subTest(shape=shape, supplied=supplied):
+                    report, result = run(shape, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((values['SELECTED'], values['VISITS'], values['CHOICE']), (supplied + 1, pauses, 99))
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for supplied, expected in ((0, 'completed'), (1, 'failed')):
+            report, result = run('captured', supplied, offset=2)
+            self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+            self.assertEqual(result['status'], expected, result['error'])
+            values = result['programs']['CHILD']['values']
+            if expected == 'failed':
+                self.assertEqual(values['STREAM']['position'], 0)
+                self.assertEqual(values['VISITS'], 2)
+            else:
+                self.assertEqual(values['SELECTED'], 2)
+
     def test_path_bank_binary_file_read_keeps_selected_row_and_dynamic_header(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
