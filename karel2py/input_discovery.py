@@ -398,6 +398,7 @@ class _TaskArguments:
     checked_file_selection: bool = False
     scalar_interface: bool = False
     detached_value_interface: bool = False
+    detached_references: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -14177,6 +14178,19 @@ class _Analyzer(TeachDiscovery):
         value = _merged_value(values, spec)
         return self.checked_task_path_value(spec, value) if path_task_storage(spec) else value
 
+    def task_detached_array_reference(self, operand, expected):
+        # A routine ARRAY result owns its storage. Its selected cell has no caller alias.
+        if operand['kind'] != 'index' or expected[0] in SCALARS or not file_selector_result(expected):
+            return False
+        receiver = operand['args'][0]
+        while receiver['kind'] == 'group':
+            self.tick()
+            receiver = receiver['args'][0]
+        if receiver['kind'] not in ('name', 'call') or not self.selects_routine_result(receiver):
+            return False
+        result = self.plan['routines'].get(receiver['value'], {}).get('result')
+        return bool(result and result[0] == 'ARRAY' and file_selector_result(result))
+
     def start_task_arguments(self, blocks, call, consumer):
         routine = self.plan['routines'][call['value']]
         result = routine['result']
@@ -14184,14 +14198,21 @@ class _Analyzer(TeachDiscovery):
         # routine is running in another module.
         scalar_interface = ((result is None or result[0] in SCALARS)
                             and all(spec[0] in SCALARS for _, spec in routine['parameters']))
+        detached_references = frozenset(
+            index for index, ((_, spec), passing, operand) in enumerate(
+                zip(routine['parameters'], call['passing'], call['args']))
+            if passing == 'reference' and self.task_detached_array_reference(operand, spec)
+        )
         detached_value_interface = (
             not scalar_interface and (result is None or file_selector_result(result))
             and all(passing == 'value' and file_selector_result(spec)
-                    or passing == 'reference' and (spec[0] in SCALARS or file_task_storage(spec))
-                    for (_, spec), passing in zip(routine['parameters'], call['passing']))
+                    or passing == 'reference' and (
+                        spec[0] in SCALARS or file_task_storage(spec) or index in detached_references)
+                    for index, ((_, spec), passing) in enumerate(zip(routine['parameters'], call['passing'])))
         )
         blocks.append(_TaskArguments(call, consumer, scalar_interface=scalar_interface,
-                                     detached_value_interface=detached_value_interface))
+                                     detached_value_interface=detached_value_interface,
+                                     detached_references=detached_references))
 
     def next_task_argument(self, blocks, flow, scope, arguments):
         self.tick()
@@ -14215,6 +14236,9 @@ class _Analyzer(TeachDiscovery):
         if (str(index) in call.get('geometry_arguments', {})
                 and str(index) not in call.get('data_arguments', {})):
             raise _TaskOrderUnknown()
+        if index in arguments.detached_references:
+            blocks.append(_TaskResultSelection(operand, arguments))
+            return
         if (path_task_storage(expected) or queue_task_storage(expected)) and call['passing'][index] == 'value':
             self.start_task_collection_value(blocks, flow, scope, operand, arguments)
             return
@@ -14248,7 +14272,18 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         index = len(pending.actuals)
         _, spec = self.plan['routines'][call['value']]['parameters'][index]
-        if queue_task_storage(spec):
+        if index in pending.detached_references:
+            # The result's selected storage has no caller alias. Keep its exact
+            # schema and let frame entry check reference compatibility.
+            if isinstance(value, _Value):
+                if path_task_storage(value.spec):
+                    self.checked_task_path_value(value.spec, value)
+                else:
+                    self.checked_task_data_capture(value)
+            elif not isinstance(value, _TaskQueueValue):
+                raise _TaskOrderUnknown()
+            checked = value
+        elif queue_task_storage(spec):
             checked = self.checked_task_queue_value(spec, value)
         elif path_task_storage(spec):
             checked = self.checked_task_path_boundary(spec, value, call['args'][index], flow)
