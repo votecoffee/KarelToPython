@@ -18149,6 +18149,109 @@ END CHILD"""
         with self.subTest(reference='out-of-range status'):
             run('queue', 'GET_VAR', True, 0, bad='status')
 
+    def test_live_collection_queries_resume_bounded_selectors(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=node_t
+VAR routes:ARRAY[2] OF route_t empty_route:route_t queues:ARRAY[2] OF QUEUE_TYPE
+    grid:ARRAY[2,3,4] OF INTEGER
+    supplied,choice,axis_slot,answer,visits,cycle,status,after_query,unused:INTEGER
+    alternate,was_uninit:BOOLEAN
+ROUTINE pick_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  APPEND_NODE(routes[2],status)
+  INIT_QUEUE(queues[2])
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN saved ENDIF
+  PAUSE
+  RETURN saved
+END pick_bank
+ROUTINE later:INTEGER BEGIN
+  COPY_PATH(empty_route,0,0,routes[1],status)
+  COPY_PATH(empty_route,0,0,routes[2],status)
+  INIT_QUEUE(queues[1])
+  INIT_QUEUE(queues[2])
+  visits=visits+1
+  PAUSE
+  RETURN 10
+END later
+ROUTINE axis_for:INTEGER VAR saved:INTEGER BEGIN
+  saved=axis_slot
+  axis_slot=99
+  choice=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END axis_for
+BEGIN
+  APPEND_NODE(routes[1],status)
+  APPEND_NODE(routes[2],status) APPEND_NODE(routes[2],status)
+  choice=(supplied AND 1)+{offset}
+  axis_slot=2-(supplied AND 1)
+  answer=91 visits=0
+  FOR cycle=1 TO 1 DO
+    {operation}
+  ENDFOR
+  IF (visits={pauses}) AND ((answer={first}) OR (answer={second})) THEN
+    WRITE(after_query)
+  ELSE
+    WRITE(unused)
+  ENDIF
+END CHILD"""
+        cases = {
+            'path-length': ('answer=PATH_LEN(routes[pick_bank()])+later()', (11, 13)),
+            'node-size': ('answer=NODE_SIZE(routes[pick_bank()])+later()', (14, 14)),
+            'node-size-direct': ('answer=NODE_SIZE(routes[choice])+later()', (14, 14)),
+            'queue-uninit': ('was_uninit=UNINIT(queues[pick_bank()]) answer=later()\n'
+                             '    IF was_uninit THEN answer=answer+1 ENDIF', (11, 10)),
+            'array-length': ('answer=ARRAY_LEN(grid[pick_bank()],axis_for())', (4, 3)),
+        }
+
+        def run(case, supplied, *, invalid=False):
+            operation, expected = cases[case]
+            direct = case == 'node-size-direct'
+            pauses = 1 if direct or invalid else 2
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            source = child.format(offset=2 if invalid else 1, operation=operation, pauses=pauses,
+                                  first=expected[0], second=expected[1])
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=bool(supplied)),
+                dict(program='CHILD', path='AFTER_QUERY', type='INTEGER', value=73),
+            ])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], pauses)
+            if invalid:
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('Array index 3', result['error']['message'])
+                self.assertEqual(values['ANSWER'], 91)
+                self.assertEqual(len(values['ROUTES'][1]['nodes']), 3)
+                return
+            self.assertEqual(result['status'], 'completed', result['error'])
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual(values['ANSWER'], expected[supplied])
+            if case == 'queue-uninit':
+                self.assertEqual(values['WAS_UNINIT'], not supplied)
+                self.assertTrue(all(queue['initialized'] for queue in values['QUEUES']))
+            inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                      ('variable', 'CHILD', 'AFTER_QUERY', 'conditional')]
+            if not direct:
+                inputs.append(('variable', 'CHILD', 'ALTERNATE', 'conditional'))
+            self.assert_inputs(report, inputs)
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case in ('path-length', 'queue-uninit', 'array-length'):
+            with self.subTest(case=case, reference='out of range'):
+                run(case, 1, invalid=True)
+
     def test_queries_and_assignments_keep_bounded_selections_of_returned_collection_banks(self):
         path_types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
                       "     head_t=STRUCTURE total:INTEGER ENDSTRUCTURE\n"

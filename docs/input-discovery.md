@@ -1835,6 +1835,12 @@ conversion. Discovery captures the seed before evaluating the status
 reference and conversion flag. `PATH_LEN` keeps node counts separate by
 branch and preserves saved path bindings. `NODE_SIZE` uses the declared
 node layout. Neither query reads node fields when applied to storage.
+In checked child tasks, `PATH_LEN`, `NODE_SIZE`, and queue `UNINIT` use
+the live cell selected after its bounded indexes finish. Their results
+stay available to the enclosing expression across later pauses.
+`ARRAY_LEN` follows bounded selections of live ARRAY prefixes and evaluates
+the dimension argument afterward. Discovery reads the shape without
+requesting element values.
 A selector can also copy a whole path or a forward or reversed range
 with `COPY_PATH`. Compatible record conversions are checked when they
 can run without a robot model. Rejected bounds leave the destination

@@ -505,6 +505,11 @@ class _TaskSelection:
         consumer = self.consumer.consumer if isinstance(self.consumer, _TaskCollectionValue) else self.consumer
         return isinstance(consumer, (_TaskPathAssignment, _TaskQueueAssignment))
 
+    @property
+    def bounded_frame_count(self):
+        standalone = self.is_collection_assignment or isinstance(self.consumer, (_TaskPathQuery, _TaskQueueUninit))
+        return 1 if standalone else 2
+
 
 @dataclass(frozen=True)
 class _TaskResultSelection:
@@ -10949,9 +10954,17 @@ class _Analyzer(TeachDiscovery):
             if needs_value_operand:
                 return False
             location, target = consumer.location, consumer.consumer
+            whole_storage = (consumer.path_generation is None and location.path_slot is None
+                             and not location.retains_path_record)
             if consumer.is_collection_assignment:
-                return (not consumer.reading and consumer.path_generation is None and location.path_slot is None
-                        and not location.retains_path_record and self.task_collection_bank_storage(location.spec))
+                return not consumer.reading and whole_storage and self.task_collection_bank_storage(location.spec)
+            if isinstance(target, (_TaskPathQuery, _TaskQueueUninit)):
+                return (not consumer.reading and whole_storage and self.task_collection_bank_storage(location.spec)
+                        and self.resumable_scalar_result(target.consumer))
+            if isinstance(target, _TaskArrayLength):
+                return (consumer.reading and whole_storage and location.spec[0] == 'ARRAY'
+                        and (task_data_storage(location.spec) or task_resource_storage(location.spec))
+                        and self.resumable_task_operand(target))
             if isinstance(target, _TaskCollectionValue) and isinstance(target.consumer, _TaskArguments):
                 target = target.consumer
             named_collection = isinstance(target, _TaskServiceCall) and target.transfers_variable_storage
@@ -13474,7 +13487,7 @@ class _Analyzer(TeachDiscovery):
                 selection = replace(selection, path_generation=generation)
                 blocks[-1] = selection
             bounded_operand = self.checked_child_segment and self.task_bounded_reference_operand(selection)
-            frame_count = 1 if selection.is_collection_assignment else 2
+            frame_count = selection.bounded_frame_count
             first_frame = len(blocks) - frame_count
             split_selection = (bounded_operand and rules is not None and first_frame >= stop_depth
                                and (not tail or location.spec[0] == 'ARRAY' and task_data_storage(location.spec)))
@@ -13595,9 +13608,11 @@ class _Analyzer(TeachDiscovery):
                              path_generation=None, read_record_field=record_field)
 
     def task_bounded_reference_operand(self, selection):
+        consumer = selection.consumer
+        if isinstance(consumer, (_TaskPathQuery, _TaskQueueUninit, _TaskArrayLength)):
+            return self.resumable_task_operand(selection)
         if selection.reading:
             return False
-        consumer = selection.consumer
         if isinstance(consumer, _TaskRead):
             return self.task_read_selection_storage(selection.location) and self.resumable_task_read(consumer)
         if isinstance(consumer, _TaskPathRead):
@@ -13724,7 +13739,7 @@ class _Analyzer(TeachDiscovery):
 
     def run_task_reference_selection_cases(self, blocks, flow, rules, selection, node, paths, rank, prefix, *, stop_depth=0):
         cases = []
-        frame_count = 1 if selection.is_collection_assignment else 2
+        frame_count = selection.bounded_frame_count
         pending = blocks[-2] if frame_count == 2 else None
         selection, pending = self.stage_task_reference_selection(selection, pending)
         complete = rank == len(node['args']) - 1
@@ -13736,8 +13751,7 @@ class _Analyzer(TeachDiscovery):
             if complete:
                 bound = replace(selection, location=cell, selectors=tail, indices=())
                 if tail or pending is None:
-                    # Keep the selected cell for later selectors, or for an assignment
-                    # that needs the enclosing frames to check retained aliases.
+                    # Later selectors and standalone captures finish in the enclosing continuation.
                     captured.append(bound)
                 else:
                     self.finish_task_selection(captured, branch, bound)
