@@ -65,6 +65,8 @@ can also resume from branch pauses. COPY_PATH and node edits use one
 checked capture path for PATH operands, bounds, seeds, status references,
 and conversion flags. They follow bounded indices and ranges across pauses
 and keep PATH sources or node seeds selected from detached results.
+Live PATH bank sources and destinations and integer status outputs in
+ordinary arrays share staged reference selection with FILE operands.
 GET_VAR and SET_VAR use checked operand capture in
 synchronous entry flow and linked FILE selector routines. Synchronized
 child slices exchange declared scalar slots and bounded ordinary records

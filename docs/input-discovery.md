@@ -2214,6 +2214,12 @@ selected from a returned array for copying, or a detached node for
 `INSERT_NODE` or `APPEND_NODE`. Each feasible index or range keeps its
 captured operands through the status selector, including when an
 out-of-range candidate returns status 2.
+The same reference selection used by checked FILE operands resolves bounded
+cells in a live PATH source or destination bank and bounded integer status
+cells in ordinary arrays, including array record fields. Each reference is
+captured before later operands run. For example, a pausing status selector
+can change the destination index variable while the edit still targets the
+previously selected PATH cell.
 An exact NODEDATA seed carries its known field values into the new record.
 A compatible context-free conversion with explicit TRUE tracks known
 converted values as well as initialized fields. A known missing seed fails at

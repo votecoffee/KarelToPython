@@ -13447,43 +13447,43 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 selection = replace(selection, path_generation=generation)
                 blocks[-1] = selection
-            file_operand = self.checked_child_segment and self.task_file_selection_operand(selection)
-            file_split = (file_operand and rules is not None and len(blocks) - 2 >= stop_depth
-                          and (not tail or location.spec[0] == 'ARRAY' and task_data_storage(location.spec)))
-            if (file_split and any(value.constant is UNKNOWN for value in selection.indices)
+            bounded_operand = self.checked_child_segment and self.task_bounded_reference_operand(selection)
+            split_selection = (bounded_operand and rules is not None and len(blocks) - 2 >= stop_depth
+                               and (not tail or location.spec[0] == 'ARRAY' and task_data_storage(location.spec)))
+            if (split_selection and any(value.constant is UNKNOWN for value in selection.indices)
                     and self.resumable_task_path(blocks[:-2])):
-                plan = self.checked_task_file_indices(blocks, selection, operands) if not stop_depth else None
+                plan = self.checked_task_reference_indices(blocks, selection, operands) if not stop_depth else None
                 if plan is not None:
                     checked, captured = plan
-                    return self.run_task_file_selection_paths(
+                    return self.run_task_reference_selection_paths(
                         blocks, flow, rules, selection, node, checked, captured,
                     )
                 prefix = selection.indices[:-1]
                 value = selection.indices[-1]
                 if (value.constant is UNKNOWN and integer_value_bounds(value) is not None
                         and all(type(index.constant) is int for index in prefix)
-                        and self.resumable_task_operand(self.stage_task_file_selection(selection, blocks[-2]))):
+                        and self.resumable_task_operand(self.stage_task_reference_selection(selection, blocks[-2]))):
                     # A helper may have written or paused before returning this
                     # value. Its captured range does not refine current storage.
                     captured = replace(value, guard_index_source=None)
-                    return self.run_task_file_index_value_paths(
+                    return self.run_task_reference_index_value_paths(
                         blocks, flow, rules, selection, node, ((captured, flow.copy(), set(), {}),),
                         prefix=prefix, stop_depth=stop_depth,
                     )
             if len(selection.indices) < len(operands):
                 operand = operands[len(selection.indices)]
                 value = None
-                if file_operand:
+                if bounded_operand:
                     cases = self.checked_task_index_values(operand, flow)
                     if cases:
                         if len(cases) == 1 and type(cases[0][0].constant) is int:
                             (value, branch, required, _), = cases
                             self.require_task_branch_inputs(required)
                             flow.take(branch)
-                        elif (file_split
+                        elif (split_selection
                               and all(type(index.constant) is int for index in selection.indices)
                               and self.resumable_task_path(blocks[:-2])):
-                            return self.run_task_file_index_value_paths(
+                            return self.run_task_reference_index_value_paths(
                                 blocks, flow, rules, selection, node, cases,
                                 prefix=selection.indices, stop_depth=stop_depth,
                             )
@@ -13564,7 +13564,7 @@ class _Analyzer(TeachDiscovery):
         blocks[-1] = replace(selection, location=location, selectors=tuple(tail), indices=(),
                              path_generation=None, read_record_field=record_field)
 
-    def task_file_selection_operand(self, selection):
+    def task_bounded_reference_operand(self, selection):
         if selection.reading:
             return False
         consumer = selection.consumer
@@ -13573,6 +13573,12 @@ class _Analyzer(TeachDiscovery):
         if isinstance(consumer, _TaskPathRead):
             spec = selection.location.spec
             return spec[0] == 'ARRAY' and path_task_storage(spec)
+        if isinstance(consumer, _TaskPathService):
+            passing, kind = consumer.signature[len(consumer.values)]
+            spec = selection.location.spec
+            if kind == 'PATH':
+                return spec[0] == 'ARRAY' and path_task_storage(spec)
+            return (passing, kind) == ('o', 'INTEGER') and spec[0] == 'ARRAY' and task_data_storage(spec)
         if isinstance(consumer, _TaskCollectionWrite):
             return self.task_collection_bank_storage(selection.location.spec)
         if isinstance(consumer, _TaskFile):
@@ -13612,7 +13618,7 @@ class _Analyzer(TeachDiscovery):
             return ()
         return cases
 
-    def checked_task_file_indices(self, blocks, selection, operands):
+    def checked_task_reference_indices(self, blocks, selection, operands):
         count = len(selection.indices)
         complete = count == len(operands)
         prefix = selection.indices[:-1]
@@ -13622,7 +13628,7 @@ class _Analyzer(TeachDiscovery):
                 and (not receiver or consumer.result_cases is None)
                 and all(value.constant is not UNKNOWN for value in prefix)):
             if not complete:
-                staged = self.stage_task_file_selection(selection, blocks[-2])
+                staged = self.stage_task_reference_selection(selection, blocks[-2])
                 if not self.resumable_task_path((staged.consumer, staged)):
                     return None
             # Recheck only the index that just ran. Later indexes can change
@@ -13637,19 +13643,19 @@ class _Analyzer(TeachDiscovery):
         return None
 
     @staticmethod
-    def stage_task_file_selection(selection, pending):
+    def stage_task_reference_selection(selection, pending):
         if isinstance(pending, _TaskArguments):
             pending = replace(pending, checked_file_selection=True)
         return replace(selection, consumer=pending)
 
-    def run_task_file_selection_paths(self, blocks, flow, rules, selection, node, checked, prefix):
+    def run_task_reference_selection_paths(self, blocks, flow, rules, selection, node, checked, prefix):
         rank = len(selection.indices)
         paths = self.task_guard_array_paths(
             selection.location, node, flow, set(), checked=checked, captured=prefix, rank=rank,
         )
-        return self.run_task_file_selection_cases(blocks, flow, rules, selection, node, paths, rank, prefix)
+        return self.run_task_reference_selection_cases(blocks, flow, rules, selection, node, paths, rank, prefix)
 
-    def run_task_file_index_value_paths(self, blocks, flow, rules, selection, node, cases, *, prefix, stop_depth):
+    def run_task_reference_index_value_paths(self, blocks, flow, rules, selection, node, cases, *, prefix, stop_depth):
         rank = len(prefix) + 1
         root = selection.location
         shape = self.array_selection_shape(root, rank, allow_aggregate=True)
@@ -13660,13 +13666,13 @@ class _Analyzer(TeachDiscovery):
             for value, candidate, required, ranges in cases
             for cell, branch, _ in self.task_guard_index_choices(root, shape, (*prefix, value), node, candidate, ranges)
         )
-        return self.run_task_file_selection_cases(
+        return self.run_task_reference_selection_cases(
             blocks, flow, rules, selection, node, paths, rank, prefix, stop_depth=stop_depth,
         )
 
-    def run_task_file_selection_cases(self, blocks, flow, rules, selection, node, paths, rank, prefix, *, stop_depth=0):
+    def run_task_reference_selection_cases(self, blocks, flow, rules, selection, node, paths, rank, prefix, *, stop_depth=0):
         cases = []
-        selection = self.stage_task_file_selection(selection, blocks[-2])
+        selection = self.stage_task_reference_selection(selection, blocks[-2])
         pending = selection.consumer
         complete = rank == len(node['args']) - 1
         tail = selection.selectors[1:]

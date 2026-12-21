@@ -18639,6 +18639,129 @@ END CHILD"""
             with self.subTest(case=case, index='out of range'):
                 self.assertEqual(run(case, 1, offset=2), (92, [5], 2))
 
+    def test_path_services_keep_bounded_source_destination_and_status_references(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE item_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=item_t PATHHEADER=item_t
+     code_t=STRUCTURE result_code:INTEGER ENDSTRUCTURE
+VAR sources,targets:ARRAY[2] OF route_t replacement:route_t seed:item_t codes:ARRAY[2] OF code_t
+    supplied,source_slot,target_slot,status_slot,status,visits,unused:INTEGER
+ROUTINE pick_source:INTEGER VAR saved:INTEGER BEGIN
+  saved=source_slot
+  source_slot=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END pick_source
+ROUTINE pick_target:INTEGER VAR saved:INTEGER BEGIN
+  saved=target_slot
+  target_slot=99
+  COPY_PATH(replacement,0,0,sources[2],status)
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END pick_target
+ROUTINE pick_status:INTEGER VAR saved:INTEGER BEGIN
+  saved=status_slot
+  status_slot=99
+  target_slot=99
+  seed.amount=811
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END pick_status
+BEGIN
+  visits=0
+  source_slot=(supplied AND 1)+1
+  target_slot=(supplied AND 1)+{target_offset}
+  status_slot={status_limit}-(supplied AND 1)
+  codes[1].result_code=91
+  codes[2].result_code=92
+  sources[1].amount=7
+  sources[2].amount=8
+  targets[1].amount=1
+  targets[2].amount=2
+  replacement.amount=98
+  seed.amount=17
+  APPEND_NODE(sources[1],seed,status)
+  seed.amount=41
+  APPEND_NODE(sources[2],seed,status)
+  seed.amount=88
+  APPEND_NODE(replacement,seed,status)
+  seed.amount=5
+  APPEND_NODE(targets[1],seed,status)
+  seed.amount=6
+  APPEND_NODE(targets[2],seed,status)
+  seed.amount=7
+  APPEND_NODE(targets[2],seed,status)
+  seed.amount=81
+  {operation}
+  IF (codes[1].result_code<>91) AND (codes[1].result_code<>0) AND (codes[1].result_code<>2) THEN
+    WRITE(unused)
+  ENDIF
+  IF (codes[2].result_code<>92) AND (codes[2].result_code<>0) AND (codes[2].result_code<>2) THEN
+    WRITE(unused)
+  ENDIF
+  IF visits<>{pauses} THEN WRITE(unused) ENDIF
+END CHILD"""
+        cases = {
+            'copy': ('COPY_PATH(sources[pick_source()],0,0,targets[pick_target()],codes[pick_status()].result_code)', 3),
+            'insert': ('INSERT_NODE(targets[pick_target()],1,seed,codes[pick_status()].result_code)', 2),
+            'delete': ('DELETE_NODE(targets[pick_target()],2,codes[pick_status()].result_code)', 2),
+            'append': ('visits=1 PAUSE APPEND_NODE(targets[target_slot],seed,codes[status_slot].result_code)', 1),
+        }
+        initial = [(1, [5]), (2, [6, 7])]
+        expected = {
+            'copy': [(7, [17]), (8, [41])],
+            'insert': [(1, [81, 5]), (2, [81, 6, 7])],
+            'delete': [(1, [5]), (2, [6])],
+            'append': [(1, [5, 81]), (2, [6, 7, 81])],
+        }
+
+        def describe(path):
+            return path['data']['AMOUNT'], [node['AMOUNT'] for node in path['nodes']]
+
+        def run(case, supplied, *, target_offset=1, status_limit=2, error=None):
+            operation, pauses = cases[case]
+            if error:
+                pauses = 2
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            source = child.format(target_offset=target_offset, status_limit=status_limit,
+                                  pauses=pauses, operation=operation)
+            variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)],
+                                          variables=variables)
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], pauses)
+            self.assertEqual(describe(values['SOURCES'][1]), (8, [41]) if case == 'append' else (98, [88]))
+            self.assertEqual(values['SEED']['AMOUNT'], 81 if case == 'append' or target_offset == 2 else 811)
+            targets = initial.copy()
+            codes = [91, 92]
+            if error:
+                self.assertNotEqual(result['status'], 'completed')
+                self.assertIn(error, str(result['error']))
+            else:
+                self.assertEqual(result['status'], 'completed', result['error'])
+                targets[supplied] = expected[case][supplied]
+                codes[1 - supplied] = 2 if case == 'delete' and supplied == 0 else 0
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+            self.assertEqual([describe(path) for path in values['TARGETS']], targets)
+            self.assertEqual([code['RESULT_CODE'] for code in values['CODES']], codes)
+
+        for case in cases:
+            for supplied in (0, 1):
+                with self.subTest(case=case, supplied=supplied):
+                    run(case, supplied)
+        with self.subTest(reference='out-of-range destination'):
+            run('copy', 1, target_offset=2, error='Array index 3')
+        with self.subTest(reference='out-of-range status'):
+            run('insert', 0, status_limit=3, error='Array index 3')
+
     def test_returned_queue_and_bank_write_binary_after_pausing_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
