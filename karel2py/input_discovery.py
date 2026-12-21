@@ -11049,6 +11049,10 @@ class _Analyzer(TeachDiscovery):
             passing = consumer.call['passing']
             return (consumer.scalar_interface and index < len(passing) and passing[index] == 'value'
                     and self.resumable_task_arguments(consumer))
+        if isinstance(consumer, _TaskSelection) and consumer.selectors:
+            node = consumer.selectors[0]
+            return (node['kind'] == 'index' and len(consumer.indices) < len(node['args']) - 1
+                    and self.resumable_task_operand(consumer))
         if isinstance(consumer, _TaskSelect):
             # Keep the captured selector and previous matches while later
             # labels run. This path does not need to refine live storage.

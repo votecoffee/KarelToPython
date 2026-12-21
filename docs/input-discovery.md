@@ -1841,6 +1841,9 @@ stay available to the enclosing expression across later pauses.
 `ARRAY_LEN` follows bounded selections of live ARRAY prefixes and evaluates
 the dimension argument afterward. Discovery reads the shape without
 requesting element values.
+A `PATH_LEN` or `ARRAY_LEN` result can also supply an index into another
+bank. The enclosing selection retains that result while later indexes
+pause or change the collection queried by the earlier index.
 A selector can also copy a whole path or a forward or reversed range
 with `COPY_PATH`. Compatible record conversions are checked when they
 can run without a robot model. Rejected bounds leave the destination

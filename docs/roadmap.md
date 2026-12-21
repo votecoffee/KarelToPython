@@ -103,6 +103,8 @@ UNINIT queries share this checked selection. ARRAY_LEN follows bounded
 prefixes of returned arrays and bounded dimension expressions across pauses.
 PATH_LEN, NODE_SIZE, and queue UNINIT also follow bounded live bank cells,
 and ARRAY_LEN does the same for live prefixes without reading their elements.
+PATH_LEN and ARRAY_LEN results can select FILE, queue, and PATH bank cells
+while later indexes pause.
 Routine calls can use those bounded selections for private value arguments
 and writable references to scalar and aggregate result cells while later
 arguments pause. Scalar references retain initialization and STRING capacity.

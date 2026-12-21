@@ -18252,6 +18252,125 @@ END CHILD"""
             with self.subTest(case=case, reference='out of range'):
                 run(case, 1, invalid=True)
 
+    def test_collection_queries_feed_later_pausing_bank_selectors(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     head_t=STRUCTURE total:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=node_t PATHHEADER=head_t
+VAR routes:ARRAY[2] OF route_t empty_route,donor:route_t seed:node_t targets:ARRAY[2,2] OF route_t
+    streams:ARRAY[2,2] OF FILE queues:ARRAY[2,2] OF QUEUE_TYPE scratch:ARRAY[2] OF INTEGER
+    grid:ARRAY[2,3,4] OF INTEGER
+    supplied,choice,axis_slot,answer,visits,status,entry,after_query,unused:INTEGER alternate:BOOLEAN
+ROUTINE make_queue(payload:INTEGER):QUEUE_TYPE VAR q:QUEUE_TYPE buffer:ARRAY[2] OF INTEGER seq,code:INTEGER BEGIN
+  INIT_QUEUE(q)
+  APPEND_QUEUE(payload,q,buffer,seq,code)
+  RETURN q
+END make_queue
+ROUTINE pick_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  APPEND_NODE(routes[1],status)
+  APPEND_NODE(routes[2],status)
+  {extra_node}
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN saved ENDIF
+  PAUSE
+  RETURN saved
+END pick_bank
+ROUTINE axis_for:INTEGER VAR saved:INTEGER BEGIN
+  saved=axis_slot
+  axis_slot=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END axis_for
+ROUTINE column_for:INTEGER BEGIN
+  COPY_PATH(empty_route,0,0,routes[1],status)
+  COPY_PATH(empty_route,0,0,routes[2],status)
+  donor.total=99
+  donor[1].amount=98
+  axis_slot=1
+  visits=visits+1
+  PAUSE
+  RETURN 2
+END column_for
+BEGIN
+  choice=(supplied AND 1)+{offset}
+  axis_slot=(supplied AND 1)+1
+  answer=91 visits=0
+  APPEND_NODE(routes[2],status)
+  empty_route.total=0
+  donor.total=51 seed.amount=58 APPEND_NODE(donor,seed,status)
+  {operation}
+  IF (visits={pauses}) AND ((answer={first}) OR (answer={second})) THEN
+    WRITE(after_query)
+  ELSE
+    WRITE(unused)
+  ENDIF
+END CHILD"""
+        file_setup = "OPEN FILE streams[1,2]('RB','first')\n  OPEN FILE streams[2,2]('RB','second')\n  "
+        close_files = '\n  CLOSE FILE streams[1,2]\n  CLOSE FILE streams[2,2]'
+        cases = {
+            'file-length': (file_setup + 'answer=BYTES_LEFT(streams[PATH_LEN(routes[pick_bank()]),column_for()])'
+                            + close_files, (4, 6)),
+            'file-shape': (file_setup + 'answer=BYTES_LEFT(streams[ARRAY_LEN(grid[pick_bank()],axis_for())-2,column_for()])'
+                           + close_files, (4, 6)),
+            'queue-shape': ('queues[1,2]=make_queue(41) queues[2,2]=make_queue(63)\n  '
+                            'GET_QUEUE(queues[ARRAY_LEN(grid[pick_bank()],axis_slot)-2,column_for()],'
+                            'scratch,answer,entry,status)', (41, 63)),
+            'path-target': ('targets[PATH_LEN(routes[pick_bank()]),column_for()]=donor\n  '
+                            'answer=PATH_LEN(targets[1,2])+PATH_LEN(targets[2,2])', (1, 1)),
+        }
+
+        def run(case, supplied, *, bad=None):
+            operation, expected = cases[case]
+            pauses = 1 if bad == 'inner' else 3 if case == 'file-shape' else 2
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            source = child.format(offset=2 if bad == 'inner' else 1, operation=operation, pauses=pauses,
+                                  extra_node='APPEND_NODE(routes[2],status)' if bad == 'outer' else '',
+                                  first=expected[0], second=expected[1])
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)],
+                                          files={'first': 'ABCD', 'second': 'ABCDEF'}, variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=bool(supplied)),
+                dict(program='CHILD', path='AFTER_QUERY', type='INTEGER', value=73),
+            ])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], pauses)
+            self.assertEqual(values['DONOR']['data']['TOTAL'], 51 if bad == 'inner' else 99)
+            if bad:
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('Array index 3', result['error']['message'])
+                self.assertEqual(values['ANSWER'], 91)
+                self.assertTrue(all(not path['nodes'] for row in values['TARGETS'] for path in row))
+                return
+            self.assertEqual(result['status'], 'completed', result['error'])
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual(values['ANSWER'], expected[supplied])
+            if case == 'queue-shape':
+                self.assertEqual((values['ENTRY'], values['STATUS']), (1, 0))
+                self.assertEqual(values['QUEUES'][supplied][1]['entries'], [])
+                self.assertEqual(values['QUEUES'][1 - supplied][1]['entries'], [[1, expected[1 - supplied]]])
+            elif case == 'path-target':
+                self.assertEqual(values['TARGETS'][supplied][1], {'data': {'TOTAL': 51}, 'nodes': [{'AMOUNT': 58}]})
+                self.assertEqual(values['TARGETS'][1 - supplied][1]['nodes'], [])
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'ALTERNATE', 'conditional'),
+                                        ('variable', 'CHILD', 'AFTER_QUERY', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        with self.subTest(reference='invalid inner index'):
+            run('file-length', 1, bad='inner')
+        with self.subTest(reference='invalid outer index'):
+            run('path-target', 1, bad='outer')
+
     def test_queries_and_assignments_keep_bounded_selections_of_returned_collection_banks(self):
         path_types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
                       "     head_t=STRUCTURE total:INTEGER ENDSTRUCTURE\n"
