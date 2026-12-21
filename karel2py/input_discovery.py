@@ -11045,15 +11045,15 @@ class _Analyzer(TeachDiscovery):
                 or arguments.result_cases is not None
                 or isinstance(arguments.consumer, _TaskCallResults)):
             return False
+        resource_storage = (task_resource_storage if detached or arguments.checked_reference_selection
+                            else file_task_storage)
         for actual in arguments.actuals:
             if isinstance(actual, _Location):
                 # Scalar and whole resource references use stable storage keys.
                 if (actual.kind not in ('local', 'variable', 'predefined-file') or actual.path_slot is not None
                         or actual.retains_path_record or actual.named_data):
                     return False
-                if not actual.spec or not (actual.spec[0] in SCALARS or file_task_storage(actual.spec)
-                                           or (arguments.checked_reference_selection
-                                               and task_resource_storage(actual.spec))):
+                if not actual.spec or not (actual.spec[0] in SCALARS or resource_storage(actual.spec)):
                     return False
             elif isinstance(actual, _TaskQueueValue):
                 if not detached:
@@ -14297,7 +14297,7 @@ class _Analyzer(TeachDiscovery):
             (not scalar_interface or bool(detached_references)) and (result is None or file_selector_result(result))
             and all(passing == 'value' and file_selector_result(spec)
                     or passing == 'reference' and (
-                        spec[0] in SCALARS or file_task_storage(spec) or index in detached_references)
+                        spec[0] in SCALARS or task_resource_storage(spec) or index in detached_references)
                     for index, ((_, spec), passing) in enumerate(zip(routine['parameters'], call['passing'])))
         )
         blocks.append(_TaskArguments(call, consumer, scalar_interface=scalar_interface,

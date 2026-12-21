@@ -1601,6 +1601,8 @@ contents of the selected cells when it starts.
 For PATH and QUEUE_TYPE cells and flat ARRAY prefixes passed by value, a
 bounded selector takes the private snapshot before the next argument runs.
 Pauses in the selector and later arguments preserve that evaluation order.
+One call can hold live collection references and private collection values
+in either order. On resumption, each argument keeps its original passing mode.
 Selectors that can have side effects continue through staged evaluation in
 source order.
 Compatible descriptor states can join with distinct file images and cursor

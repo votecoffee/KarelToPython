@@ -18234,12 +18234,18 @@ END CHILD"""
                         self.assertEqual((values['ANSWER'], values['VISITS']), (91, visits))
 
     def test_routine_calls_keep_bounded_live_collection_references(self):
-        self.check_routine_calls_with_bounded_collection_arguments(by_value=False)
+        self.check_routine_calls_with_bounded_collection_arguments(peer_by_value=False, bank_by_value=False)
 
     def test_routine_calls_snapshot_bounded_live_collection_values(self):
-        self.check_routine_calls_with_bounded_collection_arguments(by_value=True)
+        self.check_routine_calls_with_bounded_collection_arguments(peer_by_value=True, bank_by_value=True)
 
-    def check_routine_calls_with_bounded_collection_arguments(self, *, by_value):
+    def test_routine_calls_mix_live_and_private_collection_arguments(self):
+        for peer_by_value in (False, True):
+            with self.subTest(peer_by_value=peer_by_value):
+                self.check_routine_calls_with_bounded_collection_arguments(peer_by_value=peer_by_value,
+                                                                           bank_by_value=not peer_by_value)
+
+    def check_routine_calls_with_bounded_collection_arguments(self, *, peer_by_value, bank_by_value):
         path_types = """TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
      header_t=STRUCTURE total:INTEGER ENDSTRUCTURE
      route_t=PATH NODEDATA=node_t PATHHEADER=header_t"""
@@ -18302,7 +18308,7 @@ BEGIN END LIB"""
             types = f'{path_types}\n     row_t=ARRAY[2] OF {storage}'
             bank_schema = 'ARRAY[2] OF row_t'
             formal = 'row_t' if prefix else storage
-            if by_value and prefix:
+            if bank_by_value and prefix:
                 bank_schema = f'ARRAY[2,2] OF {storage}'
                 formal = f'ARRAY OF {storage}'
             signature = f'ROUTINE inspect(peer:{storage}; sample:{formal}; answer:INTEGER; extra:INTEGER)'
@@ -18319,12 +18325,14 @@ BEGIN END LIB"""
             pauses = 1 if invalid else 2 if prefix else 3
             handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)" for _ in range(pauses))
             visits = 1 if prefix or invalid else 2
-            peer_argument = '(peer)' if by_value else 'peer'
+            peer_argument = '(peer)' if peer_by_value else 'peer'
             bank_argument = 'bank[choice]' if prefix else 'bank[pick_bank(),1]'
-            if by_value and not prefix:
+            if bank_by_value and not prefix:
                 bank_argument = f'({bank_argument})'
-            possible = (21, 37, 31, 47) if by_value else (73, 89, 161, 177)
-            unexpected = ' AND '.join(f'(observed<>{item})' for item in possible)
+            peer_value = 3 if peer_by_value else 55
+            bank_values = (11, 21) if bank_by_value else (11, 99)
+            unexpected = ' AND '.join(f'(observed<>{peer_value + payload + extra})'
+                                      for payload in bank_values for extra in (7, 23))
             programs = [
                 ('MAIN', main.format(handoffs=handoffs)),
                 ('CHILD', child.format(types=types, storage=storage, bank_schema=bank_schema, signature=signature,
@@ -18351,18 +18359,17 @@ BEGIN END LIB"""
                 extra = 23 if supplied else 7
                 saved = payloads[supplied][0]
                 payloads[1][0] = 99
-                answer = 3 + saved if by_value else 55 + payloads[supplied][0]
-                self.assertEqual(values['OBSERVED'], answer + extra)
+                selected_value = saved if bank_by_value else payloads[supplied][0]
+                self.assertEqual(values['OBSERVED'], peer_value + selected_value + extra)
                 expected = [[[payload] for payload in row] for row in payloads]
-                expected_peer = [55]
+                expected_peer = [55] if path or peer_by_value else []
                 if path:
-                    if not by_value:
+                    if not bank_by_value:
                         payloads[supplied][0] += extra
                     self.assertEqual([[item['data']['TOTAL'] for item in row] for row in values['BANK']], payloads)
                     self.assertEqual(values['PEER']['data']['TOTAL'], 55)
-                elif not by_value:
+                elif not bank_by_value:
                     expected[supplied][0] = []
-                    expected_peer = []
                 self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
                                             ('variable', 'CHILD', 'ALTERNATE', 'conditional')])
                 self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
