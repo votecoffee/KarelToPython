@@ -17069,6 +17069,117 @@ END CHILD
         self.assertEqual(values['BANK'][0][0]['nodes'],[{'AMOUNT':43}])
         self.assertEqual(values['BANK'][1][0]['nodes'],[{'AMOUNT':43},{'AMOUNT':94}])
 
+    def test_live_collection_assignments_keep_bounded_source_and_destination(self):
+        types = """TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     header_t=STRUCTURE total:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=node_t PATHHEADER=header_t"""
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+{types}
+VAR source,target:ARRAY[2,2] OF {storage}
+    supplied,source_slot,target_slot,cycle,visits,after_copy,unused:INTEGER alternate:BOOLEAN
+ROUTINE build(payload:INTEGER):{storage}
+VAR {builder_vars}
+BEGIN
+  {initialize}
+  RETURN item
+END build
+ROUTINE source_for:INTEGER VAR saved:INTEGER BEGIN
+  saved=source_slot
+  source_slot=99
+  source[1,1]=build(41)
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN saved ENDIF
+  PAUSE
+  RETURN saved
+END source_for
+ROUTINE target_for:INTEGER VAR saved:INTEGER BEGIN
+  saved=target_slot
+  target_slot=99
+  source_slot=99
+  source[1,1]=build(91)
+  source[2,1]=build(99)
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN saved ENDIF
+  PAUSE
+  RETURN saved
+END target_for
+BEGIN
+  source[1,1]=build(11) source[1,2]=build(12)
+  source[2,1]=build(21) source[2,2]=build(22)
+  source_slot=(supplied AND 1)+{offset}
+  target_slot={limit}-(supplied AND 1)
+  visits=0
+  FOR cycle=1 TO 1 DO
+    {assignment}
+  ENDFOR
+  IF (visits={pauses}) AND ({guard}) THEN WRITE(after_copy) ELSE WRITE(unused) ENDIF
+END CHILD"""
+
+        def run(kind, prefix, supplied, *, bad=None):
+            path = kind == 'path'
+            storage = 'route_t' if path else 'QUEUE_TYPE'
+            if path:
+                builder_vars = 'item:route_t seed:node_t status:INTEGER'
+                initialize = 'item.total=payload seed.amount=payload APPEND_NODE(item,seed,status)'
+                guard = 'PATH_LEN(target[1,1])+PATH_LEN(target[2,1])=1'
+            else:
+                builder_vars = 'item:QUEUE_TYPE backing:ARRAY[2] OF INTEGER number,status:INTEGER'
+                initialize = 'INIT_QUEUE(item) APPEND_QUEUE(payload,item,backing,number,status)'
+                guard = '(UNINIT(target[1,1]) AND NOT UNINIT(target[2,1])) OR (NOT UNINIT(target[1,1]) AND UNINIT(target[2,1]))'
+            assignment = ('target[target_for()]=source[source_slot]' if prefix
+                          else 'target[target_for(),1]=source[source_for(),1]')
+            pauses = 1 if prefix or bad == 'source' else 2
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            source = child.format(types=types, storage=storage, builder_vars=builder_vars, initialize=initialize,
+                                  offset=2 if bad == 'source' else 1, limit=3 if bad == 'target' else 2,
+                                  assignment=assignment, pauses=pauses, guard=guard)
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=bool(supplied)),
+                dict(program='CHILD', path='AFTER_COPY', type='INTEGER', value=73),
+            ])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], pauses)
+            original = [[[11 if prefix else 41], [12]], [[21], [22]]]
+            expected_source = original if bad == 'source' else [[[91], [12]], [[99], [22]]]
+            expected_target = [[[], []], [[], []]]
+            if bad:
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('Array index 3', result['error']['message'])
+            else:
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['text_output'], ' 73')
+                selected = original[supplied]
+                expected_target[1 - supplied] = selected if prefix else [selected[0], []]
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                            ('variable', 'CHILD', 'ALTERNATE', 'conditional'),
+                                            ('variable', 'CHILD', 'AFTER_COPY', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+            def contents(item):
+                if path:
+                    payloads = [node['AMOUNT'] for node in item['nodes']]
+                    if payloads:
+                        self.assertEqual(item['data']['TOTAL'], payloads[0])
+                    return payloads
+                self.assertEqual(item['initialized'], bool(item['entries']))
+                return [value for _, value in item['entries']]
+
+            self.assertEqual([[contents(item) for item in row] for row in values['SOURCE']], expected_source)
+            self.assertEqual([[contents(item) for item in row] for row in values['TARGET']], expected_target)
+
+        for kind, prefix, supplied in product(('path', 'queue'), (False, True), (0, 1)):
+            with self.subTest(kind=kind, prefix=prefix, supplied=supplied):
+                run(kind, prefix, supplied)
+        with self.subTest(reference='out-of-range source'):
+            run('path', False, 1, bad='source')
+        with self.subTest(reference='out-of-range target'):
+            run('queue', True, 0, bad='target')
+
     def test_copy_path_keeps_replaced_descriptor_and_reverse_bounds_across_pauses(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

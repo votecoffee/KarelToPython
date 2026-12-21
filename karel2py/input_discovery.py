@@ -500,6 +500,11 @@ class _TaskSelection:
     read_record_field: tuple[str, str] | None = None
     checked_file_receiver: bool = False
 
+    @property
+    def is_collection_assignment(self):
+        consumer = self.consumer.consumer if isinstance(self.consumer, _TaskCollectionValue) else self.consumer
+        return isinstance(consumer, (_TaskPathAssignment, _TaskQueueAssignment))
+
 
 @dataclass(frozen=True)
 class _TaskResultSelection:
@@ -10944,6 +10949,9 @@ class _Analyzer(TeachDiscovery):
             if needs_value_operand:
                 return False
             location, target = consumer.location, consumer.consumer
+            if consumer.is_collection_assignment:
+                return (not consumer.reading and consumer.path_generation is None and location.path_slot is None
+                        and not location.retains_path_record and self.task_collection_bank_storage(location.spec))
             if isinstance(target, _TaskCollectionValue) and isinstance(target.consumer, _TaskArguments):
                 target = target.consumer
             named_collection = isinstance(target, _TaskServiceCall) and target.transfers_variable_storage
@@ -13466,11 +13474,14 @@ class _Analyzer(TeachDiscovery):
                 selection = replace(selection, path_generation=generation)
                 blocks[-1] = selection
             bounded_operand = self.checked_child_segment and self.task_bounded_reference_operand(selection)
-            split_selection = (bounded_operand and rules is not None and len(blocks) - 2 >= stop_depth
+            frame_count = 1 if selection.is_collection_assignment else 2
+            first_frame = len(blocks) - frame_count
+            split_selection = (bounded_operand and rules is not None and first_frame >= stop_depth
                                and (not tail or location.spec[0] == 'ARRAY' and task_data_storage(location.spec)))
             if (split_selection and any(value.constant is UNKNOWN for value in selection.indices)
-                    and self.resumable_task_path(blocks[:-2])):
-                plan = self.checked_task_reference_indices(blocks, selection, operands) if not stop_depth else None
+                    and self.resumable_task_path(blocks[:first_frame])):
+                pending = blocks[-2] if frame_count == 2 else None
+                plan = self.checked_task_reference_indices(pending, selection, operands) if not stop_depth else None
                 if plan is not None:
                     checked, captured = plan
                     return self.run_task_reference_selection_paths(
@@ -13478,7 +13489,7 @@ class _Analyzer(TeachDiscovery):
                     )
                 prefix = selection.indices[:-1]
                 value = selection.indices[-1]
-                staged, _ = self.stage_task_reference_selection(selection, blocks[-2])
+                staged, _ = self.stage_task_reference_selection(selection, pending)
                 if (value.constant is UNKNOWN and integer_value_bounds(value) is not None
                         and all(type(index.constant) is int for index in prefix)
                         and self.resumable_task_operand(staged)):
@@ -13501,7 +13512,7 @@ class _Analyzer(TeachDiscovery):
                             flow.take(branch)
                         elif (split_selection
                               and all(type(index.constant) is int for index in selection.indices)
-                              and self.resumable_task_path(blocks[:-2])):
+                              and self.resumable_task_path(blocks[:first_frame])):
                             return self.run_task_reference_index_value_paths(
                                 blocks, flow, rules, selection, node, cases,
                                 prefix=selection.indices, stop_depth=stop_depth,
@@ -13598,7 +13609,7 @@ class _Analyzer(TeachDiscovery):
             if kind == 'PATH':
                 return spec[0] == 'ARRAY' and path_task_storage(spec)
             return (passing, kind) == ('o', 'INTEGER') and spec[0] == 'ARRAY' and task_data_storage(spec)
-        if isinstance(consumer, _TaskCollectionWrite):
+        if selection.is_collection_assignment or isinstance(consumer, _TaskCollectionWrite):
             return self.task_collection_bank_storage(selection.location.spec)
         if isinstance(consumer, _TaskCollectionValue) and isinstance(consumer.consumer, _TaskArguments):
             return self.task_collection_bank_storage(selection.location.spec)
@@ -13652,7 +13663,7 @@ class _Analyzer(TeachDiscovery):
             return ()
         return cases
 
-    def checked_task_reference_indices(self, blocks, selection, operands):
+    def checked_task_reference_indices(self, pending, selection, operands):
         count = len(selection.indices)
         complete = count == len(operands)
         prefix = selection.indices[:-1]
@@ -13662,8 +13673,9 @@ class _Analyzer(TeachDiscovery):
                 and (not receiver or consumer.result_cases is None)
                 and all(value.constant is not UNKNOWN for value in prefix)):
             if not complete:
-                staged, pending = self.stage_task_reference_selection(selection, blocks[-2])
-                if not self.resumable_task_path((pending, staged)):
+                staged, pending = self.stage_task_reference_selection(selection, pending)
+                frames = (staged,) if pending is None else (pending, staged)
+                if not self.resumable_task_path(frames):
                     return None
             # Recheck only the index that just ran. Later indexes can change
             # its source, and earlier ones may already have had side effects.
@@ -13678,6 +13690,8 @@ class _Analyzer(TeachDiscovery):
 
     @staticmethod
     def stage_task_reference_selection(selection, pending):
+        if pending is None:
+            return selection, None
         if isinstance(pending, _TaskArguments):
             if isinstance(selection.consumer, _TaskCollectionValue):
                 # The caller owns the argument frame. The selection still makes a private copy.
@@ -13710,18 +13724,20 @@ class _Analyzer(TeachDiscovery):
 
     def run_task_reference_selection_cases(self, blocks, flow, rules, selection, node, paths, rank, prefix, *, stop_depth=0):
         cases = []
-        selection, pending = self.stage_task_reference_selection(selection, blocks[-2])
+        frame_count = 1 if selection.is_collection_assignment else 2
+        pending = blocks[-2] if frame_count == 2 else None
+        selection, pending = self.stage_task_reference_selection(selection, pending)
         complete = rank == len(node['args']) - 1
         tail = selection.selectors[1:]
         for cell, branch, required in paths:
             if len(cases) == MAX_SERVICE_CASES:
                 raise _TaskOrderUnknown()
-            captured = [pending]
+            captured = [] if pending is None else [pending]
             if complete:
                 bound = replace(selection, location=cell, selectors=tail, indices=())
-                if tail:
-                    # A record field or inner array is still to be selected.
-                    # Keep the outer cell while those selectors run.
+                if tail or pending is None:
+                    # Keep the selected cell for later selectors, or for an assignment
+                    # that needs the enclosing frames to check retained aliases.
                     captured.append(bound)
                 else:
                     self.finish_task_selection(captured, branch, bound)
@@ -13735,7 +13751,7 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         # Keep the selected descriptor or output cell paired with its flow
         # before any remaining operands run.
-        del blocks[-2:]
+        del blocks[-frame_count:]
         return self.run_task_selection_continuations(blocks, flow, rules, cases, stop_depth=stop_depth)
 
     def run_task_selection_continuations(self, blocks, flow, rules, cases, *, stop_depth):

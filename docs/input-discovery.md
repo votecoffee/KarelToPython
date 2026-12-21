@@ -2289,6 +2289,12 @@ checked assignment schema. A saved portable DH model also enables conversion
 of compatible NODEDATA and PATHHEADER records. Uncertain receiver selection
 and unavailable model results produce a discovery gap.
 
+In checked child tasks, bounded selectors can choose source and destination
+cells or ARRAY prefixes for PATH and QUEUE_TYPE assignments. Discovery
+captures the selected source after its indexes finish and before the
+destination selector runs. Pauses in either selector preserve this order
+and keep the surrounding loop or block active.
+
 Grouped scalar PATH arguments capture private values before later arguments
 are evaluated. Bare reference arguments retain the caller's storage and
 ordinary field writes. Fresh routine-local PATHs begin empty. Definite

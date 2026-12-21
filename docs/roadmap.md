@@ -344,7 +344,9 @@ for a value argument before later operands modify the live storage.
 Calls can retain both live collection references and private collection
 values across the same pause, in either argument order.
 PATH assignment and same-schema `COPY_PATH` retain their respective
-snapshots and descriptors across pauses. Bounded PATH `WRITE` follows
+snapshots and descriptors across pauses. PATH and queue assignments follow
+bounded selections on both sides and preserve the source copy while the
+destination selector pauses. Bounded PATH `WRITE` follows
 descriptors replaced while its bounds run. Direct PATH subscripts retain the
 loaded descriptor through pausing indexes and checked `COPY_PATH` replacement.
 A later index into a node's ordinary ARRAY field keeps the selected record
