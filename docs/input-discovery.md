@@ -352,7 +352,10 @@ arrays initialized in the child source with `INIT_QUEUE`. Discovery follows
 arguments and selected references while later operands pause. Queue entry IDs,
 the backing ARRAY, and status outputs carry across pauses. An empty get
 preserves its value and ID outputs, and a copy writes just the copied prefix
-and its count and status. The same capture order applies when a checked
+and its count and status. Checked child segments follow bounded selectors for
+queue bank cells, backing and copy ARRAY rows, and integer outputs, including
+record fields. A later selector can change an index variable while the call
+keeps the reference already captured. The same capture order applies when a checked
 `WRITE` targets a predefined memory FILE. Saved queue contents and queue
 transfers through FILE `READ` still use conservative discovery.
 Discovery uses the emitted item types and does not produce output. Re-translate

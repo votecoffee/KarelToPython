@@ -67,7 +67,8 @@ from .position_register_models import register_description
 from .io_plan import ReadPlan, WriteItem, contract_read_plan, contract_write_item, contract_write_plan
 from .input_queue_copy import copy_control_count, copy_queue_cases, summarize_queue_copies
 from .queue_operations import (
-    QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_VALUE_EDITS, plan_queue_copy, plan_queue_edit,
+    QUEUE_EDIT_INPUTS, QUEUE_ENTRY_NOT_FOUND, QUEUE_OK, QUEUE_SIGNATURES, QUEUE_VALUE_EDITS,
+    plan_queue_copy, plan_queue_edit,
 )
 from .input_robot_tables import RobotTableFacts
 from .input_select_cases import (
@@ -13586,9 +13587,15 @@ class _Analyzer(TeachDiscovery):
                 return selection.checked_file_receiver or consumer.result_cases is None
             return (consumer.signature is not None and consumer.result_cases is None
                     and consumer.signature[len(consumer.values) + 1] == ('o', 'INTEGER'))
-        if isinstance(consumer, _TaskServiceCall) and consumer.call['value'] in NAMED_FILE_SIGNATURES:
+        if isinstance(consumer, _TaskServiceCall):
+            name = consumer.call['value']
             passing, kind = consumer.signature[len(consumer.actuals)]
-            return kind == 'FILE' or passing in ('o', 'r')
+            if name in NAMED_FILE_SIGNATURES:
+                return kind == 'FILE' or passing in ('o', 'r')
+            if name in QUEUE_SIGNATURES:
+                spec = selection.location.spec
+                if spec[0] == 'ARRAY' and passing in ('o', 'r'):
+                    return queue_task_storage(spec) if kind == 'QUEUE_TYPE' else task_data_storage(spec)
         if isinstance(consumer, _TaskArguments):
             routine = self.plan['routines'][consumer.call['value']]
             _, spec = routine['parameters'][len(consumer.actuals)]

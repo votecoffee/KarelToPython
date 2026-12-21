@@ -5132,6 +5132,134 @@ END CHILD
         self.assertEqual(result['status'],'completed')
         self.assertEqual(result['text_output'],' 5 8')
 
+    def test_queue_services_keep_bounded_references_through_pauses(self):
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE reply_t=STRUCTURE result_value:INTEGER sequence_number:INTEGER result_code:INTEGER ENDSTRUCTURE
+VAR queues:ARRAY[2] OF QUEUE_TYPE buffers,copies:ARRAY[2,2] OF INTEGER replies:ARRAY[2] OF reply_t
+    supplied,queue_slot,buffer_slot,note_slot,status_slot,visits,unused:INTEGER
+ROUTINE make_queue(payload:INTEGER):QUEUE_TYPE
+VAR q:QUEUE_TYPE backing:ARRAY[2] OF INTEGER seq,code:INTEGER
+BEGIN
+  INIT_QUEUE(q)
+  APPEND_QUEUE(payload,q,backing,seq,code)
+  RETURN q
+END make_queue
+ROUTINE pick_queue:INTEGER VAR captured:INTEGER BEGIN
+  captured=queue_slot
+  queue_slot=99
+  visits=visits+1
+  PAUSE
+  RETURN captured
+END pick_queue
+ROUTINE pick_buffer:INTEGER VAR captured:INTEGER BEGIN
+  captured=buffer_slot
+  buffer_slot=99
+  queue_slot=99
+  visits=visits+1
+  PAUSE
+  RETURN captured
+END pick_buffer
+ROUTINE pick_status:INTEGER VAR captured:INTEGER BEGIN
+  captured=status_slot
+  note_slot=99
+  buffer_slot=99
+  visits=visits+1
+  PAUSE
+  RETURN captured
+END pick_status
+BEGIN
+  queue_slot=1+(supplied AND 1)
+  buffer_slot=2-(supplied AND 1)
+  note_slot=1+(supplied AND 1)
+  status_slot={status_limit}-(supplied AND 1)
+  visits=0
+  buffers[1,1]=71 buffers[1,2]=72 buffers[2,1]=81 buffers[2,2]=82
+  copies[1,1]=171 copies[1,2]=172 copies[2,1]=181 copies[2,2]=182
+  replies[1].result_value=33 replies[2].result_value=43
+  replies[1].sequence_number=77 replies[2].sequence_number=78
+  replies[1].result_code=91 replies[2].result_code=92
+  {setup}
+  {operation}
+  IF visits<>{pauses} THEN WRITE(unused) ENDIF
+  IF (replies[1].result_code<>91) AND (replies[1].result_code<>0) THEN WRITE(unused) ENDIF
+  IF (replies[2].result_code<>92) AND (replies[2].result_code<>0) THEN WRITE(unused) ENDIF
+  IF UNINIT(queues[1]) AND UNINIT(queues[2]) THEN WRITE(unused) ENDIF
+END CHILD"""
+        operations = {
+            'init': "INIT_QUEUE(queues[pick_queue()])",
+            'append': "APPEND_QUEUE(12,queues[pick_queue()],buffers[pick_buffer()],"
+                      "replies[note_slot].sequence_number,replies[pick_status()].result_code)",
+            'insert': "INSERT_QUEUE(12,1,queues[pick_queue()],buffers[pick_buffer()],replies[pick_status()].result_code)",
+            'modify': "MODIFY_QUEUE(12,1,queues[pick_queue()],buffers[pick_buffer()],replies[pick_status()].result_code)",
+            'delete': "DELETE_QUEUE(1,queues[pick_queue()],buffers[pick_buffer()],replies[pick_status()].result_code)",
+            'copy': "COPY_QUEUE(queues[pick_queue()],buffers[pick_buffer()],0,0,copies[note_slot],"
+                    "replies[note_slot].result_value,replies[pick_status()].result_code)",
+            'get': "GET_QUEUE(queues[pick_queue()],buffers[pick_buffer()],replies[note_slot].result_value,"
+                   "replies[note_slot].sequence_number,replies[pick_status()].result_code)",
+        }
+        payloads_before = [18, 28]
+
+        def run(case, supplied, *, invalid_status=False):
+            pauses = 1 if case == 'init' else 3
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)" for _ in range(pauses))
+            setup = {'init': '', 'append': 'INIT_QUEUE(queues[1]) INIT_QUEUE(queues[2])'}.get(
+                case, 'queues[1]=make_queue(18) queues[2]=make_queue(28)',
+            )
+            source = child.format(status_limit=3 if invalid_status else 2, setup=setup,
+                                  operation=operations[case], pauses=pauses)
+            variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)],
+                                          variables=variables)
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], pauses)
+            buffers = [[71, 72], [81, 82]]
+            copies = [[171, 172], [181, 182]]
+            payloads, numbers, codes = [33, 43], [77, 78], [91, 92]
+            entries = [[], []] if case in ('init', 'append') else [[[1, item]] for item in payloads_before]
+            previous = payloads_before[supplied]
+            if invalid_status:
+                self.assertNotEqual(result['status'], 'completed')
+                self.assertIn('Array index 3', str(result['error']))
+            else:
+                self.assertEqual(result['status'], 'completed', result['error'])
+                if case != 'init':
+                    codes[1 - supplied] = 0
+                if case == 'append':
+                    entries[supplied] = [[1, 12]]
+                    buffers[1 - supplied] = [12, 0]
+                    numbers[supplied] = 1
+                elif case == 'copy':
+                    buffers[1 - supplied] = [previous, 0]
+                    copies[supplied][0] = previous
+                    payloads[supplied] = 1
+                elif case == 'get':
+                    numbers[supplied], payloads[supplied] = 1, previous
+                if case in ('insert', 'modify', 'delete', 'get'):
+                    changed = {'insert': [[2, 12], [1, previous]], 'modify': [[1, 12]], 'delete': [], 'get': []}[case]
+                    entries[supplied] = changed
+                    buffers[1 - supplied] = [item for _, item in changed] + [0] * (2 - len(changed))
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+            self.assertEqual([queue['initialized'] for queue in values['QUEUES']],
+                             [supplied == 0, supplied == 1] if case == 'init' else [True, True])
+            self.assertEqual([queue['entries'] for queue in values['QUEUES']], entries)
+            self.assertEqual(values['BUFFERS'], buffers)
+            self.assertEqual(values['COPIES'], copies)
+            self.assertEqual([reply['RESULT_VALUE'] for reply in values['REPLIES']], payloads)
+            self.assertEqual([reply['SEQUENCE_NUMBER'] for reply in values['REPLIES']], numbers)
+            self.assertEqual([reply['RESULT_CODE'] for reply in values['REPLIES']], codes)
+
+        for case in operations:
+            for supplied in (0, 1):
+                with self.subTest(case=case, supplied=supplied):
+                    run(case, supplied)
+        with self.subTest(reference='out-of-range status'):
+            run('append', 0, invalid_status=True)
+
     def test_queue_copy_and_empty_get_preserve_unwritten_outputs(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
