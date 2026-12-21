@@ -353,6 +353,8 @@ bounded selections on both sides and preserve the source copy while the
 destination selector pauses. Bounded PATH `WRITE` follows
 descriptors replaced while its bounds run. Direct PATH subscripts retain the
 loaded descriptor through pausing indexes and checked `COPY_PATH` replacement.
+Bounded live PATH bank indexes also reach scalar header and node fields,
+including chained accesses normalized to comma indexes.
 A later index into a node's ordinary ARRAY field keeps the selected record
 through known node moves or deletions.
 Detached PATH and PATH ARRAY results feed checked assignments, value

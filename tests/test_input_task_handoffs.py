@@ -18371,6 +18371,79 @@ END CHILD"""
         with self.subTest(reference='invalid outer index'):
             run('path-target', 1, bad='outer')
 
+    def test_bounded_path_bank_field_reads_keep_evaluation_order(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)
+  WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     head_t=STRUCTURE total:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=node_t PATHHEADER=head_t
+VAR bank:ARRAY[2] OF route_t replacement:route_t seed:node_t
+    supplied,choice,visits,answer,status,after_select,unused:INTEGER alternate:BOOLEAN
+ROUTINE choose_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN saved ENDIF
+  PAUSE
+  RETURN saved
+END choose_bank
+ROUTINE change_bank:INTEGER BEGIN
+  COPY_PATH(replacement,0,0,bank[2],status)
+  visits=visits+1
+  PAUSE
+  RETURN 1
+END change_bank
+BEGIN
+  bank[1].total=11 seed.amount=11 APPEND_NODE(bank[1],seed,status)
+  bank[2].total=21 seed.amount=21 APPEND_NODE(bank[2],seed,status)
+  replacement.total=99 seed.amount=97 APPEND_NODE(replacement,seed,status)
+  choice=(supplied AND 1)+{offset}
+  visits=0 answer=91
+  answer={expression}
+  IF (visits=2) AND ((answer={first}) OR (answer={second})) THEN WRITE(after_select) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        cases = {
+            'chained-node': ('bank[choose_bank()][change_bank()].amount', (11, 97)),
+            'flat-node': ('bank[choose_bank(),change_bank()].amount', (11, 97)),
+            'header': ('bank[choose_bank()].total+change_bank()', (12, 22)),
+        }
+
+        def run(case, supplied, *, invalid=False):
+            expression, expected = cases[case]
+            source = child.format(offset=2 if invalid else 1, expression=expression,
+                                  first=expected[0], second=expected[1])
+            report, result = self.prepare([('MAIN', main), ('CHILD', source)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=bool(supplied)),
+                dict(program='CHILD', path='AFTER_SELECT', type='INTEGER', value=73),
+            ])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], 2)
+            self.assertEqual(values['BANK'][1], {'data': {'TOTAL': 99}, 'nodes': [{'AMOUNT': 97}]})
+            if invalid:
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('Array index 3', result['error']['message'])
+                self.assertEqual(values['ANSWER'], 91)
+                return
+            self.assertEqual(result['status'], 'completed', result['error'])
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual(values['ANSWER'], expected[supplied])
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'ALTERNATE', 'conditional'),
+                                        ('variable', 'CHILD', 'AFTER_SELECT', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case in ('chained-node', 'flat-node'):
+            with self.subTest(case=case, invalid_bank=True):
+                run(case, 1, invalid=True)
+
     def test_queries_and_assignments_keep_bounded_selections_of_returned_collection_banks(self):
         path_types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
                       "     head_t=STRUCTURE total:INTEGER ENDSTRUCTURE\n"

@@ -508,6 +508,7 @@ class _TaskSelection:
     @property
     def bounded_frame_count(self):
         standalone = self.is_collection_assignment or isinstance(self.consumer, (_TaskPathQuery, _TaskQueueUninit))
+        standalone = standalone or (self.reading and not isinstance(self.consumer, _TaskArrayLength))
         return 1 if standalone else 2
 
 
@@ -10965,6 +10966,8 @@ class _Analyzer(TeachDiscovery):
                 return (consumer.reading and whole_storage and location.spec[0] == 'ARRAY'
                         and (task_data_storage(location.spec) or task_resource_storage(location.spec))
                         and self.resumable_task_operand(target))
+            if consumer.reading:
+                return whole_storage and self.task_bounded_path_field_read(consumer)
             if isinstance(target, _TaskCollectionValue) and isinstance(target.consumer, _TaskArguments):
                 target = target.consumer
             named_collection = isinstance(target, _TaskServiceCall) and target.transfers_variable_storage
@@ -10974,7 +10977,6 @@ class _Analyzer(TeachDiscovery):
                                                                        _TaskPathRead, _TaskCollectionWrite))))
             if (not isinstance(target, (_TaskArguments, _TaskServiceCall, _TaskFile, _TaskPathService,
                                         _TaskRead, _TaskPathRead, _TaskCollectionWrite))
-                    or consumer.reading
                     or consumer.assignment is not None or location.path_slot is not None
                     or location.retains_path_record or path_task_storage(location.root_spec) and not path_bank):
                 return False
@@ -13494,7 +13496,8 @@ class _Analyzer(TeachDiscovery):
             frame_count = selection.bounded_frame_count
             first_frame = len(blocks) - frame_count
             split_selection = (bounded_operand and rules is not None and first_frame >= stop_depth
-                               and (not tail or location.spec[0] == 'ARRAY' and task_data_storage(location.spec)))
+                               and (not tail or location.spec[0] == 'ARRAY' and task_data_storage(location.spec)
+                                    or self.task_bounded_path_field_read(selection)))
             if (split_selection and any(value.constant is UNKNOWN for value in selection.indices)
                     and self.resumable_task_path(blocks[:first_frame])):
                 pending = blocks[-2] if frame_count == 2 else None
@@ -13611,12 +13614,25 @@ class _Analyzer(TeachDiscovery):
         blocks[-1] = replace(selection, location=location, selectors=tuple(tail), indices=(),
                              path_generation=None, read_record_field=record_field)
 
+    def task_bounded_path_field_read(self, selection):
+        if not selection.reading or len(selection.selectors) < 2:
+            return False
+        index, *fields = selection.selectors
+        if index['kind'] != 'index' or any(field['kind'] != 'field' for field in fields):
+            return False
+        spec = selection.location.spec
+        if spec[0] != 'ARRAY' or not path_task_storage(spec):
+            return False
+        rank = len(_array_dimensions(spec)[0])
+        return (rank <= len(index['args']) - 1 <= rank + 1
+                and self.resumable_scalar_result(selection.consumer))
+
     def task_bounded_reference_operand(self, selection):
         consumer = selection.consumer
         if isinstance(consumer, (_TaskPathQuery, _TaskQueueUninit, _TaskArrayLength)):
             return self.resumable_task_operand(selection)
         if selection.reading:
-            return False
+            return self.task_bounded_path_field_read(selection)
         if isinstance(consumer, _TaskRead):
             return self.task_read_selection_storage(selection.location) and self.resumable_task_read(consumer)
         if isinstance(consumer, _TaskPathRead):

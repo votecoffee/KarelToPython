@@ -1844,6 +1844,10 @@ requesting element values.
 A `PATH_LEN` or `ARRAY_LEN` result can also supply an index into another
 bank. The enclosing selection retains that result while later indexes
 pause or change the collection queried by the earlier index.
+Scalar header and node field reads from live PATH banks follow bounded
+bank indexes across pauses. A complete bank and node access evaluates all
+its indexes before reading the record in either bracket spelling. The read
+sees a PATH replaced by a later index routine.
 A selector can also copy a whole path or a forward or reversed range
 with `COPY_PATH`. Compatible record conversions are checked when they
 can run without a robot model. Rejected bounds leave the destination
