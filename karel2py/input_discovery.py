@@ -10869,6 +10869,13 @@ class _Analyzer(TeachDiscovery):
     def task_read_selection_storage(self, location):
         return task_data_storage(location.root_spec) or self.task_collection_bank_storage(location.spec)
 
+    def task_result_selection_consumer(self, selection):
+        target = selection.consumer
+        while isinstance(target, _TaskResultSelection):
+            self.tick()
+            target = target.consumer
+        return target
+
     def resumable_task_operand(self, consumer, *, result_spec=None):
         result_kind = result_spec[0] if result_spec else None
         if ((result_kind in SCALARS or result_kind is None and isinstance(consumer, (_TaskExpression, _TaskSelect)))
@@ -10893,13 +10900,20 @@ class _Analyzer(TeachDiscovery):
             spec = consumer.values[0].spec
             return not needs_value_operand and bool(spec) and spec[0] == 'ARRAY'
         if isinstance(consumer, _TaskResultSelection):
-            target = consumer.consumer
-            data_target = (isinstance(target, _TaskArrayLength)
-                           or isinstance(target, _TaskArguments) and target.detached_value_interface)
+            target = self.task_result_selection_consumer(consumer)
+            data_target = (isinstance(target, (_TaskArrayLength, _TaskDataUninit))
+                           or isinstance(target, _TaskArguments) and target.detached_value_interface
+                           or self.resumable_scalar_result(target))
             collection_target = (isinstance(target, (_TaskCollectionWrite, _TaskPathAssignment,
                                                      _TaskQueueAssignment, _TaskPathQuery, _TaskQueueUninit))
                                  or isinstance(target, _TaskServiceCall) and target.captures_variable_source)
-            if consumer.node['kind'] != 'index' or not (collection_target or data_target):
+            if not (collection_target or data_target):
+                return False
+            if consumer.node['kind'] == 'field':
+                # The field has no remaining operands once its receiver arrives.
+                return not consumer.values and (result_kind is None or result_kind == 'PATH'
+                                                or result_kind in rt.RECORD_TYPES)
+            if consumer.node['kind'] != 'index':
                 return False
             if not consumer.values:
                 return (result_kind is None or self.task_collection_bank_storage(result_spec)
@@ -13888,7 +13902,12 @@ class _Analyzer(TeachDiscovery):
             value = self.task_operand(operands[index], flow, scope, blocks, selection)
         else:
             value = values[0]
+            target = self.task_result_selection_consumer(selection)
+            detached_reference = isinstance(target, _TaskArguments) and len(target.actuals) in target.detached_references
             if node['kind'] == 'field':
+                if detached_reference and (not value.spec or value.spec[0] not in ('STRUCTURE', 'PATH')):
+                    # Specialized fields can validate or update other fields on a write.
+                    raise _TaskOrderUnknown()
                 value = self.checked_task_result_member(value, 'field', node['value'], node)
             else:
                 # Each flat subscript is evaluated before any bounds are checked.
@@ -13897,9 +13916,8 @@ class _Analyzer(TeachDiscovery):
                         raise _TaskOrderUnknown()
                     value = self.checked_task_result_member(value, 'index', subscript.constant, node)
             if value.spec[0] in SCALARS and value.uninitialized:
-                target = selection.consumer
-                if not (isinstance(target, _TaskDataUninit)
-                        or isinstance(target, _TaskArguments) and len(target.actuals) in target.detached_references):
+                if not (isinstance(selection.consumer, _TaskDataUninit)
+                        or detached_reference and selection.consumer is target):
                     raise _TaskOrderUnknown()
             blocks.pop()
             self.consume_task_value(blocks, flow, selection.consumer, value)
@@ -14186,10 +14204,10 @@ class _Analyzer(TeachDiscovery):
 
     def task_detached_array_reference(self, operand, expected):
         # A routine ARRAY result owns its storage. Its selected cell has no caller alias.
-        if operand['kind'] != 'index' or not file_selector_result(expected):
+        if operand['kind'] not in ('field', 'index') or not file_selector_result(expected):
             return False
         receiver = operand['args'][0]
-        while receiver['kind'] == 'group':
+        while receiver['kind'] in ('group', 'field', 'index'):
             self.tick()
             receiver = receiver['args'][0]
         if receiver['kind'] not in ('name', 'call') or not self.selects_routine_result(receiver):

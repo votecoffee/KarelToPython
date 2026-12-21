@@ -18119,6 +18119,128 @@ END CHILD"""
                 self.assertEqual(values['BANK'][1], final_cell)
                 self.assertIn('UNUSED', {row['path'] for row in report['inputs']})
 
+    def test_nested_returned_array_fields_keep_captured_subscripts(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE metrics_t=STRUCTURE amount:INTEGER slots:ARRAY[2] OF INTEGER probe:SHORT ENDSTRUCTURE
+     record_t=STRUCTURE metrics:metrics_t ENDSTRUCTURE
+{path_type}
+VAR bank:ARRAY[2] OF {storage} seed:record_t
+    supplied,choice,answer,visits,status,unused:INTEGER
+ROUTINE make_bank:ARRAY OF {storage} BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN bank
+END make_bank
+ROUTINE slot_for:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=0
+  bank[1].metrics.amount=99
+  {change_first_node}
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END slot_for
+ROUTINE nested_index:INTEGER VAR saved:INTEGER BEGIN
+  saved=(supplied AND 1)+{inner_offset}
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END nested_index
+ROUTINE later:INTEGER BEGIN
+  bank[2].metrics.amount=98
+  {change_second_node}
+  visits=visits+1
+  PAUSE
+  RETURN 10
+END later
+ROUTINE edit(cell,extra,answer:INTEGER) BEGIN
+  cell=cell+extra
+  answer=cell
+END edit
+BEGIN
+  visits=0
+  answer=91
+  choice=(supplied AND 1)+{offset}
+  bank[1].metrics.amount=7
+  bank[2].metrics.amount=8
+  bank[1].metrics.slots[1]=11
+  bank[1].metrics.slots[2]=12
+  bank[2].metrics.slots[1]=21
+  bank[2].metrics.slots[2]=22
+  bank[1].metrics.probe=32767
+  bank[2].metrics.probe=3
+  {nodes}
+  {operation}
+  {verify_second}
+  IF ({bad_answer}) OR (bank[1].metrics.amount<>99) THEN WRITE(unused) ENDIF
+END CHILD"""
+        nodes = """seed.metrics.amount=37
+  seed.metrics.slots[1]=1
+  seed.metrics.slots[2]=2
+  seed.metrics.probe=3
+  APPEND_NODE(bank[1],seed,status)
+  seed.metrics.amount=38
+  APPEND_NODE(bank[2],seed,status)"""
+        field = 'make_bank()[slot_for()].metrics.amount'
+        cases = {
+            'record-ref': (f'edit({field},later(),answer)', 3, (17, 18)),
+            'path-header-ref': (f'edit({field},later(),answer)', 3, (17, 18)),
+            'path-node-ref': ('edit(make_bank()[slot_for(),1].metrics.amount,later(),answer)', 3, (47, 48)),
+            'array-member-ref': ('edit(make_bank()[slot_for()].metrics.slots[nested_index()],later(),answer)',
+                                 4, (21, 32)),
+            'record-read': (f'answer={field}', 2, (7, 8)),
+            'uninit': ('IF UNINIT(make_bank()[slot_for()].metrics.probe) THEN answer=1 ELSE answer=0 ENDIF',
+                       2, (1, 0)),
+        }
+
+        def run(case, supplied, *, offset=1, inner_offset=1):
+            path = case.startswith('path-')
+            operation, pauses, expected = cases[case]
+            legal = (21, 22, 31, 32) if case == 'array-member-ref' else expected
+            bad_answer = ' AND '.join(f'(answer<>{answer})' for answer in legal)
+            source = child.format(
+                path_type='     route_t=PATH NODEDATA=record_t PATHHEADER=record_t' if path else '',
+                storage='route_t' if path else 'record_t', nodes=nodes if path else '',
+                change_first_node='bank[1,1].metrics.amount=199' if path else '',
+                change_second_node='bank[2,1].metrics.amount=198' if path else '',
+                offset=offset, inner_offset=inner_offset, operation=operation, bad_answer=bad_answer,
+                verify_second='IF bank[2].metrics.amount<>98 THEN WRITE(unused) ENDIF' if case.endswith('-ref') else '',
+            )
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+            ])
+            return report, result, pauses, expected[supplied]
+
+        for case in cases:
+            for supplied in (0, 1):
+                with self.subTest(case=case, supplied=supplied):
+                    report, result, pauses, expected = run(case, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((values['ANSWER'], values['VISITS']), (expected, pauses))
+                    if case == 'path-header-ref':
+                        self.assertEqual([item['data']['METRICS']['AMOUNT'] for item in values['BANK']], [99, 98])
+                    if case == 'path-node-ref':
+                        self.assertEqual([item['nodes'][0]['METRICS']['AMOUNT'] for item in values['BANK']], [199, 198])
+                    if case == 'array-member-ref':
+                        self.assertEqual([item['METRICS']['SLOTS'] for item in values['BANK']], [[11, 12], [21, 22]])
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for offsets, visits in (({'offset': 2}, 2), ({'inner_offset': 2}, 3)):
+            with self.subTest(offsets=offsets):
+                report, result, _, _ = run('array-member-ref', 1, **offsets)
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('Array index 3', result['error']['message'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['ANSWER'], values['VISITS']), (91, visits))
+                self.assertIn('UNUSED', {row['path'] for row in report['inputs']})
+
     def test_returned_queue_and_bank_write_binary_after_pausing_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
