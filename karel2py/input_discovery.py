@@ -395,8 +395,8 @@ class _TaskArguments:
     consumer: '_TaskValueConsumer | None'
     actuals: 'tuple[_Location | _Value | _TaskQueueValue, ...]' = ()
     result_cases: list | None = None
-    # A bounded index can be captured before the FILE argument is bound.
-    checked_file_selection: bool = False
+    # A bounded index can be captured before the reference is bound.
+    checked_reference_selection: bool = False
     scalar_interface: bool = False
     detached_value_interface: bool = False
     detached_references: frozenset[int] = frozenset()
@@ -10947,8 +10947,8 @@ class _Analyzer(TeachDiscovery):
             named_collection = isinstance(target, _TaskServiceCall) and target.transfers_variable_storage
             path_bank = (location.spec[0] == 'ARRAY' and path_task_storage(location.spec)
                          and consumer.path_generation is None
-                         and (named_collection or isinstance(target, (_TaskPathService, _TaskRead, _TaskPathRead,
-                                                                       _TaskCollectionWrite))))
+                         and (named_collection or isinstance(target, (_TaskArguments, _TaskPathService, _TaskRead,
+                                                                       _TaskPathRead, _TaskCollectionWrite))))
             if (not isinstance(target, (_TaskArguments, _TaskServiceCall, _TaskFile, _TaskPathService,
                                         _TaskRead, _TaskPathRead, _TaskCollectionWrite))
                     or consumer.reading
@@ -10956,7 +10956,8 @@ class _Analyzer(TeachDiscovery):
                     or location.retains_path_record or path_task_storage(location.root_spec) and not path_bank):
                 return False
             if isinstance(target, _TaskArguments):
-                return file_task_storage(location.spec) and self.resumable_task_arguments(target)
+                return ((file_task_storage(location.spec) or self.task_collection_bank_storage(location.spec))
+                        and self.resumable_task_arguments(target))
             if isinstance(target, _TaskPathRead):
                 return path_bank
             if isinstance(target, _TaskCollectionWrite):
@@ -11038,17 +11039,19 @@ class _Analyzer(TeachDiscovery):
 
     def resumable_task_arguments(self, arguments):
         detached = arguments.detached_value_interface
-        if (not (arguments.checked_file_selection or arguments.scalar_interface or detached)
+        if (not (arguments.checked_reference_selection or arguments.scalar_interface or detached)
                 or arguments.result_cases is not None
                 or isinstance(arguments.consumer, _TaskCallResults)):
             return False
         for actual in arguments.actuals:
             if isinstance(actual, _Location):
-                # Ordinary scalar and FILE references use stable storage keys.
+                # Scalar and whole resource references use stable storage keys.
                 if (actual.kind not in ('local', 'variable', 'predefined-file') or actual.path_slot is not None
                         or actual.retains_path_record or actual.named_data):
                     return False
-                if not actual.spec or not (file_task_storage(actual.spec) or actual.spec[0] in SCALARS):
+                if not actual.spec or not (actual.spec[0] in SCALARS or file_task_storage(actual.spec)
+                                           or (arguments.checked_reference_selection
+                                               and task_resource_storage(actual.spec))):
                     return False
             elif isinstance(actual, _TaskQueueValue):
                 if not detached:
@@ -13426,8 +13429,14 @@ class _Analyzer(TeachDiscovery):
             selectors and isinstance(consumer, _TaskFile) and consumer.key is None
             and self.checked_task_file_index_expression(node)
         )
-        blocks.append(_TaskSelection(node, loc, tuple(reversed(selectors)), consumer,
-                                     reading=reading, assignment=assignment, checked_file_receiver=checked_file_receiver))
+        selection = _TaskSelection(node, loc, tuple(reversed(selectors)), consumer,
+                                   reading=reading, assignment=assignment, checked_file_receiver=checked_file_receiver)
+        if (self.checked_child_segment and selectors and not reading and isinstance(consumer, _TaskArguments)
+                and self.task_collection_bank_storage(loc.spec)):
+            # Earlier arguments must remain resumable while the index routine runs.
+            selection = self.stage_task_reference_selection(selection, consumer)
+            blocks[-1] = selection.consumer
+        blocks.append(selection)
 
     def next_task_selection(self, blocks, flow, scope, selection, *, rules=None, stop_depth=0):
         self.tick()
@@ -13610,7 +13619,9 @@ class _Analyzer(TeachDiscovery):
         if isinstance(consumer, _TaskArguments):
             routine = self.plan['routines'][consumer.call['value']]
             _, spec = routine['parameters'][len(consumer.actuals)]
-            return rt.file_storage_type(tuple_spec(spec))
+            return (rt.file_storage_type(tuple_spec(spec))
+                    or (self.task_collection_bank_storage(selection.location.spec)
+                        and (path_task_storage(spec) or queue_task_storage(spec))))
         return False
 
     def checked_task_index_values(self, operand, flow):
@@ -13663,7 +13674,7 @@ class _Analyzer(TeachDiscovery):
     @staticmethod
     def stage_task_reference_selection(selection, pending):
         if isinstance(pending, _TaskArguments):
-            pending = replace(pending, checked_file_selection=True)
+            pending = replace(pending, checked_reference_selection=True)
         return replace(selection, consumer=pending)
 
     def run_task_reference_selection_paths(self, blocks, flow, rules, selection, node, checked, prefix):

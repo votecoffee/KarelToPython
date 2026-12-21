@@ -1594,7 +1594,10 @@ cell, integer literals, and addition or subtraction to narrow that cell.
 Later labels still execute once per path before the matching arm. A later
 write updates the live cell while preserving the earlier match.
 A linked call keeps borrowed FILE cells or rows and evaluated scalar arguments
-through later pauses.
+through later pauses. Bounded selectors can also bind PATH and QUEUE_TYPE
+cells or declared bank rows by reference. The caller keeps those references
+through pauses in selectors and later arguments. The callee uses the live
+contents of the selected cells when it starts.
 Selectors that can have side effects continue through staged evaluation in
 source order.
 Compatible descriptor states can join with distinct file images and cursor

@@ -18233,6 +18233,134 @@ END CHILD"""
                         values = result['programs']['CHILD']['values']
                         self.assertEqual((values['ANSWER'], values['VISITS']), (91, visits))
 
+    def test_routine_calls_keep_bounded_live_collection_references(self):
+        path_types = """TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     header_t=STRUCTURE total:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=node_t PATHHEADER=header_t"""
+        main = """PROGRAM MAIN VAR s:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+{types}
+VAR bank:ARRAY[2] OF row_t peer:{storage}
+    supplied,choice,visits,observed,unused:INTEGER alternate:BOOLEAN
+{signature} FROM LIB
+ROUTINE build(payload:INTEGER):{storage}
+VAR {builder_vars}
+BEGIN
+  {initialize}
+  RETURN item
+END build
+ROUTINE pick_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN saved ENDIF
+  PAUSE
+  RETURN saved
+END pick_bank
+ROUTINE later:INTEGER BEGIN
+  choice=99
+  peer=build(55)
+  bank[2,1]=build(99)
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN 23 ENDIF
+  PAUSE
+  RETURN 7
+END later
+BEGIN
+  bank[1,1]=build(11) bank[1,2]=build(12)
+  bank[2,1]=build(21) bank[2,2]=build(22)
+  peer=build(3)
+  choice=(supplied AND 1)+{offset}
+  visits=0 observed=91
+  inspect(peer,bank[{selector}],observed,later())
+  IF visits<>{visits} THEN WRITE(unused) ENDIF
+  IF (observed<>73) AND (observed<>89) AND (observed<>161) AND (observed<>177) THEN WRITE(unused) ENDIF
+END CHILD"""
+        library = """PROGRAM LIB
+{types}
+{signature}
+VAR left_item,right_item,status,number:INTEGER scratch,peer_buffer:ARRAY[2] OF INTEGER
+BEGIN
+  {body}
+  PAUSE
+  answer=left_item+right_item+extra
+END inspect
+BEGIN END LIB"""
+
+        def run(kind, prefix, supplied, *, invalid=False):
+            path = kind == 'path'
+            storage = 'route_t' if path else 'QUEUE_TYPE'
+            types = f'{path_types}\n     row_t=ARRAY[2] OF {storage}'
+            formal = 'row_t' if prefix else storage
+            signature = f'ROUTINE inspect(peer:{storage}; sample:{formal}; answer:INTEGER; extra:INTEGER)'
+            selected = 'sample[1]' if prefix else 'sample'
+            if path:
+                builder_vars = 'item:route_t seed:node_t status:INTEGER'
+                initialize = 'item.total=payload seed.amount=payload APPEND_NODE(item,seed,status)'
+                body = f'left_item=peer.total right_item={selected}.total {selected}.total=right_item+extra'
+            else:
+                builder_vars = 'item:QUEUE_TYPE store:ARRAY[2] OF INTEGER number,status:INTEGER'
+                initialize = 'INIT_QUEUE(item) APPEND_QUEUE(payload,item,store,number,status)'
+                body = (f'GET_QUEUE(peer,peer_buffer,left_item,number,status)\n'
+                        f'  GET_QUEUE({selected},scratch,right_item,number,status)')
+            pauses = 1 if invalid else 2 if prefix else 3
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)" for _ in range(pauses))
+            visits = 1 if prefix or invalid else 2
+            programs = [
+                ('MAIN', main.format(handoffs=handoffs)),
+                ('CHILD', child.format(types=types, storage=storage, signature=signature, builder_vars=builder_vars,
+                                       initialize=initialize, offset=2 if invalid else 1, visits=visits,
+                                       selector='choice' if prefix else 'pick_bank(),1')),
+                ('LIB', library.format(types=types, signature=signature, body=body)),
+            ]
+            report, result = self.prepare(programs, variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=bool(supplied)),
+            ])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], visits)
+            payloads = [[11, 12], [21, 22]]
+            expected = [[[11], [12]], [[21], [22]]]
+            expected_peer = [3]
+            if invalid:
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('Array index 3', result['error']['message'])
+                self.assertEqual(values['OBSERVED'], 91)
+            else:
+                self.assertEqual(result['status'], 'completed', result['error'])
+                extra = 23 if supplied else 7
+                payloads[1][0] = 99
+                captured = payloads[supplied][0]
+                self.assertEqual(values['OBSERVED'], 55 + captured + extra)
+                expected = [[[payload] for payload in row] for row in payloads]
+                if path:
+                    expected_peer = [55]
+                    payloads[supplied][0] += extra
+                    self.assertEqual([[item['data']['TOTAL'] for item in row] for row in values['BANK']], payloads)
+                    self.assertEqual(values['PEER']['data']['TOTAL'], 55)
+                else:
+                    expected[supplied][0] = []
+                    expected_peer = []
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                            ('variable', 'CHILD', 'ALTERNATE', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+            def contents(item):
+                return [node['AMOUNT'] for node in item['nodes']] if path else [value for _, value in item['entries']]
+
+            self.assertEqual([[contents(item) for item in row] for row in values['BANK']], expected)
+            self.assertEqual(contents(values['PEER']), expected_peer)
+
+        for kind, prefix, supplied in product(('path', 'queue'), (False, True), (0, 1)):
+            with self.subTest(kind=kind, prefix=prefix, supplied=supplied):
+                run(kind, prefix, supplied)
+        for kind in ('path', 'queue'):
+            with self.subTest(kind=kind, reference='out of range'):
+                run(kind, False, 1, invalid=True)
+
     def test_routine_arguments_keep_bounded_returned_array_selections(self):
         datum_types = "TYPE datum_t=STRUCTURE number:INTEGER ENDSTRUCTURE"
         path_types = "\n     route_t=PATH NODEDATA=datum_t PATHHEADER=datum_t"
