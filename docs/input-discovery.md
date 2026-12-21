@@ -292,10 +292,14 @@ ownership. Ordinary aggregate returns preserve their fields before frame
 cleanup. They can feed a supported routine, console `WRITE`, an assignment,
 or a field or array selection. Pure scalar math and string built-ins also keep
 earlier arguments while later arguments pause. `ARRAY_LEN` saves the selected
-array's shape before evaluating an optional dimension expression. A shape
-query on ordinary storage adds no array cell reads. Calls in ordinary ARRAY
-subscripts can pause during scalar reads, assignments, reference arguments,
-and `FOR` counter selection. Discovery saves
+array's shape before evaluating an optional dimension expression. In a
+checked linked task, bounded subscripts on returned ordinary, PATH, and
+QUEUE_TYPE arrays can select a prefix. Discovery follows each valid bounded
+dimension even when its expression pauses, including on captured FILE shapes.
+If an index or dimension can be out of bounds, discovery leaves the query
+unresolved. A shape query on ordinary storage adds no array cell reads.
+Calls in ordinary ARRAY subscripts can pause during scalar reads, assignments,
+reference arguments, and `FOR` counter selection. Discovery saves
 the receiver and earlier subscripts while later ones evaluate, including
 subscripts on a detached aggregate result. A flat subscript list checks bounds
 after all its indices finish. An aggregate assignment captures its right-hand

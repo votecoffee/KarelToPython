@@ -7462,7 +7462,11 @@ class _Analyzer(TeachDiscovery):
                     return suspension
                 continue
             if isinstance(frame, _TaskArrayLength):
-                self.next_task_array_length(blocks, child, scope, frame)
+                suspension = self.next_task_array_length(
+                    blocks, child, scope, frame, rules=rules, stop_depth=stop_depth,
+                )
+                if suspension is not None:
+                    return suspension
                 continue
             if isinstance(frame, _TaskArguments):
                 self.next_task_argument(blocks, child, scope, frame)
@@ -10830,7 +10834,7 @@ class _Analyzer(TeachDiscovery):
         for block in blocks:
             if isinstance(block, (tuple, TaskLoopFrame, TaskUsingFrame, _TaskWrite, _TaskServiceCall, _TaskPathService)):
                 continue
-            if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection,
+            if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection, _TaskArrayLength,
                                    _TaskFile, _TaskArguments, _TaskSelect, _TaskPathRead, _TaskCollectionWrite))
                     and self.resumable_task_operand(block)):
                 continue
@@ -10873,20 +10877,35 @@ class _Analyzer(TeachDiscovery):
         needs_value_operand = result_kind is not None and result_kind not in INTEGRAL_TYPES
         if isinstance(consumer, _TaskArguments):
             return (result_kind is None or result_kind in SCALARS) and self.resumable_task_arguments(consumer)
+        if isinstance(consumer, _TaskArrayLength):
+            if not self.resumable_scalar_result(consumer.consumer):
+                return False
+            if not consumer.values:
+                return (result_kind is None or self.task_collection_bank_storage(result_spec)
+                        or result_kind == 'ARRAY' and task_data_storage(result_spec))
+            spec = consumer.values[0].spec
+            return not needs_value_operand and bool(spec) and spec[0] == 'ARRAY'
         if isinstance(consumer, _TaskResultSelection):
             target = consumer.consumer
+            shape_query = isinstance(target, _TaskArrayLength)
             collection_target = (isinstance(target, (_TaskCollectionWrite, _TaskPathAssignment,
                                                      _TaskQueueAssignment, _TaskPathQuery, _TaskQueueUninit))
                                  or isinstance(target, _TaskServiceCall) and target.captures_variable_source)
-            if consumer.node['kind'] != 'index' or not collection_target:
+            if consumer.node['kind'] != 'index' or not (collection_target or shape_query):
                 return False
             if not consumer.values:
-                return result_kind is None or result_kind == 'ARRAY' and (
-                    queue_task_storage(result_spec) or path_task_storage(result_spec))
-            # A checked collection array is already detached when its subscript runs.
+                return (result_kind is None or self.task_collection_bank_storage(result_spec)
+                        or shape_query and result_kind == 'ARRAY' and task_data_storage(result_spec))
+            # The returned array is already detached when its subscript runs.
             value = consumer.values[0]
-            return not needs_value_operand and (isinstance(value, _TaskQueueValue) or (
-                isinstance(value, _Value) and path_task_storage(value.spec) and self.has_path_snapshot(value)))
+            if needs_value_operand:
+                return False
+            if isinstance(value, _TaskQueueValue):
+                return True
+            if not isinstance(value, _Value):
+                return False
+            return ((path_task_storage(value.spec) and self.has_path_snapshot(value))
+                    or shape_query and bool(value.spec) and value.spec[0] == 'ARRAY' and task_data_storage(value.spec))
         if isinstance(consumer, _TaskSelection):
             if needs_value_operand:
                 return False
@@ -13839,7 +13858,7 @@ class _Analyzer(TeachDiscovery):
         operands = node['args']
         index = len(values)
         can_split = (self.checked_child_segment and rules is not None and values
-                     and self.task_collection_bank_storage(values[0].spec)
+                     and values[0].spec and values[0].spec[0] == 'ARRAY'
                      and self.resumable_task_operand(selection)
                      and self.resumable_task_path(blocks[:-1]))
         if can_split and index > 1 and values[-1].constant is UNKNOWN:
@@ -13902,9 +13921,17 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return result
 
-    def next_task_array_length(self, blocks, flow, scope, length):
+    def next_task_array_length(self, blocks, flow, scope, length, *, rules, stop_depth):
         self.tick()
         operands, values = length.node['args'], length.values
+        if (values and len(operands) == 2 and self.checked_child_segment and rules is not None
+                and self.resumable_task_operand(length) and self.resumable_task_path(blocks[:-1])):
+            if len(values) == 1:
+                cases = self.checked_task_index_values(operands[1], flow)
+                if cases:
+                    return self.run_task_index_value_cases(blocks, flow, rules, length, cases, stop_depth=stop_depth)
+            elif values[1].constant is UNKNOWN:
+                return self.run_task_captured_index_cases(blocks, flow, rules, length, stop_depth=stop_depth)
         if not values:
             array = operands[0]
             schema = scope.reference_schema(array, staged=True)

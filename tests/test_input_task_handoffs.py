@@ -17772,6 +17772,100 @@ END CHILD"""
                 if status == 'failed':
                     self.assertIn('Array index 3', result['error']['message'])
 
+    def test_array_len_keeps_bounded_returned_array_selections_and_dimensions(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+{types}
+VAR supplied,choice,dimension,answer,visits,unused:INTEGER wide:BOOLEAN
+    streams:ARRAY[3,4] OF FILE
+ROUTINE make_bank:ARRAY[*,*,*] OF {storage}
+VAR bank:ARRAY[2,3,4] OF {storage} alternate:ARRAY[2,3,6] OF {storage}
+BEGIN
+  visits=visits+1
+  {alternate}
+  PAUSE
+  RETURN bank
+END make_bank
+ROUTINE pick_row:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END pick_row
+ROUTINE pick_axis:INTEGER VAR saved:INTEGER BEGIN
+  saved=dimension
+  dimension=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END pick_axis
+BEGIN
+  visits=0
+  choice=(supplied AND 1)+{row_offset}
+  dimension=(supplied AND 1)+{axis_offset}
+  answer=91
+  answer=ARRAY_LEN({operands})
+  IF (answer<3) OR (answer>6) THEN WRITE(unused) ENDIF
+END CHILD"""
+        path_types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
+                      "     route_t=PATH NODEDATA=node_t")
+        cases = {
+            'path-prefix': ('route_t', 'make_bank()[choice]', 1),
+            'queue-prefix': ('QUEUE_TYPE', 'make_bank()[pick_row()],pick_axis()', 3),
+            'integer-prefix': ('INTEGER', 'make_bank()[pick_row()],dimension', 2),
+            'variable-return-shape': ('QUEUE_TYPE', 'make_bank(),3', 1),
+            'file-dimension': ('INTEGER', 'streams,pick_axis()', 1),
+        }
+
+        def run(case, supplied, *, row_offset=1, axis_offset=1):
+            storage, operands, pauses = cases[case]
+            variable_shape = case == 'variable-return-shape'
+            types = path_types if storage == 'route_t' else ''
+            alternate = 'IF wide THEN PAUSE RETURN alternate ENDIF' if variable_shape else ''
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            source = child.format(types=types, storage=storage, alternate=alternate, operands=operands,
+                                  row_offset=row_offset, axis_offset=axis_offset)
+            inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional')]
+            variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            if variable_shape:
+                inputs.append(('variable', 'CHILD', 'WIDE', 'conditional'))
+                variables.append(dict(program='CHILD', path='WIDE', type='BOOLEAN', value=bool(supplied)))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)],
+                                          variables=variables)
+            return report, result, pauses, inputs
+
+        for case in cases:
+            for supplied in (0, 1):
+                with self.subTest(case=case, supplied=supplied):
+                    report, result, pauses, inputs = run(case, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    expected = {'path-prefix': 3, 'variable-return-shape': 4 + 2 * supplied}
+                    self.assertEqual(values['ANSWER'], expected.get(case, 3 + supplied))
+                    self.assertEqual(values['VISITS'], pauses)
+                    if case == 'file-dimension':
+                        self.assertNotIn('files', result['context'])
+                    self.assert_inputs(report, inputs)
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, offsets, message, visits in (
+            ('queue-prefix', {'row_offset': 2}, 'Array index 3', 2),
+            ('integer-prefix', {'axis_offset': 2}, 'ARRAY_LEN dimension 3 outside 1..2', 2),
+        ):
+            for supplied, status in ((0, 'completed'), (1, 'failed')):
+                with self.subTest(case=case, offsets=offsets, supplied=supplied):
+                    report, result, _, _ = run(case, supplied, **offsets)
+                    self.assertIn('UNUSED', {row['path'] for row in report['inputs']})
+                    self.assertEqual(result['status'], status, result['error'])
+                    if status == 'failed':
+                        self.assertIn(message, result['error']['message'])
+                        values = result['programs']['CHILD']['values']
+                        self.assertEqual((values['ANSWER'], values['VISITS']), (91, visits))
+
     def test_returned_queue_and_bank_write_binary_after_pausing_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

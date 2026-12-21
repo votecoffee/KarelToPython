@@ -89,8 +89,10 @@ collection arrays. The call holds the captured value while later status
 selectors run or pause. PATH and queue producers and subscripts of returned
 collection arrays can pause in bounded branches and resume with their
 transfer still pending. Assignments and PATH_LEN, NODE_SIZE, and queue
-UNINIT queries share this checked selection. Matching detached queue layouts
-keep their entry IDs after the branches join. A child resuming from the
+UNINIT queries share this checked selection. ARRAY_LEN follows bounded
+prefixes of returned arrays and bounded dimension expressions across pauses.
+Matching detached queue layouts keep their entry IDs after the branches join.
+A child resuming from the
 same handoff can recover its branch's queue payloads while the caller still
 holds the same queue snapshot. Replacing a queue or an array cell makes the
 child use the new value for that cell. When initialized detached queues have
