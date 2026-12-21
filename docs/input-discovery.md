@@ -1658,6 +1658,10 @@ The start and end can each have a bounded set of integer values.
 Read-only bounds can narrow the inputs used by later expressions.
 A bound returned by a routine that writes or pauses keeps its captured
 value even if the routine changed the source variable.
+PATH `WRITE` uses the same bounded endpoint evaluation for the console
+and explicit FILEs. It keeps the original descriptor if a bound replaces
+the live PATH. Selected fields and detached PATH results keep their
+values through later format expressions, including pauses.
 
 Selector helpers can open, read, write, and close explicit memory-backed
 FILEs, including local and borrowed handles. Discovery uses bytes

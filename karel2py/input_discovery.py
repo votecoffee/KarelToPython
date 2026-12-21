@@ -668,7 +668,7 @@ class _TaskCollectionWrite:
     bounds: tuple[dict, ...]
     location: _Location | None = None
     generation: int | None = None
-    values: tuple[object, ...] = ()
+    values: tuple[_Value, ...] = ()
     snapshot: _Value | _TaskQueueValue | None = None
 
 
@@ -7430,8 +7430,10 @@ class _Analyzer(TeachDiscovery):
             if isinstance(frame, _TaskRead):
                 self.next_task_read_item(blocks, child, scope, frame)
                 continue
-            if isinstance(frame, _TaskPathRead):
-                suspension = self.next_task_path_read(blocks, child, scope, frame, rules=rules, stop_depth=stop_depth)
+            if isinstance(frame, (_TaskPathRead, _TaskCollectionWrite)):
+                suspension = self.next_task_collection_transfer(
+                    blocks, child, scope, frame, rules=rules, stop_depth=stop_depth,
+                )
                 if suspension is not None:
                     return suspension
                 continue
@@ -7444,9 +7446,6 @@ class _Analyzer(TeachDiscovery):
             if isinstance(frame, _TaskFileTransfer):
                 blocks.pop()
                 self.collect_task_predicate_value(frame.result_cases, None, None, child)
-                continue
-            if isinstance(frame, _TaskCollectionWrite):
-                self.next_task_collection_write(blocks, child, scope, frame)
                 continue
             if isinstance(frame, _TaskSelection):
                 result = self.next_task_selection(
@@ -10828,7 +10827,7 @@ class _Analyzer(TeachDiscovery):
             if isinstance(block, (tuple, TaskLoopFrame, TaskUsingFrame, _TaskWrite, _TaskServiceCall, _TaskPathService)):
                 continue
             if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection,
-                                   _TaskFile, _TaskArguments, _TaskSelect, _TaskPathRead))
+                                   _TaskFile, _TaskArguments, _TaskSelect, _TaskPathRead, _TaskCollectionWrite))
                     and self.resumable_task_operand(block)):
                 continue
             if isinstance(block, _TaskRead) and self.resumable_task_read(block):
@@ -10884,10 +10883,11 @@ class _Analyzer(TeachDiscovery):
             if needs_value_operand:
                 return False
             location, target = consumer.location, consumer.consumer
-            path_bank = (isinstance(target, (_TaskPathService, _TaskRead, _TaskPathRead)) and location.spec[0] == 'ARRAY'
+            path_bank = (isinstance(target, (_TaskPathService, _TaskRead, _TaskPathRead, _TaskCollectionWrite))
+                         and location.spec[0] == 'ARRAY'
                          and path_task_storage(location.spec) and consumer.path_generation is None)
             if (not isinstance(target, (_TaskArguments, _TaskServiceCall, _TaskFile, _TaskPathService,
-                                        _TaskRead, _TaskPathRead))
+                                        _TaskRead, _TaskPathRead, _TaskCollectionWrite))
                     or consumer.reading
                     or consumer.assignment is not None or location.path_slot is not None
                     or location.retains_path_record or path_task_storage(location.root_spec) and not path_bank):
@@ -10896,6 +10896,8 @@ class _Analyzer(TeachDiscovery):
                 return file_task_storage(location.spec) and self.resumable_task_arguments(target)
             if isinstance(target, _TaskPathRead):
                 return path_bank
+            if isinstance(target, _TaskCollectionWrite):
+                return path_bank and bool(target.bounds)
             if isinstance(target, _TaskRead) and not self.task_read_selection_storage(location):
                 return False
             consumer = target
@@ -10918,6 +10920,8 @@ class _Analyzer(TeachDiscovery):
             signature, index = consumer.signature, len(consumer.operands)
         elif isinstance(consumer, _TaskRead):
             return not needs_value_operand and self.resumable_task_read(consumer)
+        elif isinstance(consumer, _TaskCollectionWrite):
+            return not needs_value_operand and bool(consumer.bounds) and consumer.schema[0] == 'PATH'
         else:
             return not needs_value_operand and isinstance(consumer, (_TaskPathRead, _TaskWrite))
         if not needs_value_operand:
@@ -11178,9 +11182,9 @@ class _Analyzer(TeachDiscovery):
         offsets = (*read.field_offsets, len(captured)) if read.plan.line_breaks else read.field_offsets
         blocks[-1] = replace(read, index=read.index + 1, leaves=(), formats=(), fields=captured, field_offsets=offsets)
 
-    def next_task_path_read(self, blocks, flow, scope, pending, *, rules, stop_depth):
+    def next_task_collection_transfer(self, blocks, flow, scope, pending, *, rules, stop_depth):
         self.tick()
-        can_split = (self.checked_child_segment and rules is not None
+        can_split = (bool(pending.bounds) and self.checked_child_segment and rules is not None
                      and self.resumable_task_path(blocks[:-1]))
         if can_split and pending.values and pending.values[-1].constant is UNKNOWN:
             # This bound has already run. Its old value cannot refine live storage.
@@ -11199,9 +11203,11 @@ class _Analyzer(TeachDiscovery):
             if value is not None:
                 self.consume_task_value(blocks, flow, pending, value)
             return
-        # READ captures the receiver reference first, then selects records
-        # from its current descriptor after both bounds have run.
         bounds = tuple(value.constant for value in pending.values)
+        if isinstance(pending, _TaskCollectionWrite):
+            self.finish_task_collection_write(blocks, flow, pending, bounds)
+            return
+        # READ uses the receiver's current descriptor after both bounds run.
         records = self.task_path_range_records(pending.location, pending.operand, bounds, flow)
         blocks.pop()
         self.capture_task_read_leaves(blocks, records, flow)
@@ -11920,15 +11926,7 @@ class _Analyzer(TeachDiscovery):
         else:
             self.start_task_selection(blocks, flow, receiver, pending)
 
-    def next_task_collection_write(self, blocks, flow, scope, pending):
-        self.tick()
-        if len(pending.values) < len(pending.bounds):
-            operand = pending.bounds[len(pending.values)]
-            value = self.task_operand(operand, flow, scope, blocks, pending)
-            if value is not None:
-                self.consume_task_value(blocks, flow, pending, value)
-            return
-
+    def finish_task_collection_write(self, blocks, flow, pending, bounds):
         spec = tuple_spec(pending.schema)
         operand, location = pending.operand, pending.location
         write = blocks[-2]
@@ -11941,10 +11939,10 @@ class _Analyzer(TeachDiscovery):
                               else (queue for _, queue in self.task_queue_cells(location, operand, flow)))
                     self.collect_task_queue_fields(queues, fields, allow_editable=allow_editable)
                 elif pending.snapshot is not None:
-                    for value in self.task_path_result_records(pending):
+                    for value in self.task_path_result_records(pending, bounds):
                         self.collect_task_path_write_fields(value, operand, fields, allow_editable=allow_editable)
                 else:
-                    records, archived = self.task_collection_path_records(pending, flow)
+                    records, archived = self.task_collection_path_records(pending, flow, bounds)
                     for loc in records:
                         if loc is None or self.variable_path_storage(loc, flow, False, archived=archived) is not True:
                             raise _TaskOrderUnknown()
@@ -11962,8 +11960,8 @@ class _Analyzer(TeachDiscovery):
         schema = self.task_data_schema(value.spec, max_leaves=1024 - len(fields))
         fields.extend(self.capture_task_write_fields(value, schema, node.get('line'), allow_editable=allow_editable))
 
-    def task_path_result_records(self, pending):
-        value, bounds = pending.snapshot, pending.values
+    def task_path_result_records(self, pending, bounds):
+        value = pending.snapshot
         if not bounds:
             if value.path_records is not None:
                 return value.path_records
@@ -11978,9 +11976,9 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         return tuple(value.path_records[index if has_header else index - 1] for index in indexes)
 
-    def task_collection_path_records(self, pending, flow):
+    def task_collection_path_records(self, pending, flow, bounds):
         location, node = pending.location, pending.operand
-        if not pending.bounds:
+        if not bounds:
             records = self.path_transfer_records(location, node, flow, False)
             if records is None:
                 raise _TaskOrderUnknown()
@@ -11990,7 +11988,7 @@ class _Analyzer(TeachDiscovery):
             archived = self.retired_path_order(location, pending.generation, flow, False)
             if archived is None:
                 raise _TaskOrderUnknown()
-        return self.task_path_range_records(location, node, pending.values, flow, archived=archived), archived
+        return self.task_path_range_records(location, node, bounds, flow, archived=archived), archived
 
     def task_path_range_records(self, location, node, bounds, flow, *, archived=None):
         if any(type(value) is not int for value in bounds):
@@ -13490,7 +13488,8 @@ class _Analyzer(TeachDiscovery):
         consumer = selection.consumer
         if isinstance(consumer, _TaskRead):
             return self.task_read_selection_storage(selection.location) and self.resumable_task_read(consumer)
-        if isinstance(consumer, _TaskPathRead):
+        if (isinstance(consumer, _TaskPathRead)
+                or isinstance(consumer, _TaskCollectionWrite) and consumer.bounds):
             spec = selection.location.spec
             return spec[0] == 'ARRAY' and path_task_storage(spec)
         if isinstance(consumer, _TaskFile):
@@ -14328,7 +14327,7 @@ class _Analyzer(TeachDiscovery):
                             else self.checked_task_path_value(consumer.schema, value))
                 blocks[-1] = replace(consumer, snapshot=snapshot)
             else:
-                blocks[-1] = replace(consumer, values=(*consumer.values, value.constant))
+                blocks[-1] = replace(consumer, values=(*consumer.values, value))
         elif isinstance(consumer, _TaskFile) and consumer.key is None:
             if not isinstance(value, _Location) or value.spec != ['FILE']:
                 raise _TaskOrderUnknown()

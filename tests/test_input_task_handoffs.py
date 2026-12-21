@@ -4574,6 +4574,114 @@ END CHILD
         route=result['programs']['CHILD']['values']['ROUTE']
         self.assertEqual(route,{'data':{'TOTAL':2},'nodes':[{'AMOUNT':44}]})
 
+    def test_path_write_keeps_bounded_endpoints_and_captured_values_across_pauses(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        template = """PROGRAM CHILD
+TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     header_t=STRUCTURE total:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=node_t PATHHEADER=header_t
+VAR source,replacement:route_t bank:ARRAY[2] OF route_t stream:FILE seed:node_t
+    supplied,choice,status,visits,unused,first,last,tail:INTEGER
+ROUTINE first_bound:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  COPY_PATH(replacement,0,0,source,status)
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END first_bound
+ROUTINE saved_route:route_t BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN source
+END saved_route
+ROUTINE width_value:INTEGER BEGIN
+  source.total=10
+  bank[1,1].amount=77
+  bank[2,1].amount=88
+  choice=99
+  visits=visits+1
+  PAUSE
+  RETURN {width}
+END width_value
+BEGIN
+  visits=0
+  choice=(supplied AND 1)+{offset}
+  source.total=3
+  replacement.total=9
+  bank[1].total=70
+  bank[2].total=80
+  seed.amount=17
+  APPEND_NODE(source,seed,status)
+  APPEND_NODE(bank[1],seed,status)
+  seed.amount=19
+  APPEND_NODE(source,seed,status)
+  APPEND_NODE(bank[1],seed,status)
+  seed.amount=41
+  APPEND_NODE(bank[2],seed,status)
+  seed.amount=43
+  APPEND_NODE(bank[2],seed,status)
+  seed.amount=88
+  APPEND_NODE(replacement,seed,status)
+  {body}
+  IF visits<>{pauses} THEN WRITE(unused) ENDIF
+END CHILD"""
+        archived = "WRITE(source[first_bound()..0]::width_value(),'|',source)"
+        detached = "WRITE(saved_route()[0..choice]::width_value(),'|',source)"
+        binary = """OPEN FILE stream('RWB','out')
+  WRITE stream(bank[choice,choice..3-choice]::width_value(),23)
+  SET_FILE_POS(stream,0,status)
+  READ stream(first,last,tail)
+  IF ((first=17) AND (last=19)) OR ((first=43) AND (last=41)) THEN
+    IF (tail<>23) OR (GET_FILE_POS(stream)<>12) THEN WRITE(unused) ENDIF
+  ELSE
+    WRITE(unused)
+  ENDIF
+  CLOSE FILE stream"""
+        cases = {'archived': (archived, 3, 2), 'detached': (detached, 3, 2), 'bank': (binary, 4, 1)}
+
+        def run(shape, supplied, *, offset=1):
+            body, width, pauses = cases[shape]
+            handoffs = "\n  ".join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            child = template.format(body=body, width=width, offset=offset, pauses=pauses)
+            values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            return self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', child)],
+                                variables=values, files={})
+
+        for shape, (_, _, pauses) in cases.items():
+            for supplied in (0, 1):
+                with self.subTest(shape=shape, supplied=supplied):
+                    report, result = run(shape, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((values['VISITS'], values['CHOICE']), (pauses, 99))
+                    if shape == 'bank':
+                        expected = (17, 19) if supplied == 0 else (43, 41)
+                        self.assertEqual((values['FIRST'], values['LAST'], values['TAIL']), (*expected, 23))
+                    else:
+                        emitted, live = (part.split() for part in result['text_output'].split('|'))
+                        if shape == 'archived':
+                            self.assertEqual(emitted, ['17', '3'] if supplied == 0 else ['19', '17', '3'])
+                            self.assertEqual(live, ['10', '88'])
+                        else:
+                            self.assertEqual(emitted, ['3', '17'] if supplied == 0 else ['3', '17', '19'])
+                            self.assertEqual(live, ['10', '17', '19'])
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for supplied, expected in ((0, 'completed'), (1, 'failed')):
+            report, result = run('archived', supplied, offset=2)
+            self.assertIn('path-topology', {row['code'] for row in report['unresolved']})
+            self.assertEqual(result['status'], expected, result['error'])
+            if expected == 'failed':
+                self.assertEqual(result['text_output'], '')
+                self.assertEqual(result['programs']['CHILD']['values']['VISITS'], 1)
+            else:
+                self.assertEqual(result['text_output'].split('|')[0].split(), ['19', '17', '3'])
+
     def test_path_range_retains_selected_bank_cell_across_pausing_bounds(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
