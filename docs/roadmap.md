@@ -98,6 +98,8 @@ Nested fields of returned records and PATH headers or nodes reuse these
 bounded selections for references, scalar reads, and `UNINIT`.
 Bounded subscripts can also select a record from a direct or forwarded PATH
 result while later operands pause.
+WRITE can resume a branched PATH or queue producer and keep its returned
+snapshot through bounded range and format evaluation.
 Matching detached queue layouts keep their entry IDs after the branches join.
 A child resuming from the
 same handoff can recover its branch's queue payloads while the caller still

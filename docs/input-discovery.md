@@ -1197,6 +1197,10 @@ bounded, pausing subscript. This works for scalar reads, `UNINIT`, and
 writable references to the returned record. Discovery retains the PATH
 snapshot before running the subscript, including when the PATH came from a
 forwarded array cell. Header index zero requires the checked header layout.
+`WRITE` can wait for a PATH, PATH array, or queue producer that pauses in
+different checked branches. It captures the returned value before evaluating
+range endpoints or formats. A PATH range keeps its forward or reverse order
+and checks both endpoints before evaluating a later format.
 
 Checked memory FILE reads cover writable CONFIG fields, VECTOR components,
 JOINTPOS axes, XYZWPR and XYZWPREXT records, and complete POSITION records.

@@ -10970,7 +10970,12 @@ class _Analyzer(TeachDiscovery):
         elif isinstance(consumer, _TaskRead):
             return not needs_value_operand and self.resumable_task_read(consumer)
         elif isinstance(consumer, _TaskCollectionWrite):
-            return not needs_value_operand and (path_task_storage(consumer.schema) or queue_task_storage(consumer.schema))
+            if needs_value_operand:
+                # A producer can suspend before its detached WRITE source is captured.
+                return (consumer.location is None and consumer.snapshot is None
+                        and (path_task_storage(consumer.schema) and path_task_storage(result_spec)
+                             or queue_task_storage(consumer.schema) and queue_task_storage(result_spec)))
+            return path_task_storage(consumer.schema) or queue_task_storage(consumer.schema)
         else:
             return not needs_value_operand and isinstance(consumer, (_TaskPathRead, _TaskWrite))
         if not needs_value_operand:

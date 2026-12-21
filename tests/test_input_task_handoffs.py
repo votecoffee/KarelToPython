@@ -18362,6 +18362,159 @@ END CHILD"""
                 self.assertEqual((values['ANSWER'], values['VISITS']), (91, visits))
                 self.assertIn('UNUSED', {row['path'] for row in report['inputs']})
 
+    def test_collection_write_resumes_branched_return_and_bounded_path_range(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE item_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=item_t PATHHEADER=item_t
+VAR routes,spare:ARRAY[2] OF route_t stream:FILE seed:item_t
+    queues:ARRAY[2] OF QUEUE_TYPE left_buf,right_buf:ARRAY[3] OF INTEGER
+    supplied,row_choice,first,last,visits,status,entry,unused:INTEGER alternate:BOOLEAN
+ROUTINE make_route:route_t BEGIN
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN routes[2] ENDIF
+  PAUSE
+  RETURN routes[1]
+END make_route
+ROUTINE make_bank:ARRAY OF route_t BEGIN
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN spare ENDIF
+  PAUSE
+  RETURN routes
+END make_bank
+ROUTINE make_queue:QUEUE_TYPE BEGIN
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN queues[2] ENDIF
+  PAUSE
+  RETURN queues[1]
+END make_queue
+ROUTINE row_number:INTEGER BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN row_choice
+END row_number
+ROUTINE first_bound:INTEGER VAR saved:INTEGER BEGIN
+  saved=first
+  first=99
+  routes[1,1].amount=99
+  spare[2,1].amount=98
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END first_bound
+ROUTINE last_bound:INTEGER VAR saved:INTEGER BEGIN
+  saved=last
+  last=99
+  routes[2].amount=88
+  spare[1].amount=87
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END last_bound
+ROUTINE width_value:INTEGER BEGIN
+  routes[2,2].amount=909
+  spare[2,2].amount=908
+  INIT_QUEUE(queues[1])
+  INIT_QUEUE(queues[2])
+  visits=visits+1
+  PAUSE
+  RETURN {width}
+END width_value
+BEGIN
+  visits=0
+  row_choice=(supplied AND 1)+1
+  first=(supplied AND 1)+{offset}
+  last=2-(supplied AND 1)
+  routes[1].amount=7
+  routes[2].amount=8
+  seed.amount=17
+  APPEND_NODE(routes[1],seed,status)
+  seed.amount=19
+  APPEND_NODE(routes[1],seed,status)
+  seed.amount=41
+  APPEND_NODE(routes[2],seed,status)
+  seed.amount=43
+  APPEND_NODE(routes[2],seed,status)
+  spare=routes
+  spare[1].amount=27
+  spare[2].amount=28
+  INIT_QUEUE(queues[1])
+  INIT_QUEUE(queues[2])
+  APPEND_QUEUE(31,queues[1],left_buf,entry,status)
+  APPEND_QUEUE(51,queues[2],right_buf,entry,status)
+  APPEND_QUEUE(53,queues[2],right_buf,entry,status)
+  {operation}
+  IF visits<>{pauses} THEN WRITE(unused) ENDIF
+END CHILD"""
+        cases = {
+            'direct-path': ("WRITE(make_route()[first_bound()..last_bound()]::width_value(),'|',23)", 4, 3),
+            'path-bank': ("make_bank()[row_number(),first_bound()..last_bound()]", 5, 4),
+            'whole-path-bank': ('make_bank()', 2, 4),
+            'queue': ("make_queue()", 2, 4),
+        }
+
+        def run(case, supplied, alternate, *, offset=None):
+            operation, pauses, width = cases[case]
+            if case != 'direct-path':
+                bounds_check = ('GET_FILE_POS(stream)<>28' if case == 'whole-path-bank'
+                                else '(GET_FILE_POS(stream)<8) OR (GET_FILE_POS(stream)>16)')
+                operation = ("OPEN FILE stream('RWB','out')\n"
+                             f"  WRITE stream({operation}::width_value(),23)\n"
+                             f"  IF {bounds_check} THEN WRITE(unused) ENDIF\n"
+                             "  CLOSE FILE stream")
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            source = child.format(width=width, offset=int(case == 'path-bank') if offset is None else offset,
+                                  operation=operation, pauses=pauses)
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=alternate),
+            ], files={})
+            return report, result, pauses
+
+        for case in cases:
+            for supplied, alternate in product((0, 1), (False, True)):
+                with self.subTest(case=case, supplied=supplied, alternate=alternate):
+                    report, result, pauses = run(case, supplied, alternate)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual(values['VISITS'], pauses)
+                    if case == 'queue':
+                        expected = (51, 53, 23) if alternate else (31, 23)
+                    elif case == 'whole-path-bank':
+                        expected = (27, 17, 19, 28, 41, 43, 23) if alternate else (7, 17, 19, 8, 41, 43, 23)
+                    else:
+                        row = int(alternate) if case == 'direct-path' else supplied
+                        records = (7, 17, 19) if row == 0 else (8, 41, 43)
+                        if case == 'path-bank' and alternate:
+                            records = (records[0] + 20, *records[1:])
+                        first = supplied + int(case == 'path-bank')
+                        last = 2 - supplied
+                        step = 1 if first <= last else -1
+                        expected = (*(records[index] for index in range(first, last + step, step)), 23)
+                    if case == 'direct-path':
+                        self.assertEqual(tuple(map(int, result['text_output'].replace('|', ' ').split())), expected)
+                    else:
+                        self.assertEqual(result['context']['files']['out']['hex'],
+                                         ''.join(item.to_bytes(4, 'little').hex() for item in expected))
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                                ('variable', 'CHILD', 'ALTERNATE', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, visits in (('direct-path', 3), ('path-bank', 4)):
+            with self.subTest(case=case, bounds='possible invalid endpoint'):
+                report, result, _ = run(case, 1, False, offset=2)
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('PATH I/O range is outside the existing nodes', result['error']['message'])
+                self.assertEqual(result['text_output'], '')
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['VISITS'], values['FIRST'], values['LAST']), (visits, 99, 99))
+                if case == 'path-bank':
+                    self.assertEqual(values['STREAM']['position'], 0)
+                self.assertIn('path-topology', {row['code'] for row in report['unresolved']})
+
     def test_returned_queue_and_bank_write_binary_after_pausing_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
