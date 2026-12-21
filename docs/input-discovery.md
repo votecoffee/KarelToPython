@@ -937,6 +937,11 @@ resolving the node. Initializing an uninitialized PATH record in the saved-run
 editor refreshes the reachable inputs. Discovery reports unresolved compound
 selectors, ambiguous edits, and unproved record storage.
 
+In checked child tasks, bounded selectors can choose whole PATH or
+QUEUE_TYPE cells and array prefixes in live banks. `GET_VAR` keeps its
+selected destination through later status evaluation, and `SET_VAR`
+preserves the source contents it captured before the status selector ran.
+
 Discovery also tracks statically named scalar, record, and ordinary array
 transfers. Equal-rank arrays copy the leading elements in row-major order,
 up to the smaller element count. Discovery reports reads from only those

@@ -17914,6 +17914,130 @@ END CHILD"""
         self.assertEqual(result['programs']['CHILD']['values']['CODES'][1], 91)
         self.assertTrue(report['unresolved'])
 
+    def test_named_transfers_keep_bounded_references_to_live_collection_banks(self):
+        path_types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
+                      "     header_t=STRUCTURE total:INTEGER ENDSTRUCTURE\n"
+                      "     route_t=PATH NODEDATA=node_t PATHHEADER=header_t")
+        builders = {
+            'path': """ROUTINE build(payload:INTEGER):route_t
+VAR item:route_t seed:node_t status:INTEGER BEGIN
+  item.total=payload*10
+  seed.amount=payload
+  APPEND_NODE(item,seed,status)
+  RETURN item
+END build""",
+            'queue': """ROUTINE build(payload:INTEGER):QUEUE_TYPE
+VAR item:QUEUE_TYPE backing:ARRAY[2] OF INTEGER number,status:INTEGER BEGIN
+  INIT_QUEUE(item)
+  APPEND_QUEUE(payload,item,backing,number,status)
+  RETURN item
+END build""",
+        }
+        main = """PROGRAM MAIN
+{types}
+VAR exchanged:{shape} status:INTEGER
+{builder}
+BEGIN
+  {seed}
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+{types}
+VAR bank:ARRAY[2,2] OF {storage} scratch:ARRAY[2] OF INTEGER codes:ARRAY[2] OF INTEGER
+    supplied,choice,visits,entry,status,number,unused:INTEGER
+{builder}
+ROUTINE pick_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END pick_bank
+ROUTINE pick_status:INTEGER VAR saved:INTEGER BEGIN
+  saved={status_limit}-(supplied AND 1)
+  choice=99
+  {mutate}
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END pick_status
+BEGIN
+  bank[1,1]=build(11) bank[1,2]=build(12)
+  bank[2,1]=build(21) bank[2,2]=build(22)
+  choice=(supplied AND 1)+{offset}
+  visits=0 entry=71 codes[1]=91 codes[2]=92
+  {service}(entry,'MAIN','exchanged',bank[{selector}],codes[pick_status()])
+  IF (visits<>{pauses}) OR (entry<>1) THEN WRITE(unused) ENDIF
+  IF (codes[1]<>91) AND (codes[1]<>0) THEN WRITE(unused) ENDIF
+  IF (codes[2]<>92) AND (codes[2]<>0) THEN WRITE(unused) ENDIF
+END CHILD"""
+
+        def run(kind, service, prefix, supplied, *, bad=None):
+            path = kind == 'path'
+            storage = 'route_t' if path else 'QUEUE_TYPE'
+            fields = dict(types=path_types if path else '', builder=builders[kind])
+            pauses = 1 if prefix or bad == 'source' else 2
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            seed = 'exchanged[1]=build(71) exchanged[2]=build(72)' if prefix else 'exchanged=build(71)'
+            shape = f'ARRAY[2] OF {storage}' if prefix else storage
+            mutate = ('bank[2,1].total=990 bank[2,1,1].amount=99' if path
+                      else 'APPEND_QUEUE(99,bank[2,1],scratch,number,status)')
+            programs = [
+                ('MAIN', main.format(shape=shape, seed=seed, handoffs=handoffs, **fields)),
+                ('CHILD', child.format(storage=storage, service=service, mutate=mutate, pauses=pauses,
+                                       selector='choice' if prefix else 'pick_bank(),1',
+                                       offset=2 if bad == 'source' else 1,
+                                       status_limit=3 if bad == 'status' else 2, **fields)),
+            ]
+            report, result = self.prepare(programs, variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+            ])
+            owner = result['programs']['MAIN']['values']
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], pauses)
+            expected_bank = [[[11], [12]], [[21], [22]]]
+            snapshot = [item.copy() for item in expected_bank[supplied]]
+            exchanged, codes = [[71], [72]] if prefix else [[71]], [91, 92]
+            if bad != 'source':
+                expected_bank[1][0] = [99] if path else [21, 99]
+            if bad:
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('Array index 3', result['error']['message'])
+                self.assertEqual(values['ENTRY'], 71)
+            else:
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(values['ENTRY'], 1)
+                codes[1 - supplied] = 0
+                if service == 'SET_VAR':
+                    exchanged = snapshot if prefix else snapshot[:1]
+                else:
+                    expected_bank[supplied][:len(exchanged)] = exchanged
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+            def contents(item):
+                if path:
+                    payloads = [node['AMOUNT'] for node in item['nodes']]
+                    self.assertEqual(item['data']['TOTAL'], payloads[0] * 10)
+                    return payloads
+                self.assertTrue(item['initialized'])
+                self.assertEqual([entry[0] for entry in item['entries']], list(range(1, len(item['entries']) + 1)))
+                return [entry[1] for entry in item['entries']]
+
+            self.assertEqual(values['CODES'], codes)
+            actual_exchange = owner['EXCHANGED'] if prefix else [owner['EXCHANGED']]
+            self.assertEqual([contents(item) for item in actual_exchange], exchanged)
+            self.assertEqual([[contents(item) for item in row] for row in values['BANK']], expected_bank)
+
+        for kind, service, prefix, supplied in product(builders, ('GET_VAR', 'SET_VAR'), (False, True), (0, 1)):
+            with self.subTest(kind=kind, service=service, prefix=prefix, supplied=supplied):
+                run(kind, service, prefix, supplied)
+        with self.subTest(reference='out-of-range source'):
+            run('path', 'SET_VAR', False, 1, bad='source')
+        with self.subTest(reference='out-of-range status'):
+            run('queue', 'GET_VAR', True, 0, bad='status')
+
     def test_queries_and_assignments_keep_bounded_selections_of_returned_collection_banks(self):
         path_types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
                       "     head_t=STRUCTURE total:INTEGER ENDSTRUCTURE\n"

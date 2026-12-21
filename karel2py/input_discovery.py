@@ -450,10 +450,14 @@ class _TaskServiceCall:
     actuals: tuple[_Location | _Value | _VariableSource | FileKey, ...] = ()
 
     @property
-    def captures_variable_source(self):
+    def transfers_variable_storage(self):
         index = len(self.actuals)
-        return (self.call['value'] == 'SET_VAR' and index < len(self.signature)
-                and self.signature[index] == ('i', 'VARIABLE'))
+        return (self.call['value'] in NAMED_VARIABLE_CALLS and index < len(self.signature)
+                and self.signature[index][1] == 'VARIABLE')
+
+    @property
+    def captures_variable_source(self):
+        return self.call['value'] == 'SET_VAR' and self.transfers_variable_storage
 
 
 @dataclass(frozen=True)
@@ -10940,9 +10944,11 @@ class _Analyzer(TeachDiscovery):
             if needs_value_operand:
                 return False
             location, target = consumer.location, consumer.consumer
-            path_bank = (isinstance(target, (_TaskPathService, _TaskRead, _TaskPathRead, _TaskCollectionWrite))
-                         and location.spec[0] == 'ARRAY'
-                         and path_task_storage(location.spec) and consumer.path_generation is None)
+            named_collection = isinstance(target, _TaskServiceCall) and target.transfers_variable_storage
+            path_bank = (location.spec[0] == 'ARRAY' and path_task_storage(location.spec)
+                         and consumer.path_generation is None
+                         and (named_collection or isinstance(target, (_TaskPathService, _TaskRead, _TaskPathRead,
+                                                                       _TaskCollectionWrite))))
             if (not isinstance(target, (_TaskArguments, _TaskServiceCall, _TaskFile, _TaskPathService,
                                         _TaskRead, _TaskPathRead, _TaskCollectionWrite))
                     or consumer.reading
@@ -13597,6 +13603,8 @@ class _Analyzer(TeachDiscovery):
                 return False
             if name in QUEUE_SIGNATURES and passing in ('o', 'r'):
                 return queue_task_storage(spec) if kind == 'QUEUE_TYPE' else task_data_storage(spec)
+            if consumer.transfers_variable_storage and self.task_collection_bank_storage(spec):
+                return True
             if name in NAMED_VARIABLE_CALLS or (consumer.bank_inputs is not None and passing == 'o'):
                 return task_data_storage(spec)
         if isinstance(consumer, _TaskArguments):
