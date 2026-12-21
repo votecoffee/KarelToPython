@@ -1645,6 +1645,11 @@ Text and binary `READ` also keep bounded ordinary array and record
 destinations with the earlier fields of the same transfer. A later
 subscript or binary format expression can pause after that destination
 has been selected.
+Bounded PATH and QUEUE_TYPE bank destinations keep the selected cell or
+row and its field count together while later `READ` formats run or pause.
+The decoded fields and cursor position follow that layout, including
+when different rows consume different numbers of values. A queue that
+changes after capture still prevents the transfer.
 
 Selector helpers can open, read, write, and close explicit memory-backed
 FILEs, including local and borrowed handles. Discovery uses bytes

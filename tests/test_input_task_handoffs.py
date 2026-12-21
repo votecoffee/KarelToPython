@@ -15610,6 +15610,114 @@ END CHILD
         self.assertEqual((values['LEFT_BUF'],values['RIGHT_BUF']),([23,0],[8,0]))
         self.assertEqual(result['text_output'],' 17 19')
 
+    def test_file_read_keeps_bounded_collection_layouts_across_pauses(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        template = """PROGRAM CHILD
+{types}
+VAR bank:ARRAY[2,2] OF {storage} stream:FILE
+    left_buf,right_buf:ARRAY[3] OF INTEGER
+    supplied,choice,visits,status,entry,tail,cursor,selected,unused:INTEGER
+ROUTINE row_index:INTEGER VAR captured:INTEGER BEGIN
+  captured=choice
+  visits=visits+1
+  PAUSE
+  RETURN captured
+END row_index
+ROUTINE field_width:INTEGER BEGIN
+  choice=2
+  visits=visits+1
+  PAUSE
+  {mutation}
+  RETURN 4
+END field_width
+BEGIN
+  visits=0
+  tail=77
+  choice=(supplied AND 1)+{offset}
+  {prepare}
+  OPEN FILE stream('RWB','out')
+  WRITE stream(17,19,23,29)
+  SET_FILE_POS(stream,0,status)
+  READ stream(bank[{selector}]::field_width(),tail)
+  cursor=GET_FILE_POS(stream)
+  IF (cursor={first_pos}) AND (tail={first_tail}) THEN
+    selected=1
+  ELSE
+    IF (cursor={second_pos}) AND (tail={second_tail}) THEN selected=2 ELSE selected=unused ENDIF
+  ENDIF
+  IF visits<>{pauses} THEN selected=unused ENDIF
+  CLOSE FILE stream
+END CHILD"""
+        queues = """INIT_QUEUE(bank[1,1])
+  INIT_QUEUE(bank[1,2])
+  INIT_QUEUE(bank[2,1])
+  INIT_QUEUE(bank[2,2])
+  APPEND_QUEUE(7,bank[1,1],left_buf,entry,status)
+  APPEND_QUEUE(8,bank[2,1],right_buf,entry,status)
+  APPEND_QUEUE(9,bank[2,1],right_buf,entry,status)"""
+        paths = """bank[1,1].total=70
+  bank[1,2].total=71
+  bank[2,1].total=80
+  bank[2,2].total=81
+  APPEND_NODE(bank[2,2],status)
+  bank[2,2,1].amount=9"""
+
+        def run(shape, supplied, *, mutation='', offset=1):
+            path = shape == 'path-row'
+            cell = shape == 'queue-cell'
+            pauses = 1 if cell else 2
+            handoffs = "\n  ".join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
+                     "     header_t=STRUCTURE total:INTEGER ENDSTRUCTURE") if path else ''
+            storage = 'PATH NODEDATA=node_t PATHHEADER=header_t' if path else 'QUEUE_TYPE'
+            endpoints = (12, 23, 16, 29) if path else (8, 19, 12, 23)
+            child = template.format(types=types, storage=storage, mutation=mutation, offset=offset, pauses=pauses,
+                                    prepare=paths if path else queues, selector='choice,1' if cell else 'row_index()',
+                                    first_pos=endpoints[0], first_tail=endpoints[1],
+                                    second_pos=endpoints[2], second_tail=endpoints[3])
+            values = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            return self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', child)],
+                                variables=values, files={})
+
+        for shape in ('queue-row', 'queue-cell', 'path-row'):
+            for supplied in (0, 1):
+                with self.subTest(shape=shape, supplied=supplied):
+                    report, result = run(shape, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((values['CHOICE'], values['SELECTED']), (2, supplied+1))
+                    left, right = values['BANK']
+                    if shape == 'path-row':
+                        self.assertEqual([item['data']['TOTAL'] for item in left], [17, 19] if supplied == 0 else [70, 71])
+                        self.assertEqual([item['data']['TOTAL'] for item in right], [80, 81] if supplied == 0 else [17, 19])
+                        self.assertEqual(right[1]['nodes'], [{'AMOUNT': 9 if supplied == 0 else 23}])
+                    else:
+                        self.assertEqual(left[0]['entries'], [[1, 17 if supplied == 0 else 7]])
+                        self.assertEqual(right[0]['entries'], [[1, 8], [2, 9]] if supplied == 0 else [[1, 17], [2, 19]])
+                        self.assertEqual((values['LEFT_BUF'][:2], values['RIGHT_BUF'][:2]), ([7, 0], [8, 9]))
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * values['VISITS'])
+
+        mutation = 'INIT_QUEUE(bank[1,1]) APPEND_QUEUE(7,bank[1,1],left_buf,entry,status)'
+        for supplied, expected_status in ((0, 'failed'), (1, 'completed')):
+            report, result = run('queue-row', supplied, mutation=mutation)
+            self.assertIn('file-transport', {row['code'] for row in report['unresolved']})
+            self.assertEqual(result['status'], expected_status, result['error'])
+            if supplied == 0:
+                self.assertIn('Queue READ capture changed', result['error']['message'])
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['TAIL'], values['STREAM']['position']), (77, 0))
+            else:
+                self.assertEqual(result['programs']['CHILD']['values']['SELECTED'], 2)
+
+        report, result = run('path-row', 0, offset=0)
+        self.assertIn('dynamic-address', {row['code'] for row in report['unresolved']})
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 0', result['error']['message'])
+
     def test_queue_format_reinitialization_invalidates_batch_even_with_equal_entries(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
