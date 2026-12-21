@@ -397,6 +397,7 @@ class _TaskArguments:
     # A bounded index can be captured before the FILE argument is bound.
     checked_file_selection: bool = False
     scalar_interface: bool = False
+    detached_value_interface: bool = False
 
 
 @dataclass(frozen=True)
@@ -10876,7 +10877,9 @@ class _Analyzer(TeachDiscovery):
             consumer = consumer.consumer
         needs_value_operand = result_kind is not None and result_kind not in INTEGRAL_TYPES
         if isinstance(consumer, _TaskArguments):
-            return (result_kind is None or result_kind in SCALARS) and self.resumable_task_arguments(consumer)
+            accepts_result = (result_kind is None or result_kind in SCALARS
+                              or consumer.detached_value_interface and file_selector_result(result_spec))
+            return accepts_result and self.resumable_task_arguments(consumer)
         if isinstance(consumer, _TaskArrayLength):
             if not self.resumable_scalar_result(consumer.consumer):
                 return False
@@ -10887,15 +10890,16 @@ class _Analyzer(TeachDiscovery):
             return not needs_value_operand and bool(spec) and spec[0] == 'ARRAY'
         if isinstance(consumer, _TaskResultSelection):
             target = consumer.consumer
-            shape_query = isinstance(target, _TaskArrayLength)
+            data_target = (isinstance(target, _TaskArrayLength)
+                           or isinstance(target, _TaskArguments) and target.detached_value_interface)
             collection_target = (isinstance(target, (_TaskCollectionWrite, _TaskPathAssignment,
                                                      _TaskQueueAssignment, _TaskPathQuery, _TaskQueueUninit))
                                  or isinstance(target, _TaskServiceCall) and target.captures_variable_source)
-            if consumer.node['kind'] != 'index' or not (collection_target or shape_query):
+            if consumer.node['kind'] != 'index' or not (collection_target or data_target):
                 return False
             if not consumer.values:
                 return (result_kind is None or self.task_collection_bank_storage(result_spec)
-                        or shape_query and result_kind == 'ARRAY' and task_data_storage(result_spec))
+                        or data_target and result_kind == 'ARRAY' and task_data_storage(result_spec))
             # The returned array is already detached when its subscript runs.
             value = consumer.values[0]
             if needs_value_operand:
@@ -10905,7 +10909,7 @@ class _Analyzer(TeachDiscovery):
             if not isinstance(value, _Value):
                 return False
             return ((path_task_storage(value.spec) and self.has_path_snapshot(value))
-                    or shape_query and bool(value.spec) and value.spec[0] == 'ARRAY' and task_data_storage(value.spec))
+                    or data_target and bool(value.spec) and value.spec[0] == 'ARRAY' and task_data_storage(value.spec))
         if isinstance(consumer, _TaskSelection):
             if needs_value_operand:
                 return False
@@ -10995,9 +10999,9 @@ class _Analyzer(TeachDiscovery):
                     and type(selected.constant) in (bool, int, float, str))
         return isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')
 
-    @staticmethod
-    def resumable_task_arguments(arguments):
-        if (not (arguments.checked_file_selection or arguments.scalar_interface)
+    def resumable_task_arguments(self, arguments):
+        detached = arguments.detached_value_interface
+        if (not (arguments.checked_file_selection or arguments.scalar_interface or detached)
                 or arguments.result_cases is not None
                 or isinstance(arguments.consumer, _TaskCallResults)):
             return False
@@ -11009,8 +11013,15 @@ class _Analyzer(TeachDiscovery):
                     return False
                 if not actual.spec or not (file_task_storage(actual.spec) or actual.spec[0] in SCALARS):
                     return False
-            elif not (isinstance(actual, _Value) and actual.spec and actual.spec[0] in SCALARS):
+            elif isinstance(actual, _TaskQueueValue):
+                if not detached:
+                    return False
+            elif not isinstance(actual, _Value) or not actual.spec:
                 return False
+            elif actual.spec[0] not in SCALARS:
+                if not detached or not (task_data_storage(actual.spec) and actual.facts is not None
+                                        or path_task_storage(actual.spec) and self.has_path_snapshot(actual)):
+                    return False
         return True
 
     def task_paths_have_pause(self, blocks, cases):
@@ -14173,7 +14184,14 @@ class _Analyzer(TeachDiscovery):
         # routine is running in another module.
         scalar_interface = ((result is None or result[0] in SCALARS)
                             and all(spec[0] in SCALARS for _, spec in routine['parameters']))
-        blocks.append(_TaskArguments(call, consumer, scalar_interface=scalar_interface))
+        detached_value_interface = (
+            not scalar_interface and (result is None or file_selector_result(result))
+            and all(passing == 'value' and file_selector_result(spec)
+                    or passing == 'reference' and (spec[0] in SCALARS or file_task_storage(spec))
+                    for (_, spec), passing in zip(routine['parameters'], call['passing']))
+        )
+        blocks.append(_TaskArguments(call, consumer, scalar_interface=scalar_interface,
+                                     detached_value_interface=detached_value_interface))
 
     def next_task_argument(self, blocks, flow, scope, arguments):
         self.tick()

@@ -17866,6 +17866,130 @@ END CHILD"""
                         values = result['programs']['CHILD']['values']
                         self.assertEqual((values['ANSWER'], values['VISITS']), (91, visits))
 
+    def test_routine_arguments_keep_bounded_returned_array_selections(self):
+        datum_types = "TYPE datum_t=STRUCTURE number:INTEGER ENDSTRUCTURE"
+        path_types = "\n     route_t=PATH NODEDATA=datum_t PATHHEADER=datum_t"
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+{types}
+VAR bank:ARRAY[{dimensions}] OF {storage} earlier:datum_t
+    supplied,choice,answer,visits,entry,status,unused:INTEGER flag:BOOLEAN
+    b1,b2:ARRAY[2] OF INTEGER
+{signature} FROM LIB
+ROUTINE make_bank:ARRAY[{wildcards}] OF {storage} BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN bank
+END make_bank
+ROUTINE forward_value(chosen:datum_t):datum_t BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN chosen
+END forward_value
+ROUTINE slot_for:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  {change_second}
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END slot_for
+ROUTINE later:INTEGER BEGIN
+  earlier.number=99
+  {change_first}
+  visits=visits+1
+  IF flag THEN
+    PAUSE
+    RETURN 20
+  ENDIF
+  PAUSE
+  RETURN 10
+END later
+BEGIN
+  earlier.number=5
+  visits=0
+  answer=91
+  choice=(supplied AND 1)+{offset}
+  {prepare}
+  inspect((earlier),answer,{selected},later())
+  IF (answer<>22) AND (answer<>23) AND (answer<>32) AND (answer<>33) THEN WRITE(unused) ENDIF
+END CHILD"""
+        library = """PROGRAM LIB
+{types}
+{signature}
+VAR scratch:ARRAY[2] OF INTEGER item,entry,status:INTEGER
+BEGIN
+  {inspect}
+END inspect
+BEGIN
+END LIB"""
+        setups = {
+            'route_t': ("bank[1].number=7\n  bank[2].number=8", 'bank[1].number=98', 'bank[2].number=89'),
+            'QUEUE_TYPE': ("INIT_QUEUE(bank[1,1])\n  INIT_QUEUE(bank[2,1])\n"
+                           "  APPEND_QUEUE(7,bank[1,1],b1,entry,status)\n"
+                           "  APPEND_QUEUE(8,bank[2,1],b2,entry,status)",
+                           'INIT_QUEUE(bank[1,1])', 'INIT_QUEUE(bank[2,1])'),
+            'datum_t': ("bank[1].number=7\n  bank[2].number=8", 'bank[1].number=98', 'bank[2].number=89'),
+        }
+
+        def run(case, supplied, flag, *, offset=1):
+            storage = {'path': 'route_t', 'queue-row': 'QUEUE_TYPE'}.get(case, 'datum_t')
+            queue = case == 'queue-row'
+            types = datum_types + (path_types if case == 'path' else '')
+            formal = 'ARRAY OF QUEUE_TYPE' if queue else storage
+            signature = f'ROUTINE inspect(before:datum_t; answer:INTEGER; sample:{formal}; extra:INTEGER)'
+            inspect = 'answer=before.number+sample.number+extra'
+            if queue:
+                inspect = ("GET_QUEUE(sample[1],scratch,item,entry,status)\n"
+                           "  IF (status=0) AND (entry=1) AND (ARRAY_LEN(sample)=2) AND UNINIT(sample[2]) THEN\n"
+                           "    answer=before.number+item+extra\n  ENDIF")
+            prepare, first, second = setups[storage]
+            selected = '(make_bank()[choice])' if case == 'path' else '(make_bank()[slot_for()])'
+            if case == 'forwarded-record':
+                selected = f'forward_value({selected})'
+            pauses = {'path': 2, 'forwarded-record': 4}.get(case, 3)
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            sources = [
+                ('MAIN', main.format(handoffs=handoffs)),
+                ('CHILD', child.format(types=types, dimensions='2,2' if queue else '2', storage=storage,
+                                       signature=signature, wildcards='*,*' if queue else '*',
+                                       change_first=first, change_second=second, offset=offset, prepare=prepare,
+                                       selected=selected)),
+                ('LIB', library.format(types=types, signature=signature, inspect=inspect)),
+            ]
+            report, result = self.prepare(sources, variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='FLAG', type='BOOLEAN', value=flag),
+            ])
+            return report, result, pauses
+
+        for case in ('path', 'queue-row', 'record', 'forwarded-record'):
+            for supplied, flag in product((0, 1), (False, True)):
+                with self.subTest(case=case, supplied=supplied, flag=flag):
+                    report, result, pauses = run(case, supplied, flag)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual((values['ANSWER'], values['VISITS']), (22 + supplied + 10 * flag, pauses))
+                    self.assertEqual(values['EARLIER']['NUMBER'], 99)
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                                ('variable', 'CHILD', 'FLAG', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for supplied, status in ((0, 'completed'), (1, 'failed')):
+            with self.subTest(case='out-of-bounds argument', supplied=supplied):
+                report, result, _ = run('queue-row', supplied, False, offset=2)
+                self.assertIn('UNUSED', {row['path'] for row in report['inputs']})
+                self.assertEqual(result['status'], status, result['error'])
+                values = result['programs']['CHILD']['values']
+                if status == 'failed':
+                    self.assertIn('Array index 3', result['error']['message'])
+                    self.assertEqual((values['ANSWER'], values['VISITS'], values['EARLIER']['NUMBER']), (91, 2, 5))
+                else:
+                    self.assertEqual((values['ANSWER'], values['VISITS']), (23, 3))
+
     def test_returned_queue_and_bank_write_binary_after_pausing_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

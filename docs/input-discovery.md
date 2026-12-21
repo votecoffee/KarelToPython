@@ -285,6 +285,11 @@ For checked scalar and ordinary aggregate arguments, discovery evaluates
 arguments once, left to right. Grouped data values and ARRAY prefixes keep
 private copies, including their concrete shape, STRING capacities, and
 missing fields. Bare references keep the originally selected storage.
+In a checked linked task, bounded subscripts can select a by-value argument
+from a routine's returned PATH, QUEUE_TYPE, or ordinary array. Discovery
+keeps earlier private values and checked scalar or FILE references while later
+arguments branch or pause. This includes a private value passed through an
+intermediate routine before it reaches the callee.
 The callee starts after all arguments finish, and reference shape constraints
 are checked on entry. The tracker preserves each live invocation, including
 its locals, the defining module's source scope, and the child task's TP
