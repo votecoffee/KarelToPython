@@ -339,6 +339,8 @@ flat slices keep private snapshots for matching schemas. PATH count and
 bank shape queries use the selected storage.
 Bounded selectors bind live PATH and queue cells and declared rows in pinned
 calls, retaining those references across pauses in selectors and later arguments.
+The same selection can snapshot a PATH or queue cell or a flat bank prefix
+for a value argument before later operands modify the live storage.
 PATH assignment and same-schema `COPY_PATH` retain their respective
 snapshots and descriptors across pauses. Bounded PATH `WRITE` follows
 descriptors replaced while its bounds run. Direct PATH subscripts retain the

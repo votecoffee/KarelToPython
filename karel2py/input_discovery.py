@@ -10944,6 +10944,8 @@ class _Analyzer(TeachDiscovery):
             if needs_value_operand:
                 return False
             location, target = consumer.location, consumer.consumer
+            if isinstance(target, _TaskCollectionValue) and isinstance(target.consumer, _TaskArguments):
+                target = target.consumer
             named_collection = isinstance(target, _TaskServiceCall) and target.transfers_variable_storage
             path_bank = (location.spec[0] == 'ARRAY' and path_task_storage(location.spec)
                          and consumer.path_generation is None
@@ -13434,8 +13436,8 @@ class _Analyzer(TeachDiscovery):
         if (self.checked_child_segment and selectors and not reading and isinstance(consumer, _TaskArguments)
                 and self.task_collection_bank_storage(loc.spec)):
             # Earlier arguments must remain resumable while the index routine runs.
-            selection = self.stage_task_reference_selection(selection, consumer)
-            blocks[-1] = selection.consumer
+            selection, pending = self.stage_task_reference_selection(selection, consumer)
+            blocks[-1] = pending
         blocks.append(selection)
 
     def next_task_selection(self, blocks, flow, scope, selection, *, rules=None, stop_depth=0):
@@ -13476,9 +13478,10 @@ class _Analyzer(TeachDiscovery):
                     )
                 prefix = selection.indices[:-1]
                 value = selection.indices[-1]
+                staged, _ = self.stage_task_reference_selection(selection, blocks[-2])
                 if (value.constant is UNKNOWN and integer_value_bounds(value) is not None
                         and all(type(index.constant) is int for index in prefix)
-                        and self.resumable_task_operand(self.stage_task_reference_selection(selection, blocks[-2]))):
+                        and self.resumable_task_operand(staged)):
                     # A helper may have written or paused before returning this
                     # value. Its captured range does not refine current storage.
                     captured = replace(value, guard_index_source=None)
@@ -13597,6 +13600,8 @@ class _Analyzer(TeachDiscovery):
             return (passing, kind) == ('o', 'INTEGER') and spec[0] == 'ARRAY' and task_data_storage(spec)
         if isinstance(consumer, _TaskCollectionWrite):
             return self.task_collection_bank_storage(selection.location.spec)
+        if isinstance(consumer, _TaskCollectionValue) and isinstance(consumer.consumer, _TaskArguments):
+            return self.task_collection_bank_storage(selection.location.spec)
         if isinstance(consumer, _TaskFile):
             if consumer.key is None:
                 return selection.checked_file_receiver or consumer.result_cases is None
@@ -13657,8 +13662,8 @@ class _Analyzer(TeachDiscovery):
                 and (not receiver or consumer.result_cases is None)
                 and all(value.constant is not UNKNOWN for value in prefix)):
             if not complete:
-                staged = self.stage_task_reference_selection(selection, blocks[-2])
-                if not self.resumable_task_path((staged.consumer, staged)):
+                staged, pending = self.stage_task_reference_selection(selection, blocks[-2])
+                if not self.resumable_task_path((pending, staged)):
                     return None
             # Recheck only the index that just ran. Later indexes can change
             # its source, and earlier ones may already have had side effects.
@@ -13674,8 +13679,12 @@ class _Analyzer(TeachDiscovery):
     @staticmethod
     def stage_task_reference_selection(selection, pending):
         if isinstance(pending, _TaskArguments):
+            if isinstance(selection.consumer, _TaskCollectionValue):
+                # The caller owns the argument frame. The selection still makes a private copy.
+                captured = replace(selection.consumer, consumer=pending)
+                return replace(selection, consumer=captured), pending
             pending = replace(pending, checked_reference_selection=True)
-        return replace(selection, consumer=pending)
+        return replace(selection, consumer=pending), pending
 
     def run_task_reference_selection_paths(self, blocks, flow, rules, selection, node, checked, prefix):
         rank = len(selection.indices)
@@ -13701,8 +13710,7 @@ class _Analyzer(TeachDiscovery):
 
     def run_task_reference_selection_cases(self, blocks, flow, rules, selection, node, paths, rank, prefix, *, stop_depth=0):
         cases = []
-        selection = self.stage_task_reference_selection(selection, blocks[-2])
-        pending = selection.consumer
+        selection, pending = self.stage_task_reference_selection(selection, blocks[-2])
         complete = rank == len(node['args']) - 1
         tail = selection.selectors[1:]
         for cell, branch, required in paths:

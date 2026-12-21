@@ -18234,6 +18234,12 @@ END CHILD"""
                         self.assertEqual((values['ANSWER'], values['VISITS']), (91, visits))
 
     def test_routine_calls_keep_bounded_live_collection_references(self):
+        self.check_routine_calls_with_bounded_collection_arguments(by_value=False)
+
+    def test_routine_calls_snapshot_bounded_live_collection_values(self):
+        self.check_routine_calls_with_bounded_collection_arguments(by_value=True)
+
+    def check_routine_calls_with_bounded_collection_arguments(self, *, by_value):
         path_types = """TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
      header_t=STRUCTURE total:INTEGER ENDSTRUCTURE
      route_t=PATH NODEDATA=node_t PATHHEADER=header_t"""
@@ -18243,7 +18249,7 @@ END CHILD"""
 END MAIN"""
         child = """PROGRAM CHILD
 {types}
-VAR bank:ARRAY[2] OF row_t peer:{storage}
+VAR bank:{bank_schema} peer:{storage}
     supplied,choice,visits,observed,unused:INTEGER alternate:BOOLEAN
 {signature} FROM LIB
 ROUTINE build(payload:INTEGER):{storage}
@@ -18275,9 +18281,9 @@ BEGIN
   peer=build(3)
   choice=(supplied AND 1)+{offset}
   visits=0 observed=91
-  inspect(peer,bank[{selector}],observed,later())
+  inspect({peer_argument},{bank_argument},observed,later())
   IF visits<>{visits} THEN WRITE(unused) ENDIF
-  IF (observed<>73) AND (observed<>89) AND (observed<>161) AND (observed<>177) THEN WRITE(unused) ENDIF
+  IF {unexpected} THEN WRITE(unused) ENDIF
 END CHILD"""
         library = """PROGRAM LIB
 {types}
@@ -18294,7 +18300,11 @@ BEGIN END LIB"""
             path = kind == 'path'
             storage = 'route_t' if path else 'QUEUE_TYPE'
             types = f'{path_types}\n     row_t=ARRAY[2] OF {storage}'
+            bank_schema = 'ARRAY[2] OF row_t'
             formal = 'row_t' if prefix else storage
+            if by_value and prefix:
+                bank_schema = f'ARRAY[2,2] OF {storage}'
+                formal = f'ARRAY OF {storage}'
             signature = f'ROUTINE inspect(peer:{storage}; sample:{formal}; answer:INTEGER; extra:INTEGER)'
             selected = 'sample[1]' if prefix else 'sample'
             if path:
@@ -18309,11 +18319,18 @@ BEGIN END LIB"""
             pauses = 1 if invalid else 2 if prefix else 3
             handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',s)" for _ in range(pauses))
             visits = 1 if prefix or invalid else 2
+            peer_argument = '(peer)' if by_value else 'peer'
+            bank_argument = 'bank[choice]' if prefix else 'bank[pick_bank(),1]'
+            if by_value and not prefix:
+                bank_argument = f'({bank_argument})'
+            possible = (21, 37, 31, 47) if by_value else (73, 89, 161, 177)
+            unexpected = ' AND '.join(f'(observed<>{item})' for item in possible)
             programs = [
                 ('MAIN', main.format(handoffs=handoffs)),
-                ('CHILD', child.format(types=types, storage=storage, signature=signature, builder_vars=builder_vars,
-                                       initialize=initialize, offset=2 if invalid else 1, visits=visits,
-                                       selector='choice' if prefix else 'pick_bank(),1')),
+                ('CHILD', child.format(types=types, storage=storage, bank_schema=bank_schema, signature=signature,
+                                       builder_vars=builder_vars, initialize=initialize, offset=2 if invalid else 1,
+                                       visits=visits, peer_argument=peer_argument, bank_argument=bank_argument,
+                                       unexpected=unexpected)),
                 ('LIB', library.format(types=types, signature=signature, body=body)),
             ]
             report, result = self.prepare(programs, variables=[
@@ -18332,16 +18349,18 @@ BEGIN END LIB"""
             else:
                 self.assertEqual(result['status'], 'completed', result['error'])
                 extra = 23 if supplied else 7
+                saved = payloads[supplied][0]
                 payloads[1][0] = 99
-                captured = payloads[supplied][0]
-                self.assertEqual(values['OBSERVED'], 55 + captured + extra)
+                answer = 3 + saved if by_value else 55 + payloads[supplied][0]
+                self.assertEqual(values['OBSERVED'], answer + extra)
                 expected = [[[payload] for payload in row] for row in payloads]
+                expected_peer = [55]
                 if path:
-                    expected_peer = [55]
-                    payloads[supplied][0] += extra
+                    if not by_value:
+                        payloads[supplied][0] += extra
                     self.assertEqual([[item['data']['TOTAL'] for item in row] for row in values['BANK']], payloads)
                     self.assertEqual(values['PEER']['data']['TOTAL'], 55)
-                else:
+                elif not by_value:
                     expected[supplied][0] = []
                     expected_peer = []
                 self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),

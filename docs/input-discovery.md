@@ -1598,6 +1598,9 @@ through later pauses. Bounded selectors can also bind PATH and QUEUE_TYPE
 cells or declared bank rows by reference. The caller keeps those references
 through pauses in selectors and later arguments. The callee uses the live
 contents of the selected cells when it starts.
+For PATH and QUEUE_TYPE cells and flat ARRAY prefixes passed by value, a
+bounded selector takes the private snapshot before the next argument runs.
+Pauses in the selector and later arguments preserve that evaluation order.
 Selectors that can have side effects continue through staged evaluation in
 source order.
 Compatible descriptor states can join with distinct file images and cursor
