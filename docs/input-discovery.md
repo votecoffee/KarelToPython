@@ -1168,8 +1168,10 @@ schemas. The return captures records before the routine's local storage is
 released. These results can feed assignments, value arguments, `COPY_PATH`
 sources, and bounded `WRITE` transfers. Selectors and `PATH_LEN` or
 `ARRAY_LEN` use the returned records and concrete dimensions, including
-after another pause. A returned PATH can carry shaped records whose scalar
-fields are filled later by a FILE read.
+after another pause. Assignments and `PATH_LEN` or `NODE_SIZE` queries
+can select a cell from a detached PATH array with bounded subscripts,
+including inside a checked loop. A returned PATH can carry shaped records
+whose scalar fields are filled later by a FILE read.
 
 Checked memory FILE reads cover writable CONFIG fields, VECTOR components,
 JOINTPOS axes, XYZWPR and XYZWPREXT records, and complete POSITION records.
@@ -1767,7 +1769,10 @@ Helpers can borrow queues and queue arrays by reference or accept private
 copies. A returned queue can be assigned and used with a new backing
 array. A helper can also return a queue bank. A selector can assign a
 returned row, check the shape with `ARRAY_LEN`, or use `UNINIT` on a
-returned cell. Initialized and uninitialized cells retain their own state.
+returned cell. Assignments and `UNINIT` use the detached array if bounded
+subscripts pause. Discovery leaves a selection unresolved if a subscript
+can be out of bounds. Initialized and uninitialized cells retain their own
+state.
 Discovery keeps saved queue order when the selector uses entry IDs.
 A call with a mismatched backing array leaves discovery partial.
 A selector can query `PATH_LEN` or `NODE_SIZE` on a declared path or

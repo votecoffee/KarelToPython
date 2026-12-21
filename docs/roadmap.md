@@ -88,13 +88,14 @@ PATH and queue routine results, including cells selected from returned
 collection arrays. The call holds the captured value while later status
 selectors run or pause. PATH and queue producers and subscripts of returned
 collection arrays can pause in bounded branches and resume with their
-transfer still pending. Matching detached queue layouts keep their entry
-IDs after the branches join. A child resuming from the same handoff can
-recover its branch's queue payloads while the caller still holds the same
-queue snapshot. Replacing a queue or an array cell makes the child use the
-new value for that cell. When initialized detached queues have different
-entry layouts, the caller can use UNINIT or copy the queue through GET_VAR
-and SET_VAR. This includes bounded banks and array prefixes. Copies retain
+transfer still pending. Assignments and PATH_LEN, NODE_SIZE, and queue
+UNINIT queries share this checked selection. Matching detached queue layouts
+keep their entry IDs after the branches join. A child resuming from the
+same handoff can recover its branch's queue payloads while the caller still
+holds the same queue snapshot. Replacing a queue or an array cell makes the
+child use the new value for that cell. When initialized detached queues have
+different entry layouts, the caller can use UNINIT or copy the queue through
+GET_VAR and SET_VAR. This includes bounded banks and array prefixes. Copies retain
 initialization, status and a bound on entry count. If only some branches
 initialize a cell, UNINIT keeps both outcomes and a copy can return
 either 0 or 12311. A cell known to be uninitialized makes its containing

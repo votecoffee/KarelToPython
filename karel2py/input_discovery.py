@@ -10875,7 +10875,8 @@ class _Analyzer(TeachDiscovery):
             return (result_kind is None or result_kind in SCALARS) and self.resumable_task_arguments(consumer)
         if isinstance(consumer, _TaskResultSelection):
             target = consumer.consumer
-            collection_target = (isinstance(target, _TaskCollectionWrite)
+            collection_target = (isinstance(target, (_TaskCollectionWrite, _TaskPathAssignment,
+                                                     _TaskQueueAssignment, _TaskPathQuery, _TaskQueueUninit))
                                  or isinstance(target, _TaskServiceCall) and target.captures_variable_source)
             if consumer.node['kind'] != 'index' or not collection_target:
                 return False

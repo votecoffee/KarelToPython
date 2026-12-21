@@ -17671,6 +17671,107 @@ END CHILD"""
         self.assertEqual(result['programs']['CHILD']['values']['CODES'][1], 91)
         self.assertTrue(report['unresolved'])
 
+    def test_queries_and_assignments_keep_bounded_selections_of_returned_collection_banks(self):
+        path_types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
+                      "     head_t=STRUCTURE total:INTEGER ENDSTRUCTURE\n"
+                      "     route_t=PATH NODEDATA=node_t PATHHEADER=head_t")
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+{types}
+VAR bank:ARRAY[2] OF {storage} target:{storage}
+    supplied,choice,answer,cycle,entry,s,unused:INTEGER backing:ARRAY[2] OF INTEGER
+ROUTINE make_bank:ARRAY OF {storage} BEGIN
+  PAUSE
+  RETURN bank
+END make_bank
+ROUTINE slot_for:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  {change_bank}
+  PAUSE
+  RETURN saved
+END slot_for
+BEGIN
+  {prepare}
+  choice=(supplied AND 1)+{offset}
+  {body}
+END CHILD"""
+        path_setup = """bank[1].total=70
+  bank[2].total=80
+  APPEND_NODE(bank[2],s)
+  bank[2,1].amount=42"""
+        path_mutation = """APPEND_NODE(bank[1],s)
+  bank[1,1].amount=99
+  bank[2].total=99"""
+        queue_setup = """INIT_QUEUE(target)
+  INIT_QUEUE(bank[1])
+  APPEND_QUEUE(7,bank[1],backing,entry,s)"""
+        cases = {
+            'path-length': ('answer=PATH_LEN(make_bank()[slot_for()])\n'
+                            '  IF (answer<0) OR (answer>1) THEN WRITE(unused) ENDIF'),
+            'path-length-loop': ('answer=0\n'
+                                 '  FOR cycle=1 TO 2 DO\n'
+                                 '    choice=(supplied AND 1)+1\n'
+                                 '    answer=answer+PATH_LEN(make_bank()[slot_for()])\n'
+                                 '  ENDFOR\n'
+                                 '  IF (answer<1) OR (answer>2) THEN WRITE(unused) ENDIF'),
+            'path-node-size': ('answer=NODE_SIZE(make_bank()[choice])\n'
+                               '  IF answer<>4 THEN WRITE(unused) ENDIF'),
+            'path-assignment': ('target=make_bank()[slot_for()]\n'
+                                '  IF (target.total<>70) AND (target.total<>80) THEN WRITE(unused) ENDIF'),
+            'queue-uninit': ('IF UNINIT(make_bank()[slot_for()]) THEN answer=1 ELSE answer=0 ENDIF\n'
+                             '  IF (answer<>0) AND (answer<>1) THEN WRITE(unused) ENDIF'),
+            'queue-assignment': ('target=make_bank()[slot_for()]\n'
+                                 '  IF UNINIT(target) THEN answer=1 ELSE answer=0 ENDIF\n'
+                                 '  IF (answer<>0) AND (answer<>1) THEN WRITE(unused) ENDIF'),
+        }
+
+        def run(case, supplied, *, offset=1):
+            path = case.startswith('path-')
+            pauses = {'path-node-size': 1, 'path-length-loop': 4}.get(case, 2)
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            body = child.format(types=path_types if path else '', storage='route_t' if path else 'QUEUE_TYPE',
+                                prepare=path_setup if path else queue_setup,
+                                change_bank=path_mutation if path else 'INIT_QUEUE(bank[2])',
+                                offset=offset, body=cases[case])
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+            ])
+            return report, result, pauses
+
+        for case in cases:
+            for supplied in (0, 1):
+                with self.subTest(case=case, supplied=supplied):
+                    report, result, pauses = run(case, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    if case == 'path-assignment':
+                        self.assertEqual(values['TARGET']['data']['TOTAL'], 70 + 10 * supplied)
+                        self.assertEqual(values['TARGET']['nodes'], [{'AMOUNT': 42}] if supplied else [])
+                    elif case == 'path-length-loop':
+                        self.assertEqual(values['ANSWER'], 1 + supplied)
+                    else:
+                        self.assertEqual(values['ANSWER'], 4 if case == 'path-node-size' else supplied)
+                    if case == 'queue-assignment':
+                        self.assertEqual(values['TARGET']['initialized'], not supplied)
+                        self.assertEqual(values['TARGET']['entries'], [] if supplied else [[1, 7]])
+                    self.assertEqual(values['CHOICE'], supplied + 1 if case == 'path-node-size' else 99)
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for supplied, status in ((0, 'completed'), (1, 'failed')):
+            with self.subTest(case='out-of-bounds candidate', supplied=supplied):
+                report, result, _ = run('queue-assignment', supplied, offset=2)
+                self.assertIn('UNUSED', {row['path'] for row in report['inputs']})
+                self.assertEqual(result['status'], status, result['error'])
+                target = result['programs']['CHILD']['values']['TARGET']
+                self.assertEqual(target['initialized'], status == 'failed')
+                if status == 'failed':
+                    self.assertIn('Array index 3', result['error']['message'])
+
     def test_returned_queue_and_bank_write_binary_after_pausing_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
