@@ -2208,6 +2208,12 @@ status selector, and conversion operands. Node edits resolve the current PATH
 through the receiver reference after those operands run. `COPY_PATH` also
 follows a direct scalar-array status selector while retaining its earlier
 raw source descriptor.
+In checked linked tasks, `COPY_PATH`, `INSERT_NODE`, and `DELETE_NODE`
+follow bounded integer operands across pauses. Discovery captures a PATH
+selected from a returned array for copying, or a detached node for
+`INSERT_NODE` or `APPEND_NODE`. Each feasible index or range keeps its
+captured operands through the status selector, including when an
+out-of-range candidate returns status 2.
 An exact NODEDATA seed carries its known field values into the new record.
 A compatible context-free conversion with explicit TRUE tracks known
 converted values as well as initialized fields. A known missing seed fails at

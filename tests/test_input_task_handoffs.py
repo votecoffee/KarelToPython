@@ -18515,6 +18515,130 @@ END CHILD"""
                     self.assertEqual(values['STREAM']['position'], 0)
                 self.assertIn('path-topology', {row['code'] for row in report['unresolved']})
 
+    def test_path_services_resume_bounded_operands_and_detached_results(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE item_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=item_t PATHHEADER=item_t
+VAR bank,spare:ARRAY[2] OF route_t target:route_t seed:item_t codes:ARRAY[2] OF INTEGER
+    supplied,row,first,last,visits,status,unused:INTEGER alternate:BOOLEAN
+ROUTINE make_route:route_t BEGIN
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN bank[2] ENDIF
+  PAUSE
+  RETURN bank[1]
+END make_route
+ROUTINE make_bank:ARRAY OF route_t BEGIN
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN spare ENDIF
+  PAUSE
+  RETURN bank
+END make_bank
+ROUTINE row_for:INTEGER VAR saved:INTEGER BEGIN
+  saved=row
+  row=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END row_for
+ROUTINE first_bound:INTEGER VAR saved:INTEGER BEGIN
+  saved=first
+  first=99
+  bank[1].amount=77
+  spare[2].amount=88
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END first_bound
+ROUTINE last_bound:INTEGER VAR saved:INTEGER BEGIN
+  saved=last
+  last=99
+  bank[2,1].amount=98
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END last_bound
+ROUTINE status_for:INTEGER BEGIN
+  target.amount=92
+  bank[1,1].amount=99
+  spare[2,1].amount=89
+  visits=visits+1
+  PAUSE
+  RETURN 2
+END status_for
+BEGIN
+  visits=0
+  row=(supplied AND 1)+1
+  first=(supplied AND 1)+{offset}
+  last=3-first
+  bank[1].amount=7
+  bank[2].amount=8
+  target.amount=91
+  seed.amount=17
+  APPEND_NODE(bank[1],seed,status)
+  seed.amount=19
+  APPEND_NODE(bank[1],seed,status)
+  seed.amount=41
+  APPEND_NODE(bank[2],seed,status)
+  seed.amount=43
+  APPEND_NODE(bank[2],seed,status)
+  seed.amount=5
+  APPEND_NODE(target,seed,status)
+  spare=bank
+  spare[1].amount=27
+  spare[2].amount=28
+  spare[1,1].amount=27
+  spare[2,1].amount=51
+  {operation}
+  IF (codes[2]<>0) AND (codes[2]<>2) THEN WRITE(unused) ENDIF
+  IF (codes[2]=2) AND ((target.amount<>92) OR (PATH_LEN(target)<>1)) THEN WRITE(unused) ENDIF
+  IF visits<>{pauses} THEN WRITE(unused) ENDIF
+END CHILD"""
+        cases = {
+            'copy-path': ('COPY_PATH(make_route(),first_bound(),last_bound(),target,codes[status_for()])', 4),
+            'copy-bank': ('COPY_PATH(make_bank()[row_for()],first_bound(),last_bound(),target,codes[status_for()])', 5),
+            'insert': ('INSERT_NODE(target,first_bound(),make_bank()[row_for(),1],codes[status_for()])', 4),
+            'append': ('APPEND_NODE(target,make_bank()[row_for(),1],codes[status_for()])', 3),
+            'delete': ('DELETE_NODE(target,first_bound(),codes[status_for()])', 2),
+        }
+        expected = {
+            'copy-path': ((7, [17, 19], 0), (8, [43, 41], 0)),
+            'copy-bank': ((7, [17, 19], 0), (28, [43, 51], 0)),
+            'insert': ((92, [17, 5], 0), (92, [5, 51], 0)),
+            'append': ((92, [5, 17], 0), (92, [5, 51], 0)),
+            'delete': ((92, [], 0), (92, [5], 2)),
+        }
+
+        def run(case, supplied, *, offset=1):
+            operation, pauses = cases[case]
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            source = child.format(offset=offset, pauses=pauses, operation=operation)
+            variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied)]
+            inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional')]
+            if case != 'delete':
+                variables.append(dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=bool(supplied)))
+                inputs.append(('variable', 'CHILD', 'ALTERNATE', 'conditional'))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)],
+                                          variables=variables)
+            self.assertEqual(result['status'], 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], pauses)
+            self.assert_inputs(report, inputs)
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+            target = values['TARGET']
+            return target['data']['AMOUNT'], [node['AMOUNT'] for node in target['nodes']], values['CODES'][1]
+
+        for case in cases:
+            for supplied in (0, 1):
+                with self.subTest(case=case, supplied=supplied):
+                    self.assertEqual(run(case, supplied), expected[case][supplied])
+        for case in ('copy-path', 'insert', 'delete'):
+            with self.subTest(case=case, index='out of range'):
+                self.assertEqual(run(case, 1, offset=2), (92, [5], 2))
+
     def test_returned_queue_and_bank_write_binary_after_pausing_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
