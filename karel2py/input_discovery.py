@@ -2158,6 +2158,9 @@ class _Analyzer(TeachDiscovery):
         return any(self.copy_requires_complete(spec,second[name]) for name,spec in first.items())
 
     def stored(self,loc,value,leaves,node):
+        if (self.checked_child_segment and loc.spec[0] == 'STRING' and type(loc.spec[1]) is int
+                and type(value.constant) is str and len(value.constant) > loc.spec[1]):
+            value = self.checked_task_scalar(loc.spec, value, node)
         stored=_stored_value(loc.spec,value)
         if (self.private_record_owners is not None and loc.spec[0] in INTEGER_DOMAINS
                 and (value.spec == ['REAL'] or type(value.constant) is float)
@@ -13893,8 +13896,11 @@ class _Analyzer(TeachDiscovery):
                     if type(subscript.constant) is not int:
                         raise _TaskOrderUnknown()
                     value = self.checked_task_result_member(value, 'index', subscript.constant, node)
-            if value.spec[0] in SCALARS and value.uninitialized and not isinstance(selection.consumer, _TaskDataUninit):
-                raise _TaskOrderUnknown()
+            if value.spec[0] in SCALARS and value.uninitialized:
+                target = selection.consumer
+                if not (isinstance(target, _TaskDataUninit)
+                        or isinstance(target, _TaskArguments) and len(target.actuals) in target.detached_references):
+                    raise _TaskOrderUnknown()
             blocks.pop()
             self.consume_task_value(blocks, flow, selection.consumer, value)
             return
@@ -14180,7 +14186,7 @@ class _Analyzer(TeachDiscovery):
 
     def task_detached_array_reference(self, operand, expected):
         # A routine ARRAY result owns its storage. Its selected cell has no caller alias.
-        if operand['kind'] != 'index' or expected[0] in SCALARS or not file_selector_result(expected):
+        if operand['kind'] != 'index' or not file_selector_result(expected):
             return False
         receiver = operand['args'][0]
         while receiver['kind'] == 'group':
@@ -14204,7 +14210,7 @@ class _Analyzer(TeachDiscovery):
             if passing == 'reference' and self.task_detached_array_reference(operand, spec)
         )
         detached_value_interface = (
-            not scalar_interface and (result is None or file_selector_result(result))
+            (not scalar_interface or bool(detached_references)) and (result is None or file_selector_result(result))
             and all(passing == 'value' and file_selector_result(spec)
                     or passing == 'reference' and (
                         spec[0] in SCALARS or file_task_storage(spec) or index in detached_references)
@@ -14222,7 +14228,8 @@ class _Analyzer(TeachDiscovery):
             blocks.pop()
             references = [item for item in actuals if isinstance(item, _Location)]
             prepared = self.bind_routine(call['value'], call, actuals, references, flow,
-                                         statement_call=arguments.consumer is None, staged=True)
+                                         statement_call=arguments.consumer is None, staged=True,
+                                         detached_references=arguments.detached_references)
             if prepared is None:
                 raise _TaskOrderUnknown()
             self.plan, routine, frame = prepared
@@ -14275,10 +14282,10 @@ class _Analyzer(TeachDiscovery):
         if index in pending.detached_references:
             # The result's selected storage has no caller alias. Keep its exact
             # schema and let frame entry check reference compatibility.
-            if isinstance(value, _Value):
+            if isinstance(value, _Value) and value.spec:
                 if path_task_storage(value.spec):
                     self.checked_task_path_value(value.spec, value)
-                else:
+                elif value.spec[0] not in SCALARS:
                     self.checked_task_data_capture(value)
             elif not isinstance(value, _TaskQueueValue):
                 raise _TaskOrderUnknown()
@@ -14866,7 +14873,7 @@ class _Analyzer(TeachDiscovery):
                                  argument_path_edits=argument_path_edits)
 
     def bind_routine(self, name, node, actual, references, flow, *, statement_call=False,
-                     argument_path_edits=False, staged=False):
+                     argument_path_edits=False, staged=False, detached_references=frozenset()):
         if flow.stopped and not flow.opaque:
             return None
         routine = self.plan['routines'][name]
@@ -14887,10 +14894,12 @@ class _Analyzer(TeachDiscovery):
         if self.private_record_owners is not None:
             self.private_record_owners.add(owner)
         bindings=[]
-        for (formal,spec),item in zip(routine['parameters'],actual):
+        for index, ((formal, spec), item) in enumerate(zip(routine['parameters'], actual)):
+            detached_reference = index in detached_references
             source=item.spec if isinstance(item,(_Value,_Location,_TaskQueueValue)) else None
-            if (isinstance(item,_Location) and spec[0]=='STRING' and source and source[0]=='STRING'
-                    and spec[1] is not None and source[1] is not None and spec[1]!=source[1]):
+            if ((isinstance(item, _Location) or detached_reference)
+                    and spec[0] == 'STRING' and source and source[0] == 'STRING'
+                    and spec[1] is not None and source[1] is not None and spec[1] != source[1]):
                 self.unresolved_at('parameter-capacity','Concrete STRING capacity conflicts with routine constraint: '+name+'.'+formal,node)
                 self.opaque(flow);return None
             if staged and task_resource_storage(spec):
@@ -14905,6 +14914,12 @@ class _Analyzer(TeachDiscovery):
                 if not rt.parameter_accepts(tuple_spec(spec), self.task_data_schema(source)):
                     raise _TaskOrderUnknown()
                 resolved = source
+            elif detached_reference:
+                if source is None or not rt.parameter_accepts(tuple_spec(spec), tuple_spec(source)):
+                    raise _TaskOrderUnknown()
+                resolved = source
+            elif spec == ['STRING', None]:
+                resolved = ['STRING', 254]
             else:
                 resolved=_array_value_schema(spec,source) if spec[0]=='ARRAY' else spec
             if resolved is None:
@@ -14935,7 +14950,6 @@ class _Analyzer(TeachDiscovery):
         for formal,spec,item,resolved in bindings:
             if isinstance(item,_Location):frame['slots'][formal]=item
             else:
-                if spec==['STRING',None]:resolved=['STRING',254]
                 loc=_Location('local',owner,formal,spec=resolved,root_spec=resolved);frame['slots'][formal]=loc
                 if resolved[0] == 'PATH':
                     if isinstance(item, _Value) and item.path_records is not None and not flow.opaque:

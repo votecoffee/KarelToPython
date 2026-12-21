@@ -92,7 +92,8 @@ transfer still pending. Assignments and PATH_LEN, NODE_SIZE, and queue
 UNINIT queries share this checked selection. ARRAY_LEN follows bounded
 prefixes of returned arrays and bounded dimension expressions across pauses.
 Routine calls can use those bounded selections for private value arguments
-and writable references to temporary result cells while later arguments pause.
+and writable references to scalar and aggregate result cells while later
+arguments pause. Scalar references retain initialization and STRING capacity.
 Matching detached queue layouts keep their entry IDs after the branches join.
 A child resuming from the
 same handoff can recover its branch's queue payloads while the caller still

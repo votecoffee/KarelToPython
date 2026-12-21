@@ -290,10 +290,13 @@ from a routine's returned PATH, QUEUE_TYPE, or ordinary array. Discovery
 keeps earlier private values and checked scalar or FILE references while later
 arguments branch or pause. This includes a private value passed through an
 intermediate routine before it reaches the callee.
-An unparenthesized aggregate selection on a returned array can also bind a
+An unparenthesized scalar or aggregate selection on a returned array can bind a
 writable reference to that result's temporary cell. Discovery uses the
 cell's concrete schema at call entry. Writes through the formal affect only
 the temporary, including after a later argument pauses or edits the source array.
+An uninitialized scalar can be initialized through the reference. A STRING
+formal inherits the cell's capacity, and known ASCII writes keep the value
+after truncation to that width.
 The callee starts after all arguments finish, and reference shape constraints
 are checked on entry. The tracker preserves each live invocation, including
 its locals, the defining module's source scope, and the child task's TP

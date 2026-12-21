@@ -18015,6 +18015,110 @@ END LIB"""
                     else:
                         self.assertEqual((values['ANSWER'], values['VISITS']), (23, 3))
 
+    def test_scalar_references_keep_returned_cell_initialization_and_capacity(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+  WAIT FOR PAUSE PROGRAM[2]
+  CONT_TASK('CHILD',status)
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR bank:ARRAY[2] OF {storage}
+    supplied,choice,answer,visits,entered,unused:INTEGER flag:BOOLEAN
+ROUTINE make_bank:ARRAY OF {result_type} {local_declaration}
+BEGIN
+  {capture}
+  visits=visits+1
+  PAUSE
+  RETURN {returned}
+END make_bank
+ROUTINE slot_for:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=0
+  bank[1]={first_changed}
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END slot_for
+ROUTINE later:INTEGER BEGIN
+  bank[2]={second_changed}
+  visits=visits+1
+  IF flag THEN PAUSE RETURN 20 ENDIF
+  PAUSE
+  RETURN 10
+END later
+ROUTINE edit(cell:{formal}; extra,answer:INTEGER) BEGIN
+  entered=1
+  {edit}
+END edit
+BEGIN
+  entered=0
+  visits=0
+  answer=91
+  choice=(supplied AND 1)+1
+  {setup}
+  edit({argument},later(),answer)
+  IF ({bad_answer}) OR (bank[1]<>{first_changed}) OR (bank[2]<>{second_changed}) THEN
+    WRITE(unused)
+  ENDIF
+END CHILD"""
+        numeric_edit = """IF UNINIT(cell) THEN cell=extra ELSE cell=cell+extra ENDIF
+  answer=cell"""
+        text_edit = """cell=cell+'cdef'
+  answer=STR_LEN(cell)+extra
+  IF (cell<>'aac') AND (cell<>'bbc') THEN answer=91 ENDIF"""
+
+        def run(case, supplied, flag):
+            text = case.startswith('string')
+            storage = 'STRING[5]' if case == 'string-mismatch' else 'STRING[3]' if text else case.upper()
+            if case == 'by-value':
+                storage = 'INTEGER'
+            result_type = 'STRING' if text else storage
+            formal = 'STRING[3]' if case == 'string-mismatch' else result_type
+            argument = 'make_bank()[slot_for()]'
+            if case == 'by-value':
+                argument = f'({argument})'
+            legal = (13, 23) if text else (10, 20, 51, 61)
+            bad_answer = ' AND '.join(f'(answer<>{answer})' for answer in legal)
+            program = child.format(storage=storage, result_type=result_type, formal=formal, argument=argument,
+                                   first_changed="'xx'" if text else 99, second_changed="'yy'" if text else 88,
+                                   edit=text_edit if text else numeric_edit, bad_answer=bad_answer,
+                                   setup="bank[1]='aa' bank[2]='bb'" if text else 'bank[1]=7 bank[2]=41',
+                                   local_declaration='' if text else f'VAR temporary:ARRAY[2] OF {storage}',
+                                   capture='' if text else 'temporary[2]=bank[2]',
+                                   returned='bank' if text else 'temporary')
+            return self.prepare([('MAIN', main), ('CHILD', program)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='FLAG', type='BOOLEAN', value=flag),
+            ])
+
+        for case in ('integer', 'short', 'string'):
+            for supplied, flag in product((0, 1), (False, True)):
+                with self.subTest(case=case, supplied=supplied, flag=flag):
+                    report, result = run(case, supplied, flag)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['CHILD']['values']
+                    expected = 10 + 10 * flag + (3 if case == 'string' else 41 * supplied)
+                    self.assertEqual((values['ANSWER'], values['VISITS'], values['ENTERED']), (expected, 3, 1))
+                    self.assertEqual(values['BANK'], ['xx', 'yy'] if case == 'string' else [99, 88])
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                                ('variable', 'CHILD', 'FLAG', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+
+        for case, visits, final_cell in (('string-mismatch', 3, 'yy'), ('by-value', 2, 41)):
+            with self.subTest(case=case):
+                report, result = run(case, 0, False)
+                self.assertEqual(result['status'], 'failed', result['error'])
+                error = 'Parameter binding type mismatch' if case == 'string-mismatch' else 'uninitialized'
+                self.assertIn(error.lower(), result['error']['message'].lower())
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['ANSWER'], values['VISITS'], values['ENTERED']), (91, visits, 0))
+                self.assertEqual(values['BANK'][1], final_cell)
+                self.assertIn('UNUSED', {row['path'] for row in report['inputs']})
+
     def test_returned_queue_and_bank_write_binary_after_pausing_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
