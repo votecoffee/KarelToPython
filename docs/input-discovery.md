@@ -847,7 +847,11 @@ pinned linked program. For whole PATHs, PATH arrays and bounded row or plane
 selections, discovery follows the captured source data and retains the
 receiver's updated topology. SET_VAR captures its value before resolving the
 status destination, so those reads can appear even if the named target is
-unknown. GET_VAR reads the named source after its arguments have run.
+unknown. In a checked linked task, discovery also follows bounded subscripts
+of a returned PATH or QUEUE_TYPE array used as the SET_VAR source. The
+returned array stays detached while subscripts run, and the selected value
+stays captured while the status destination is evaluated. GET_VAR reads the
+named source after its arguments have run.
 Exact and compatible context-free layouts preserve known fields and missing
 markers. Discovery can resolve status 0 for complete data, 12311 for
 proved missing data and 3 for rejected layouts. For a fresh offline context,

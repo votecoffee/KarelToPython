@@ -13838,7 +13838,6 @@ class _Analyzer(TeachDiscovery):
         operands = node['args']
         index = len(values)
         can_split = (self.checked_child_segment and rules is not None and values
-                     and isinstance(selection.consumer, _TaskCollectionWrite)
                      and self.task_collection_bank_storage(values[0].spec)
                      and self.resumable_task_operand(selection)
                      and self.resumable_task_path(blocks[:-1]))

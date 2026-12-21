@@ -17583,6 +17583,94 @@ END CHILD"""
             else:
                 self.assertEqual(result['context']['files']['out']['hex'], '080000000900000017000000')
 
+    def test_set_var_keeps_bounded_selections_of_returned_collection_banks(self):
+        types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
+                 "     header_t=STRUCTURE total:INTEGER ENDSTRUCTURE\n"
+                 "     route_t=PATH NODEDATA=node_t PATHHEADER=header_t")
+        main = """PROGRAM MAIN
+{types}
+VAR received:{storage} status:INTEGER
+BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+{types}
+VAR bank:ARRAY[2] OF {storage} supplied,choice,entry,s,unused:INTEGER
+    b1,b2:ARRAY[2] OF INTEGER codes:ARRAY[2] OF INTEGER
+ROUTINE make_bank:ARRAY OF {storage} BEGIN
+  PAUSE
+  RETURN bank
+END make_bank
+ROUTINE slot_for:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  {change_bank}
+  PAUSE
+  RETURN saved
+END slot_for
+ROUTINE status_slot:INTEGER BEGIN
+  PAUSE
+  RETURN 2
+END status_slot
+BEGIN
+  {prepare}
+  choice=(supplied AND 1)+{offset}
+  codes[2]=91
+  SET_VAR(entry,'MAIN','received',make_bank()[{selector}],codes[status_slot()])
+  IF codes[2]<>0 THEN WRITE(unused) ENDIF
+END CHILD"""
+        queue_setup = """INIT_QUEUE(bank[1])
+  INIT_QUEUE(bank[2])
+  APPEND_QUEUE(7,bank[1],b1,entry,s)
+  APPEND_QUEUE(8,bank[2],b2,entry,s)"""
+        path_setup = """bank[1].total=70
+  bank[2].total=80
+  APPEND_NODE(bank[2],s)
+  bank[2,1].amount=42"""
+
+        def run(storage, selector, supplied, *, offset=1):
+            path = storage == 'route_t'
+            pauses = 2 if selector == 'choice' else 3
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            declarations = types if path else ''
+            prepare = path_setup if path else queue_setup
+            change_bank = 'bank[2].total=99' if path else 'APPEND_QUEUE(99,bank[2],b2,entry,s)'
+            programs = [
+                ('MAIN', main.format(types=declarations, storage=storage, handoffs=handoffs)),
+                ('CHILD', child.format(types=declarations, storage=storage, prepare=prepare,
+                                       offset=offset, selector=selector, change_bank=change_bank)),
+            ]
+            report, result = self.prepare(programs, variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+            ])
+            return report, result, pauses
+
+        for storage, selector in (('QUEUE_TYPE', 'choice'), ('QUEUE_TYPE', 'slot_for()'), ('route_t', 'slot_for()')):
+            for supplied in (0, 1):
+                with self.subTest(storage=storage, selector=selector, supplied=supplied):
+                    report, result, pauses = run(storage, selector, supplied)
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    received = result['programs']['MAIN']['values']['RECEIVED']
+                    values = result['programs']['CHILD']['values']
+                    self.assertEqual(values['CODES'][1], 0)
+                    if storage == 'QUEUE_TYPE':
+                        self.assertEqual(received['entries'], [[1, 7 + supplied]])
+                        if selector == 'slot_for()':
+                            self.assertEqual(values['BANK'][1]['entries'], [[1, 8], [2, 99]])
+                    else:
+                        self.assertEqual(received['data']['TOTAL'], 70 + 10 * supplied)
+                        self.assertEqual(received['nodes'], [{'AMOUNT': 42}] if supplied else [])
+                        self.assertEqual(values['BANK'][1]['data']['TOTAL'], 99)
+                    self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        report, result, _ = run('QUEUE_TYPE', 'slot_for()', 1, offset=2)
+        self.assertEqual(result['status'], 'failed', result['error'])
+        self.assertIn('Array index 3', result['error']['message'])
+        self.assertEqual(result['programs']['CHILD']['values']['CODES'][1], 91)
+        self.assertTrue(report['unresolved'])
+
     def test_returned_queue_and_bank_write_binary_after_pausing_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
