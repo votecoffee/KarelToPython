@@ -28,7 +28,8 @@ from .input_guard_ranges import (
     GuardInterval, RoundTruncRange, guard_interval_bounds, intersect_guard_intervals, round_trunc_difference_range,
 )
 from .input_guards import (
-    GuardComparison, GuardLogic, GuardPortProjection, GuardRead, INDEX_SCALAR_TYPES, REVERSED_COMPARISONS,
+    GuardComparison, GuardLogic, GuardPortProjection, GuardRead, GuardSampleQuery, INDEX_SCALAR_TYPES,
+    REVERSED_COMPARISONS, SAMPLE_METADATA_ARITIES,
     affine_comparison_paths, comparison_paths, guard_index_names, guard_index_routine, guard_integer_index_key,
     guard_paths, guard_reads_call,
     guard_reads_port, guard_repeat_captures, real_pair_comparison_paths, round_trunc_comparison_paths,
@@ -7728,6 +7729,8 @@ class _Analyzer(TeachDiscovery):
         calls, projections = {}, {}
 
         def check_projection(node, max_depth):
+            if node['kind'] == 'call':
+                return check_sample_query(node, max_depth)
             port = port_scope.port_operand(node) if port_scope is not None else None
             if port is None:
                 projection = storage_projection(node, self.tick, max_depth, subscript_reads,
@@ -7742,6 +7745,24 @@ class _Analyzer(TeachDiscovery):
                 index_key = guard_integer_index_key(index, self.tick, max_depth - 1)
                 projection = GuardPortProjection(name, index, index_plan, index_key)
             projections[id(node)] = projection
+            return True
+
+        def check_sample_query(node, max_depth):
+            if len(node['args']) not in SAMPLE_METADATA_ARITIES[node['value']]:
+                return False
+            receiver, *dimensions = node['args']
+            projection = storage_projection(receiver, self.tick, max_depth - 1, subscript_reads,
+                                            allow_samples=True)
+            if projection is None or projection[0]['kind'] != 'wait_sample':
+                return False
+            dimension = None
+            if dimensions:
+                axis, = dimensions
+                plan = subscript_reads(axis, max_depth - 1)
+                if plan is None:
+                    return False
+                dimension = (axis, plan)
+            projections[id(node)] = GuardSampleQuery(projection, dimension)
             return True
 
         def check_routine(call, plan, active):
@@ -7949,6 +7970,8 @@ class _Analyzer(TeachDiscovery):
 
     def task_guard_projected_paths(self, projection, source, calls, projections, flow, required, *,
                                    private_reads=False, staged_ranges=None):
+        if isinstance(projection, GuardSampleQuery):
+            raise _TaskOrderUnknown()
         if isinstance(projection, GuardPortProjection):
             addresses = self.task_guard_expression_paths(
                 (projection.index,), projection.index_plan, calls, projections, flow, required,
@@ -8049,6 +8072,11 @@ class _Analyzer(TeachDiscovery):
     def task_guard_read_paths(self, key, source, calls, projections, flow, required, *,
                               keep_numeric_bounds=False, private_reads=False, staged_ranges=None, captured=None):
         projection = projections.get(key)
+        if captured is None and isinstance(projection, GuardSampleQuery):
+            yield from self.task_guard_sample_query_paths(
+                projection, source, calls, projections, flow, required,
+                private_reads=private_reads, staged_ranges=staged_ranges)
+            return
         if captured is None and isinstance(projection, tuple) and projection[0]['kind'] == 'wait_sample':
             for value, branch, observed, ranges in self.task_guard_sample_projection_paths(
                     projection, source, calls, projections, flow, required,
@@ -8082,6 +8110,25 @@ class _Analyzer(TeachDiscovery):
                         continue
                     known = ranges | {key: active}
                 yield value, candidate, inputs, known
+
+    def task_guard_sample_query_paths(self, query, source, calls, projections, flow, required, *,
+                                      private_reads, staged_ranges):
+        receiver = source['args'][0]
+        for value, branch, observed, ranges in self.task_guard_sample_projection_paths(
+                query.projection, receiver, calls, projections, flow, required,
+                private_reads=private_reads, staged_ranges=staged_ranges):
+            if source['value'] == 'UNINIT':
+                missing = self.checked_data_uninit_state(value, source.get('line'))
+                yield _Value(missing, spec=['BOOLEAN']), branch, observed, ranges
+            elif query.dimension is None:
+                yield self.checked_task_array_length(value), branch, observed, ranges
+            else:
+                axis, plan = query.dimension
+                for (selected,), candidate, inputs, index_ranges in self.task_guard_expression_paths(
+                        (axis,), plan, calls, projections, branch, observed,
+                        keep_numeric_bounds=True, private_reads=private_reads, staged_ranges=ranges):
+                    for number, outcome, known in self.task_guard_subscript_cases(selected, candidate, index_ranges):
+                        yield self.checked_task_array_length(value, _Value(number)), outcome, inputs, known
 
     def task_guard_capture_operand(self, key, source, calls, projections, flow, required, *,
                                    private_reads, staged_ranges):
@@ -8347,7 +8394,8 @@ class _Analyzer(TeachDiscovery):
         while node['kind'] == 'group':
             node = node['args'][0]
         kind, value = node['kind'], node['value']
-        if kind in ('name', 'field', 'index'):
+        if (kind in ('name', 'field', 'index')
+                or kind == 'call' and value in SAMPLE_METADATA_ARITIES and id(node) not in calls):
             key = value if kind == 'name' else id(node)
             binding = names.get(key)
             if binding is None:
@@ -14476,19 +14524,23 @@ class _Analyzer(TeachDiscovery):
         elif len(values) < len(operands):
             value = self.task_operand(operands[1], flow, scope, blocks, length)
         else:
-            actual = values[0].spec
-            spec = tuple_spec(actual) if task_resource_storage(actual) else self.task_data_schema(actual)
-            if spec[0] != 'ARRAY':
-                raise _TaskOrderUnknown()
-            dimensions = rt.array_dimensions(spec) if len(values) == 2 else rt.array_shape(spec)
-            axis = values[1].constant if len(values) == 2 else 1
-            if type(axis) is not int or not 1 <= axis <= len(dimensions):
-                raise _TaskOrderUnknown()
+            value = self.checked_task_array_length(*values)
             blocks.pop()
-            self.consume_task_value(blocks, flow, length.consumer, _Value(dimensions[axis - 1], spec=['INTEGER']))
+            self.consume_task_value(blocks, flow, length.consumer, value)
             return
         if value is not None:
             self.consume_task_value(blocks, flow, length, value)
+
+    def checked_task_array_length(self, array, dimension=None):
+        actual = array.spec
+        spec = tuple_spec(actual) if task_resource_storage(actual) else self.task_data_schema(actual)
+        if spec[0] != 'ARRAY':
+            raise _TaskOrderUnknown()
+        dimensions = rt.array_shape(spec) if dimension is None else rt.array_dimensions(spec)
+        axis = 1 if dimension is None else dimension.constant
+        if type(axis) is not int or not 1 <= axis <= len(dimensions):
+            raise _TaskOrderUnknown()
+        return _Value(dimensions[axis - 1], spec=['INTEGER'])
 
     def next_task_expression(self, blocks, flow, rules, scope, expression):
         self.tick()

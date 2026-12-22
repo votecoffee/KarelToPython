@@ -11924,6 +11924,72 @@ END make_route
                     self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * (1 if repeat else 2)
                                           + ['task-continuation'])
 
+    def test_snapshot_metadata_at_numbered_task_handoffs(self):
+        main = """PROGRAM MAIN
+TYPE row_t=STRUCTURE payload:INTEGER spare:INTEGER ENDSTRUCTURE
+VAR records:ARRAY[2] OF row_t grid:ARRAY[2,3] OF INTEGER vectors:ARRAY[2] OF VECTOR
+    supplied,slot,axis,turns,published,seen,unused,s:INTEGER
+BEGIN
+  slot=(supplied AND 1)+1
+  axis=slot
+  records[1].payload=11 records[2].payload=22
+  FOR records[1].spare=2 TO 1 DO ENDFOR
+  FOR records[2].spare=2 TO 1 DO ENDFOR
+  grid[1,1]=1 grid[1,2]=2 grid[1,3]=3
+  grid[2,1]=4 grid[2,2]=5
+  FOR grid[2,3]=2 TO 1 DO ENDFOR
+  vectors[1]=VEC(1,2,3) vectors[2]=VEC(4,5,6)
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {preparation}
+  {waits}
+  seen=published
+  IF seen<>21 THEN WRITE(unused) ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        cases = (
+            ('field-uninit', 'UNINIT(EVAL(records)[slot].spare)', '2'),
+            ('capture-uninit', 'EVAL(UNINIT(EVAL(records)[slot].spare))', '2'),
+            ('record-uninit', '(NOT UNINIT(EVAL(vectors)[slot])) OR UNINIT(EVAL(records)[99].spare)', '2'),
+            ('short-circuit-axis', '(ARRAY_LEN(EVAL(grid)[slot])=3) OR (ARRAY_LEN(EVAL(grid),99)=1)', '2'),
+            ('row-length', None, 'ARRAY_LEN(EVAL(grid)[slot])-1'),
+            ('dynamic-axis', None, 'ARRAY_LEN(EVAL(grid),axis)-axis+1'),
+            ('capture-axis-length', None, 'EVAL(ARRAY_LEN(EVAL(grid),axis))-axis+1'),
+            ('length-as-subscript', None, 'EVAL(grid)[ARRAY_LEN(EVAL(records)),2]-3'),
+            ('first-axis', None, 'ARRAY_LEN(EVAL(grid))'),
+            ('invalid-axis', None, 'ARRAY_LEN(EVAL(grid),axis+1)'),
+        )
+        for name, condition, selector in cases:
+            for supplied in (1,) if name == 'invalid-axis' else (0, 1):
+                with self.subTest(name=name, supplied=supplied):
+                    preparation = ('turns=0 REPEAT turns=turns+1 '
+                                   'IF turns=2 THEN records[1].spare=3 records[2].spare=4 ENDIF '
+                                   f'UNTIL (turns>=2) AND ({condition})') if condition else ''
+                    wait = f'WAIT FOR PAUSE PROGRAM[{selector}]'
+                    source = main.format(preparation=preparation, waits=wait if condition else f'{wait} {wait}')
+                    variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare([('MAIN', source), ('CHILD', child)], variables=variables)
+                    if name == 'invalid-axis':
+                        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                        self.assertEqual(result['status'], 'failed')
+                        self.assertIn('ARRAY_LEN dimension 3 outside 1..2', result['error']['message'])
+                        continue
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual(values['SEEN'], 21)
+                    if condition:
+                        self.assertEqual(values['TURNS'], 2)
+                    self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * (1 if condition else 2)
+                                          + ['task-continuation'])
+
     def test_bounded_case_labels_prepare_common_pause_wait(self):
         child = """PROGRAM CHILD
 VAR entry,s:INTEGER

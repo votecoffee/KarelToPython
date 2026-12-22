@@ -9,6 +9,7 @@ from .input_task_segments import resolve_routine, select_case_labels
 
 
 INDEX_SCALAR_TYPES = (*INTEGRAL_TYPES, 'REAL', 'STRING', 'BOOLEAN')
+SAMPLE_METADATA_ARITIES = {'UNINIT': (1,), 'ARRAY_LEN': (1, 2)}
 REVERSED_COMPARISONS = {'<': '>', '<=': '>=', '>': '<', '>=': '<=', '=': '=', '<>': '<>'}
 NEGATED_COMPARISONS = {'<': '>=', '<=': '>', '>': '<=', '>=': '<', '=': '<>', '<>': '='}
 
@@ -38,6 +39,12 @@ class GuardPortProjection:
     index: dict
     index_plan: tuple
     index_key: tuple | None
+
+
+@dataclass(frozen=True)
+class GuardSampleQuery:
+    projection: tuple
+    dimension: tuple | None
 
 
 @dataclass(frozen=True)
@@ -144,7 +151,8 @@ def guard_index_names(indices, routines, pure_builtins, *, tick, max_depth, chec
             names.setdefault(value, node)
             if always and required is not None:
                 required.add(value)
-        elif kind in ('field', 'index'):
+        elif (kind in ('field', 'index')
+              or kind == 'call' and allow_samples and value in SAMPLE_METADATA_ARITIES and value not in routines):
             if checked_projection is None or not checked_projection(node, max_depth - depth):
                 return None
             names[id(node)] = node
