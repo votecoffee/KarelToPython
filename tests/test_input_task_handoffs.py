@@ -15389,22 +15389,118 @@ END MAIN
                 report, _ = self.prepare([('MAIN', main.format(labels=labels)), ('CHILD', child)], replay=False)
                 self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
 
-    def test_bounded_select_with_different_pause_wait_sites_stays_unresolved(self):
+    def test_launch_and_resume_when_each_branch_waits_for_the_requested_child(self):
         main = """PROGRAM MAIN
-VAR supplied,source,s:INTEGER
+TYPE slot_t=STRUCTURE number:INTEGER ENDSTRUCTURE
+VAR supplied,source,published,before,after,mark,total,turn,bad,unused,s:INTEGER
+    slot:slot_t cleared:BOOLEAN
+BEGIN
+  source=(supplied AND 1)+4
+  slot.number=2 total=0
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  SELECT source+1 OF
+    CASE(5): WAIT FOR PAUSE PROGRAM[EVAL(source-2)] mark=6
+    ELSE: WAIT FOR PAUSE PROGRAM[EVAL(source-3)] mark=7
+  ENDSELECT
+  WAIT FOR PAUSE PROGRAM[mark-source]
+  before=published
+  CONT_TASK('CHILD',s)
+  IF source=4 THEN
+    USING slot DO
+      FOR turn=1 TO 2 DO
+        WAIT FOR PAUSE PROGRAM[EVAL(number)]
+        total=total*10+turn
+      ENDFOR
+    ENDUSING
+  ELSE
+    WAIT FOR PAUSE PROGRAM[EVAL(source-3)]
+    total=34
+  ENDIF
+  cleared=UNINIT(turn)
+  after=published
+  IF (before<>21) OR (after<>42) THEN bad=unused ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+  SET_VAR(entry,'MAIN','published',42,s)
+  PAUSE
+END CHILD
+"""
+        for supplied, total in ((0, 12), (1, 34)):
+            with self.subTest(supplied=supplied):
+                variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=variables)
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['BEFORE'], values['AFTER'], values['TOTAL'], values['CLEARED']),
+                                 (21, 42, total, True))
+                self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * 3
+                                      + ['task-continuation'] + ['task-wait'] * 2 + ['task-continuation'])
+
+    def test_launch_stays_unresolved_when_any_branch_lacks_the_requested_wait(self):
+        main = """PROGRAM MAIN
+VAR supplied,source,s,mark:INTEGER
 BEGIN
   source=(supplied AND 1023)+4
   RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
   SELECT source+1 OF
     CASE(5): WAIT FOR PAUSE PROGRAM[2]
-    ELSE: WAIT FOR PAUSE PROGRAM[2]
+    ELSE: {alternate}
   ENDSELECT
   CONT_TASK('CHILD',s)
 END MAIN
 """
         child = "PROGRAM CHILD BEGIN PAUSE END CHILD"
-        report, _ = self.prepare([('MAIN', main), ('CHILD', child)], replay=False)
-        self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
+        for alternate in ('mark=7', 'WAIT FOR PAUSE PROGRAM[3]'):
+            with self.subTest(alternate=alternate):
+                project = [('MAIN', main.format(alternate=alternate)), ('CHILD', child)]
+                report, _ = self.prepare(project, replay=False)
+                self.assertIn('condition-source', [item['code'] for item in report['unresolved']])
+
+    def test_first_branch_waits_keep_private_file_cursor_correlated_after_launch(self):
+        main = """PROGRAM MAIN
+VAR stream:FILE supplied,choice,marker,published,unused,s:INTEGER
+BEGIN
+  choice=supplied AND 1
+  OPEN FILE stream('RB','sample')
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  IF choice=0 THEN
+    SET_FILE_POS(stream,1,s)
+    WAIT FOR PAUSE PROGRAM[BYTES_LEFT(EVAL(stream))-1]
+    marker=1
+  ELSE
+    SET_FILE_POS(stream,2,s)
+    WAIT FOR PAUSE PROGRAM[BYTES_LEFT(EVAL(stream))]
+    marker=0
+  ENDIF
+  WAIT FOR PAUSE PROGRAM[BYTES_LEFT(EVAL(stream))-marker]
+  IF published<>21 THEN WRITE(unused) ENDIF
+  CLOSE FILE stream
+  CONTINUE PROGRAM[2]
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        for supplied in (0, 1):
+            with self.subTest(supplied=supplied):
+                variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                report, result = self.prepare([('MAIN', main), ('CHILD', child)], variables=variables,
+                                              files={'sample': 'abcd'})
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['programs']['MAIN']['values']['MARKER'], 1 - supplied)
+                self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * 3 + ['task-continuation'])
 
     def test_file_query_returns_through_linked_and_forwarding_routines(self):
         main = """PROGRAM MAIN VAR s:INTEGER BEGIN

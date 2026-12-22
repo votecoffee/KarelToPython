@@ -163,6 +163,8 @@ class TaskHandoff:
     parked_at_entry: bool = False
     check_branch_waits: bool = False
     branch_wait: TaskHandoffBranchWait | None = None
+    # Distinct first waits can agree on one requested child.
+    arm_wait: tuple[dict, int] | None = None
     using_owners: dict[int, str] = field(default_factory=dict)
 
     @property

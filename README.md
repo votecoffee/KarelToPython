@@ -3,7 +3,7 @@
 <img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current source build is **26.1222.192219**.
+offline inspection and execution. The current source build is **26.1222.192920**.
 
 [Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
 
@@ -144,6 +144,8 @@ and `IO_STATUS` query the live handle, including after a checked caller seek.
 `ARRAY_LEN` reads the shape of a captured FILE array or row.
 Discovery can keep the selected handle and its cursor together through
 bounded branches, loops, and `USING` scopes around repeated numbered waits.
+`RUN_TASK` and `CONT_TASK` can synchronize at different numbered wait sites
+in the same statement list when every reachable arm waits for the requested child.
 `IF` and `SELECT` arms can check different waits before rejoining when
 the selected tasks are already paused and each arm's remaining statements
 can be checked. The arms can finish active loops and `USING` scopes before

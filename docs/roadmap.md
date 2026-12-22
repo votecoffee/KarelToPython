@@ -433,6 +433,10 @@ preparation checks for assignments, seeks, branches, bounded loops, and
 waits and exhausted branch blocks. Ordinary branch arms can reach different
 waits or skip a wait, then rejoin with their FILE facts. Each reachable wait
 must select a current pause, and the rest of each arm must be verifiable.
+After a launch or resume, distinct first wait sites in the request's
+statement list can establish the handoff when all reachable arms wait for
+the requested child. A path that bypasses the first wait or selects a
+different task leaves that handoff unresolved.
 Divergent continuations can finish bounded loops and `USING` scopes. They
 reuse the saved `FOR` bounds and `REPEAT UNTIL` captures, clear completed
 counters, and release private `USING` copies. Unproved loop termination
