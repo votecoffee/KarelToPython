@@ -3,7 +3,7 @@
 <img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current source build is **26.1222.181610**.
+offline inspection and execution. The current source build is **26.1222.182319**.
 
 [Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
 
@@ -125,7 +125,9 @@ bounded selectors into FILE, PATH, and queue arrays can pause before capture.
 FILE captures keep a live descriptor address. PATH and queue captures
 keep private snapshots. When a caller prepares for a numbered task pause,
 discovery follows bounded private record and array snapshots in its
-`REPEAT UNTIL` condition and in the wait's task number expression.
+`REPEAT UNTIL` condition and in the wait's task number expression. Checked
+local and linked routines can supply those snapshots, including array rows
+and ordinary records selected from PATH results.
 Linked discovery follows edits and copies of queues initialized in the
 source or restored from the saved context of a pinned program. An editable
 INTEGER payload can flow through append, insert, modify, copy, and retrieval

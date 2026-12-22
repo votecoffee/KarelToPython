@@ -897,15 +897,22 @@ def _checked_selector_expression(entry, linked_plans, expression, tick, *, named
                 continue
             if private_record and scope.port_operand(node) is not None:
                 return False
+            if private_record and kind == 'wait_sample':
+                value = node['value']
+                if not isinstance(value, Value) or value.spec is not None and not task_data_storage(value.spec):
+                    return False
+                continue
             if kind == 'using_ref' and task_data_storage(node['value'][1]):
                 continue
-            scalar_capture = (kind == 'repeat_eval' and node.get('capture_type') in SCALARS
+            capture_type = node.get('capture_type')
+            repeat_capture = (kind == 'repeat_eval'
+                              and (capture_type in SCALARS or private_record and capture_type in TASK_DATA_AGGREGATES)
                               and not node.get('capture_collection') and not node.get('capture_file'))
             path_range = not private_record and kind == 'path_io_range' and len(node['args']) == 3 and _selector_path_value(
                 scope, node['args'][0],
             )
             pose_transform = private_record and kind == 'binary' and node['value'] == ':'
-            if scalar_task_operator(node) or kind in ('index', 'field') or scalar_capture or path_range or pose_transform:
+            if scalar_task_operator(node) or kind in ('index', 'field') or repeat_capture or path_range or pose_transform:
                 pending.extend((scope, operand, False, active) for operand in node['args'])
                 continue
         if kind != 'call':

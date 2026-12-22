@@ -11815,6 +11815,115 @@ END CHILD
                     self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
                     self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-wait', 'task-continuation'])
 
+    def test_computed_data_eval_snapshots_at_task_handoffs(self):
+        types = 'TYPE row_t=STRUCTURE number:INTEGER spare:INTEGER ENDSTRUCTURE'
+        main = """PROGRAM MAIN
+{types}
+VAR source:row_t supplied,slot,turns,published,seen,unused,s:INTEGER
+{routine}
+BEGIN
+  source.number={number} source.spare=0 slot=(supplied AND 1)+1
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {preparation}
+  {waits}
+  seen=published
+  IF seen<>21 THEN WRITE(unused) ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  {shared_write}
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        library = f"""PROGRAM LIB
+{types}
+VAR seed:INTEGER
+ROUTINE make_bank(item:row_t):ARRAY OF row_t
+VAR bank:ARRAY[2] OF row_t
+BEGIN
+  bank[1]=item bank[2]=item
+  bank[2].spare=seed
+  RETURN bank
+END make_bank
+BEGIN END LIB
+"""
+        reader = 'ROUTINE snapshot(item:row_t):row_t BEGIN RETURN item END snapshot'
+        writer = 'ROUTINE snapshot(item:row_t):row_t BEGIN item.spare=19 RETURN item END snapshot'
+        suspender = 'ROUTINE snapshot(item:row_t):row_t BEGIN PAUSE RETURN item END snapshot'
+        repeat_builder = """ROUTINE snapshot(item:row_t):row_t
+VAR saved:row_t turns:INTEGER
+BEGIN
+  saved=item turns=0
+  REPEAT
+    turns=turns+1
+    IF turns=2 THEN saved.number=99 ENDIF
+  UNTIL (turns>=2) AND (EVAL(saved).number=item.number)
+  saved.number=item.number+turns-2
+  RETURN saved
+END snapshot
+"""
+        external = 'ROUTINE make_bank(item:row_t):ARRAY OF row_t FROM LIB'
+        path_builder = """ROUTINE make_route(item:row_t):route_t
+VAR route:route_t status:INTEGER
+BEGIN
+  APPEND_NODE(route,item,status)
+  RETURN route
+END make_route
+"""
+        cases = (
+            ('record', reader, 'EVAL(snapshot(source)).number', False, True, ''),
+            ('value-copy', writer, 'EVAL(snapshot((source))).number', False, False, ''),
+            ('nested-value', reader, 'EVAL(snapshot(EVAL(source))).number', False, False, ''),
+            ('repeat-builder', repeat_builder, 'EVAL(snapshot(source)).number', False, False, ''),
+            ('bank-row', external, 'EVAL(make_bank(source)[slot]).number', True, True, ''),
+            ('bank', external, 'EVAL(make_bank(source))[slot].number', True, False, ''),
+            ('path-record', path_builder, 'EVAL(make_route(source)[1]).number', False, False, ''),
+            ('caller-write', writer, 'EVAL(snapshot(source)).number', False, False, ''),
+            ('shared-read', reader, 'EVAL(snapshot(source)).number', False, False,
+             "SET_VAR(entry,'MAIN','source.spare',17,s)"),
+            ('suspending-call', suspender, 'EVAL(snapshot(source)).number', False, False, ''),
+            ('invalid-axis', external, 'EVAL(make_bank(source)[slot+1]).number', True, False, ''),
+        )
+        for name, routine, selector, linked, repeat, shared_write in cases:
+            with self.subTest(name=name):
+                number = 3 if linked else 2
+                preparation = (f'turns=0 REPEAT turns=turns+1 IF turns=2 THEN source.number=99 ENDIF '
+                               f'UNTIL (turns>=2) AND ({selector}={number})') if repeat else ''
+                wait = f'WAIT FOR PAUSE PROGRAM[{number if repeat else selector}]'
+                source = main.format(types=types + ' route_t=PATH NODEDATA=row_t', routine=routine,
+                                     number=number, preparation=preparation, waits=wait if repeat else f'{wait} {wait}')
+                sources = [('MAIN', source)]
+                if linked:
+                    sources.append(('LIB', library))
+                sources.append(('CHILD', child.format(shared_write=shared_write)))
+                variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=1)]
+                if linked:
+                    variables.append(dict(program='LIB', path='SEED', type='INTEGER', value=12))
+                unsafe = name in ('caller-write', 'shared-read', 'suspending-call', 'invalid-axis')
+                report, result = self.prepare(sources, variables=variables, replay=name != 'suspending-call')
+                if unsafe:
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                if name == 'suspending-call':
+                    continue
+                if name == 'invalid-axis':
+                    self.assertEqual(result['status'], 'failed')
+                    continue
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual(values['SEEN'], 21)
+                self.assertEqual(values['SOURCE']['SPARE'], {'caller-write': 19, 'shared-read': 17}.get(name, 0))
+                if repeat:
+                    self.assertEqual((values['TURNS'], values['SOURCE']['NUMBER']), (2, 99))
+                if not unsafe:
+                    self.assert_inputs(report, [('variable', entry['program'], entry['path'], 'required')
+                                                for entry in variables])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * (1 if repeat else 2)
+                                          + ['task-continuation'])
+
     def test_bounded_case_labels_prepare_common_pause_wait(self):
         child = """PROGRAM CHILD
 VAR entry,s:INTEGER

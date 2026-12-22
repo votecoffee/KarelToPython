@@ -6147,6 +6147,25 @@ class _Analyzer(TeachDiscovery):
     def task_handoff_data_sample_paths(self, source, flow, required, *, private_reads):
         while source['kind'] == 'group':
             source = source['args'][0]
+        root, receivers = source, []
+        while root['kind'] in ('field', 'index', 'group'):
+            self.tick()
+            receivers.append(root)
+            root = root['args'][0]
+        if root['kind'] == 'call':
+            routine = self.plan['routines'].get(root['value'])
+            # Select a PATH node in the collection evaluator, then sample its ordinary data.
+            computed = source if routine and path_task_storage(routine['result']) else root
+            rules, scope = self.task_handoff_record_rules(computed)
+            flow, required = flow.copy(), required.copy()
+            value = self.task_handoff_record_value(computed, flow, required, rules, scope)
+            if computed is source:
+                yield value, flow, required
+                return
+            # The routine runs once before the selectors consume its result.
+            source = dict(root, kind='wait_sample', value=value, args=[])
+            for receiver in reversed(receivers):
+                source = dict(receiver, args=[source, *receiver['args'][1:]])
         if source['kind'] == 'wait_sample':
             yield source['value'], flow, required
             return
@@ -6384,17 +6403,20 @@ class _Analyzer(TeachDiscovery):
         return [(replace(using, entered=True), branch, observed) for using, branch, observed in bindings]
 
     def task_handoff_using_value_paths(self, node, bindings):
-        routine = self.frames[-1]['name'] if self.frames else None
-        checked = checked_record_capture_rules(self.plan, self.linked_plans, node, self.tick, routine=routine)
-        if checked is None:
-            raise _TaskOrderUnknown()
-        rules, scope = checked
+        rules, scope = self.task_handoff_record_rules(node)
         for using, flow, required in bindings:
             branch, observed = flow.copy(), required.copy()
             value = self.task_handoff_record_value(node, branch, observed, rules, scope)
             blocks = [using]
             self.consume_task_value(blocks, branch, using, value)
             yield blocks[0], branch, observed
+
+    def task_handoff_record_rules(self, node):
+        routine = self.frames[-1]['name'] if self.frames else None
+        checked = checked_record_capture_rules(self.plan, self.linked_plans, node, self.tick, routine=routine)
+        if checked is None:
+            raise _TaskOrderUnknown()
+        return checked
 
     def task_handoff_record_value(self, node, flow, observed, rules, scope):
         plan, frames, active = self.plan, self.frames, self.task_blocks
