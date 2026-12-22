@@ -12435,6 +12435,78 @@ END CHILD
                     self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
                     self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * 4 + ['task-continuation'])
 
+    def test_common_numbered_waits_keep_file_cursors_across_scope_cleanup(self):
+        main = """PROGRAM MAIN
+TYPE slot_t=STRUCTURE held_slot:INTEGER ENDSTRUCTURE
+VAR bank:ARRAY[2] OF FILE supplied,slot,turn,total,limit,published,seen,unused,s:INTEGER
+    holder:slot_t cleared:BOOLEAN
+ROUTINE copy_slot(item:slot_t):slot_t
+BEGIN
+  RETURN item
+END copy_slot
+BEGIN
+  slot=(supplied AND 1)+1 total=0 limit=2 holder.held_slot=23
+  OPEN FILE bank[1]('RB','first')
+  OPEN FILE bank[2]('RB','second')
+  SET_FILE_POS(bank[1],3,s)
+  SET_FILE_POS(bank[2],3,s)
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  SET_FILE_POS(bank[slot],1,s)
+  {first_wait}
+  {scope}
+  WAIT FOR PAUSE PROGRAM[GET_FILE_POS(EVAL(bank[slot]))]
+  cleared=UNINIT(turn)
+  seen=published
+  IF seen<>21 THEN WRITE(unused) ENDIF
+  CLOSE FILE bank[1]
+  CLOSE FILE bank[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        wait = 'WAIT FOR PAUSE PROGRAM[BYTES_LEFT(EVAL(bank[slot]))-1]'
+        seek = 'SET_FILE_POS(bank[slot],2,s)'
+        iteration = f'SET_FILE_POS(bank[slot],1,s) {wait} {seek}'
+        cases = (
+            ('first-for', '', f'FOR turn=1 TO limit DO {iteration} total=total*10+turn limit=99 ENDFOR', 12, 23),
+            ('followup-for', wait, f'FOR turn=2 DOWNTO limit-1 DO {iteration} total=total*10+turn ENDFOR', 21, 23),
+            ('while', wait, f'WHILE total<2 DO {iteration} total=total+1 ENDWHILE', 2, 23),
+            ('repeat', wait, f'REPEAT {iteration} total=total+1 IF total=2 THEN limit=99 ENDIF '
+             'UNTIL total=EVAL(limit)', 2, 23),
+            ('copied-using', '', f'USING copy_slot((holder)) DO {wait} {seek} held_slot=9 '
+             'total=held_slot ENDUSING', 9, 23),
+            ('borrowed-using', wait, f'USING holder DO {wait} {seek} held_slot=7 total=held_slot ENDUSING', 7, 7),
+            ('nested', wait, f'USING copy_slot((holder)) DO FOR turn=1 TO limit DO '
+             f'IF turn>0 THEN {iteration} ENDIF total=total*10+turn ENDFOR held_slot=99 ENDUSING', 12, 23),
+            ('over-budget', wait, f'WHILE (total<2) OR (slot=1) DO {iteration} total=total+1 ENDWHILE', 2, 23),
+            ('unproved-wait', wait, f'USING holder DO {wait} {seek} '
+             'IF slot=1 THEN WAIT FOR PAUSE PROGRAM[3] ENDIF total=2 ENDUSING', 2, 23),
+        )
+        for name, first_wait, scope, total, held_slot in cases:
+            with self.subTest(name=name):
+                files = {'first': 'abcd', 'second': 'efgh'}
+                variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=1)]
+                project = [('MAIN', main.format(first_wait=first_wait, scope=scope)), ('CHILD', child)]
+                report, result = self.prepare(project, files=files, variables=variables)
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['TOTAL'], values['SEEN'], values['CLEARED']), (total, 21, True))
+                self.assertEqual(values['HOLDER']['HELD_SLOT'], held_slot)
+                if name in ('first-for', 'repeat'):
+                    self.assertEqual(values['LIMIT'], 99)
+                if name in ('over-budget', 'unproved-wait'):
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                else:
+                    self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * (2 + bool(first_wait))
+                                          + ['task-continuation'])
+
     def test_bounded_case_labels_prepare_common_pause_wait(self):
         child = """PROGRAM CHILD
 VAR entry,s:INTEGER

@@ -44,7 +44,7 @@ from .input_named_task_values import collection_prefix_container, task_named_sto
 from .input_task_segments import (
     BANK_TASK_CALLS, DATA_UNINIT_TYPES, FILE_TASK_QUERIES, NAMED_VARIABLE_CALLS, REGISTER_SERVICES,
     STRUCTURED_LOOPS, TASK_DATA_AGGREGATES, TASK_HANDOFF_STRUCTURES, TASK_ROUTINE_VALUES,
-    TaskHandoffBranchWait, TaskHandoffCaseLabel, TaskHandoffForExit, TaskHandoffLoopTest,
+    TaskHandoff, TaskHandoffBranchWait, TaskHandoffCaseLabel, TaskHandoffForExit, TaskHandoffLoopTest,
     TaskHandoffReturn, TaskHandoffUsingExit, TaskLoopFrame, TaskPauseCapture, TaskUsingFrame,
     bank_call_plan, bank_task_plan, bind_condition_samples, bounded_child,
     checked_file_index_expression, checked_record_capture_rules,
@@ -7689,16 +7689,51 @@ class _Analyzer(TeachDiscovery):
             following = ((body[index], depth) for index in range(start, len(body)))
             handoff = task_pause_wait_window(waiter, following, tick=self.tick, binding_depth=depth,
                                              allow_branch_waits=True)
-            if handoff is None:
-                break
-            try:
-                cases, waiters, continuation = self.task_handoff_followup_cases(blocks, cases, handoff, body, start)
-            except _TaskOrderUnknown:
-                break
-            blocks[-1:] = continuation
+            continuation = None
+            if handoff is not None:
+                try:
+                    cases, waiters, continuation = self.task_handoff_followup_cases(blocks, cases, handoff, body, start)
+                except _TaskOrderUnknown:
+                    pass
+            if continuation is not None:
+                blocks[-1:] = continuation
+            else:
+                scope_start = self.task_handoff_followup_scope_start(blocks, stop_depth)
+                if scope_start is None:
+                    break
+                try:
+                    cases, waiters = self.task_handoff_finish_followup_scope(blocks, scope_start, cases, waiter)
+                except _TaskOrderUnknown:
+                    break
+                del blocks[scope_start:]
             for waiter in waiters:
                 self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', waiter)
         return cases
+
+    def task_handoff_followup_scope_start(self, blocks, stop_depth):
+        for index in range(len(blocks) - 2, stop_depth, -1):
+            self.tick()
+            frame = blocks[index]
+            if isinstance(frame, tuple):
+                continue
+            if isinstance(frame, (TaskLoopFrame, TaskUsingFrame)) and isinstance(blocks[index - 1], tuple):
+                return index
+            # A routine or pending operand can still have work after its body.
+            break
+        return None
+
+    def task_handoff_finish_followup_scope(self, blocks, scope_start, cases, waiter):
+        active, previous = self.task_blocks, self.task_handoff
+        self.task_handoff = TaskHandoff(waiter)
+        try:
+            projected = [(branch.copy(), required.copy()) for branch, required in cases]
+            base, frames = tuple(blocks[:scope_start]), tuple(blocks[scope_start:])
+            # The common wait is already proved. Resume its tail and check any
+            # further waits before committing scope exit on the original stack.
+            tails = self.task_handoff_bounded_paths(self.task_handoff_followup_arm_tails(base, frames, projected))
+            return self.task_handoff_join_followup_arms(tails, base)
+        finally:
+            self.task_blocks, self.task_handoff = active, previous
 
     def task_handoff_followup_cases(self, blocks, cases, handoff, body, start):
         active, previous = self.task_blocks, self.task_handoff

@@ -437,10 +437,11 @@ After a launch or resume, distinct first wait sites in the request's
 statement list can establish the handoff when all reachable arms wait for
 the requested child. A path that bypasses the first wait or selects a
 different task leaves that handoff unresolved.
-Divergent continuations can finish bounded loops and `USING` scopes. They
-reuse the saved `FOR` bounds and `REPEAT UNTIL` captures, clear completed
-counters, and release private `USING` copies. Unproved loop termination
-keeps the handoff unresolved.
+Common and divergent wait continuations can finish bounded loops and
+`USING` scopes while preserving path facts for later waits. They reuse
+saved `FOR` bounds and `REPEAT UNTIL` captures, clear completed counters,
+and release private `USING` copies. Unproved loop termination keeps the
+handoff unresolved.
 PATH and queue ARRAY captures retain their shape and cell contents.
 FILE descriptors and selected FILE ARRAY rows retain their identities across
 pauses. Discovery tracks their live memory FILE state when it can verify the
