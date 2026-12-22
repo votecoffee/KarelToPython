@@ -3,7 +3,7 @@
 <img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current source build is **26.1222.153408**.
+offline inspection and execution. The current source build is **26.1222.154009**.
 
 [Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
 
@@ -168,8 +168,9 @@ values as conditional inputs when a write can select another destination.
 Checked routines can also take bounded array selections as references or
 private values according to the call's passing rules. In linked tasks, discovery
 can keep scalar and record references or private array rows while a selector or
-a later argument pauses. It joins possible writes and compatible return values
-after the call.
+a later argument pauses. Returned records and array rows stay captured while
+later destinations or arguments are evaluated, including through linked
+routine calls.
 Bounded FILE array selectors also work for checked memory-file operations and
 for FILE cells or rows passed by reference. Discovery retains possible cursor
 positions when descriptor states can be joined. Diverging lifecycles can keep

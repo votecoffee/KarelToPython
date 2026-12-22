@@ -10920,12 +10920,18 @@ class _Analyzer(TeachDiscovery):
         if isinstance(consumer, _TaskForHeader):
             return not needs_value_operand
         if isinstance(consumer, _TaskAssignment):
-            return bool(result_spec and task_data_storage(result_spec) and self.task_checked_record_assignment(consumer))
+            return bool(task_data_storage(result_spec) and self.task_checked_data_assignment(consumer))
+        if isinstance(consumer, dict) and consumer['kind'] == 'return' and result_kind in TASK_DATA_AGGREGATES:
+            return task_data_storage(result_spec)
         if isinstance(consumer, TaskUsingFrame):
             return bool(result_spec and ((result_kind == 'PATH' and result_spec[2] is not None)
                                         or result_kind in rt.RECORD_TYPES and task_data_storage(result_spec)))
         if isinstance(consumer, _TaskArguments):
-            accepts_result = (result_kind is None or result_kind in SCALARS
+            passing = consumer.call['passing']
+            index = len(consumer.actuals)
+            ordinary_result = (consumer.ordinary_data_interface and task_data_storage(result_spec)
+                               and index < len(passing) and passing[index] == 'value')
+            accepts_result = (result_kind is None or result_kind in SCALARS or ordinary_result
                               or consumer.detached_value_interface and file_selector_result(result_spec))
             return accepts_result and self.resumable_task_arguments(consumer)
         if isinstance(consumer, _TaskArrayLength):
@@ -10944,9 +10950,9 @@ class _Analyzer(TeachDiscovery):
                     and target.call['passing'][len(target.actuals)] == 'value'
                     and self.resumable_task_arguments(target))
             )
-            record_assignment = isinstance(target, _TaskAssignment) and self.task_checked_record_assignment(target)
+            data_assignment = isinstance(target, _TaskAssignment) and self.task_checked_data_assignment(target)
             data_target = (isinstance(target, (_TaskArrayLength, _TaskDataUninit, TaskUsingFrame))
-                           or path_operand == ('i', 'PATH_NODE') or data_argument or record_assignment
+                           or path_operand == ('i', 'PATH_NODE') or data_argument or data_assignment
                            or self.resumable_scalar_result(target))
             collection_target = (isinstance(target, (_TaskCollectionWrite, _TaskPathAssignment,
                                                      _TaskQueueAssignment, _TaskPathQuery, _TaskQueueUninit))
@@ -13346,6 +13352,12 @@ class _Analyzer(TeachDiscovery):
             return node['value']
         call = scope.path_routine_call(node) or scope.queue_routine_call(node) or scope.data_routine_call(node)
         if call is not None:
+            if (self.checked_child_segment and isinstance(consumer, _TaskArguments)
+                    and consumer.ordinary_data_interface and not consumer.checked_reference_selection
+                    and task_data_storage(self.plan['routines'][call['value']]['result'])):
+                # The ordinary result becomes a private argument before the next selector.
+                consumer = replace(consumer, checked_reference_selection=True)
+                blocks[-1] = consumer
             self.start_task_arguments(blocks, call, consumer)
             return None
         if node['kind'] in ('field', 'index') and self.selects_routine_result(node):
@@ -13681,9 +13693,12 @@ class _Analyzer(TeachDiscovery):
         return bool(member and member[0] == 'PATH' and rank == len(dimensions) + 1)
 
     @staticmethod
-    def task_checked_record_assignment(assignment):
-        return (assignment.port is None and assignment.spec[0] == 'STRUCTURE'
+    def task_checked_data_assignment(assignment):
+        return (assignment.port is None and assignment.spec[0] in TASK_DATA_AGGREGATES
                 and assignment.node.get('data_assignment') is True and task_data_storage(assignment.spec))
+
+    def task_checked_record_assignment(self, assignment):
+        return assignment.spec[0] == 'STRUCTURE' and self.task_checked_data_assignment(assignment)
 
     def task_bounded_path_record_operand(self, selection):
         location, consumer = selection.location, selection.consumer
@@ -13715,13 +13730,21 @@ class _Analyzer(TeachDiscovery):
         consumer, location = selection.consumer, selection.location
         using = isinstance(consumer, TaskUsingFrame)
         argument = isinstance(consumer, _TaskArguments) and consumer.ordinary_data_interface
-        allow_aggregate = using or bool(tail) or isinstance(consumer, _TaskDataUninit)
-        allow_aggregate = allow_aggregate or (argument and not consumer.scalar_interface)
+        assignment = isinstance(consumer, _TaskAssignment) and self.task_checked_data_assignment(consumer)
+        returning = selection.reading and isinstance(consumer, dict) and consumer['kind'] == 'return'
+        allow_aggregate = (using or bool(tail) or isinstance(consumer, _TaskDataUninit)
+                           or assignment or returning or (argument and not consumer.scalar_interface))
         rank = len(index['args']) - 1
         if self.array_selection_shape(location, rank, allow_aggregate=allow_aggregate) is None:
             return False
         if argument:
             return task_data_storage(location.spec) and self.resumable_task_arguments(consumer)
+        if assignment or returning:
+            # The copy is captured before any destination subscripts run.
+            value = selection.assignment
+            return task_data_storage(location.spec) and (
+                selection.reading or isinstance(value, _Value) and value.facts is not None
+            )
         if selection.reading or isinstance(consumer, _TaskAssignment):
             return task_data_storage(location.spec) and self.resumable_task_data_access(selection)
         if selection.captures_for_counter or using and tail:

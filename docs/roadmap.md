@@ -110,6 +110,9 @@ and writable references to scalar and aggregate result cells while later
 arguments pause. Scalar references retain initialization and STRING capacity.
 Bounded ordinary array arguments can also keep scalar and record references
 and private array rows through selector and argument pauses in linked calls.
+Bounded selectors can also return ordinary records or array rows. A returned
+copy survives later assignment subscripts or arguments, including when another
+routine forwards the result.
 Nested fields of returned records and PATH headers or nodes reuse these
 bounded selections for references, scalar reads, and `UNINIT`.
 Bounded subscripts can also select a record from a direct or forwarded PATH

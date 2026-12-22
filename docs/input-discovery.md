@@ -1435,8 +1435,11 @@ keeps read-before-write inputs conditional when only some choices need them.
 Flat ARRAY row and plane arguments passed by value capture private data before
 later arguments run. Discovery joins checked memory FILE effects and scalar or
 data aggregate results after the call. Aggregate results must have the same
-concrete schema across the possibilities. Missing scalar fields can remain
-missing in the returned copy. Checked integer addition and subtraction can
+concrete schema across the possibilities. In a checked child, a routine
+can pause while selecting an ordinary record or array row to return.
+Discovery keeps the returned copy, including missing scalar fields, while a
+later destination selector or routine argument pauses. A forwarding routine
+uses the same return checks. Checked integer addition and subtraction can
 retain small sets of field values for later selectors and `SELECT` cases.
 
 A bounded FILE array selector can bind a FILE cell or row passed by reference.

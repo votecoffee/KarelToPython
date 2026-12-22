@@ -4081,6 +4081,119 @@ END CHILD
         self.assertEqual(result['programs']['CHILD']['values']['TARGET'],
                          {'AMOUNT':7,'PENDING':{'uninitialized':True}})
 
+    def test_bounded_ordinary_results_keep_the_copy_through_a_pausing_destination(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        types = "TYPE row_t=STRUCTURE amount:INTEGER extra:INTEGER ENDSTRUCTURE"
+        child = """PROGRAM CHILD
+{types}
+VAR source,target:{storage}
+    supplied,chosen,recipient,visits,reached,unused:INTEGER
+ROUTINE capture(data:{storage}; selector:INTEGER):{result} FROM LIB
+ROUTINE forward(data:{storage}; selector:INTEGER):{result} FROM LIB
+ROUTINE destination:INTEGER VAR saved:INTEGER BEGIN
+  saved=recipient chosen=99 recipient=99
+  visits=visits+1
+  {source_first}=90 {source_second}=91
+  PAUSE
+  RETURN saved
+END destination
+{receiver}
+BEGIN
+  {source_first}=11 {source_second}=22 {source_second_extra}=8
+  FOR {source_first_extra}=2 TO 1 DO ENDFOR
+  {target_first}=31 {target_second}=32 {target_first_extra}=3 {target_second_extra}=4
+  chosen=(supplied AND 1)+{source_offset} recipient=(supplied AND 1)+{target_offset}
+  visits=0
+  {transfer}
+  IF ({target_first}=11) OR ({target_first}=22) OR ({target_second}=11) OR ({target_second}=22) THEN
+    WRITE(reached)
+  ELSE
+    WRITE(unused)
+  ENDIF
+END CHILD"""
+        library = """PROGRAM LIB
+{types}
+ROUTINE pick(selector:INTEGER):INTEGER VAR saved:INTEGER BEGIN
+  saved=selector
+  PAUSE
+  RETURN saved
+END pick
+ROUTINE capture(data:{storage}; selector:INTEGER):{result} BEGIN
+  RETURN data[pick(selector)]
+END capture
+ROUTINE forward(data:{storage}; selector:INTEGER):{result} BEGIN
+  RETURN capture(data,selector)
+END forward
+BEGIN
+END LIB"""
+        cases = {
+            'record': ('ARRAY[2] OF row_t', 'row_t', 'capture', '[{index}].amount', '[{index}].extra'),
+            'record-argument': ('ARRAY[2] OF row_t', 'row_t', 'forward', '[{index}].amount', '[{index}].extra'),
+            'row': ('ARRAY[2,2] OF INTEGER', 'ARRAY OF INTEGER', 'forward', '[{index},1]', '[{index},2]'),
+        }
+
+        def run(case, supplied, *, invalid=None):
+            storage, result_type, call, value_ref, extra_ref = cases[case]
+            addresses = {}
+            for array in ('source', 'target'):
+                for index, label in enumerate(('first', 'second'), 1):
+                    key = f'{array}_{label}'
+                    addresses[key] = array + value_ref.format(index=index)
+                    addresses[key + '_extra'] = array + extra_ref.format(index=index)
+            pauses = 1 if invalid == 'source' else 2
+            handoffs = '\n  '.join(["WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)"] * pauses)
+            invoke = f'{call}(source,chosen)'
+            if case == 'record-argument':
+                receiver = "ROUTINE put(snapshot:row_t; receiving:row_t) BEGIN receiving=snapshot END put"
+                transfer = f'put({invoke},target[destination()])'
+            else:
+                receiver = ''
+                transfer = f'target[destination()]={invoke}'
+            body = child.format(types=types, storage=storage, result=result_type, receiver=receiver, transfer=transfer,
+                                source_offset=2 if invalid == 'source' else 1,
+                                target_offset=2 if invalid == 'target' else 1, **addresses)
+            lib = library.format(types=types, storage=storage, result=result_type)
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body), ('LIB', lib)],
+                                          variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=79),
+            ])
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+
+            def pairs(items):
+                if result_type == 'row_t':
+                    return [(item['AMOUNT'], item['EXTRA']) for item in items]
+                return [tuple(item) for item in items]
+
+            missing = {'uninitialized': True}
+            expected_source = [(90, missing), (91, 8)]
+            expected_target = [(31, 3), (32, 4)]
+            if invalid:
+                self.assertIn('Array index 3 outside 1..2', result['error']['message'])
+                if invalid == 'source':
+                    expected_source = [(11, missing), (22, 8)]
+                self.assertEqual(values['VISITS'], int(invalid == 'target'))
+            else:
+                self.assertEqual(result['text_output'], ' 79')
+                self.assertEqual((values['VISITS'], values['CHOSEN'], values['RECIPIENT']), (1, 99, 99))
+                expected_target[supplied] = (22, 8) if supplied else (11, missing)
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                            ('variable', 'CHILD', 'REACHED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+            self.assertEqual(pairs(values['SOURCE']), expected_source)
+            self.assertEqual(pairs(values['TARGET']), expected_target)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case, invalid in product(cases, ('source', 'target')):
+            with self.subTest(case=case, invalid=invalid):
+                run(case, 1, invalid=invalid)
+
     def test_computed_array_keeps_its_fields_and_earlier_indices_across_pauses(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
