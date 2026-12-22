@@ -18444,6 +18444,84 @@ END CHILD"""
             with self.subTest(case=case, invalid_bank=True):
                 run(case, 1, invalid=True)
 
+    def test_bounded_direct_path_indexes_follow_the_loaded_descriptor(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE item_t=STRUCTURE amount:INTEGER probe:SHORT ENDSTRUCTURE
+     route_t=PATH NODEDATA=item_t {header_type}
+VAR source,replacement:route_t seed:item_t
+    supplied,choice,visits,answer,status,reached,unused:INTEGER
+ROUTINE change_path:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice
+  choice=99
+  {edit}
+  visits=visits+1
+  PAUSE
+  RETURN {result_index}
+END change_path
+BEGIN
+  {headers}
+  seed.probe=3 seed.amount=17 APPEND_NODE(source,seed,status)
+  seed.amount=18 APPEND_NODE(source,seed,status)
+  seed.amount=19 APPEND_NODE(source,seed,status)
+  seed.amount=88 APPEND_NODE(replacement,seed,status)
+  choice=(supplied AND 1)+{offset}
+  visits=0 answer=91
+  {operation}
+  IF (visits<>1) OR ((answer<>{first}) AND (answer<>{second})) THEN WRITE(unused) ELSE WRITE(reached) ENDIF
+END CHILD"""
+        copy = 'COPY_PATH(replacement,0,0,source,status)'
+        cases = {
+            'replaced-node': (copy, 'answer=source[change_path()].amount', 1, (17, 18), True, [88]),
+            'replaced-header': (copy, 'answer=source[change_path()].amount', 0, (7, 17), True, [88]),
+            'replaced-uninit': (copy, 'IF UNINIT(source[change_path()].probe) THEN answer=1 ELSE answer=0 ENDIF',
+                                0, (1, 0), True, [88]),
+            'deleted-node': ('DELETE_NODE(source,1,status)', 'answer=source[change_path()].amount',
+                             1, (18, 19), False, [18, 19]),
+            'captured-scalar': (copy, 'answer=source[choice].amount+change_path()', 1, (27, 28), False, [88]),
+        }
+
+        def run(case, supplied, *, bad_index=None):
+            edit, operation, offset, expected, header, live_nodes = cases[case]
+            if bad_index == 0:
+                header = False
+            headers = 'source.amount=7 source.probe=32767 replacement.amount=8 replacement.probe=3' if header else ''
+            source = child.format(
+                edit=edit, result_index=10 if case == 'captured-scalar' else 'saved',
+                operation=operation, offset=offset if bad_index is None else bad_index - supplied,
+                first=expected[0], second=expected[1], header_type='PATHHEADER=item_t' if header else '', headers=headers,
+            )
+            report, result = self.prepare([('MAIN', main), ('CHILD', source)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=73),
+            ])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], 1)
+            self.assertEqual(values['CHOICE'], 99)
+            self.assertEqual([node['AMOUNT'] for node in values['SOURCE']['nodes']], live_nodes)
+            if bad_index is not None:
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('out of range', result['error']['message'])
+                self.assertEqual(values['ANSWER'], 91)
+                return
+            self.assertEqual(result['status'], 'completed', result['error'])
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual(values['ANSWER'], expected[supplied])
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case, supplied, bad_index in (('replaced-node', 1, 4), ('replaced-node', 0, 0), ('deleted-node', 1, 3)):
+            with self.subTest(case=case, bad_index=bad_index):
+                run(case, supplied, bad_index=bad_index)
+
+
     def test_bounded_array_fields_keep_selected_path_records_through_pausing_indexes(self):
         main = """PROGRAM MAIN VAR status:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,status)

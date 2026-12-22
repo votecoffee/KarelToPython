@@ -1187,9 +1187,12 @@ direction, including a known out-of-range status. A bounded PATH `WRITE` also
 keeps the source descriptor selected before its bounds ran. These transfers
 can follow a descriptor replaced by another checked `COPY_PATH`.
 
-A direct node subscript keeps the PATH loaded before its index runs. If
-the index pauses and a checked `COPY_PATH` replaces the live descriptor,
-discovery selects from the original list and checks its bounds. A borrowed
+A direct PATH subscript keeps the descriptor loaded before its index runs.
+Discovery follows bounded index results into scalar field reads and
+`UNINIT`, including header index zero where the schema allows it. An
+in-place node edit changes the loaded list. If the index pauses and a
+checked `COPY_PATH` replaces the descriptor, discovery checks bounds and
+selects the record from the original list. A borrowed
 node slot still belongs to that original list. Reads and assignments through
 an old field use that record's storage. A bounded index into an ordinary ARRAY
 field can pause while the selected node is deleted or its PATH is replaced.

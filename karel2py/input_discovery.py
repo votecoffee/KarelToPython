@@ -11330,7 +11330,11 @@ class _Analyzer(TeachDiscovery):
                 self.tick()
                 if type(index) is not int or len(cases) == MAX_SERVICE_CASES:
                     raise _TaskOrderUnknown()
-                selected = replace(pending, values=(*pending.values, _Value(index, spec=['INTEGER'])))
+                subscript = _Value(index, spec=['INTEGER'])
+                if isinstance(pending, _TaskSelection):
+                    selected = replace(pending, indices=(*pending.indices, subscript))
+                else:
+                    selected = replace(pending, values=(*pending.values, subscript))
                 cases.append(((selected,), branch.copy(), required))
         if not cases:
             raise _TaskOrderUnknown()
@@ -13503,7 +13507,9 @@ class _Analyzer(TeachDiscovery):
             if (split_selection and any(value.constant is UNKNOWN for value in selection.indices)
                     and self.resumable_task_path(blocks[:first_frame])):
                 pending = blocks[-2] if frame_count == 2 else None
-                plan = self.checked_task_reference_indices(pending, selection, operands) if not stop_depth else None
+                plan = None
+                if not stop_depth and location.spec[0] != 'PATH':
+                    plan = self.checked_task_reference_indices(pending, selection, operands)
                 if plan is not None:
                     checked, captured = plan
                     return self.run_task_reference_selection_paths(
@@ -13618,14 +13624,22 @@ class _Analyzer(TeachDiscovery):
 
     def task_bounded_path_field_read(self, selection):
         location = selection.location
-        if (not selection.reading or not selection.selectors or selection.path_generation is not None
-                or location.path_slot is not None or location.spec[0] != 'ARRAY'):
+        if not selection.reading or not selection.selectors or location.path_slot is not None:
             return False
         index, *tail = selection.selectors
         if index['kind'] != 'index':
             return False
         rank = len(index['args']) - 1
-        if location.retains_path_record:
+        consumer = selection.consumer
+        if location.spec[0] == 'PATH':
+            fields = tail[:-1] if tail and tail[-1]['kind'] == 'index' else tail
+            supported = (rank == 1 and not location.retains_path_record and bool(fields)
+                         and all(field['kind'] == 'field' for field in fields))
+            if isinstance(consumer, _TaskDataUninit):
+                consumer = consumer.consumer
+        elif location.spec[0] != 'ARRAY' or selection.path_generation is not None:
+            return False
+        elif location.retains_path_record:
             # Ordinary ARRAY coordinates extend the captured record's key,
             # which is independent of its current position in the PATH.
             shape = self.array_selection_shape(location, rank, allow_retained_record=True)
@@ -13637,7 +13651,7 @@ class _Analyzer(TeachDiscovery):
                          and all(field['kind'] == 'field' for field in fields))
         else:
             return False
-        return supported and self.resumable_scalar_result(selection.consumer)
+        return supported and self.resumable_scalar_result(consumer)
 
     def task_bounded_reference_operand(self, selection):
         consumer = selection.consumer
@@ -13758,6 +13772,11 @@ class _Analyzer(TeachDiscovery):
     def run_task_reference_index_value_paths(self, blocks, flow, rules, selection, node, cases, *, prefix, stop_depth):
         rank = len(prefix) + 1
         root = selection.location
+        if root.spec[0] == 'PATH':
+            # Resume the original selection with each index. It owns the
+            # descriptor generation and checks the live or archived bounds.
+            pending = replace(selection, indices=prefix)
+            return self.run_task_index_value_cases(blocks, flow, rules, pending, cases, stop_depth=stop_depth)
         shape = self.array_selection_shape(
             root, rank, allow_aggregate=True, allow_retained_record=selection.reading,
         )

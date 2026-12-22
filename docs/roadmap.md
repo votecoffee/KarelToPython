@@ -351,8 +351,10 @@ PATH assignment and same-schema `COPY_PATH` retain their respective
 snapshots and descriptors across pauses. PATH and queue assignments follow
 bounded selections on both sides and preserve the source copy while the
 destination selector pauses. Bounded PATH `WRITE` follows
-descriptors replaced while its bounds run. Direct PATH subscripts retain the
-loaded descriptor through pausing indexes and checked `COPY_PATH` replacement.
+descriptors replaced while its bounds run. Bounded direct PATH subscripts
+retain the loaded descriptor for field reads and `UNINIT` across pauses.
+Record selection follows in-place node edits and checks the original list
+when a checked `COPY_PATH` replaces the descriptor.
 Bounded live PATH bank indexes also reach scalar header and node fields,
 including chained accesses normalized to comma indexes.
 Bounded indexes into ordinary ARRAY fields of headers and nodes keep the
