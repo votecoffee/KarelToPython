@@ -1191,8 +1191,10 @@ A direct node subscript keeps the PATH loaded before its index runs. If
 the index pauses and a checked `COPY_PATH` replaces the live descriptor,
 discovery selects from the original list and checks its bounds. A borrowed
 node slot still belongs to that original list. Reads and assignments through
-an old field use that record's storage. A later index into an ordinary ARRAY
-field also keeps the selected record if the PATH node moves or is deleted.
+an old field use that record's storage. A bounded index into an ordinary ARRAY
+field can pause while the selected node is deleted or its PATH is replaced.
+Discovery reads the selected record, including in-place edits to that ARRAY.
+This also applies to headers and nodes selected by bounded bank coordinates.
 Flat bank coordinates, including chained coordinates normalized to a flat
 list, select the PATH cell after all their index expressions run.
 

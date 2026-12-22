@@ -8105,11 +8105,12 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             yield bindings | narrowed, branch, required, staged_ranges | {location.key: active}
 
-    def task_guard_array_paths(self, root, node, flow, required, *, checked=None, captured=(), rank=None):
+    def task_guard_array_paths(self, root, node, flow, required, *, checked=None, captured=(), rank=None,
+                               allow_retained_record=False):
         if rank is None:
             rank = len(node['args']) - 1
         indices = node['args'][1 + len(captured):1 + rank]
-        shape = self.array_selection_shape(root, rank, allow_aggregate=True)
+        shape = self.array_selection_shape(root, rank, allow_aggregate=True, allow_retained_record=allow_retained_record)
         if checked is None:
             checked = self.task_guard_indices(indices)
         if shape is None or checked is None:
@@ -10967,7 +10968,7 @@ class _Analyzer(TeachDiscovery):
                         and (task_data_storage(location.spec) or task_resource_storage(location.spec))
                         and self.resumable_task_operand(target))
             if consumer.reading:
-                return whole_storage and self.task_bounded_path_field_read(consumer)
+                return self.task_bounded_path_field_read(consumer)
             if isinstance(target, _TaskCollectionValue) and isinstance(target.consumer, _TaskArguments):
                 target = target.consumer
             named_collection = isinstance(target, _TaskServiceCall) and target.transfers_variable_storage
@@ -13315,9 +13316,10 @@ class _Analyzer(TeachDiscovery):
             return self.expr(node, flow, True, partial=not isinstance(consumer, _TaskWrite))
         raise _TaskOrderUnknown()
 
-    def array_selection_shape(self, loc, rank, *, allow_aggregate=False):
+    def array_selection_shape(self, loc, rank, *, allow_aggregate=False, allow_retained_record=False):
         if (loc is None or loc.kind not in ('variable', 'local') or loc.named_data
-                or loc.path_slot is not None or loc.retains_path_record or not loc.spec or loc.spec[0] != 'ARRAY'):
+                or loc.path_slot is not None or (loc.retains_path_record and not allow_retained_record)
+                or not loc.spec or loc.spec[0] != 'ARRAY'):
             return None
         dimensions, member = _array_dimensions(loc.spec)
         if not 1 <= rank <= len(dimensions) or any(type(size) is not int for size in dimensions):
@@ -13615,17 +13617,27 @@ class _Analyzer(TeachDiscovery):
                              path_generation=None, read_record_field=record_field)
 
     def task_bounded_path_field_read(self, selection):
-        if not selection.reading or len(selection.selectors) < 2:
+        location = selection.location
+        if (not selection.reading or not selection.selectors or selection.path_generation is not None
+                or location.path_slot is not None or location.spec[0] != 'ARRAY'):
             return False
-        index, *fields = selection.selectors
-        if index['kind'] != 'index' or any(field['kind'] != 'field' for field in fields):
+        index, *tail = selection.selectors
+        if index['kind'] != 'index':
             return False
-        spec = selection.location.spec
-        if spec[0] != 'ARRAY' or not path_task_storage(spec):
+        rank = len(index['args']) - 1
+        if location.retains_path_record:
+            # Ordinary ARRAY coordinates extend the captured record's key,
+            # which is independent of its current position in the PATH.
+            shape = self.array_selection_shape(location, rank, allow_retained_record=True)
+            supported = not tail and shape is not None
+        elif path_task_storage(location.spec):
+            bank_rank = len(_array_dimensions(location.spec)[0])
+            fields = tail[:-1] if tail and tail[-1]['kind'] == 'index' else tail
+            supported = (bank_rank <= rank <= bank_rank + 1 and bool(fields)
+                         and all(field['kind'] == 'field' for field in fields))
+        else:
             return False
-        rank = len(_array_dimensions(spec)[0])
-        return (rank <= len(index['args']) - 1 <= rank + 1
-                and self.resumable_scalar_result(selection.consumer))
+        return supported and self.resumable_scalar_result(selection.consumer)
 
     def task_bounded_reference_operand(self, selection):
         consumer = selection.consumer
@@ -13739,13 +13751,16 @@ class _Analyzer(TeachDiscovery):
         rank = len(selection.indices)
         paths = self.task_guard_array_paths(
             selection.location, node, flow, set(), checked=checked, captured=prefix, rank=rank,
+            allow_retained_record=selection.reading,
         )
         return self.run_task_reference_selection_cases(blocks, flow, rules, selection, node, paths, rank, prefix)
 
     def run_task_reference_index_value_paths(self, blocks, flow, rules, selection, node, cases, *, prefix, stop_depth):
         rank = len(prefix) + 1
         root = selection.location
-        shape = self.array_selection_shape(root, rank, allow_aggregate=True)
+        shape = self.array_selection_shape(
+            root, rank, allow_aggregate=True, allow_retained_record=selection.reading,
+        )
         if shape is None:
             raise _TaskOrderUnknown()
         paths = (

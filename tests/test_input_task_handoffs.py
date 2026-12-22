@@ -18444,6 +18444,94 @@ END CHILD"""
             with self.subTest(case=case, invalid_bank=True):
                 run(case, 1, invalid=True)
 
+    def test_bounded_array_fields_keep_selected_path_records_through_pausing_indexes(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE values_t=STRUCTURE samples:ARRAY[2] OF INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=values_t PATHHEADER=values_t
+VAR direct:route_t bank:ARRAY[2] OF route_t replacement:route_t seed:values_t
+    supplied,bank_index,sample_index,visits,answer,status,reached,unused:INTEGER
+    edited:ARRAY[2] OF INTEGER
+ROUTINE choose_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=bank_index
+  bank_index=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END choose_bank
+ROUTINE choose_sample:INTEGER VAR saved:INTEGER BEGIN
+  saved=sample_index
+  sample_index=99
+  {edit_record}
+  DELETE_NODE(direct,1,status)
+  COPY_PATH(replacement,0,0,bank[1],status)
+  COPY_PATH(replacement,0,0,bank[2],status)
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END choose_sample
+BEGIN
+  seed.samples[1]=11 seed.samples[2]=12 APPEND_NODE(direct,seed,status)
+  seed.samples[1]=81 seed.samples[2]=82 APPEND_NODE(direct,seed,status)
+  bank[1].samples[1]=31 bank[1].samples[2]=32
+  bank[2].samples[1]=41 bank[2].samples[2]=42
+  seed.samples[1]=21 seed.samples[2]=22 APPEND_NODE(bank[1],seed,status)
+  seed.samples[1]=51 seed.samples[2]=52 APPEND_NODE(bank[2],seed,status)
+  replacement.samples[1]=91 replacement.samples[2]=92
+  seed.samples[1]=93 seed.samples[2]=94 APPEND_NODE(replacement,seed,status)
+  bank_index=(supplied AND 1)+1
+  sample_index=(supplied AND 1)+{offset}
+  visits=0 answer=91
+  answer={expression}
+  IF ({bad_answer}) OR (visits<>{pauses}) THEN WRITE(unused) ELSE WRITE(reached) ENDIF
+END CHILD"""
+        cases = {
+            'direct-node': ('direct[1].samples[choose_sample()]', 1, (11, 12), (11, 12)),
+            'bank-node': ('bank[choose_bank(),1].samples[choose_sample()]', 2, (21, 52), (21, 22, 51, 52)),
+            'bank-header': ('bank[choose_bank()].samples[choose_sample()]', 2, (31, 42), (31, 32, 41, 42)),
+            'bank-edited-array': ('bank[choose_bank()][1].samples[choose_sample()]', 2, (61, 72), (61, 62, 71, 72)),
+        }
+
+        def run(case, supplied, *, offset=1):
+            expression, pauses, expected, possible = cases[case]
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            bad_answer = ' AND '.join(f'(answer<>{value})' for value in possible)
+            edit_record = """edited[1]=61 edited[2]=62 bank[1,1].samples=edited
+  edited[1]=71 edited[2]=72 bank[2,1].samples=edited""" if case == 'bank-edited-array' else ''
+            source = child.format(offset=offset, expression=expression, bad_answer=bad_answer, pauses=pauses,
+                                  edit_record=edit_record)
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=73),
+            ])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], pauses)
+            self.assertEqual(values['SAMPLE_INDEX'], 99)
+            self.assertEqual(values['DIRECT']['nodes'], [{'SAMPLES': [81, 82]}])
+            self.assertEqual(values['BANK'][0], {'data': {'SAMPLES': [91, 92]}, 'nodes': [{'SAMPLES': [93, 94]}]})
+            if offset == 2:
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('Array index 3', result['error']['message'])
+                self.assertEqual(values['ANSWER'], 91)
+                return
+            self.assertEqual(result['status'], 'completed', result['error'])
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual(values['ANSWER'], expected[supplied])
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case in cases:
+            with self.subTest(case=case, invalid_array_index=True):
+                run(case, 1, offset=2)
+
+
     def test_queries_and_assignments_keep_bounded_selections_of_returned_collection_banks(self):
         path_types = ("TYPE node_t=STRUCTURE amount:INTEGER ENDSTRUCTURE\n"
                       "     head_t=STRUCTURE total:INTEGER ENDSTRUCTURE\n"

@@ -355,8 +355,9 @@ descriptors replaced while its bounds run. Direct PATH subscripts retain the
 loaded descriptor through pausing indexes and checked `COPY_PATH` replacement.
 Bounded live PATH bank indexes also reach scalar header and node fields,
 including chained accesses normalized to comma indexes.
-A later index into a node's ordinary ARRAY field keeps the selected record
-through known node moves or deletions.
+Bounded indexes into ordinary ARRAY fields of headers and nodes keep the
+selected record across pauses, including known deletion, PATH replacement,
+and in-place ARRAY edits. This also works after bounded bank selection.
 Detached PATH and PATH ARRAY results feed checked assignments, value
 arguments, selectors, shape queries, and bounded transfers across pauses.
 Queue reads cover existing entries in initialized queues and bank selections,
