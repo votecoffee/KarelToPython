@@ -20461,6 +20461,149 @@ END CHILD"""
             with self.subTest(case=case, index='out of range'):
                 self.assertEqual(run(case, 1, offset=2), (92, [5], 2))
 
+    def test_bounded_path_node_services_keep_seed_values_and_status_fields(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE row_t=STRUCTURE amount:INTEGER probe:SHORT ENDSTRUCTURE
+     route_t=PATH NODEDATA=row_t PATHHEADER=row_t
+VAR source,target,logbook,replacement:route_t bank,codes:ARRAY[2] OF route_t seed:row_t
+    supplied,bank_index,seed_index,status_index:INTEGER
+    visits,status_visits,flag_visits,answer,status,reached,unused:INTEGER
+ROUTINE choose_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=bank_index bank_index=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END choose_bank
+ROUTINE choose_seed:INTEGER VAR saved:INTEGER BEGIN
+  saved=seed_index seed_index=99
+  {replace_source}
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END choose_seed
+ROUTINE choose_status:INTEGER VAR saved:INTEGER BEGIN
+  saved=status_index status_index=99
+  source[1].amount=98 bank[2,2].amount=99
+  {replace_log}
+  visits=visits+1 status_visits=status_visits+1
+  PAUSE
+  RETURN saved
+END choose_status
+ROUTINE allow_conversion:BOOLEAN BEGIN
+  {replace_output}
+  visits=visits+1 flag_visits=flag_visits+1
+  PAUSE
+  RETURN FALSE
+END allow_conversion
+ROUTINE run_edit(first,second:INTEGER) BEGIN
+  {operation}
+  answer=first*100+second
+END run_edit
+BEGIN
+  source.amount=7 source.probe=3
+  replacement.amount=70 replacement.probe=3
+  {source_first}
+  seed.amount=12 seed.probe=3 APPEND_NODE(source,seed,status)
+  seed.amount=5 APPEND_NODE(target,seed,status)
+  seed.amount=6 APPEND_NODE(target,seed,status)
+  seed.amount=31 APPEND_NODE(bank[1],seed,status)
+  seed.amount=32 APPEND_NODE(bank[1],seed,status)
+  seed.amount=21 APPEND_NODE(bank[2],seed,status)
+  seed.amount=22 APPEND_NODE(bank[2],seed,status)
+  seed.amount=41 APPEND_NODE(logbook,seed,status) APPEND_NODE(codes[1],seed,status)
+  seed.amount=42 APPEND_NODE(logbook,seed,status) APPEND_NODE(codes[1],seed,status)
+  seed.amount=81 APPEND_NODE(replacement,seed,status)
+  seed.amount=82 APPEND_NODE(replacement,seed,status)
+  bank_index=(supplied AND 1)+1
+  seed_index=(supplied AND 1)+{seed_offset}
+  status_index=(supplied AND 1)+1
+  visits=0 status_visits=0 flag_visits=0 answer=99
+  run_edit({watch}[1].amount,{watch}[2].amount)
+  IF (visits<>{pauses}) OR ({bad_answer}) OR ({bad_seed}) THEN WRITE(unused) ELSE WRITE(reached) ENDIF
+END CHILD"""
+        cases = {
+            'append-node': ('source[choose_seed()]', 3, 1, (11, 12), (11, 12)),
+            'append-header': ('source[choose_seed()]', 3, 0, (7, 11), (7, 11)),
+            'insert-bank': ('bank[choose_bank(),choose_seed()]', 4, 1, (31, 82), (31, 32, 81, 82)),
+            'copy-status': ('source', 2, 1, (98, 98), (98,)),
+        }
+
+        def run(case, supplied, *, invalid=None):
+            operand, pauses, start, expected, possible = cases[case]
+            inserting = case == 'insert-bank'
+            copying = case == 'copy-status'
+            if invalid in ('seed-index', 'missing-seed'):
+                pauses = 1
+            log = 'codes[1]' if inserting else 'logbook'
+            output = 'codes[1,choose_status()]' if inserting else 'logbook[choose_status()]'
+            if invalid == 'overlap':
+                output = 'target[choose_status()]'
+            receiver = f'{output}.amount'
+            if copying:
+                operation = f'COPY_PATH(source,0,0,target,{receiver},allow_conversion())'
+            elif inserting:
+                position = 4 if invalid == 'insert-position' else 1
+                operation = f'INSERT_NODE(target,{position},{operand},{receiver},allow_conversion())'
+            else:
+                operation = f'APPEND_NODE(target,{operand},{receiver},allow_conversion())'
+            status = 2 if invalid == 'insert-position' else 0
+            status_values = (status*100+42, 4100+status)
+            bad_answer = ' AND '.join(f'(answer<>{value})' for value in status_values)
+            position = 1 if inserting or copying else 3
+            bad_seed = ('PATH_LEN(target)<>2' if status == 2 else
+                        ' AND '.join(f'(target[{position}].amount<>{value})' for value in possible))
+            body = child.format(
+                operation=operation, watch=log, pauses=pauses, bad_answer=bad_answer, bad_seed=bad_seed,
+                seed_offset=2 if invalid == 'seed-index' else start,
+                source_first='APPEND_NODE(source,status) source[1].amount=11' if invalid == 'missing-seed'
+                else 'seed.amount=11 seed.probe=3 APPEND_NODE(source,seed,status)',
+                replace_source='COPY_PATH(replacement,0,0,bank[2],status)' if inserting
+                else 'COPY_PATH(replacement,0,0,source,status)',
+                replace_log='' if inserting else 'COPY_PATH(replacement,0,0,logbook,status)',
+                replace_output=(f'COPY_PATH(replacement,0,0,{log},status)'
+                                + (' COPY_PATH(replacement,0,0,source,status)' if copying else '')),
+            )
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=73),
+            ])
+            early_error = invalid in ('seed-index', 'missing-seed')
+            error = {'missing-seed': 'Read of an uninitialized value', 'seed-index': 'PATH node index out of range',
+                     'overlap': 'Service output/resource references must not overlap'}.get(invalid)
+            self.assertEqual(result['status'], 'failed' if error else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual((values['VISITS'], values['STATUS_VISITS'], values['FLAG_VISITS']),
+                             (pauses, int(not early_error), int(not early_error)))
+            nodes = [node['AMOUNT'] for node in values['TARGET']['nodes']]
+            if error:
+                self.assertIn(error, result['error']['message'])
+                self.assertEqual((values['ANSWER'], nodes), (99, [5, 6]))
+                return
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual(values['ANSWER'], status_values[supplied])
+            expected_nodes = [98, 12] if copying else [5, 6]
+            if status == 0 and not copying:
+                expected_nodes.insert(0 if inserting else 2, expected[supplied])
+            self.assertEqual(nodes, expected_nodes)
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case, supplied, invalid in (
+                ('append-node', 1, 'seed-index'), ('append-node', 0, 'missing-seed'),
+                ('append-node', 0, 'overlap'), ('insert-bank', 1, 'insert-position')):
+            with self.subTest(case=case, invalid=invalid):
+                run(case, supplied, invalid=invalid)
+
+
     def test_path_services_keep_bounded_source_destination_and_status_references(self):
         main = """PROGRAM MAIN VAR status:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,status)

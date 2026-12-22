@@ -373,7 +373,9 @@ writable arguments, and `UNINIT` on the retained record.
 Detached PATH and PATH ARRAY results feed checked assignments, value
 arguments, selectors, shape queries, and bounded transfers across pauses.
 A bounded selection of a returned node or header also feeds whole-record
-assignments and value arguments in calls with live references.
+assignments and value arguments in calls with live references. Checked
+PATH edits retain bounded node or header seeds and captured PATH status
+fields through later arguments.
 Queue reads cover existing entries in initialized queues and bank selections,
 preserving IDs and releasing the previous backing ARRAY. Discovery follows
 saved queue topology through edits and copies and retains the saved root

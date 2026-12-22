@@ -13668,8 +13668,8 @@ class _Analyzer(TeachDiscovery):
 
     def task_bounded_path_record_operand(self, selection):
         location, consumer = selection.location, selection.consumer
-        if (not isinstance(consumer, (_TaskArguments, _TaskAssignment)) or len(selection.selectors) != 1
-                or location.path_slot is not None or location.retains_path_record):
+        if (not isinstance(consumer, (_TaskArguments, _TaskAssignment, _TaskPathService))
+                or len(selection.selectors) != 1 or location.path_slot is not None or location.retains_path_record):
             return False
         index, = selection.selectors
         if index['kind'] != 'index' or not self.task_path_record_subscript(location, len(index['args']) - 1):
@@ -13680,6 +13680,8 @@ class _Analyzer(TeachDiscovery):
                 selection.reading or isinstance(value, _Value) and value.facts is not None
                 and not value.whole_record_missing
             )
+        if isinstance(consumer, _TaskPathService):
+            return selection.reading and consumer.signature[len(consumer.values)] == ('i', 'PATH_NODE')
         passing = 'value' if selection.reading else 'reference'
         return consumer.call['passing'][len(consumer.actuals)] == passing
 
@@ -13714,6 +13716,8 @@ class _Analyzer(TeachDiscovery):
             value = selection.assignment
             return (consumer.port is None and consumer.spec[0] in SCALARS
                     and isinstance(value, _Value) and value.complete and not value.uninitialized)
+        if isinstance(consumer, _TaskPathService):
+            return consumer.signature[len(consumer.values)] == ('o', 'INTEGER')
         return (isinstance(consumer, _TaskArguments) and consumer.scalar_interface
                 and self.resumable_task_arguments(consumer))
 
