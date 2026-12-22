@@ -1192,9 +1192,11 @@ Discovery follows bounded index results into scalar field reads and
 `UNINIT`, including header index zero where the schema allows it. An
 in-place node edit changes the loaded list. If the index pauses and a
 checked `COPY_PATH` replaces the descriptor, discovery checks bounds and
-selects the record from the original list. A borrowed
-node slot still belongs to that original list. Reads and assignments through
-an old field use that record's storage. A bounded index into an ordinary ARRAY
+selects the record from the original list. A routine can borrow a whole
+node or header through a bounded direct or bank subscript. A borrowed node
+slot keeps its original list and position through later arguments, even if
+that position becomes vacant and a later append fills it. Reads and assignments
+through an old field use that record's storage. A bounded index into an ordinary ARRAY
 field can pause while the selected node is deleted or its PATH is replaced.
 Discovery reads the selected record, including in-place edits to that ARRAY.
 This also applies to headers and nodes selected by bounded bank coordinates.

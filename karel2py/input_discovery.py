@@ -10971,6 +10971,8 @@ class _Analyzer(TeachDiscovery):
                         and self.resumable_task_operand(target))
             if self.task_bounded_path_field_operand(consumer):
                 return True
+            if self.task_bounded_path_record_argument(consumer):
+                return self.resumable_task_arguments(target)
             if consumer.reading:
                 return False
             if isinstance(target, _TaskCollectionValue) and isinstance(target.consumer, _TaskArguments):
@@ -11081,10 +11083,14 @@ class _Analyzer(TeachDiscovery):
                             else file_task_storage)
         for actual in arguments.actuals:
             if isinstance(actual, _Location):
-                if (actual.kind not in ('local', 'variable', 'predefined-file') or actual.path_slot is not None
-                        or actual.named_data or not actual.spec):
+                if actual.kind not in ('local', 'variable', 'predefined-file') or actual.named_data or not actual.spec:
                     return False
-                if actual.retains_path_record:
+                if actual.path_slot is not None:
+                    # The list and position remain bound even while the slot
+                    # is vacant. Check the record when the routine uses it.
+                    if actual.spec[0] != 'STRUCTURE' or not path_task_storage(actual.root_spec):
+                        return False
+                elif actual.retains_path_record:
                     # A scalar field keeps a stable key even if its PATH
                     # record moves or the descriptor is replaced.
                     if actual.spec[0] not in SCALARS or not path_task_storage(actual.root_spec):
@@ -13475,7 +13481,7 @@ class _Analyzer(TeachDiscovery):
         selection = _TaskSelection(node, loc, tuple(reversed(selectors)), consumer,
                                    reading=reading, assignment=assignment, checked_file_receiver=checked_file_receiver)
         if (self.checked_child_segment and selectors and not reading and isinstance(consumer, _TaskArguments)
-                and self.task_collection_bank_storage(loc.spec)):
+                and (self.task_collection_bank_storage(loc.spec) or self.task_bounded_path_record_argument(selection))):
             # Earlier arguments must remain resumable while the index routine runs.
             selection, pending = self.stage_task_reference_selection(selection, consumer)
             blocks[-1] = pending
@@ -13519,7 +13525,7 @@ class _Analyzer(TeachDiscovery):
                     and self.resumable_task_path(blocks[:first_frame])):
                 pending = blocks[-2] if frame_count == 2 else None
                 plan = None
-                if not stop_depth and location.spec[0] != 'PATH':
+                if not stop_depth and not self.task_path_record_subscript(location, len(selection.indices)):
                     plan = self.checked_task_reference_indices(pending, selection, operands)
                 if plan is not None:
                     checked, captured = plan
@@ -13633,6 +13639,20 @@ class _Analyzer(TeachDiscovery):
         blocks[-1] = replace(selection, location=location, selectors=tuple(tail), indices=(),
                              path_generation=None, read_record_field=record_field)
 
+    @staticmethod
+    def task_path_record_subscript(location, rank):
+        dimensions, member = _array_dimensions(location.spec)
+        return bool(member and member[0] == 'PATH' and rank == len(dimensions) + 1)
+
+    def task_bounded_path_record_argument(self, selection):
+        location, arguments = selection.location, selection.consumer
+        if (selection.reading or not isinstance(arguments, _TaskArguments) or len(selection.selectors) != 1
+                or location.path_slot is not None or location.retains_path_record):
+            return False
+        index, = selection.selectors
+        return (index['kind'] == 'index' and arguments.call['passing'][len(arguments.actuals)] == 'reference'
+                and self.task_path_record_subscript(location, len(index['args']) - 1))
+
     def task_bounded_path_field_operand(self, selection):
         location = selection.location
         if not selection.selectors or location.path_slot is not None:
@@ -13708,6 +13728,8 @@ class _Analyzer(TeachDiscovery):
             if name in NAMED_VARIABLE_CALLS or (consumer.bank_inputs is not None and passing == 'o'):
                 return task_data_storage(spec)
         if isinstance(consumer, _TaskArguments):
+            if self.task_bounded_path_record_argument(selection):
+                return self.resumable_task_arguments(consumer)
             routine = self.plan['routines'][consumer.call['value']]
             _, spec = routine['parameters'][len(consumer.actuals)]
             return (rt.file_storage_type(tuple_spec(spec))
@@ -13787,9 +13809,9 @@ class _Analyzer(TeachDiscovery):
     def run_task_reference_index_value_paths(self, blocks, flow, rules, selection, node, cases, *, prefix, stop_depth):
         rank = len(prefix) + 1
         root = selection.location
-        if root.spec[0] == 'PATH':
-            # Resume the original selection with each index. It owns the
-            # descriptor generation and checks the live or archived bounds.
+        if self.task_path_record_subscript(root, rank):
+            # Direct subscripts keep their captured descriptor. A flat bank
+            # subscript only loads the descriptor after every coordinate runs.
             pending = replace(selection, indices=prefix)
             return self.run_task_index_value_cases(blocks, flow, rules, pending, cases, stop_depth=stop_depth)
         retained_field = root.retains_path_record and self.task_bounded_path_field_operand(selection)

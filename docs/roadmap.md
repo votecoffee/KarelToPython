@@ -337,8 +337,9 @@ including batches with multiple positions. Idle cancellation on open memory
 FILEs preserves the descriptor and cursor through bounded child execution.
 Pinned calls preserve borrowed PATHs and bank components. Whole node and
 header arguments retain their slots through pausing calls and later operands,
-and field arguments retain the selected records. A forwarded vacant node
-slot can be used again when its original list grows. Grouped storage and
+including bounded direct and bank record indexes. Field arguments retain
+the selected records. A forwarded vacant node slot can be used again when
+its original list grows. Grouped storage and
 flat slices keep private snapshots for matching schemas. PATH count and
 bank shape queries use the selected storage.
 Bounded selectors bind live PATH and queue cells and declared rows in pinned
