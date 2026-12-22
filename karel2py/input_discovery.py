@@ -10877,7 +10877,8 @@ class _Analyzer(TeachDiscovery):
                                   _TaskWrite, _TaskServiceCall, _TaskPathService)):
                 continue
             if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection, _TaskArrayLength,
-                                   _TaskFile, _TaskArguments, _TaskSelect, _TaskPathRead, _TaskCollectionWrite))
+                                   _TaskFile, _TaskArguments, _TaskSelect, _TaskRepeatCapture,
+                                   _TaskPathRead, _TaskCollectionWrite))
                     and self.resumable_task_operand(block)):
                 continue
             if isinstance(block, _TaskRead) and self.resumable_task_read(block):
@@ -10915,7 +10916,9 @@ class _Analyzer(TeachDiscovery):
 
     def resumable_task_operand(self, consumer, *, result_spec=None):
         result_kind = result_spec[0] if result_spec else None
-        if ((result_kind in SCALARS or result_kind is None and isinstance(consumer, (_TaskExpression, _TaskSelect)))
+        if (not isinstance(consumer, (_TaskForHeader, TaskLoopFrame))
+                and (result_kind in SCALARS or result_kind is None and isinstance(
+                    consumer, (_TaskExpression, _TaskSelect, _TaskRepeatCapture)))
                 and self.resumable_scalar_result(consumer)):
             return True
         while isinstance(consumer, _TaskExpression):
@@ -10926,6 +10929,8 @@ class _Analyzer(TeachDiscovery):
         needs_value_operand = result_kind is not None and result_kind not in INTEGRAL_TYPES
         if isinstance(consumer, _TaskForHeader):
             return not needs_value_operand
+        if isinstance(consumer, TaskLoopFrame):
+            return consumer.node['kind'] in ('while', 'repeat') and result_kind in (None, 'BOOLEAN')
         if isinstance(consumer, _TaskAssignment):
             return bool(task_data_storage(result_spec) and self.task_checked_data_assignment(consumer))
         if isinstance(consumer, _TaskWrite) and result_kind in TASK_DATA_AGGREGATES:
@@ -11082,6 +11087,15 @@ class _Analyzer(TeachDiscovery):
                     for value in consumer.values):
                 return False
             consumer = consumer.consumer
+        if isinstance(consumer, _TaskForHeader):
+            return True
+        if isinstance(consumer, TaskLoopFrame):
+            return consumer.node['kind'] in ('while', 'repeat')
+        if isinstance(consumer, _TaskRepeatCapture):
+            index = len(consumer.samples)
+            return (index < len(consumer.terms) and consumer.terms[index].get('capture_type') in SCALARS
+                    and all(isinstance(sample, _Value) and sample.complete and not sample.uninitialized
+                            and (not sample.spec or sample.spec[0] in SCALARS) for sample in consumer.samples))
         if isinstance(consumer, _TaskAssignment):
             return (consumer.port is None and consumer.spec[0] in SCALARS
                     and consumer.node['args'][0]['kind'] == 'name')

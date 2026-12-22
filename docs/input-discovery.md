@@ -414,12 +414,16 @@ analysis budget. An uncertain initialization state or a possibly invalid
 CONFIG turn keeps the query unresolved.
 
 A pausing test runs before each `WHILE` body or after each `REPEAT` body.
+Those tests can use scalar reads and `UNINIT` through bounded array selectors.
+`ARRAY_LEN` with a pausing selector or dimension can supply a `FOR` bound
+without reading array elements.
 At the first `REPEAT` test, scalar, ordinary aggregate, PATH, and queue `EVAL`
 operands run in source order, with nested captures evaluated before their
 enclosing capture. Captures include PATH and queue banks, selected rows,
 and checked routine results. They finish before the live test, including captures on a
-side of a Boolean expression the live test later skips. Captured records and
-arrays retain their fields, shape, and missing values across pauses and
+side of a Boolean expression the live test later skips. A bounded scalar
+sample can pause and keeps its value for the rest of the loop activation.
+Captured records and arrays retain their fields, shape, and missing values across pauses and
 subsequent iterations. Field, subscript, and shape queries see the captured
 value. A PATH can come from storage or a pinned routine. Its `PATH_LEN`, header,
 and node selections use the captured records even when the live PATH changes

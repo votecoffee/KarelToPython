@@ -1330,6 +1330,91 @@ END CHILD
                 self.assertEqual(result['status'],'completed')
                 self.assertEqual(tuple(map(int,result['text_output'].split(':'))),(trace,count))
 
+    def test_bounded_array_operands_feed_pausing_loop_bounds_tests_and_samples(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+VAR grid:ARRAY[2,1,2] OF INTEGER flags:ARRAY[2] OF INTEGER
+    supplied,index_value,dimension,picks,axes,idx,total,runs,reached,unused:INTEGER
+ROUTINE pick:INTEGER VAR saved:INTEGER BEGIN
+  saved=index_value picks=picks+1
+  PAUSE
+  RETURN saved
+END pick
+ROUTINE axis:INTEGER VAR saved:INTEGER BEGIN
+  saved=dimension axes=axes+1 index_value=99
+  PAUSE
+  RETURN saved
+END axis
+BEGIN
+  index_value=(supplied AND 1)+{index_offset}
+  dimension=(supplied AND 1)+{axis_offset}
+  flags[1]=1 flags[2]=1
+  picks=0 axes=0 idx=90 total=0 runs=0
+  {statement}
+  IF {accepted} THEN WRITE(reached) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        cases = {
+            'for': ("""FOR idx=ARRAY_LEN(grid[pick()],axis()) TO 2 DO
+    total=total+idx
+    runs=runs+1
+    IF runs=1 THEN PAUSE ENDIF
+  ENDFOR""", '((total=2) OR (total=3)) AND UNINIT(idx)', 3, 1, 1, 2),
+            'while': ('WHILE flags[pick()]>total DO total=total+1 ENDWHILE', 'total=1', 2, 2, 0, 1),
+            'repeat': ("""REPEAT
+    total=total+1
+    IF total=2 THEN
+      FOR flags[1]=2 TO 1 DO ENDFOR
+      FOR flags[2]=2 TO 1 DO ENDFOR
+    ENDIF
+  UNTIL UNINIT(flags[pick()])""", 'total=2', 2, 2, 0, 2),
+            'repeat-sample': ("""REPEAT
+    total=total+1
+    IF total=2 THEN flags[1]=0 flags[2]=0 ENDIF
+  UNTIL (total>=2) AND EVAL(flags[pick()]>0)""", '(total=2) AND (picks=1)', 1, 1, 0, 2),
+        }
+
+        def run(case, *, invalid=None):
+            statement, accepted, pauses, picks, axes, total = cases[case]
+            if invalid:
+                pauses = 1 if invalid == 'index' else 2
+            handoffs = '\n  '.join(["WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)"] * pauses)
+            body = child.format(statement=statement, accepted=accepted, index_offset=2 if invalid == 'index' else 1,
+                                axis_offset=2 if invalid == 'axis' else 1)
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=1),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=81),
+            ])
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            if invalid:
+                expected = 'Array index 3 outside 1..2' if invalid == 'index' else 'ARRAY_LEN dimension 3 outside 1..2'
+                self.assertIn(expected, result['error']['message'])
+                expected_total = 1 if case == 'repeat-sample' else 0
+                self.assertEqual((values['TOTAL'], values['PICKS'], values['AXES'], values['IDX']),
+                                 (expected_total, 1, int(invalid == 'axis'), 90))
+                return
+            self.assertEqual(result['text_output'], ' 81')
+            self.assertEqual((values['TOTAL'], values['PICKS'], values['AXES']), (total, picks, axes))
+            if case == 'for':
+                self.assertEqual(values['IDX'], {'uninitialized': True})
+            elif case == 'repeat':
+                self.assertEqual(values['FLAGS'], [{'uninitialized': True}] * 2)
+            elif case == 'repeat-sample':
+                self.assertEqual(values['FLAGS'], [0, 0])
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case in cases:
+            with self.subTest(case=case):
+                run(case)
+        for case, invalid in (('for', 'axis'), ('while', 'index'), ('repeat-sample', 'index')):
+            with self.subTest(case=case, invalid=invalid):
+                run(case, invalid=invalid)
+
     def test_invalid_resumed_narrow_final_bound_keeps_the_next_wait_unresolved(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

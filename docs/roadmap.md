@@ -287,6 +287,9 @@ targets, and `UNINIT` share bounded ordinary array selection, including
 multidimensional record arrays and nested array fields.
 Remaining discovery work includes preserving relationships between subscripts
 returned from separate pauses when intervening writes leave those relationships intact.
+`ARRAY_LEN` can feed a `FOR` bound while selectors or dimensions pause.
+Bounded array reads and `UNINIT` can feed live loop tests, and scalar `EVAL`
+captures retain their sampled values across later iterations.
 Procedure calls, scalar expressions, and ordinary aggregate
 arguments can retain nested frames across pauses, including calls to pinned
 linked modules. Ordinary aggregate results can feed another call, console
