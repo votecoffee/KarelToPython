@@ -1205,9 +1205,12 @@ Discovery reads the selected record, including in-place edits to that ARRAY.
 This also applies to headers and nodes selected by bounded bank coordinates.
 Flat bank coordinates, including chained coordinates normalized to a flat
 list, select the PATH cell after all their index expressions run. For
-scalar field assignments, discovery keeps the value evaluated before the
-destination indexes run. A routine with scalar parameters can keep a
-bounded PATH field as a writable argument across later pauses and known
+scalar field and whole record assignments, discovery keeps the value
+evaluated before the destination indexes run. The source can come from a
+bounded PATH subscript or a routine that returns a record after pausing.
+When assignment copies a shaped record, discovery retains uninitialized
+leaves so `UNINIT` can check the copied cells. A routine with scalar parameters
+can keep a bounded PATH field as a writable argument across later pauses and known
 descriptor replacements. This includes scalar elements of an ordinary
 ARRAY field. `UNINIT` can follow the same saved record through bounded
 subscripts and check the selected element without reading its value.

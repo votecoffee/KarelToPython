@@ -10910,6 +10910,8 @@ class _Analyzer(TeachDiscovery):
                 return False
             consumer = consumer.consumer
         needs_value_operand = result_kind is not None and result_kind not in INTEGRAL_TYPES
+        if isinstance(consumer, _TaskAssignment):
+            return bool(result_spec and task_data_storage(result_spec) and self.task_checked_record_assignment(consumer))
         if isinstance(consumer, _TaskArguments):
             accepts_result = (result_kind is None or result_kind in SCALARS
                               or consumer.detached_value_interface and file_selector_result(result_spec))
@@ -10971,8 +10973,8 @@ class _Analyzer(TeachDiscovery):
                         and self.resumable_task_operand(target))
             if self.task_bounded_path_field_operand(consumer):
                 return True
-            if self.task_bounded_path_record_argument(consumer):
-                return self.resumable_task_arguments(target)
+            if self.task_bounded_path_record_operand(consumer):
+                return not isinstance(target, _TaskArguments) or self.resumable_task_arguments(target)
             if consumer.reading:
                 return False
             if isinstance(target, _TaskCollectionValue) and isinstance(target.consumer, _TaskArguments):
@@ -13484,7 +13486,7 @@ class _Analyzer(TeachDiscovery):
         selection = _TaskSelection(node, loc, tuple(reversed(selectors)), consumer,
                                    reading=reading, assignment=assignment, checked_file_receiver=checked_file_receiver)
         if (self.checked_child_segment and selectors and isinstance(consumer, _TaskArguments)
-                and (self.task_bounded_path_record_argument(selection)
+                and (self.task_bounded_path_record_operand(selection)
                      or not reading and self.task_collection_bank_storage(loc.spec))):
             # Earlier arguments must remain resumable while the index routine runs.
             selection, pending = self.stage_task_reference_selection(selection, consumer)
@@ -13648,15 +13650,27 @@ class _Analyzer(TeachDiscovery):
         dimensions, member = _array_dimensions(location.spec)
         return bool(member and member[0] == 'PATH' and rank == len(dimensions) + 1)
 
-    def task_bounded_path_record_argument(self, selection):
-        location, arguments = selection.location, selection.consumer
-        if (not isinstance(arguments, _TaskArguments) or len(selection.selectors) != 1
+    @staticmethod
+    def task_checked_record_assignment(assignment):
+        return (assignment.port is None and assignment.spec[0] == 'STRUCTURE'
+                and assignment.node.get('data_assignment') is True and task_data_storage(assignment.spec))
+
+    def task_bounded_path_record_operand(self, selection):
+        location, consumer = selection.location, selection.consumer
+        if (not isinstance(consumer, (_TaskArguments, _TaskAssignment)) or len(selection.selectors) != 1
                 or location.path_slot is not None or location.retains_path_record):
             return False
         index, = selection.selectors
+        if index['kind'] != 'index' or not self.task_path_record_subscript(location, len(index['args']) - 1):
+            return False
+        if isinstance(consumer, _TaskAssignment):
+            value = selection.assignment
+            return self.task_checked_record_assignment(consumer) and (
+                selection.reading or isinstance(value, _Value) and value.facts is not None
+                and not value.whole_record_missing
+            )
         passing = 'value' if selection.reading else 'reference'
-        return (index['kind'] == 'index' and arguments.call['passing'][len(arguments.actuals)] == passing
-                and self.task_path_record_subscript(location, len(index['args']) - 1))
+        return consumer.call['passing'][len(consumer.actuals)] == passing
 
     def task_bounded_path_field_operand(self, selection):
         location = selection.location
@@ -13696,8 +13710,8 @@ class _Analyzer(TeachDiscovery):
         consumer = selection.consumer
         if isinstance(consumer, (_TaskPathQuery, _TaskQueueUninit, _TaskArrayLength)):
             return self.resumable_task_operand(selection)
-        if self.task_bounded_path_record_argument(selection):
-            return self.resumable_task_arguments(consumer)
+        if self.task_bounded_path_record_operand(selection):
+            return self.resumable_task_operand(selection)
         if selection.reading:
             return False
         if isinstance(consumer, _TaskRead):
@@ -14053,7 +14067,9 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
             else:
                 value = self.checked_task_scalar(loc.spec, value, consumer.node)
-            self.write(loc, value, flow, consumer.node)
+            shaped_record = (self.task_checked_record_assignment(consumer) and self.whole_path_record(loc)
+                             and value.facts is not None and not value.whole_record_missing)
+            self.write(loc, value, flow, consumer.node, shaped_record=shaped_record)
         else:
             local_owner = self.frames[-1]['owner'] if self.frames else None
             owned = (('variable', self.program), ('local', local_owner))
