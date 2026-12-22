@@ -510,6 +510,7 @@ class _TaskSelection:
         standalone = self.is_collection_assignment or isinstance(
             self.consumer, (_TaskAssignment, _TaskPathQuery, _TaskQueueUninit),
         )
+        standalone = standalone or isinstance(self.consumer, dict) and self.consumer['kind'] == 'for'
         standalone = standalone or (self.reading and not isinstance(self.consumer, _TaskArrayLength))
         return 1 if standalone else 2
 
@@ -10860,7 +10861,8 @@ class _Analyzer(TeachDiscovery):
 
     def resumable_task_path(self, blocks):
         for block in blocks:
-            if isinstance(block, (tuple, TaskLoopFrame, TaskUsingFrame, _TaskWrite, _TaskServiceCall, _TaskPathService)):
+            if isinstance(block, (tuple, TaskLoopFrame, TaskUsingFrame, _TaskForHeader,
+                                  _TaskWrite, _TaskServiceCall, _TaskPathService)):
                 continue
             if (isinstance(block, (_TaskExpression, _TaskSelection, _TaskResultSelection, _TaskArrayLength,
                                    _TaskFile, _TaskArguments, _TaskSelect, _TaskPathRead, _TaskCollectionWrite))
@@ -10910,6 +10912,8 @@ class _Analyzer(TeachDiscovery):
                 return False
             consumer = consumer.consumer
         needs_value_operand = result_kind is not None and result_kind not in INTEGRAL_TYPES
+        if isinstance(consumer, _TaskForHeader):
+            return not needs_value_operand
         if isinstance(consumer, _TaskAssignment):
             return bool(result_spec and task_data_storage(result_spec) and self.task_checked_record_assignment(consumer))
         if isinstance(consumer, TaskUsingFrame):
@@ -13738,7 +13742,7 @@ class _Analyzer(TeachDiscovery):
                     and isinstance(value, _Value) and value.complete and not value.uninitialized)
         if isinstance(consumer, _TaskPathService):
             return consumer.signature[len(consumer.values)] == ('o', 'INTEGER')
-        if isinstance(consumer, TaskUsingFrame):
+        if isinstance(consumer, TaskUsingFrame) or isinstance(consumer, dict) and consumer['kind'] == 'for':
             return True
         return (isinstance(consumer, _TaskArguments) and consumer.scalar_interface
                 and self.resumable_task_arguments(consumer))

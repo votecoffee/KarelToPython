@@ -2693,6 +2693,120 @@ END CHILD
                 self.assertEqual(first_record['AMOUNT'],{'uninitialized':True})
                 self.assertEqual(second_record['AMOUNT'],79)
 
+    def test_bounded_for_path_counters_remain_captured_during_later_pauses(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE row_t=STRUCTURE amount:INTEGER slots:ARRAY[2] OF INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=row_t PATHHEADER=row_t
+VAR source,replacement:route_t bank:ARRAY[2] OF route_t seed:row_t
+    supplied,bank_index,node_index,picks,initial_visits,final_visits,total,status,reached,unused:INTEGER
+    alternate:BOOLEAN
+ROUTINE pick_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=bank_index
+  picks=picks+1
+  PAUSE
+  RETURN saved
+END pick_bank
+ROUTINE pick_node:INTEGER VAR saved:INTEGER BEGIN
+  saved=node_index
+  {replace_source}
+  picks=picks+1
+  PAUSE
+  RETURN saved
+END pick_node
+ROUTINE initial_bound:INTEGER BEGIN
+  bank_index=99 node_index=99
+  initial_visits=initial_visits+1
+  IF alternate THEN PAUSE RETURN 1 ENDIF
+  PAUSE
+  RETURN 1
+END initial_bound
+ROUTINE final_bound:INTEGER BEGIN
+  final_visits=final_visits+1
+  PAUSE
+  RETURN 3
+END final_bound
+BEGIN
+  bank[1].amount=31 bank[2].amount=41 replacement.amount=90
+  replacement.slots[1]=21 replacement.slots[2]=22
+  seed.slots[1]=21 seed.slots[2]=22
+  seed.amount=11 APPEND_NODE(source,seed,status)
+  seed.amount=12 APPEND_NODE(source,seed,status)
+  seed.amount=51 APPEND_NODE(bank[1],seed,status)
+  seed.amount=52 APPEND_NODE(bank[1],seed,status)
+  seed.amount=61 APPEND_NODE(bank[2],seed,status)
+  seed.amount=62 APPEND_NODE(bank[2],seed,status)
+  seed.amount=91 APPEND_NODE(replacement,seed,status)
+  bank_index=(supplied AND 1)+1 node_index=(supplied AND 1)+{offset}
+  total=0 picks=0 initial_visits=0 final_visits=0
+  FOR {counter}=initial_bound() TO final_bound() DO
+    total=total+1
+    IF total=1 THEN PAUSE ENDIF
+  ENDFOR
+  IF (total=3) AND ({counter_cleared}) THEN WRITE(reached) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        cases = {
+            'direct-node': ('source[pick_node()].amount', 1, ('source[1].amount', 'source[2].amount')),
+            'array-field': ('source[1].slots[pick_node()]', 1, ('source[1].slots[1]', 'source[1].slots[2]')),
+            'bank-header': ('bank[pick_bank()].amount', 1, ('bank[1].amount', 'bank[2].amount')),
+            'bank-node': ('bank[pick_bank(),pick_node()].amount', 2,
+                          ('bank[1,1].amount', 'bank[1,2].amount', 'bank[2,1].amount', 'bank[2,2].amount')),
+        }
+
+        def run(case, supplied, *, invalid=None):
+            counter, picks, cells = cases[case]
+            body = child.format(counter=counter, offset=2 if invalid == 'bounds' else 1,
+                                replace_source='COPY_PATH(replacement,0,0,source,status)' if invalid == 'retired' else '',
+                                counter_cleared=' OR '.join(f'UNINIT({cell})' for cell in cells))
+            pauses = picks if invalid else picks + 3
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=bool(supplied)),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=73),
+            ])
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['PICKS'], picks)
+            if invalid:
+                message = 'PATH node index out of range' if invalid == 'bounds' else 'current owned root'
+                self.assertIn(message, result['error']['message'])
+                self.assertEqual((values['INITIAL_VISITS'], values['FINAL_VISITS'], values['TOTAL']), (0, 0, 0))
+                return
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual((values['INITIAL_VISITS'], values['FINAL_VISITS'], values['TOTAL']), (1, 1, 3))
+            self.assertEqual((values['BANK_INDEX'], values['NODE_INDEX']), (99, 99))
+            cleared = {'uninitialized': True}
+            if case == 'direct-node':
+                observed = [node['AMOUNT'] for node in values['SOURCE']['nodes']]
+                expected = [11, 12]
+            elif case == 'array-field':
+                observed = values['SOURCE']['nodes'][0]['SLOTS']
+                expected = [21, 22]
+            elif case == 'bank-header':
+                observed = [route['data']['AMOUNT'] for route in values['BANK']]
+                expected = [31, 41]
+            else:
+                observed = [node['AMOUNT'] for route in values['BANK'] for node in route['nodes']]
+                expected = [51, 52, 61, 62]
+            expected[-1 if supplied else 0] = cleared
+            self.assertEqual(observed, expected)
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'ALTERNATE', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for invalid in ('bounds', 'retired'):
+            with self.subTest(invalid=invalid):
+                run('direct-node', 1, invalid=invalid)
+
+
     def test_repeat_file_capture_keeps_selected_descriptor_across_close_reopen_and_seek(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

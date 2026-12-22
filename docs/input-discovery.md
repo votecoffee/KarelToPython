@@ -366,9 +366,10 @@ label once, left to right. The
 first matching arm begins only after the last label finishes. A `FOR` captures
 its counter before the initial-bound call, initializes that cell before the
 final-bound call, and reads the start from the same cell after that call
-returns. The captured counter can be an integral field in a known PATH
-header or node, including one selected through a PATH ARRAY. Normal loop
-cleanup clears the originally selected field.
+returns. The captured counter can be an integral field in a known PATH header or
+node, including a cell within an array field. Bounded selectors into live
+PATHs and PATH banks can pause before the bounds run. Normal loop cleanup
+clears the originally selected cell.
 In a checked child, `USING` evaluates selectors once, from left to right.
 Borrowed ordinary data records retain their selected storage. Computed
 records occupy private writable storage, including partially initialized

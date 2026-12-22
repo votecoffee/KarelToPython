@@ -267,7 +267,9 @@ conditional. Linked discovery follows known paused entries and explicit
 child pauses at the top level, in known `IF` and `SELECT` arms, and in
 bounded `FOR`, `WHILE`, and `REPEAT` iterations. A child can retain an
 integral `FOR` counter in an owned variable, ordinary ARRAY cell, STRUCTURE
-field, or known PATH header or node field. Saved contexts support discovery
+field, or known PATH header or node field. Bounded PATH counter selectors,
+including bank and array field subscripts, retain their captured cell through
+later bound and body pauses. Saved contexts support discovery
 and edits of multidimensional ARRAY fields inside PATH headers and nodes,
 including selected rows and planes. `USING` retains borrowed and private
 records across pauses and nested scopes. Bounded pausing selectors can bind
