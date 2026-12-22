@@ -360,6 +360,9 @@ including chained accesses normalized to comma indexes.
 Bounded indexes into ordinary ARRAY fields of headers and nodes keep the
 selected record across pauses, including known deletion, PATH replacement,
 and in-place ARRAY edits. This also works after bounded bank selection.
+Scalar field assignments retain the computed value while direct and bank
+selectors pause. Routines with scalar parameters keep selected writable
+fields through later argument pauses and descriptor replacement.
 Detached PATH and PATH ARRAY results feed checked assignments, value
 arguments, selectors, shape queries, and bounded transfers across pauses.
 Queue reads cover existing entries in initialized queues and bank selections,

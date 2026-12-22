@@ -18444,6 +18444,113 @@ END CHILD"""
             with self.subTest(case=case, invalid_bank=True):
                 run(case, 1, invalid=True)
 
+    def test_bounded_path_field_destinations_keep_write_and_call_order(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)
+  {resume}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE row_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=row_t {header_type}
+VAR source,replacement:route_t bank:ARRAY[2] OF route_t seed:row_t
+    supplied,choice,payload,visits,answer,status,reached,unused:INTEGER
+ROUTINE choose:INTEGER VAR saved:INTEGER BEGIN
+  saved=choice choice=99 payload=99
+  {first_edit}
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END choose
+ROUTINE make_value:INTEGER VAR saved:INTEGER BEGIN
+  saved=payload
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END make_value
+ROUTINE late:INTEGER BEGIN
+  {late_edit}
+  visits=visits+1
+  PAUSE
+  RETURN 50
+END late
+ROUTINE edit(cell,delta,result:INTEGER) BEGIN
+  cell=cell+delta
+  result=cell
+END edit
+ROUTINE assign_direct(first,second:INTEGER) BEGIN
+  source[choose()].amount=make_value()
+  answer=first+second
+END assign_direct
+BEGIN
+  seed.amount=11 APPEND_NODE(source,seed,status) APPEND_NODE(bank[1],seed,status)
+  seed.amount=22 APPEND_NODE(source,seed,status) APPEND_NODE(bank[2],seed,status)
+  seed.amount=82 APPEND_NODE(replacement,seed,status)
+  {headers}
+  choice=(supplied AND 1)+{offset}
+  payload=50 visits=0 answer=91
+  {operation}
+  IF (visits<>2) OR ((answer<>{first}) AND (answer<>{second})) THEN WRITE(unused) ELSE WRITE(reached) ENDIF
+END CHILD"""
+        cases = {
+            'direct-assignment': ('assign_direct(source[1].amount,source[2].amount)', (72, 61)),
+            'direct-argument': ('edit(source[choose()].amount,late(),answer)', (61, 72)),
+            'direct-header-argument': ('edit(source[choose()].amount,late(),answer)', (57, 61)),
+            'bank-assignment': ('bank[choose(),1].amount=make_value()\n  answer=bank[1,1].amount+bank[2,1].amount',
+                                (132, 61)),
+            'bank-argument': ('edit(bank[choose()][1].amount,late(),answer)', (61, 132)),
+        }
+        copy_source = 'COPY_PATH(replacement,0,0,source,status)'
+        copy_bank = 'COPY_PATH(replacement,0,0,bank[2],status)'
+
+        def run(case, supplied, *, invalid=False):
+            operation, expected = cases[case]
+            direct = case.startswith('direct-')
+            header = case == 'direct-header-argument'
+            offset = 2 if invalid else int(not header)
+            body = child.format(
+                operation=operation, offset=offset, first=expected[0], second=expected[1],
+                header_type='PATHHEADER=row_t' if header else '',
+                headers='source.amount=7 replacement.amount=8' if header else '',
+                first_edit=copy_source if direct else copy_bank,
+                late_edit=copy_source if direct else f'COPY_PATH(replacement,0,0,bank[1],status) {copy_bank}',
+            )
+            resumes = '' if invalid else "WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)"
+            report, result = self.prepare([('MAIN', main.format(resume=resumes)), ('CHILD', body)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=73),
+            ])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['CHOICE'], 99)
+            self.assertEqual(values['PAYLOAD'], 99)
+            if invalid:
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('PATH node index out of range' if direct else 'Array index 3', result['error']['message'])
+                self.assertEqual((values['VISITS'], values['ANSWER']), (1, 91))
+                return
+            self.assertEqual(result['status'], 'completed', result['error'])
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual((values['VISITS'], values['ANSWER']), (2, expected[supplied]))
+            if direct:
+                self.assertEqual(values['SOURCE']['nodes'], [{'AMOUNT': 82}])
+                if header:
+                    self.assertEqual(values['SOURCE']['data'], {'AMOUNT': 8})
+            else:
+                bank = [path['nodes'][0]['AMOUNT'] for path in values['BANK']]
+                expected_bank = ([50, 82], [11, 50])[supplied] if case == 'bank-assignment' else [82, 82]
+                self.assertEqual(bank, expected_bank)
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 2)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case in ('direct-argument', 'bank-argument'):
+            with self.subTest(case=case, invalid=True):
+                run(case, 1, invalid=True)
+
+
     def test_bounded_direct_path_indexes_follow_the_loaded_descriptor(self):
         main = """PROGRAM MAIN VAR status:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,status)

@@ -507,7 +507,9 @@ class _TaskSelection:
 
     @property
     def bounded_frame_count(self):
-        standalone = self.is_collection_assignment or isinstance(self.consumer, (_TaskPathQuery, _TaskQueueUninit))
+        standalone = self.is_collection_assignment or isinstance(
+            self.consumer, (_TaskAssignment, _TaskPathQuery, _TaskQueueUninit),
+        )
         standalone = standalone or (self.reading and not isinstance(self.consumer, _TaskArrayLength))
         return 1 if standalone else 2
 
@@ -10967,8 +10969,10 @@ class _Analyzer(TeachDiscovery):
                 return (consumer.reading and whole_storage and location.spec[0] == 'ARRAY'
                         and (task_data_storage(location.spec) or task_resource_storage(location.spec))
                         and self.resumable_task_operand(target))
+            if self.task_bounded_path_field_operand(consumer):
+                return True
             if consumer.reading:
-                return self.task_bounded_path_field_read(consumer)
+                return False
             if isinstance(target, _TaskCollectionValue) and isinstance(target.consumer, _TaskArguments):
                 target = target.consumer
             named_collection = isinstance(target, _TaskServiceCall) and target.transfers_variable_storage
@@ -11077,11 +11081,15 @@ class _Analyzer(TeachDiscovery):
                             else file_task_storage)
         for actual in arguments.actuals:
             if isinstance(actual, _Location):
-                # Scalar and whole resource references use stable storage keys.
                 if (actual.kind not in ('local', 'variable', 'predefined-file') or actual.path_slot is not None
-                        or actual.retains_path_record or actual.named_data):
+                        or actual.named_data or not actual.spec):
                     return False
-                if not actual.spec or not (actual.spec[0] in SCALARS or resource_storage(actual.spec)):
+                if actual.retains_path_record:
+                    # A scalar field keeps a stable key even if its PATH
+                    # record moves or the descriptor is replaced.
+                    if actual.spec[0] not in SCALARS or not path_task_storage(actual.root_spec):
+                        return False
+                elif actual.spec[0] not in SCALARS and not resource_storage(actual.spec):
                     return False
             elif isinstance(actual, _TaskQueueValue):
                 if not detached:
@@ -13498,12 +13506,15 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
                 selection = replace(selection, path_generation=generation)
                 blocks[-1] = selection
-            bounded_operand = self.checked_child_segment and self.task_bounded_reference_operand(selection)
+            path_field_operand = self.checked_child_segment and self.task_bounded_path_field_operand(selection)
+            bounded_operand = self.checked_child_segment and (
+                path_field_operand or self.task_bounded_reference_operand(selection)
+            )
             frame_count = selection.bounded_frame_count
             first_frame = len(blocks) - frame_count
             split_selection = (bounded_operand and rules is not None and first_frame >= stop_depth
-                               and (not tail or location.spec[0] == 'ARRAY' and task_data_storage(location.spec)
-                                    or self.task_bounded_path_field_read(selection)))
+                               and (not tail or path_field_operand
+                                    or location.spec[0] == 'ARRAY' and task_data_storage(location.spec)))
             if (split_selection and any(value.constant is UNKNOWN for value in selection.indices)
                     and self.resumable_task_path(blocks[:first_frame])):
                 pending = blocks[-2] if frame_count == 2 else None
@@ -13622,43 +13633,47 @@ class _Analyzer(TeachDiscovery):
         blocks[-1] = replace(selection, location=location, selectors=tuple(tail), indices=(),
                              path_generation=None, read_record_field=record_field)
 
-    def task_bounded_path_field_read(self, selection):
+    def task_bounded_path_field_operand(self, selection):
         location = selection.location
-        if not selection.reading or not selection.selectors or location.path_slot is not None:
+        if not selection.selectors or location.path_slot is not None:
             return False
         index, *tail = selection.selectors
         if index['kind'] != 'index':
             return False
         rank = len(index['args']) - 1
-        consumer = selection.consumer
-        if location.spec[0] == 'PATH':
-            fields = tail[:-1] if tail and tail[-1]['kind'] == 'index' else tail
-            supported = (rank == 1 and not location.retains_path_record and bool(fields)
-                         and all(field['kind'] == 'field' for field in fields))
-            if isinstance(consumer, _TaskDataUninit):
-                consumer = consumer.consumer
-        elif location.spec[0] != 'ARRAY' or selection.path_generation is not None:
-            return False
-        elif location.retains_path_record:
-            # Ordinary ARRAY coordinates extend the captured record's key,
-            # which is independent of its current position in the PATH.
-            shape = self.array_selection_shape(location, rank, allow_retained_record=True)
-            supported = not tail and shape is not None
-        elif path_task_storage(location.spec):
-            bank_rank = len(_array_dimensions(location.spec)[0])
-            fields = tail[:-1] if tail and tail[-1]['kind'] == 'index' else tail
-            supported = (bank_rank <= rank <= bank_rank + 1 and bool(fields)
-                         and all(field['kind'] == 'field' for field in fields))
+        kind = location.spec[0]
+        if location.retains_path_record:
+            # Ordinary ARRAY coordinates extend the captured record's key.
+            if (not selection.reading or tail
+                    or self.array_selection_shape(location, rank, allow_retained_record=True) is None):
+                return False
         else:
-            return False
-        return supported and self.resumable_scalar_result(consumer)
+            if not path_task_storage(location.spec) or (kind == 'ARRAY' and selection.path_generation is not None):
+                return False
+            bank_rank = len(_array_dimensions(location.spec)[0])
+            if not max(1, bank_rank) <= rank <= bank_rank + 1:
+                return False
+            fields = tail[:-1] if selection.reading and tail and tail[-1]['kind'] == 'index' else tail
+            if not fields or any(field['kind'] != 'field' for field in fields):
+                return False
+        consumer = selection.consumer
+        if selection.reading:
+            if kind == 'PATH' and isinstance(consumer, _TaskDataUninit):
+                consumer = consumer.consumer
+            return self.resumable_scalar_result(consumer)
+        if isinstance(consumer, _TaskAssignment):
+            value = selection.assignment
+            return (consumer.port is None and consumer.spec[0] in SCALARS
+                    and isinstance(value, _Value) and value.complete and not value.uninitialized)
+        return (isinstance(consumer, _TaskArguments) and consumer.scalar_interface
+                and self.resumable_task_arguments(consumer))
 
     def task_bounded_reference_operand(self, selection):
         consumer = selection.consumer
         if isinstance(consumer, (_TaskPathQuery, _TaskQueueUninit, _TaskArrayLength)):
             return self.resumable_task_operand(selection)
         if selection.reading:
-            return self.task_bounded_path_field_read(selection)
+            return False
         if isinstance(consumer, _TaskRead):
             return self.task_read_selection_storage(selection.location) and self.resumable_task_read(consumer)
         if isinstance(consumer, _TaskPathRead):

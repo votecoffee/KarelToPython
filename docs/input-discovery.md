@@ -1199,7 +1199,11 @@ field can pause while the selected node is deleted or its PATH is replaced.
 Discovery reads the selected record, including in-place edits to that ARRAY.
 This also applies to headers and nodes selected by bounded bank coordinates.
 Flat bank coordinates, including chained coordinates normalized to a flat
-list, select the PATH cell after all their index expressions run.
+list, select the PATH cell after all their index expressions run. For
+scalar field assignments, discovery keeps the value evaluated before the
+destination indexes run. A routine with scalar parameters can keep a
+bounded PATH field as a writable argument across later pauses and known
+descriptor replacements.
 
 Checked routines can return detached PATHs and PATH ARRAYs with matching
 schemas. The return captures records before the routine's local storage is
