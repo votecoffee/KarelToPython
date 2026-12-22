@@ -52,6 +52,9 @@ python tools/run_examples.py
 python tools/check_repository.py
 ```
 
+PNG example checks validate chunk checksums and compare the decompressed
+scanlines, so equivalent zlib encodings pass the same fixture.
+
 Use the CLI for development translation and validation. The focused subprocess
 checks run with `python -m unittest tests.test_cli tests.test_translation.CliTests`;
 they exercise generated-script execution, exit codes, report hashes, forced

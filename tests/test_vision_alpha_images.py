@@ -14,6 +14,7 @@ from karel2py.vision import encode_raster,raster
 from tests.test_extended_services import compile_program
 from tests.test_vision_io import context,execute
 from tests.test_vision_results import batch,found
+from tools.run_examples import service_states_match
 
 
 def image(channels=4,width=2,height=2,pixels=None):
@@ -135,6 +136,27 @@ class AlphaRasterValidationTests(unittest.TestCase):
 
 
 class AlphaPngTests(unittest.TestCase):
+    def test_example_fixture_compares_png_scanlines_across_compression_levels(self):
+        value = image(4, 3, 3)
+        expected, _, _ = export(value)
+        compress = zlib.compress
+        with patch.object(zlib, 'compress', side_effect=lambda data: compress(data, level=0)):
+            stored, _, _ = export(value)
+        self.assertNotEqual(expected, stored)
+
+        def snapshot(data, *, other=b'original'):
+            return {'files': {'image.png': {'hex': data.hex()}, 'other.txt': {'hex': other.hex()}}}
+
+        self.assertTrue(service_states_match(snapshot(stored), snapshot(expected)))
+        changed = dict(value, pixels=b'\xff' + value['pixels'][1:])
+        different, _, _ = export(changed)
+        self.assertFalse(service_states_match(snapshot(different), snapshot(expected)))
+        wrong_shape, _, _ = export(dict(value, width=1, height=9))
+        self.assertFalse(service_states_match(snapshot(wrong_shape), snapshot(expected)))
+        bad_crc = stored[:-1] + bytes([stored[-1] ^ 1])
+        self.assertFalse(service_states_match(snapshot(bad_crc), snapshot(expected)))
+        self.assertFalse(service_states_match(snapshot(stored, other=b'changed'), snapshot(expected)))
+
     def test_ga_png_color_type_samples_and_independent_crcs(self):
         raw=b'\x40\x80\xff\x00\x10\xff\x22\x01';data,ctx,_=export(image(2,pixels=raw))
         chunks=png(data);self.assertEqual([kind for kind,_ in chunks],[b'IHDR',b'IDAT',b'IEND'])

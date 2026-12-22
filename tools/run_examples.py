@@ -2,7 +2,9 @@
 import argparse
 import json
 from pathlib import Path
+import struct
 import sys
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -82,6 +84,54 @@ def service_snapshot(services):
     return observed
 
 
+def png_fixture_chunks(hex_data):
+    """Read PNG chunks, replacing compressed IDAT bytes with their scanlines."""
+    data = bytes.fromhex(hex_data)
+    if not data.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise ValueError('Missing PNG signature')
+    chunks = []
+    offset = 8
+    while offset < len(data):
+        size, kind = struct.unpack_from('>I4s', data, offset)
+        start = offset + 8
+        end = start + size
+        payload = data[start:end]
+        checksum, = struct.unpack_from('>I', data, end)
+        if checksum != zlib.crc32(kind + payload):
+            raise ValueError('Incorrect PNG chunk checksum')
+        if kind == b'IDAT':
+            decoder = zlib.decompressobj()
+            payload = decoder.decompress(payload)
+            if not decoder.eof or decoder.unused_data:
+                raise ValueError('Invalid PNG compressed data')
+        chunks.append((kind, payload))
+        offset = end + 4
+    return chunks
+
+
+def service_states_match(observed, expected):
+    if observed == expected:
+        return True
+    observed_files = observed.get('files')
+    expected_files = expected.get('files')
+    if not isinstance(observed_files, dict) or not isinstance(expected_files, dict):
+        return False
+
+    files = observed_files.copy()
+    for name, fixture in expected_files.items():
+        actual = observed_files.get(name)
+        if (not name.lower().endswith('.png') or actual == fixture
+                or not isinstance(actual, dict) or not isinstance(fixture, dict)
+                or actual.keys() != {'hex'} or fixture.keys() != {'hex'}):
+            continue
+        try:
+            if png_fixture_chunks(actual['hex']) == png_fixture_chunks(fixture['hex']):
+                files[name] = fixture
+        except (TypeError, ValueError, struct.error, zlib.error):
+            return False
+    return {**observed, 'files': files} == expected
+
+
 def run_example(source, *, inject_write=False):
     name = source.stem
     fixture = source.parent
@@ -150,8 +200,7 @@ def run_example(source, *, inject_write=False):
         assert not registers_expected.exists(), name + ': register expectation requires explicit initial context'
     services_expected = fixture / f'{name}.services.expected.json'
     if services is not None:
-        observed = service_snapshot(services)
-        assert observed == read_json(services_expected), name + ': offline service state'
+        assert service_states_match(service_snapshot(services), read_json(services_expected)), name + ': offline service state'
     else:
         assert not services_expected.exists(), name + ': service expectation requires explicit initial context'
     robot_expected=fixture/f'{name}.robot.expected.json'
@@ -215,7 +264,7 @@ def main(argv=None):
         check_translation_expectations(instance.context,folder/'translation.expected.json',folder.name)
         expected_services=folder/'services.expected.json'
         if services is not None:
-            assert service_snapshot(services)==read_json(expected_services), folder.name+': service state'
+            assert service_states_match(service_snapshot(services), read_json(expected_services)), folder.name + ': service state'
         else: assert not expected_services.exists(), folder.name+': service state requires context'
         robot_expected=folder/'robot.expected.json'
         if robot_expected.exists():
