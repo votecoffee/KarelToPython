@@ -6798,18 +6798,25 @@ class _Analyzer(TeachDiscovery):
     def task_handoff_for_paths(self, node, cases, *, depth, check_waits):
         for counter, values, candidate, observed in self.task_handoff_for_bounds(node, cases):
             frame = TaskLoopFrame(node, counter=counter, values=values)
-            paths = [(candidate, observed)]
-            for iterations, number in enumerate(values, 1):
-                self.tick(len(paths))
-                for branch, _ in paths:
-                    self.write(counter, _Value(number, spec=counter.spec), branch, node)
-                loop = replace(frame, iterations=iterations)
-                paths = yield from self.task_handoff_loop_body_paths(loop, paths, depth=depth, check_waits=check_waits)
-                if not paths:
-                    break
-            for branch, required in paths:
-                self.clear_task_counter(counter, node, branch)
-                yield branch, required, ()
+            yield from self.task_handoff_for_iterations(
+                frame, [(candidate, observed)], depth=depth, check_waits=check_waits)
+
+    def task_handoff_for_iterations(self, frame, cases, *, depth, check_waits):
+        counter, node = frame.counter, frame.node
+        if counter is None or frame.values is None:
+            raise _TaskOrderUnknown()
+        remaining = frame.values[frame.iterations:]
+        for iterations, number in enumerate(remaining, frame.iterations + 1):
+            self.tick(len(cases))
+            for branch, _ in cases:
+                self.write(counter, _Value(number, spec=counter.spec), branch, node)
+            loop = replace(frame, iterations=iterations)
+            cases = yield from self.task_handoff_loop_body_paths(loop, cases, depth=depth, check_waits=check_waits)
+            if not cases:
+                break
+        for branch, required in cases:
+            self.clear_task_counter(counter, node, branch)
+            yield branch, required, ()
 
     def task_handoff_for_counters(self, node, cases):
         target = node['args'][0]
@@ -6854,15 +6861,22 @@ class _Analyzer(TeachDiscovery):
             yield from self.task_handoff_for_paths(node, cases, depth=depth, check_waits=check_waits)
             return
         frame = TaskLoopFrame(node)
-        if node['kind'] == 'while':
-            yield from self.task_handoff_loop_test_paths(frame, cases, depth=depth, check_waits=check_waits)
-            return
-        first = replace(frame, iterations=1)
-        cases = yield from self.task_handoff_loop_body_paths(first, cases, depth=depth, check_waits=check_waits)
+        if node['kind'] == 'repeat':
+            frame = replace(frame, iterations=1)
+            cases = yield from self.task_handoff_loop_body_paths(frame, cases, depth=depth, check_waits=check_waits)
         if cases:
-            for test, paths in self.task_handoff_repeat_tests(node['args'][0], cases):
-                loop = replace(first, repeat_predicate=test, staged_repeat_test=True)
+            yield from self.task_handoff_loop_resume_paths(frame, cases, depth=depth, check_waits=check_waits)
+
+    def task_handoff_loop_resume_paths(self, frame, cases, *, depth, check_waits):
+        kind = frame.node['kind']
+        if kind == 'for':
+            yield from self.task_handoff_for_iterations(frame, cases, depth=depth, check_waits=check_waits)
+        elif kind == 'repeat' and frame.iterations == 1 and frame.repeat_predicate is None:
+            for test, paths in self.task_handoff_repeat_tests(frame.node['args'][0], cases):
+                loop = replace(frame, repeat_predicate=test, staged_repeat_test=True)
                 yield from self.task_handoff_loop_test_paths(loop, paths, depth=depth, check_waits=check_waits)
+        else:
+            yield from self.task_handoff_loop_test_paths(frame, cases, depth=depth, check_waits=check_waits)
 
     def task_handoff_loop_body_paths(self, loop, cases, *, depth, check_waits):
         body = loop.node['body']
@@ -7681,7 +7695,7 @@ class _Analyzer(TeachDiscovery):
         return [(branch, required) for _, branch, required in checked]
 
     def task_handoff_join_followup_arms(self, outcomes, base):
-        # Stage only ordinary statement frames until every arm rejoins the enclosing body.
+        # Retain each arm's statement and cleanup frames until it rejoins the enclosing body.
         pending = list(reversed(outcomes))
         completed, waiters = [], []
         while pending:
@@ -7690,7 +7704,7 @@ class _Analyzer(TeachDiscovery):
             if not frames:
                 completed.append((branch, required))
                 continue
-            if any(not isinstance(frame, tuple) for frame in frames):
+            if not isinstance(frames[-1], tuple):
                 raise _TaskOrderUnknown()
             body, position = frames[-1]
             waiter = body[position - 1]
@@ -7705,9 +7719,20 @@ class _Analyzer(TeachDiscovery):
 
     def task_handoff_followup_arm_tails(self, base, frames, cases):
         for index in range(len(frames) - 1, -1, -1):
-            self.task_blocks = (*base, *frames[:index + 1])
-            body, start = frames[index]
-            outcomes = self.task_handoff_arm_wait_paths(body, cases, depth=index + 1, start=start)
+            frame = frames[index]
+            prefix = (*base, *frames[:index])
+            self.task_blocks = (*prefix, frame)
+            if isinstance(frame, tuple):
+                body, start = frame
+                outcomes = self.task_handoff_arm_wait_paths(body, cases, depth=index + 1, start=start)
+            elif isinstance(frame, TaskUsingFrame) and frame.entered:
+                self.task_handoff_cleanup((TaskHandoffUsingExit(frame.owner),), [branch for branch, _ in cases])
+                continue
+            elif isinstance(frame, TaskLoopFrame):
+                self.task_blocks = prefix
+                outcomes = self.task_handoff_loop_resume_paths(frame, cases, depth=index, check_waits=True)
+            else:
+                raise _TaskOrderUnknown()
             cases = []
             for branch, required, continuation in self.task_handoff_bounded_paths(outcomes):
                 if continuation:

@@ -12343,7 +12343,7 @@ END CHILD
              'WAIT FOR PAUSE PROGRAM[GET_FILE_POS(EVAL(bank)[3])] ENDIF', 0),
             ('effectful-arm-tail', f'next_slot=slot IF slot=1 THEN {wait} ELSE {wait} turn=counted() ENDIF {wait}', 0),
             ('loop-arm-cleanup', f'next_slot=slot IF slot=1 THEN FOR turn=1 TO 1 DO {wait} '
-             f'ENDFOR ELSE {wait} ENDIF', 0),
+             f'ENDFOR ELSE {wait} ENDIF', 2),
         )
         for name, followups, wait_count in cases:
             with self.subTest(name=name):
@@ -12361,12 +12361,79 @@ END CHILD
                 values = result['programs']['MAIN']['values']
                 self.assertEqual((values['NEXT_SLOT'], values['SEEN']), (2, 21))
                 self.assertEqual(values['VISITS'], int(name == 'effectful-arm-tail'))
-                if name in ('loop-arm-cleanup', 'effectful-arm-tail'):
+                if name == 'effectful-arm-tail':
                     self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
                 else:
                     self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
                     self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * (wait_count + 1)
                                           + ['task-continuation'])
+
+    def test_divergent_numbered_waits_finish_loop_and_using_frames(self):
+        main = """PROGRAM MAIN
+TYPE slot_t=STRUCTURE held_slot:INTEGER ENDSTRUCTURE
+VAR bank:ARRAY[2] OF FILE supplied,slot,turn,total,limit,published,seen,unused,s:INTEGER
+    holder:slot_t cleared:BOOLEAN
+ROUTINE copy_slot(item:slot_t):slot_t
+BEGIN
+  RETURN item
+END copy_slot
+BEGIN
+  slot=(supplied AND 1)+1 total=0 limit=2
+  holder.held_slot=23
+  OPEN FILE bank[1]('RB','first')
+  OPEN FILE bank[2]('RB','second')
+  SET_FILE_POS(bank[1],2,s)
+  SET_FILE_POS(bank[2],2,s)
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  SET_FILE_POS(bank[slot],1,s)
+  {wait}
+  IF slot=1 THEN {arm} ELSE {wait} ENDIF
+  {wait}
+  cleared=UNINIT(turn)
+  seen=published
+  IF seen<>21 THEN WRITE(unused) ENDIF
+  CLOSE FILE bank[1]
+  CLOSE FILE bank[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        wait = 'WAIT FOR PAUSE PROGRAM[BYTES_LEFT(EVAL(bank[slot]))-1]'
+        cases = (
+            ('for', f'FOR turn=1 TO limit DO total=total*10+turn limit=99 {wait} ENDFOR', 12),
+            ('descending-for', f'FOR turn=2 DOWNTO limit-1 DO total=total*10+turn limit=99 {wait} ENDFOR', 21),
+            ('while', f'WHILE total<2 DO total=total+1 {wait} ENDWHILE', 2),
+            ('repeat', f'REPEAT total=total+1 IF total=2 THEN limit=99 ENDIF {wait} '
+             'UNTIL total=EVAL(limit)', 2),
+            ('using', f'USING copy_slot((holder)) DO held_slot=7 {wait} total=held_slot ENDUSING', 7),
+            ('borrowed-using', f'USING holder DO held_slot=9 {wait} total=held_slot ENDUSING', 9),
+            ('using-for', f'USING copy_slot((holder)) DO FOR turn=1 TO 2 DO '
+             f'total=total*10+turn {wait} ENDFOR held_slot=99 ENDUSING', 12),
+            ('over-budget', f'WHILE TRUE DO {wait} ENDWHILE', 0),
+        )
+        for name, arm, expected in cases:
+            with self.subTest(name=name):
+                files = {'first': 'abcd', 'second': 'efgh'}
+                variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=int(name == 'over-budget'))]
+                report, result = self.prepare([('MAIN', main.format(arm=arm, wait=wait)), ('CHILD', child)],
+                                              files=files, variables=variables)
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['TOTAL'], values['SEEN'], values['CLEARED']), (expected, 21, True))
+                self.assertEqual(values['HOLDER']['HELD_SLOT'], 9 if name == 'borrowed-using' else 23)
+                if name in ('for', 'descending-for', 'repeat'):
+                    self.assertEqual(values['LIMIT'], 99)
+                if name == 'over-budget':
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                else:
+                    self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * 4 + ['task-continuation'])
 
     def test_bounded_case_labels_prepare_common_pause_wait(self):
         child = """PROGRAM CHILD

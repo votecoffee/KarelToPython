@@ -433,8 +433,10 @@ preparation checks for assignments, seeks, branches, bounded loops, and
 waits and exhausted branch blocks. Ordinary branch arms can reach different
 waits or skip a wait, then rejoin with their FILE facts. Each reachable wait
 must select a current pause, and the rest of each arm must be verifiable.
-Divergent continuations that still need loop or `USING` cleanup remain
-unresolved.
+Divergent continuations can finish bounded loops and `USING` scopes. They
+reuse the saved `FOR` bounds and `REPEAT UNTIL` captures, clear completed
+counters, and release private `USING` copies. Unproved loop termination
+keeps the handoff unresolved.
 PATH and queue ARRAY captures retain their shape and cell contents.
 FILE descriptors and selected FILE ARRAY rows retain their identities across
 pauses. Discovery tracks their live memory FILE state when it can verify the

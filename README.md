@@ -3,7 +3,7 @@
 <img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current source build is **26.1222.191548**.
+offline inspection and execution. The current source build is **26.1222.192219**.
 
 [Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
 
@@ -146,7 +146,8 @@ Discovery can keep the selected handle and its cursor together through
 bounded branches, loops, and `USING` scopes around repeated numbered waits.
 `IF` and `SELECT` arms can check different waits before rejoining when
 the selected tasks are already paused and each arm's remaining statements
-can be checked.
+can be checked. The arms can finish active loops and `USING` scopes before
+rejoining, including clearing a finished `FOR` counter.
 Linked discovery follows edits and copies of queues initialized in the
 source or restored from the saved context of a pinned program. An editable
 INTEGER payload can flow through append, insert, modify, copy, and retrieval
