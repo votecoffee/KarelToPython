@@ -2111,6 +2111,14 @@ context requirements, and values read from it stay editable. If the byte
 budget is exceeded, discovery can keep sizes and source dependencies while
 leaving reads that need discarded bytes partial.
 
+In a synchronized child task, bounded subscripts into fixed ordinary
+arrays can pause while selecting scalar or record reference arguments.
+A selected reference still points to the same cell when a later argument
+reassigns the index or updates that cell. Value arguments capture the
+selected data before later arguments run. Ordinary partial subscripts,
+such as a row from a multidimensional array, use the existing private
+value passing rules. Pinned linked routines use the same capture order.
+
 Checked routines can also borrow PATH or queue cells and supported bank
 components selected by a bounded index. The reference stays bound while
 later arguments run. Direct `PATH_LEN` and queue `UNINIT` keep the results

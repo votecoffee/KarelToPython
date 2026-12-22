@@ -3615,6 +3615,187 @@ END LIB
         self.assertEqual((int(first_status),previous,int(next_status),current),(4,'prior',0,'ready'))
         self.assertEqual(tuple(map(int,output.split(':'))),(64,99,65))
 
+    def test_bounded_ordinary_array_arguments_keep_reference_and_value_across_pauses(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE row_t=STRUCTURE amount:INTEGER cells:ARRAY[2] OF INTEGER ENDSTRUCTURE
+VAR slots:ARRAY[2] OF INTEGER grid:ARRAY[2,2] OF row_t rows:ARRAY[2] OF row_t
+    snapshots:ARRAY[2] OF INTEGER
+    supplied,row_index,col_index,picks,late_visits,answer,reached,unused:INTEGER
+ROUTINE edit(target,snapshot,delta,result:INTEGER) FROM LIB
+ROUTINE pick(axis:INTEGER):INTEGER VAR saved:INTEGER BEGIN
+  IF axis=1 THEN saved=row_index ELSE saved=col_index ENDIF
+  picks=picks+1
+  PAUSE
+  RETURN saved
+END pick
+ROUTINE late:INTEGER BEGIN
+  row_index=99 col_index=99
+  late_visits=late_visits+1
+  snapshots[1]=99 snapshots[2]=99
+  {after}
+  PAUSE
+  RETURN 10
+END late
+BEGIN
+  row_index=(supplied AND 1)+1 col_index=(supplied AND 1)+{offset}
+  picks=0 late_visits=0 answer=0
+  snapshots[1]=21 snapshots[2]=22
+  {before}
+  edit({target},(snapshots[pick(2)]),late(),answer)
+  IF (answer>=61) AND (answer<=65) THEN WRITE(reached) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        library = """PROGRAM LIB
+ROUTINE edit(target,snapshot,delta,result:INTEGER) BEGIN
+  target=target+snapshot+delta
+  snapshot=100
+  PAUSE
+  result=target
+END edit
+BEGIN
+END LIB"""
+        cases = {
+            'scalar': ('slots[pick(2)]', ('slots[1]', 'slots[2]'), 1),
+            'matrix': ('grid[pick(1),pick(2)].amount',
+                       tuple(f'grid[{row},{col}].amount' for row, col in product((1, 2), repeat=2)), 2),
+            'nested': ('rows[pick(1)].cells[pick(2)]',
+                       tuple(f'rows[{row}].cells[{col}]' for row, col in product((1, 2), repeat=2)), 2),
+        }
+
+        def run(case, supplied, *, invalid=False):
+            target, cells, coordinates = cases[case]
+            pauses = coordinates if invalid else coordinates + 3
+            handoffs = '\n  '.join(["WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)"] * pauses)
+            before = ' '.join(f'{cell}={11 + index}' for index, cell in enumerate(cells))
+            after = ' '.join(f'{cell}={30 + index}' for index, cell in enumerate(cells))
+            body = child.format(target=target, before=before, after=after, offset=2 if invalid else 1)
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body), ('LIB', library)],
+                                          variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=77),
+            ])
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['PICKS'], coordinates + int(not invalid))
+            if invalid:
+                self.assertIn('Array index 3 outside 1..2', result['error']['message'])
+                self.assertEqual((values['LATE_VISITS'], values['ANSWER']), (0, 0))
+                self.assertEqual(values['SNAPSHOTS'], [21, 22])
+                return
+            self.assertEqual(result['text_output'], ' 77')
+            self.assertEqual((values['ROW_INDEX'], values['COL_INDEX'], values['LATE_VISITS']), (99, 99, 1))
+            self.assertEqual(values['SNAPSHOTS'], [99, 99])
+            if case == 'matrix':
+                observed = [item['AMOUNT'] for row in values['GRID'] for item in row]
+            elif case == 'nested':
+                observed = [item for row in values['ROWS'] for item in row['CELLS']]
+            else:
+                observed = values['SLOTS']
+            expected = list(range(30, 30 + len(cells)))
+            destination = len(cells) - 1 if supplied else 0
+            expected[destination] += 31 + supplied
+            self.assertEqual(observed, expected)
+            self.assertEqual(values['ANSWER'], expected[destination])
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case in ('scalar', 'nested'):
+            with self.subTest(case=case, invalid=True):
+                run(case, 1, invalid=True)
+
+    def test_bounded_ordinary_aggregate_arguments_keep_rows_and_private_copies(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        declarations = "TYPE row_t=STRUCTURE amount:INTEGER done:INTEGER ENDSTRUCTURE"
+        child = """PROGRAM CHILD
+{declarations}
+VAR {storage}
+    supplied,selected_index,picks,answer,reached,unused:INTEGER
+ROUTINE edit(snapshot:{formal}; target:{formal}; delta,result:INTEGER) FROM LIB
+ROUTINE pick:INTEGER VAR saved:INTEGER BEGIN
+  saved=selected_index picks=picks+1
+  PAUSE
+  RETURN saved
+END pick
+ROUTINE late:INTEGER BEGIN
+  selected_index=99
+  {replace}
+  PAUSE
+  RETURN 10
+END late
+BEGIN
+  {initialize}
+  selected_index=(supplied AND 1)+1 picks=0 answer=0
+  edit((source[pick()]),target[pick()],late(),answer)
+  IF {accepted} THEN WRITE(reached) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        library = """PROGRAM LIB
+{declarations}
+ROUTINE edit(snapshot:{formal}; target:{formal}; delta,result:INTEGER) BEGIN
+  target{amount}=target{amount}+snapshot{amount}+delta
+  snapshot{amount}=100
+  PAUSE
+  target{done}=delta
+  result=target{amount}
+END edit
+BEGIN
+END LIB"""
+        cases = {
+            'record': ('source,target:ARRAY[2] OF row_t replacement:row_t', 'row_t', '.amount', '.done'),
+            'array-row': ('source,target:ARRAY[2,2] OF INTEGER replacement:ARRAY[2] OF INTEGER',
+                          'ARRAY OF INTEGER', '[1]', '[2]'),
+        }
+        handoffs = '\n  '.join(["WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)"] * 4)
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                private_target = case == 'array-row'
+                accepted = '(answer>=42) AND (answer<=44)' if private_target else '(answer=61) OR (answer=62)'
+                storage, formal, amount, done = cases[case]
+                initial = ' '.join(f'{name}[{index}]{amount}={value} {name}[{index}]{done}=0'
+                                   for name, values in (('source', (21, 22)), ('target', (11, 12)))
+                                   for index, value in enumerate(values, 1))
+                replace = (f'replacement{amount}=30 replacement{done}=8 '
+                           f'source[1]{amount}=99 source[2]{amount}=99 '
+                           'target[1]=replacement target[2]=replacement')
+                sources = [
+                    ('MAIN', main.format(handoffs=handoffs)),
+                    ('CHILD', child.format(declarations=declarations, storage=storage, formal=formal,
+                                           initialize=initial, replace=replace, accepted=accepted)),
+                    ('LIB', library.format(declarations=declarations, formal=formal, amount=amount, done=done)),
+                ]
+                report, result = self.prepare(sources, variables=[
+                    dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                    dict(program='CHILD', path='REACHED', type='INTEGER', value=78),
+                ])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['text_output'], ' 78')
+                values = result['programs']['CHILD']['values']
+
+                def fields(items):
+                    if case == 'record':
+                        return [(item['AMOUNT'], item['DONE']) for item in items]
+                    return [tuple(item) for item in items]
+
+                answer = 42 + 2 * supplied if private_target else 61 + supplied
+                self.assertEqual((values['SELECTED_INDEX'], values['PICKS'], values['ANSWER']), (99, 2, answer))
+                self.assertEqual(fields(values['SOURCE']), [(99, 0), (99, 0)])
+                expected = [(30, 8), (30, 8)]
+                if not private_target:
+                    expected[supplied] = (answer, 10)
+                self.assertEqual(fields(values['TARGET']), expected)
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                            ('variable', 'CHILD', 'REACHED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 4)
+
     def test_linked_aggregate_arguments_keep_private_data_and_the_original_reference(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER text:STRING[8]

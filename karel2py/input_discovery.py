@@ -398,6 +398,7 @@ class _TaskArguments:
     # A bounded storage selector can suspend before producing a reference or value.
     checked_reference_selection: bool = False
     scalar_interface: bool = False
+    ordinary_data_interface: bool = False
     detached_value_interface: bool = False
     detached_references: frozenset[int] = frozenset()
 
@@ -11099,6 +11100,7 @@ class _Analyzer(TeachDiscovery):
             return False
         resource_storage = (task_resource_storage if detached or arguments.checked_reference_selection
                             else file_task_storage)
+        ordinary = arguments.checked_reference_selection and arguments.ordinary_data_interface
         for index, actual in enumerate(arguments.actuals):
             if isinstance(actual, _Location):
                 if actual.kind not in ('local', 'variable', 'predefined-file') or actual.named_data or not actual.spec:
@@ -11113,7 +11115,9 @@ class _Analyzer(TeachDiscovery):
                     # record moves or the descriptor is replaced.
                     if actual.spec[0] not in SCALARS or not path_task_storage(actual.root_spec):
                         return False
-                elif actual.spec[0] not in SCALARS and not resource_storage(actual.spec):
+                elif actual.spec[0] not in SCALARS and not (
+                        resource_storage(actual.spec)
+                        or ordinary and task_data_storage(actual.root_spec) and task_data_storage(actual.spec)):
                     return False
             elif isinstance(actual, _TaskQueueValue):
                 if not detached:
@@ -13510,7 +13514,10 @@ class _Analyzer(TeachDiscovery):
                                    reading=reading, assignment=assignment, checked_file_receiver=checked_file_receiver)
         if (self.checked_child_segment and selectors and isinstance(consumer, _TaskArguments)
                 and (self.task_bounded_path_record_operand(selection)
-                     or not reading and self.task_collection_bank_storage(loc.spec))):
+                     or not reading and self.task_collection_bank_storage(loc.spec)
+                     or (consumer.ordinary_data_interface and not consumer.scalar_interface
+                         and task_data_storage(loc.root_spec)
+                         and any(selector['kind'] == 'index' for selector in selectors)))):
             # Earlier arguments must remain resumable while the index routine runs.
             selection, pending = self.stage_task_reference_selection(selection, consumer)
             blocks[-1] = pending
@@ -13707,12 +13714,16 @@ class _Analyzer(TeachDiscovery):
             return False
         consumer, location = selection.consumer, selection.location
         using = isinstance(consumer, TaskUsingFrame)
+        argument = isinstance(consumer, _TaskArguments) and consumer.ordinary_data_interface
         allow_aggregate = using or bool(tail) or isinstance(consumer, _TaskDataUninit)
+        allow_aggregate = allow_aggregate or (argument and not consumer.scalar_interface)
         rank = len(index['args']) - 1
         if self.array_selection_shape(location, rank, allow_aggregate=allow_aggregate) is None:
             return False
+        if argument:
+            return task_data_storage(location.spec) and self.resumable_task_arguments(consumer)
         if selection.reading or isinstance(consumer, _TaskAssignment):
-            return (task_data_storage(location.spec) and self.resumable_task_data_access(selection))
+            return task_data_storage(location.spec) and self.resumable_task_data_access(selection)
         if selection.captures_for_counter or using and tail:
             # A fixed ordinary array can select a row or record before the final field is known.
             return task_data_storage(location.spec)
@@ -14489,8 +14500,11 @@ class _Analyzer(TeachDiscovery):
         result = routine['result']
         # Keep the caller's interface available even while an argument
         # routine is running in another module.
-        scalar_interface = ((result is None or result[0] in SCALARS)
-                            and all(spec[0] in SCALARS for _, spec in routine['parameters']))
+        scalar_result = result is None or result[0] in SCALARS
+        scalar_interface = scalar_result and all(spec[0] in SCALARS for _, spec in routine['parameters'])
+        ordinary_data_interface = scalar_interface or (
+            scalar_result and all(task_data_storage(spec) for _, spec in routine['parameters'])
+        )
         detached_references = frozenset(
             index for index, ((_, spec), passing, operand) in enumerate(
                 zip(routine['parameters'], call['passing'], call['args']))
@@ -14504,6 +14518,7 @@ class _Analyzer(TeachDiscovery):
                     for index, ((_, spec), passing) in enumerate(zip(routine['parameters'], call['passing'])))
         )
         blocks.append(_TaskArguments(call, consumer, scalar_interface=scalar_interface,
+                                     ordinary_data_interface=ordinary_data_interface,
                                      detached_value_interface=detached_value_interface,
                                      detached_references=detached_references))
 

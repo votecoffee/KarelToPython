@@ -108,6 +108,8 @@ while later indexes pause.
 Routine calls can use those bounded selections for private value arguments
 and writable references to scalar and aggregate result cells while later
 arguments pause. Scalar references retain initialization and STRING capacity.
+Bounded ordinary array arguments can also keep scalar and record references
+and private array rows through selector and argument pauses in linked calls.
 Nested fields of returned records and PATH headers or nodes reuse these
 bounded selections for references, scalar reads, and `UNINIT`.
 Bounded subscripts can also select a record from a direct or forwarded PATH
