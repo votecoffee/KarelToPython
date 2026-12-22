@@ -6128,14 +6128,20 @@ class _Analyzer(TeachDiscovery):
     def task_handoff_sample_paths(self, term, paths, *, private_reads):
         operand, = term['args']
         capture_type = term.get('capture_type')
-        if term.get('capture_collection') or term.get('capture_file'):
+        collection = term.get('capture_collection')
+        path_capture = capture_type == 'PATH' or path_task_storage(collection)
+        if term.get('capture_file') or collection and not path_capture:
             raise _TaskOrderUnknown()
         for samples, branch, required in paths:
             source = bind_condition_samples(operand, samples, self.tick)
-            if capture_type in TASK_DATA_AGGREGATES:
+            if path_capture or capture_type in TASK_DATA_AGGREGATES:
                 for value, outcome, observed in self.task_handoff_data_sample_paths(
-                        source, branch, required, private_reads=private_reads):
-                    if self.checked_task_data_capture(value)[0] != capture_type:
+                        source, branch, required, private_reads=private_reads, path_capture=path_capture):
+                    if path_capture:
+                        if not isinstance(value, _Value) or not value.spec or value.spec[0] != capture_type:
+                            raise _TaskOrderUnknown()
+                        self.check_task_collection_capture(collection or value.spec, value)
+                    elif self.checked_task_data_capture(value)[0] != capture_type:
                         raise _TaskOrderUnknown()
                     yield (*samples, value), outcome, observed
                 continue
@@ -6145,7 +6151,7 @@ class _Analyzer(TeachDiscovery):
                     expression, checked, [(branch, required)], private_reads=private_reads):
                 yield (*samples, self.checked_handoff_scalar(value)), outcome, observed
 
-    def task_handoff_data_sample_paths(self, source, flow, required, *, private_reads):
+    def task_handoff_data_sample_paths(self, source, flow, required, *, private_reads, path_capture):
         while source['kind'] == 'group':
             source = source['args'][0]
         root, receivers = source, []
@@ -6156,7 +6162,8 @@ class _Analyzer(TeachDiscovery):
         if root['kind'] == 'call':
             routine = self.plan['routines'].get(root['value'])
             # Select a PATH node in the collection evaluator, then sample its ordinary data.
-            computed = source if routine and path_task_storage(routine['result']) else root
+            computes_path_node = not path_capture and routine and path_task_storage(routine['result'])
+            computed = source if computes_path_node else root
             rules, scope = self.task_handoff_record_rules(computed)
             flow, required = flow.copy(), required.copy()
             value = self.task_handoff_record_value(computed, flow, required, rules, scope)
@@ -6180,15 +6187,16 @@ class _Analyzer(TeachDiscovery):
         projection = projections.get(key)
         if projection is not None and projection[0]['kind'] == 'wait_sample':
             for value, branch, observed, _ in self.task_guard_sample_projection_paths(
-                    projection, source, calls, projections, flow, required, private_reads=private_reads):
+                    projection, calls, projections, flow, required, private_reads=private_reads):
                 yield value, branch, observed
             return
+        storage = path_task_storage if path_capture else task_data_storage
         for location, branch, observed, _ in self.task_guard_operand_locations(
                 key, source, calls, projections, flow, required, private_reads=private_reads):
             if (location is None or location.kind not in ('local', 'variable') or location.named_data
                     or location.path_slot is not None or location.retains_path_record
-                    or not task_data_storage(location.root_spec)
-                    or location.spec[0] not in TASK_DATA_AGGREGATES
+                    or not storage(location.root_spec) or not storage(location.spec)
+                    or not path_capture and location.spec[0] not in TASK_DATA_AGGREGATES
                     or branch.stopped or branch.opaque or branch.task_order_unknown):
                 raise _TaskOrderUnknown()
             inputs = observed.copy()
@@ -6197,7 +6205,8 @@ class _Analyzer(TeachDiscovery):
                 self.private_record_owners = set()
             self.required_input_observer = inputs
             try:
-                value = self.read(location, source, branch, False, partial=True)
+                value = (self.capture_task_path_value(location, source, branch) if path_capture
+                         else self.read(location, source, branch, False, partial=True))
             finally:
                 self.private_record_owners, self.required_input_observer = prior_owners, prior_observer
             yield value, branch, inputs
@@ -6805,7 +6814,7 @@ class _Analyzer(TeachDiscovery):
         # EVAL operands run after the first body, before the live Boolean test.
         for capture in captures:
             kind = capture.get('capture_type')
-            if kind not in INDEX_SCALAR_TYPES and kind not in TASK_DATA_AGGREGATES:
+            if kind not in INDEX_SCALAR_TYPES and kind not in TASK_DATA_AGGREGATES and kind != 'PATH':
                 raise _TaskOrderUnknown()
             sampled = self.task_handoff_bounded_paths(
                 self.task_handoff_sample_paths(capture, sampled, private_reads=True))
@@ -8000,12 +8009,13 @@ class _Analyzer(TeachDiscovery):
         if location is None or location.named_data:
             raise _TaskOrderUnknown()
         paths = [(location, flow, required, staged_ranges or {})]
-        for kind, operand in selectors:
+        for selector, operand in selectors:
+            kind = selector['kind']
             expanded = []
             for parent, branch, observed, ranges in paths:
                 self.tick()
                 if kind == 'field' and parent.spec[0] in rt.RECORD_TYPES:
-                    cell = self.child(parent, kind, operand, source)
+                    cell = self.child(parent, kind, operand, selector)
                     expanded.append((cell, branch, observed, ranges))
                 elif kind == 'index' and parent.spec[0] in ('ARRAY', 'JOINTPOS'):
                     index, plan = operand
@@ -8014,14 +8024,14 @@ class _Analyzer(TeachDiscovery):
                             keep_numeric_bounds=True, private_reads=private_reads, staged_ranges=ranges):
                         value = selected.constant
                         if type(value) is int:
-                            choices = ((self.child(parent, kind, value, source), candidate, index_ranges),)
+                            choices = ((self.child(parent, kind, value, selector), candidate, index_ranges),)
                         else:
                             shape = (self.array_selection_shape(parent, 1, allow_aggregate=True)
                                      if parent.spec[0] == 'ARRAY' else (parent.spec[1],))
                             if shape is None or type(shape[0]) is not int:
                                 raise _TaskOrderUnknown()
                             choices = self.task_guard_index_choices(
-                                parent, shape, (selected,), source, candidate, index_ranges)
+                                parent, shape, (selected,), selector, candidate, index_ranges)
                         for cell, selected_flow, selected_ranges in choices:
                             expanded.append((cell, selected_flow, inputs, selected_ranges))
                             if len(expanded) > MAX_SERVICE_CASES:
@@ -8041,18 +8051,22 @@ class _Analyzer(TeachDiscovery):
                                                     staged_ranges=staged_ranges)
         return ((self.task_select_location(source, flow), flow, required, staged_ranges or {}),)
 
-    def task_guard_sample_projection_paths(self, projection, source, calls, projections, flow, required, *,
+    def task_guard_sample_projection_paths(self, projection, calls, projections, flow, required, *,
                                            private_reads, staged_ranges=None):
         root, selectors = projection
         sample = root['value']
-        self.checked_task_data_capture(sample)
+        if path_task_storage(sample.spec):
+            self.checked_task_path_value(sample.spec, sample)
+        else:
+            self.checked_task_data_capture(sample)
         paths = [(sample, flow, required, staged_ranges or {})]
-        for kind, operand in selectors:
+        for selector, operand in selectors:
+            kind = selector['kind']
             expanded = []
             for parent, branch, observed, ranges in paths:
                 self.tick()
                 if kind == 'field':
-                    member = self.checked_task_result_member(parent, kind, operand, source)
+                    member = self.checked_task_result_member(parent, kind, operand, selector)
                     expanded.append((member, branch, observed, ranges))
                     continue
                 index, plan = operand
@@ -8062,7 +8076,7 @@ class _Analyzer(TeachDiscovery):
                     for number, outcome, known in self.task_guard_subscript_cases(selected, candidate, index_ranges):
                         if type(number) is not int:
                             raise _TaskOrderUnknown()
-                        member = self.checked_task_result_member(parent, kind, number, source)
+                        member = self.checked_task_result_member(parent, kind, number, selector)
                         expanded.append((member, outcome, inputs, known))
                         if len(expanded) > MAX_SERVICE_CASES:
                             raise _TaskOrderUnknown()
@@ -8079,7 +8093,7 @@ class _Analyzer(TeachDiscovery):
             return
         if captured is None and isinstance(projection, tuple) and projection[0]['kind'] == 'wait_sample':
             for value, branch, observed, ranges in self.task_guard_sample_projection_paths(
-                    projection, source, calls, projections, flow, required,
+                    projection, calls, projections, flow, required,
                     private_reads=private_reads, staged_ranges=staged_ranges):
                 if value.spec[0] not in INDEX_SCALAR_TYPES or not value.complete or value.uninitialized:
                     raise _TaskOrderUnknown()
@@ -8113,11 +8127,14 @@ class _Analyzer(TeachDiscovery):
 
     def task_guard_sample_query_paths(self, query, source, calls, projections, flow, required, *,
                                       private_reads, staged_ranges):
-        receiver = source['args'][0]
         for value, branch, observed, ranges in self.task_guard_sample_projection_paths(
-                query.projection, receiver, calls, projections, flow, required,
+                query.projection, calls, projections, flow, required,
                 private_reads=private_reads, staged_ranges=staged_ranges):
-            if source['value'] == 'UNINIT':
+            name = source['value']
+            if name in ('PATH_LEN', 'NODE_SIZE'):
+                result = self.task_path_snapshot_query(value, node_size=name == 'NODE_SIZE')
+                yield result, branch, observed, ranges
+            elif name == 'UNINIT':
                 missing = self.checked_data_uninit_state(value, source.get('line'))
                 yield _Value(missing, spec=['BOOLEAN']), branch, observed, ranges
             elif query.dimension is None:
@@ -10538,7 +10555,8 @@ class _Analyzer(TeachDiscovery):
         self.tick()
         index = len(capture.samples)
         aggregate_capture = not index and any(
-            term.get('capture_type') in TASK_DATA_AGGREGATES for term in capture.terms)
+            term.get('capture_type') in TASK_DATA_AGGREGATES or term.get('capture_type') == 'PATH'
+            for term in capture.terms)
         if index < len(capture.terms) and not aggregate_capture:
             operand, = capture.terms[index]['args']
             operand = bind_condition_samples(operand, capture.samples, self.tick)
@@ -14674,6 +14692,14 @@ class _Analyzer(TeachDiscovery):
             return self.task_queue_uninit_value(loc, flow, load_storage=True)
         raise _TaskOrderUnknown()
 
+    def task_path_snapshot_query(self, value, *, node_size):
+        if not value.spec or value.spec[0] != 'PATH' or value.path_records is None:
+            raise _TaskOrderUnknown()
+        if node_size:
+            return self.task_path_node_size(value.spec[1])
+        count = len(value.path_records) - int(value.spec[2] is not None)
+        return _Value(count, spec=['INTEGER'])
+
     def task_index_choice_flows(self, cells, operands, flow):
         # A later computed index may change an earlier index variable.
         selectors = []
@@ -15037,13 +15063,7 @@ class _Analyzer(TeachDiscovery):
                 raise _TaskOrderUnknown()
             blocks[-1] = replace(consumer, values=(*consumer.values, value))
         elif isinstance(consumer, _TaskPathQuery):
-            if not value.spec or value.spec[0] != 'PATH' or value.path_records is None:
-                raise _TaskOrderUnknown()
-            if consumer.node_size:
-                result = self.task_path_node_size(value.spec[1])
-            else:
-                count = len(value.path_records) - int(value.spec[2] is not None)
-                result = _Value(count, spec=['INTEGER'])
+            result = self.task_path_snapshot_query(value, node_size=consumer.node_size)
             self.consume_task_value(blocks, flow, consumer.consumer, result)
         elif isinstance(consumer, _TaskPathAssignment):
             target, source = consumer.node['args']

@@ -9,7 +9,7 @@ from .input_task_segments import resolve_routine, select_case_labels
 
 
 INDEX_SCALAR_TYPES = (*INTEGRAL_TYPES, 'REAL', 'STRING', 'BOOLEAN')
-SAMPLE_METADATA_ARITIES = {'UNINIT': (1,), 'ARRAY_LEN': (1, 2)}
+SAMPLE_METADATA_ARITIES = {'UNINIT': (1,), 'ARRAY_LEN': (1, 2), 'PATH_LEN': (1,), 'NODE_SIZE': (1,)}
 REVERSED_COMPARISONS = {'<': '>', '<=': '>=', '>': '<', '>=': '<=', '=': '=', '<>': '<>'}
 NEGATED_COMPARISONS = {'<': '>=', '<=': '>', '>': '<=', '>=': '<', '=': '<>', '<>': '='}
 
@@ -122,13 +122,13 @@ def storage_projection(node, tick, max_depth, subscript_reads, *, allow_using=Fa
                 or allow_samples and kind == 'wait_sample'):
             return node, tuple(reversed(selectors))
         if kind == 'field':
-            selectors.append(('field', node['value']))
+            selectors.append((node, node['value']))
         elif kind == 'index':
             for index in reversed(node['args'][1:]):
                 reads = subscript_reads(index, max_depth)
                 if reads is None:
                     return None
-                selectors.append(('index', (index, reads)))
+                selectors.append((node, (index, reads)))
         elif kind != 'group':
             return None
         node = node['args'][0]

@@ -417,6 +417,10 @@ feed a capture.
 `ARRAY_LEN` uses the captured array shape, including bounded dimensions and
 selected rows. `UNINIT` can read missing-field facts in captured data. Both
 queries check their selectors only when evaluation reaches them.
+Numbered pause handoffs follow private PATH and PATH ARRAY captures in caller
+preparation and wait selectors. Captured topology supplies node and header
+reads, `PATH_LEN`, and `NODE_SIZE`, including when a checked routine returns
+the PATH.
 PATH and queue ARRAY captures retain their shape and cell contents.
 FILE descriptors and selected FILE ARRAY rows retain their identities across
 pauses. Discovery tracks their live memory FILE state when it can verify the

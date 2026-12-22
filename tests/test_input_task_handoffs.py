@@ -11990,6 +11990,92 @@ END CHILD
                     self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * (1 if condition else 2)
                                           + ['task-continuation'])
 
+    def test_path_snapshots_at_numbered_task_handoffs(self):
+        main = """PROGRAM MAIN
+TYPE step_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     header_t=STRUCTURE task_no:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=step_t PATHHEADER=header_t
+VAR routes:ARRAY[2] OF route_t supplied,slot,turns,published,seen,unused,s:INTEGER
+ROUTINE local_route:route_t
+VAR route:route_t status:INTEGER
+BEGIN
+  route.task_no=2
+  APPEND_NODE(route,status)
+  route[1].amount=7
+  RETURN route
+END local_route
+ROUTINE empty_route:route_t
+VAR route:route_t
+BEGIN
+  route.task_no=17
+  RETURN route
+END empty_route
+BEGIN
+  slot=(supplied AND 1)+1
+  routes[1].task_no=2 routes[2].task_no=2
+  APPEND_NODE(routes[1],s)
+  APPEND_NODE(routes[2],s)
+  APPEND_NODE(routes[2],s)
+  routes[1,1].amount=7 routes[2,1].amount=7 routes[2,2].amount=10
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {preparation}
+  {waits}
+  seen=published
+  IF seen<>21 THEN WRITE(unused) ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  {shared_write}
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        cases = (
+            ('selected-route', '(PATH_LEN(EVAL(routes[slot]))>0) AND '
+             '((EVAL(routes[slot])[1].amount=7) OR (EVAL(routes[slot])[99].amount=0))', '2'),
+            ('nested-route', 'PATH_LEN(EVAL(EVAL(routes)[slot]))>0', '2'),
+            ('bank-length', None, 'ARRAY_LEN(EVAL(routes))'),
+            ('route-length', None, 'PATH_LEN(EVAL(routes)[slot])-slot+2'),
+            ('node-size', None, 'NODE_SIZE(EVAL(routes)[slot]) DIV 2'),
+            ('header', None, 'EVAL(routes[slot])[0].task_no'),
+            ('implicit-header', None, 'EVAL(EVAL(routes)[slot].task_no)'),
+            ('computed', None, 'PATH_LEN(EVAL(local_route()))+1'),
+            ('empty', None, 'PATH_LEN(EVAL(empty_route()))+2'),
+            ('shared-route', None, 'PATH_LEN(EVAL(routes)[slot])-slot+2'),
+            ('invalid-node', None, 'EVAL(routes[slot])[slot+1].amount'),
+        )
+        for name, condition, selector in cases:
+            for supplied in (0,) if name in ('invalid-node', 'shared-route') else (0, 1):
+                with self.subTest(name=name, supplied=supplied):
+                    preparation = ('turns=0 REPEAT turns=turns+1 IF turns=2 THEN slot=99 ENDIF '
+                                   f'UNTIL (turns>=2) AND ({condition})') if condition else ''
+                    wait = f'WAIT FOR PAUSE PROGRAM[{selector}]'
+                    source = main.format(preparation=preparation, waits=wait if condition else f'{wait} {wait}')
+                    shared_write = ("SET_VAR(entry,'MAIN','routes[1][1].amount',17,s)"
+                                    if name == 'shared-route' else '')
+                    variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare(
+                        [('MAIN', source), ('CHILD', child.format(shared_write=shared_write))], variables=variables)
+                    if name in ('invalid-node', 'shared-route'):
+                        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                    if name == 'invalid-node':
+                        self.assertEqual(result['status'], 'failed')
+                        continue
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    values = result['programs']['MAIN']['values']
+                    self.assertEqual(values['SEEN'], 21)
+                    if condition:
+                        self.assertEqual((values['TURNS'], values['SLOT']), (2, 99))
+                    if name == 'shared-route':
+                        self.assertEqual(values['ROUTES'][0]['nodes'][0]['AMOUNT'], 17)
+                    else:
+                        self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                        self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * (1 if condition else 2)
+                                              + ['task-continuation'])
+
     def test_bounded_case_labels_prepare_common_pause_wait(self):
         child = """PROGRAM CHILD
 VAR entry,s:INTEGER
