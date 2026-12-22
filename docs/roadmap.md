@@ -270,8 +270,9 @@ integral `FOR` counter in an owned variable, ordinary ARRAY cell, STRUCTURE
 field, or known PATH header or node field. Saved contexts support discovery
 and edits of multidimensional ARRAY fields inside PATH headers and nodes,
 including selected rows and planes. `USING` retains borrowed and private
-records across pauses and nested scopes, including fields of selected PATH
-nodes and headers. Direct PATH selections keep their records through known
+records across pauses and nested scopes. Bounded pausing selectors can bind
+records from ordinary arrays or live and returned PATHs, including nested
+record fields. Direct PATH selections keep their records through known
 edits and `COPY_PATH` replacement. Bindings from forwarded
 whole-record formals follow the captured slot. Scalar `UNINIT` supports
 pausing selectors on these fields.

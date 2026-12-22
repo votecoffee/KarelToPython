@@ -10912,6 +10912,9 @@ class _Analyzer(TeachDiscovery):
         needs_value_operand = result_kind is not None and result_kind not in INTEGRAL_TYPES
         if isinstance(consumer, _TaskAssignment):
             return bool(result_spec and task_data_storage(result_spec) and self.task_checked_record_assignment(consumer))
+        if isinstance(consumer, TaskUsingFrame):
+            return bool(result_spec and ((result_kind == 'PATH' and result_spec[2] is not None)
+                                        or result_kind in rt.RECORD_TYPES and task_data_storage(result_spec)))
         if isinstance(consumer, _TaskArguments):
             accepts_result = (result_kind is None or result_kind in SCALARS
                               or consumer.detached_value_interface and file_selector_result(result_spec))
@@ -10933,8 +10936,9 @@ class _Analyzer(TeachDiscovery):
                     and self.resumable_task_arguments(target))
             )
             record_assignment = isinstance(target, _TaskAssignment) and self.task_checked_record_assignment(target)
-            data_target = (isinstance(target, (_TaskArrayLength, _TaskDataUninit)) or path_operand == ('i', 'PATH_NODE')
-                           or data_argument or record_assignment or self.resumable_scalar_result(target))
+            data_target = (isinstance(target, (_TaskArrayLength, _TaskDataUninit, TaskUsingFrame))
+                           or path_operand == ('i', 'PATH_NODE') or data_argument or record_assignment
+                           or self.resumable_scalar_result(target))
             collection_target = (isinstance(target, (_TaskCollectionWrite, _TaskPathAssignment,
                                                      _TaskQueueAssignment, _TaskPathQuery, _TaskQueueUninit))
                                  or path_operand == ('i', 'PATH')
@@ -10975,7 +10979,7 @@ class _Analyzer(TeachDiscovery):
                 return (consumer.reading and whole_storage and location.spec[0] == 'ARRAY'
                         and (task_data_storage(location.spec) or task_resource_storage(location.spec))
                         and self.resumable_task_operand(target))
-            if self.task_bounded_path_field_operand(consumer):
+            if self.task_bounded_path_field_operand(consumer) or self.task_bounded_using_array_operand(consumer):
                 return True
             if self.task_bounded_path_record_operand(consumer):
                 return not isinstance(target, _TaskArguments) or self.resumable_task_arguments(target)
@@ -13668,7 +13672,7 @@ class _Analyzer(TeachDiscovery):
 
     def task_bounded_path_record_operand(self, selection):
         location, consumer = selection.location, selection.consumer
-        if (not isinstance(consumer, (_TaskArguments, _TaskAssignment, _TaskPathService))
+        if (not isinstance(consumer, (_TaskArguments, _TaskAssignment, _TaskPathService, TaskUsingFrame))
                 or len(selection.selectors) != 1 or location.path_slot is not None or location.retains_path_record):
             return False
         index, = selection.selectors
@@ -13682,8 +13686,24 @@ class _Analyzer(TeachDiscovery):
             )
         if isinstance(consumer, _TaskPathService):
             return selection.reading and consumer.signature[len(consumer.values)] == ('i', 'PATH_NODE')
+        if isinstance(consumer, TaskUsingFrame):
+            return not selection.reading
         passing = 'value' if selection.reading else 'reference'
         return consumer.call['passing'][len(consumer.actuals)] == passing
+
+    def task_bounded_using_array_operand(self, selection):
+        if not isinstance(selection.consumer, TaskUsingFrame) or selection.reading or len(selection.selectors) != 1:
+            return False
+        index, = selection.selectors
+        if index['kind'] != 'index':
+            return False
+        location = selection.location
+        dimensions, member = _array_dimensions(location.spec)
+        rank = len(index['args']) - 1
+        if rank != len(dimensions) or self.array_selection_shape(location, rank, allow_aggregate=True) is None:
+            return False
+        return ((member[0] == 'PATH' and member[2] is not None)
+                or (member[0] in rt.RECORD_TYPES and task_data_storage(member)))
 
     def task_bounded_path_field_operand(self, selection):
         location = selection.location
@@ -13718,6 +13738,8 @@ class _Analyzer(TeachDiscovery):
                     and isinstance(value, _Value) and value.complete and not value.uninitialized)
         if isinstance(consumer, _TaskPathService):
             return consumer.signature[len(consumer.values)] == ('o', 'INTEGER')
+        if isinstance(consumer, TaskUsingFrame):
+            return True
         return (isinstance(consumer, _TaskArguments) and consumer.scalar_interface
                 and self.resumable_task_arguments(consumer))
 
@@ -13727,6 +13749,8 @@ class _Analyzer(TeachDiscovery):
             return self.resumable_task_operand(selection)
         if self.task_bounded_path_record_operand(selection):
             return self.resumable_task_operand(selection)
+        if self.task_bounded_using_array_operand(selection):
+            return True
         if selection.reading:
             return False
         if isinstance(consumer, _TaskRead):

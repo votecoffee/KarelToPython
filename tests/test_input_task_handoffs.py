@@ -2222,6 +2222,138 @@ END LIB
         self.assertEqual(result['text_output'],' 19')
         self.assertEqual(result['programs']['CHILD']['values']['ROUTES'][1]['nodes'],[{'AMOUNT':22}])
 
+    def test_bounded_using_selectors_retain_live_and_computed_path_records(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE detail_t=STRUCTURE note:INTEGER ENDSTRUCTURE
+     row_t=STRUCTURE amount:INTEGER detail:detail_t ENDSTRUCTURE
+     option_t=STRUCTURE bonus:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=row_t PATHHEADER=row_t
+VAR source,replacement,last:route_t bank:ARRAY[2] OF route_t seed:row_t options:ARRAY[2] OF option_t
+    supplied,row_index,node_index,option_index,visits,option_visits,answer,status,reached,unused:INTEGER
+    alternate:BOOLEAN
+ROUTINE pick_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=row_index row_index=99
+  {bank_edit}
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END pick_bank
+ROUTINE pick_node:INTEGER VAR saved:INTEGER BEGIN
+  saved=node_index node_index=99
+  {node_edit}
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END pick_node
+ROUTINE pick_option:INTEGER VAR saved:INTEGER BEGIN
+  saved=option_index option_index=99
+  COPY_PATH(last,0,0,source,status)
+  COPY_PATH(last,0,0,bank[1],status) COPY_PATH(last,0,0,bank[2],status)
+  visits=visits+1 option_visits=option_visits+1
+  PAUSE
+  RETURN saved
+END pick_option
+ROUTINE make_bank:ARRAY OF route_t BEGIN
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN bank ENDIF
+  PAUSE
+  RETURN bank
+END make_bank
+ROUTINE make_route:route_t BEGIN
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN bank[2] ENDIF
+  PAUSE
+  RETURN bank[1]
+END make_route
+BEGIN
+  source.amount=7 source.detail.note=1
+  bank[1].amount=31 bank[1].detail.note=2 bank[2].amount=41 bank[2].detail.note=3
+  replacement.amount=70 replacement.detail.note=4 last.amount=91 last.detail.note=9
+  seed.amount=11 seed.detail.note=101 APPEND_NODE(source,seed,status)
+  seed.amount=12 seed.detail.note=102 APPEND_NODE(source,seed,status)
+  seed.detail.note=8
+  seed.amount=32 APPEND_NODE(bank[1],seed,status)
+  seed.amount=33 APPEND_NODE(bank[1],seed,status)
+  seed.amount=42 APPEND_NODE(bank[2],seed,status)
+  seed.amount=43 APPEND_NODE(bank[2],seed,status)
+  seed.amount=71 APPEND_NODE(replacement,seed,status)
+  seed.amount=72 APPEND_NODE(replacement,seed,status)
+  seed.amount=92 APPEND_NODE(last,seed,status)
+  options[1].bonus=4 options[2].bonus=6
+  row_index=(supplied AND 1)+1
+  node_index=(supplied AND 1)+{node_offset}
+  option_index=(supplied AND 1)+{option_offset}
+  visits=0 option_visits=0 answer=99
+  USING {record}, options[pick_option()] DO
+    {field}={field}+bonus
+    PAUSE
+    answer={field}
+  ENDUSING
+  IF (visits<>{selector_pauses}) OR ({bad_answer}) THEN WRITE(unused) ELSE WRITE(reached) ENDIF
+END CHILD"""
+        cases = {
+            'direct-node': ('source[pick_node()]', 2, 1, (11, 12)),
+            'direct-header': ('source[pick_node()]', 2, 0, (7, 11)),
+            'direct-field': ('source[pick_node()].detail', 2, 1, (101, 102)),
+            'bank-header': ('bank[pick_bank()]', 2, 1, (31, 70)),
+            'bank-node': ('bank[pick_bank(),pick_node()]', 3, 1, (32, 33, 71, 72)),
+            'computed-bank': ('make_bank()[pick_bank()]', 3, 1, (31, 41)),
+            'computed-path': ('make_route()', 2, 1, (31, 41)),
+        }
+
+        def run(case, supplied, *, invalid=None):
+            record, selector_pauses, offset, amounts = cases[case]
+            bank_edit = 'COPY_PATH(replacement,0,0,bank[2],status)' if case in ('bank-header', 'computed-bank') else ''
+            node_edit = ''
+            if case.startswith('direct-'):
+                node_edit = 'COPY_PATH(replacement,0,0,source,status)'
+            elif case == 'bank-node':
+                node_edit = 'COPY_PATH(replacement,0,0,bank[2],status)'
+            legal = {amount + bonus for amount in amounts for bonus in (4, 6)}
+            field = 'note' if case == 'direct-field' else 'amount'
+            body = child.format(record=record, field=field, node_offset=2 if invalid == 'node' else offset,
+                                option_offset=2 if invalid == 'option' else 1, selector_pauses=selector_pauses,
+                                bank_edit=bank_edit, node_edit=node_edit,
+                                bad_answer=' AND '.join(f'(answer<>{value})' for value in sorted(legal)))
+            pauses = selector_pauses + 1 if not invalid else selector_pauses - int(invalid == 'node')
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                         dict(program='CHILD', path='REACHED', type='INTEGER', value=73)]
+            inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional'), ('variable', 'CHILD', 'REACHED', 'conditional')]
+            if case.startswith('computed-'):
+                variables.append(dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=bool(supplied)))
+                inputs.append(('variable', 'CHILD', 'ALTERNATE', 'conditional'))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)], variables=variables)
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], selector_pauses - int(invalid == 'node'))
+            self.assertEqual(values['OPTION_VISITS'], int(invalid != 'node'))
+            if invalid:
+                self.assertIn('PATH node index out of range' if invalid == 'node' else 'Array index 3', result['error']['message'])
+                self.assertEqual(values['ANSWER'], 99)
+                return
+            self.assertEqual(result['text_output'], ' 73')
+            selected = amounts[-1] if supplied else amounts[0]
+            self.assertEqual(values['ANSWER'], selected + (6 if supplied else 4))
+            last = {'data': {'AMOUNT': 91, 'DETAIL': {'NOTE': 9}},
+                    'nodes': [{'AMOUNT': 92, 'DETAIL': {'NOTE': 8}}]}
+            self.assertEqual(values['SOURCE'], last)
+            self.assertEqual(values['BANK'], [last, last])
+            self.assert_inputs(report, inputs)
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for invalid in ('node', 'option'):
+            with self.subTest(invalid=invalid):
+                run('direct-node', 1, invalid=invalid)
+
+
     def test_using_path_header_follows_assignment_and_keeps_old_record_after_copy_path(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

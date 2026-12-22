@@ -377,12 +377,15 @@ through pauses, and an integral field may serve as a `FOR` counter. A return
 clears active counters before releasing private bindings. Re-translate
 existing modules to include the selector capture modes.
 
-`USING` also binds known PATH headers and nodes, including PATH ARRAY cells.
+`USING` also binds known PATH headers, nodes, and nested record fields.
+Bounded selectors can pause while choosing these records, including through
+a PATH bank, or while selecting a later binding from an ordinary record array.
 A captured node retains its identity when a later selector, a routine, or the
 body shifts or deletes that node. A PATH assignment updates a captured header
 in place. `COPY_PATH` publishes a replacement header and keeps earlier aliases
 on the original record. A computed PATH from a pinned routine supplies a
-private header. When `USING` receives a bare whole-record formal, it keeps
+private header, including one selected by a bounded subscript into a returned
+PATH bank. When `USING` receives a bare whole-record formal, it keeps
 that formal's slot, including a vacant node slot. Each field access uses the
 record then in that slot. A nested `USING` can bind a record field from the
 current node and keep that field's storage when the outer slot moves to
