@@ -366,10 +366,11 @@ label once, left to right. The
 first matching arm begins only after the last label finishes. A `FOR` captures
 its counter before the initial-bound call, initializes that cell before the
 final-bound call, and reads the start from the same cell after that call
-returns. The captured counter can be an integral field in a known PATH header or
-node, including a cell within an array field. Bounded selectors into live
-PATHs and PATH banks can pause before the bounds run. Normal loop cleanup
-clears the originally selected cell.
+returns. Bounded selectors into fixed ordinary arrays, live PATHs, and PATH
+banks can pause before the bounds run. A counter can be a selected array
+element, a field reached through a multidimensional array, or a cell in a
+nested array field. Normal loop cleanup clears the originally selected cell,
+including when the bounds make the loop empty.
 In a checked child, `USING` evaluates selectors once, from left to right.
 Borrowed ordinary data records retain their selected storage. Computed
 records occupy private writable storage, including partially initialized
@@ -380,7 +381,10 @@ existing modules to include the selector capture modes.
 
 `USING` also binds known PATH headers, nodes, and nested record fields.
 Bounded selectors can pause while choosing these records, including through
-a PATH bank, or while selecting a later binding from an ordinary record array.
+a PATH bank. The same selection handles records reached through ordinary
+multidimensional arrays and array fields nested inside other records.
+Discovery can consider extra candidate cells when it loses the correlation
+between coordinates returned from separate pausing helpers.
 A captured node retains its identity when a later selector, a routine, or the
 body shifts or deletes that node. A PATH assignment updates a captured header
 in place. `COPY_PATH` publishes a replacement header and keeps earlier aliases

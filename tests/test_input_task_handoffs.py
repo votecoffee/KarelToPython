@@ -2354,6 +2354,71 @@ END CHILD"""
                 run('direct-node', 1, invalid=invalid)
 
 
+    def test_bounded_using_ordinary_array_selectors_keep_nested_record_binding(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE detail_t=STRUCTURE amount:INTEGER ENDSTRUCTURE
+     row_t=STRUCTURE detail:detail_t cells:ARRAY[2] OF detail_t ENDSTRUCTURE
+VAR grid:ARRAY[2,2] OF row_t rows:ARRAY[2] OF row_t
+    supplied,column,first,second,visits,observed,reached,unused:INTEGER
+ROUTINE pick(which:INTEGER):INTEGER VAR saved:INTEGER BEGIN
+  IF which=1 THEN saved=first ELSE saved=second ENDIF
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END pick
+BEGIN
+  {initialize}
+  first=(supplied AND 1)+1 second=(column AND 1)+1
+  visits=0 observed=0
+  USING {record} DO
+    first=99 second=99
+    amount=amount+10
+    PAUSE
+    observed=amount
+  ENDUSING
+  IF (visits=2) AND (observed>=31) AND (observed<=34) THEN WRITE(reached) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        cases = {
+            'matrix': ('grid[pick(1),pick(2)].detail', 'grid[{row},{col}].detail.amount'),
+            'nested': ('rows[pick(1)].cells[pick(2)]', 'rows[{row}].cells[{col}].amount'),
+        }
+        handoffs = '\n  '.join(["WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)"] * 3)
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                record, cell = cases[case]
+                indexes = ((1, 1), (1, 2), (2, 1), (2, 2))
+                initialize = ' '.join(
+                    f'{cell.format(row=row, col=col)}={amount}'
+                    for amount, (row, col) in enumerate(indexes, 21)
+                )
+                body = child.format(record=record, initialize=initialize)
+                report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)], variables=[
+                    dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                    dict(program='CHILD', path='COLUMN', type='INTEGER', value=1 - supplied),
+                    dict(program='CHILD', path='REACHED', type='INTEGER', value=75),
+                ])
+                self.assertEqual(result['status'], 'completed', result['error'])
+                self.assertEqual(result['text_output'], ' 75')
+                values = result['programs']['CHILD']['values']
+                self.assertEqual((values['FIRST'], values['SECOND'], values['VISITS']), (99, 99, 2))
+                selected = 1 + supplied
+                self.assertEqual(values['OBSERVED'], 31 + selected)
+                if case == 'matrix':
+                    observed = [item['DETAIL']['AMOUNT'] for row in values['GRID'] for item in row]
+                else:
+                    observed = [item['AMOUNT'] for row in values['ROWS'] for item in row['CELLS']]
+                expected = [21, 22, 23, 24]
+                expected[selected] += 10
+                self.assertEqual(observed, expected)
+                self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                            ('variable', 'CHILD', 'COLUMN', 'conditional'),
+                                            ('variable', 'CHILD', 'REACHED', 'conditional')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * 3)
+
     def test_using_path_header_follows_assignment_and_keeps_old_record_after_copy_path(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
@@ -2806,6 +2871,99 @@ END CHILD"""
             with self.subTest(invalid=invalid):
                 run('direct-node', 1, invalid=invalid)
 
+
+    def test_bounded_for_ordinary_array_counters_across_task_pauses(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE row_t=STRUCTURE amount:SHORT slots:ARRAY[2] OF INTEGER ENDSTRUCTURE
+VAR values:ARRAY[2] OF INTEGER grid:ARRAY[2,2] OF row_t rows:ARRAY[2] OF row_t
+    supplied,first,second,picks,starts,stops,total,reached,unused:INTEGER
+    alternate:BOOLEAN
+ROUTINE pick(which:INTEGER):INTEGER VAR saved:INTEGER BEGIN
+  IF which=1 THEN saved=first ELSE saved=second ENDIF
+  picks=picks+1
+  PAUSE
+  RETURN saved
+END pick
+ROUTINE initial_bound:INTEGER BEGIN
+  first=99 second=99 starts=starts+1
+  IF alternate THEN PAUSE RETURN {start} ENDIF
+  PAUSE
+  RETURN {start}
+END initial_bound
+ROUTINE final_bound:INTEGER BEGIN
+  stops=stops+1
+  PAUSE
+  RETURN {stop}
+END final_bound
+BEGIN
+  {initialize}
+  first=(supplied AND 1)+1 second=(supplied AND 1)+{offset}
+  picks=0 starts=0 stops=0 total=0
+  FOR {counter}=initial_bound() {direction} final_bound() DO
+    total=total+1
+    IF total=1 THEN PAUSE ENDIF
+  ENDFOR
+  IF (total={expected}) AND ({cleared}) THEN WRITE(reached) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        cases = {
+            'scalar': ('values[pick(2)]', ('values[1]', 'values[2]'), 1, 'TO', 1, 3, (0, 1)),
+            'matrix-field': ('grid[pick(1),pick(2)].amount',
+                             tuple(f'grid[{row},{col}].amount' for row, col in product((1, 2), repeat=2)),
+                             2, 'DOWNTO', 3, 1, (0, 3)),
+            'nested-array': ('rows[pick(1)].slots[pick(2)]',
+                             tuple(f'rows[{row}].slots[{col}]' for row, col in product((1, 2), repeat=2)),
+                             2, 'TO', 1, 3, (0, 3)),
+            'empty': ('values[pick(2)]', ('values[1]', 'values[2]'), 1, 'TO', 3, 1, (0, 1)),
+        }
+
+        def run(case, supplied, *, invalid=False):
+            counter, cells, picks, direction, start, stop, selected = cases[case]
+            count = 0 if case == 'empty' else 3
+            pauses = picks if invalid else picks + 2 + bool(count)
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            body = child.format(counter=counter, direction=direction, start=start, stop=stop, expected=count,
+                                offset=2 if invalid else 1,
+                                initialize=' '.join(f'{cell}={10 + index}' for index, cell in enumerate(cells)),
+                                cleared=' OR '.join(f'UNINIT({cell})' for cell in cells))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=bool(supplied)),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=74),
+            ])
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['PICKS'], picks)
+            if invalid:
+                self.assertIn('Array index 3 outside 1..2', result['error']['message'])
+                self.assertEqual((values['STARTS'], values['STOPS'], values['TOTAL']), (0, 0, 0))
+                return
+            self.assertEqual(result['text_output'], ' 74')
+            self.assertEqual((values['STARTS'], values['STOPS'], values['TOTAL']), (1, 1, count))
+            self.assertEqual((values['FIRST'], values['SECOND']), (99, 99))
+            if case == 'matrix-field':
+                observed = [item['AMOUNT'] for row in values['GRID'] for item in row]
+            elif case == 'nested-array':
+                observed = [item for row in values['ROWS'] for item in row['SLOTS']]
+            else:
+                observed = values['VALUES']
+            expected = list(range(10, 10 + len(cells)))
+            expected[selected[supplied]] = {'uninitialized': True}
+            self.assertEqual(observed, expected)
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'ALTERNATE', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case in ('scalar', 'nested-array'):
+            with self.subTest(case=case, invalid=True):
+                run(case, 1, invalid=True)
 
     def test_repeat_file_capture_keeps_selected_descriptor_across_close_reopen_and_seek(self):
         main="""PROGRAM MAIN
