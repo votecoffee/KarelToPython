@@ -10927,10 +10927,14 @@ class _Analyzer(TeachDiscovery):
         if isinstance(consumer, _TaskResultSelection):
             target = self.task_result_selection_consumer(consumer)
             path_operand = target.signature[len(target.values)] if isinstance(target, _TaskPathService) else None
-            data_target = (isinstance(target, (_TaskArrayLength, _TaskDataUninit))
-                           or path_operand == ('i', 'PATH_NODE')
-                           or isinstance(target, _TaskArguments) and target.detached_value_interface
-                           or self.resumable_scalar_result(target))
+            data_argument = isinstance(target, _TaskArguments) and (
+                target.detached_value_interface or (target.checked_reference_selection
+                    and target.call['passing'][len(target.actuals)] == 'value'
+                    and self.resumable_task_arguments(target))
+            )
+            record_assignment = isinstance(target, _TaskAssignment) and self.task_checked_record_assignment(target)
+            data_target = (isinstance(target, (_TaskArrayLength, _TaskDataUninit)) or path_operand == ('i', 'PATH_NODE')
+                           or data_argument or record_assignment or self.resumable_scalar_result(target))
             collection_target = (isinstance(target, (_TaskCollectionWrite, _TaskPathAssignment,
                                                      _TaskQueueAssignment, _TaskPathQuery, _TaskQueueUninit))
                                  or path_operand == ('i', 'PATH')
@@ -13329,7 +13333,14 @@ class _Analyzer(TeachDiscovery):
             self.start_task_arguments(blocks, call, consumer)
             return None
         if node['kind'] in ('field', 'index') and self.selects_routine_result(node):
-            blocks.append(_TaskResultSelection(node, consumer))
+            selection = _TaskResultSelection(node, consumer)
+            if (self.checked_child_segment and isinstance(consumer, _TaskArguments)
+                    and not consumer.checked_reference_selection and not consumer.detached_value_interface):
+                _, expected = self.plan['routines'][consumer.call['value']]['parameters'][len(consumer.actuals)]
+                if self.task_selects_detached_result_storage(node, expected):
+                    selection, arguments = self.stage_task_reference_selection(selection, consumer)
+                    blocks[-1] = arguments
+            blocks.append(selection)
             return None
         schema = scope.reference_schema(node, staged=True)
         if schema and schema[0] in TASK_DATA_AGGREGATES:
@@ -14411,7 +14422,7 @@ class _Analyzer(TeachDiscovery):
         value = _merged_value(values, spec)
         return self.checked_task_path_value(spec, value) if path_task_storage(spec) else value
 
-    def task_detached_result_reference(self, operand, expected):
+    def task_selects_detached_result_storage(self, operand, expected):
         # Routine ARRAY and PATH results own their selected storage.
         if operand['kind'] not in ('field', 'index') or not file_selector_result(expected):
             return False
@@ -14434,7 +14445,7 @@ class _Analyzer(TeachDiscovery):
         detached_references = frozenset(
             index for index, ((_, spec), passing, operand) in enumerate(
                 zip(routine['parameters'], call['passing'], call['args']))
-            if passing == 'reference' and self.task_detached_result_reference(operand, spec)
+            if passing == 'reference' and self.task_selects_detached_result_storage(operand, spec)
         )
         detached_value_interface = (
             (not scalar_interface or bool(detached_references)) and (result is None or file_selector_result(result))

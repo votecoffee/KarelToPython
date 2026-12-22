@@ -18923,6 +18923,142 @@ END CHILD"""
                 run(case, 1, invalid=invalid)
 
 
+    def test_returned_path_records_feed_assignments_and_mixed_value_calls(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE row_t=STRUCTURE amount:INTEGER probe:SHORT ENDSTRUCTURE
+     route_t=PATH NODEDATA=row_t PATHHEADER=row_t
+VAR source,destination:route_t bank:ARRAY[2] OF route_t seed,snapshot:row_t
+    supplied,bank_index,node_index,dest_index,visits,later_visits,answer,status,reached,unused:INTEGER
+    alternate:BOOLEAN
+ROUTINE make_route:route_t BEGIN
+  visits=visits+1
+  IF alternate THEN PAUSE RETURN source ENDIF
+  PAUSE
+  RETURN source
+END make_route
+ROUTINE make_bank:ARRAY OF route_t BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN bank
+END make_bank
+ROUTINE choose_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=bank_index bank_index=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END choose_bank
+ROUTINE choose_node:INTEGER VAR saved:INTEGER BEGIN
+  saved=node_index node_index=99
+  source[1].amount=91 source[1].probe=3 source[2].amount=92
+  bank[1].amount=97 bank[2,1].amount=98
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END choose_node
+ROUTINE later:INTEGER BEGIN
+  source[1].amount=81 bank[2,2].amount=82
+  later_visits=later_visits+1 visits=visits+1
+  PAUSE
+  RETURN 5
+END later
+ROUTINE choose_dest:INTEGER VAR saved:INTEGER extra:INTEGER BEGIN
+  saved=dest_index dest_index=99
+  extra=later()
+  destination[1].amount=75 destination[2].amount=76
+  RETURN saved
+END choose_dest
+ROUTINE ref_first(live,copy:row_t; delta,answer:INTEGER) BEGIN
+  live.amount=live.amount+delta
+  copy.amount=copy.amount+1
+  answer=live.amount*100+copy.amount
+  IF UNINIT(copy.probe) THEN answer=answer+10000 ENDIF
+END ref_first
+ROUTINE value_first(copy,live:row_t; delta,answer:INTEGER) BEGIN
+  ref_first(live,copy,delta,answer)
+END value_first
+BEGIN
+  APPEND_NODE(source,status) source[1].amount=11
+  seed.amount=12 seed.probe=3 APPEND_NODE(source,seed,status)
+  source.amount=7 source.probe=3
+  seed.amount=51 APPEND_NODE(destination,seed,status)
+  seed.amount=52 APPEND_NODE(destination,seed,status)
+  bank[1].amount=17 bank[1].probe=32767
+  bank[2].amount=18 bank[2].probe=3
+  seed.amount=31 APPEND_NODE(bank[1],seed,status)
+  seed.amount=32 APPEND_NODE(bank[1],seed,status)
+  seed.amount=41 APPEND_NODE(bank[2],seed,status)
+  seed.amount=42 APPEND_NODE(bank[2],seed,status)
+  bank_index=(supplied AND 1)+1
+  node_index=(supplied AND 1)+{offset}
+  dest_index=(supplied AND 1)+1
+  visits=0 later_visits=0 answer=99
+  {operation}
+  IF (visits<>{pauses}) OR ({bad_answer}) THEN WRITE(unused) ELSE WRITE(reached) ENDIF
+END CHILD"""
+        cases = {
+            'direct-assignment': (
+                'destination[choose_dest()]=make_route()[choose_node()]\n'
+                '  answer=destination[1].amount+destination[2].amount\n'
+                '  IF UNINIT(destination[1].probe) OR UNINIT(destination[2].probe) THEN answer=answer+100 ENDIF',
+                3, 1, (187, 87), (187, 88, 186, 87),
+            ),
+            'bank-assignment': (
+                'snapshot=make_bank()[choose_bank(),choose_node()]\n'
+                '  answer=snapshot.amount\n  IF UNINIT(snapshot.probe) THEN answer=answer+100 ENDIF',
+                3, 0, (117, 41), (117, 31, 18, 41),
+            ),
+            'ref-first': (
+                'ref_first(source[1],(make_route()[choose_node()]),later(),answer)',
+                3, 1, (18612, 8613), (18612, 8613),
+            ),
+            'value-first': (
+                'value_first((make_bank()[choose_bank(),choose_node()]),source[1],later(),answer)',
+                4, 1, (8632, 8643), (8632, 8633, 8642, 8643),
+            ),
+        }
+
+        def run(case, supplied, *, invalid=False):
+            operation, pauses, offset, expected, possible = cases[case]
+            source = child.format(operation=operation, offset=2 if invalid else offset, pauses=pauses,
+                                  bad_answer=' AND '.join(f'(answer<>{amount})' for amount in possible))
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses - int(invalid)))
+            variables = [dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                         dict(program='CHILD', path='REACHED', type='INTEGER', value=73)]
+            inputs = [('variable', 'CHILD', 'SUPPLIED', 'conditional'), ('variable', 'CHILD', 'REACHED', 'conditional')]
+            if case in ('direct-assignment', 'ref-first'):
+                variables.append(dict(program='CHILD', path='ALTERNATE', type='BOOLEAN', value=bool(supplied)))
+                inputs.append(('variable', 'CHILD', 'ALTERNATE', 'conditional'))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source)], variables=variables)
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(values['VISITS'], pauses - int(invalid))
+            self.assertEqual(values['LATER_VISITS'], int(not invalid and case != 'bank-assignment'))
+            if invalid:
+                self.assertIn('PATH node index out of range', result['error']['message'])
+                self.assertEqual(values['ANSWER'], 99)
+                return
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual(values['ANSWER'], expected[supplied])
+            if case == 'direct-assignment':
+                self.assertEqual([node['AMOUNT'] for node in values['DESTINATION']['nodes']],
+                                 ([11, 76], [75, 12])[supplied])
+            if case.endswith('first'):
+                self.assertEqual(values['SOURCE']['nodes'][0], {'AMOUNT': 86, 'PROBE': 3})
+            self.assert_inputs(report, inputs)
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case in ('direct-assignment', 'value-first'):
+            with self.subTest(case=case, invalid=True):
+                run(case, 1, invalid=True)
+
+
     def test_bounded_path_array_field_destinations_keep_the_selected_record(self):
         main = """PROGRAM MAIN VAR status:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,status)

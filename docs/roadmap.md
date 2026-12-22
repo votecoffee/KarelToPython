@@ -372,6 +372,8 @@ subscripts inside an ordinary ARRAY field also support scalar assignments,
 writable arguments, and `UNINIT` on the retained record.
 Detached PATH and PATH ARRAY results feed checked assignments, value
 arguments, selectors, shape queries, and bounded transfers across pauses.
+A bounded selection of a returned node or header also feeds whole-record
+assignments and value arguments in calls with live references.
 Queue reads cover existing entries in initialized queues and bank selections,
 preserving IDs and releasing the previous backing ARRAY. Discovery follows
 saved queue topology through edits and copies and retains the saved root

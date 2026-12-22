@@ -1225,10 +1225,12 @@ can select a cell from a detached PATH array with bounded subscripts,
 including inside a checked loop. A returned PATH can carry shaped records
 whose scalar fields are filled later by a FILE read.
 A routine's returned PATH can also supply a header or node selected by a
-bounded, pausing subscript. This works for scalar reads, `UNINIT`, and
-writable references to the returned record. Discovery retains the PATH
-snapshot before running the subscript, including when the PATH came from a
-forwarded array cell. Header index zero requires the checked header layout.
+bounded, pausing subscript. This works for scalar reads, `UNINIT`, writable
+references, and whole-record assignments. Discovery retains the PATH snapshot
+before running the subscript, including when the PATH came from a forwarded
+array cell. A record selected from that snapshot can also be passed by value
+alongside a live record reference while later arguments pause. Header index
+zero requires the checked header layout.
 `WRITE` can wait for a PATH, PATH array, or queue producer that pauses in
 different checked branches. It captures the returned value before evaluating
 range endpoints or formats. A PATH range keeps its forward or reverse order
