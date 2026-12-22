@@ -224,6 +224,12 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
     else:
         return None
 
+    return task_pause_wait_window(request, following, terminal_entry=terminal_entry, tick=tick,
+                                  binding_depth=binding_depth, allow_branch_waits=allow_branch_waits)
+
+
+def task_pause_wait_window(request, following, *, terminal_entry=False, tick, binding_depth=0, allow_branch_waits=False):
+    """Find a numbered pause wait through candidate preparation and nested blocks."""
     preparation, depths = [], []
     branch_window = None
     for step, depth in following:

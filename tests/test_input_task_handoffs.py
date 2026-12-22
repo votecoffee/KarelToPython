@@ -12285,6 +12285,64 @@ END CHILD
                 self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * wait_count
                                       + ['task-continuation'])
 
+    def test_structured_followup_waits_keep_selected_file_cursors(self):
+        main = """PROGRAM MAIN
+TYPE slot_t=STRUCTURE held_slot:INTEGER ENDSTRUCTURE
+VAR bank:ARRAY[2] OF FILE supplied,slot,next_slot,turn,published,seen,unused,s:INTEGER
+    holder:slot_t
+BEGIN
+  slot=(supplied AND 1)+1
+  OPEN FILE bank[1]('RB','first')
+  OPEN FILE bank[2]('RB','second')
+  SET_FILE_POS(bank[1],2,s)
+  SET_FILE_POS(bank[2],2,s)
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  SET_FILE_POS(bank[slot],1,s)
+  WAIT FOR PAUSE PROGRAM[BYTES_LEFT(EVAL(bank[slot]))-1]
+  {followups}
+  seen=published
+  IF seen<>21 THEN WRITE(unused) ENDIF
+  CLOSE FILE bank[1]
+  CLOSE FILE bank[2]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        wait = 'WAIT FOR PAUSE PROGRAM[BYTES_LEFT(EVAL(bank[next_slot]))-1]'
+        cases = (
+            ('if', f'IF slot=1 THEN next_slot=1 ELSE next_slot=2 ENDIF {wait}', 1),
+            ('select', f'SELECT slot OF CASE(1): next_slot=1 ELSE: next_slot=2 ENDSELECT {wait}', 1),
+            ('for', f'FOR turn=1 TO slot DO next_slot=turn ENDFOR {wait}', 1),
+            ('while', f'next_slot=0 WHILE next_slot<slot DO next_slot=next_slot+1 ENDWHILE {wait}', 1),
+            ('repeat', f'next_slot=0 REPEAT next_slot=next_slot+1 UNTIL next_slot=EVAL(slot) {wait}', 1),
+            ('nested-branch', f'IF slot>0 THEN next_slot=slot {wait} {wait} ENDIF', 2),
+            ('after-branch', f'IF slot>0 THEN next_slot=slot {wait} ENDIF {wait}', 2),
+            ('nested-loop', f'FOR turn=1 TO 1 DO next_slot=slot {wait} {wait} ENDFOR', 2),
+            ('using', f'holder.held_slot=slot USING holder DO next_slot=held_slot {wait} {wait} ENDUSING', 2),
+            ('different-sites', f'next_slot=slot IF slot=1 THEN {wait} ELSE {wait} ENDIF', 1),
+        )
+        for name, followups, wait_count in cases:
+            with self.subTest(name=name):
+                files = {'first': 'abcd', 'second': 'efgh'}
+                variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=1)]
+                report, result = self.prepare([('MAIN', main.format(followups=followups)), ('CHILD', child)],
+                                              files=files, variables=variables)
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual((values['NEXT_SLOT'], values['SEEN']), (2, 21))
+                if name == 'different-sites':
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                else:
+                    self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * (wait_count + 1)
+                                          + ['task-continuation'])
+
     def test_bounded_case_labels_prepare_common_pause_wait(self):
         child = """PROGRAM CHILD
 VAR entry,s:INTEGER
