@@ -3428,6 +3428,118 @@ END LIB
         self.assertEqual(result['text_output'],' 2')
         self.assertEqual(result['programs']['CHILD']['values']['ITEM']['entries'],[[1,99]])
 
+    def test_bounded_repeat_resource_captures_keep_live_files_and_private_collections(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+{declarations}
+VAR supplied,chosen,picks,marks,gates,total,reached,unused,status:INTEGER
+{imports}
+ROUTINE pick:INTEGER VAR saved:INTEGER BEGIN
+  saved=chosen picks=picks+1
+  PAUSE
+  RETURN saved
+END pick
+ROUTINE mark_capture:INTEGER BEGIN
+  marks=marks+1
+  PAUSE
+  RETURN 1
+END mark_capture
+ROUTINE gate:BOOLEAN BEGIN
+  chosen=99 gates=gates+1
+  {change_live}
+  PAUSE
+  RETURN TRUE
+END gate
+BEGIN
+  {initialize}
+  chosen=(supplied AND 1)+{offset} picks=0 marks=0 gates=0 total=0
+  REPEAT total=total+1 UNTIL gate() AND (total>=2) AND ({query}) AND (EVAL(mark_capture())=1)
+  {finish}
+  IF (total=2) AND (picks=1) AND (marks=1) AND (gates=2) THEN WRITE(reached) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        library = """PROGRAM LIB
+TYPE bank_t=ARRAY[2,2] OF QUEUE_TYPE
+ROUTINE make(data:bank_t):bank_t BEGIN
+  PAUSE
+  RETURN data
+END make
+BEGIN
+END LIB"""
+        files = {f'{phase}{index}': 'abcd' for phase in ('old', 'new') for index in (1, 2)}
+        queue_init = 'INIT_QUEUE(queues[1,1]) INIT_QUEUE(queues[2,1])'
+        queue_edit = 'INIT_QUEUE(queues[1,2]) INIT_QUEUE(queues[2,2])'
+        cases = {
+            'file-row': dict(
+                declarations='VAR streams:ARRAY[2,2] OF FILE',
+                initialize="OPEN FILE streams[1,2]('UD','old1') OPEN FILE streams[2,2]('UD','old2')",
+                change_live="""CLOSE FILE streams[1,2]
+  CLOSE FILE streams[2,2]
+  OPEN FILE streams[1,2]('UD','new1')
+  OPEN FILE streams[2,2]('UD','new2')
+  SET_FILE_POS(streams[1,2],2,status)
+  SET_FILE_POS(streams[2,2],2,status)""",
+                query='GET_FILE_POS(EVAL(streams[pick()])[2])=2',
+                finish='CLOSE FILE streams[1,2] CLOSE FILE streams[2,2]', imports='',
+            ),
+            'path': dict(
+                declarations="""TYPE node_t=STRUCTURE mark:INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=node_t
+VAR routes:ARRAY[2] OF route_t""",
+                initialize='APPEND_NODE(routes[1],status) APPEND_NODE(routes[2],status)',
+                change_live='APPEND_NODE(routes[1],status) APPEND_NODE(routes[2],status)',
+                query='PATH_LEN(EVAL(routes[pick()]))=1', finish='', imports='',
+            ),
+            'queue-row': dict(
+                declarations='VAR queues:ARRAY[2,2] OF QUEUE_TYPE',
+                initialize=queue_init, change_live=queue_edit,
+                query='UNINIT(EVAL(queues[pick()])[2])', finish='', imports='',
+            ),
+            'returned-queue-row': dict(
+                declarations='TYPE bank_t=ARRAY[2,2] OF QUEUE_TYPE VAR queues:bank_t',
+                initialize=queue_init, change_live=queue_edit,
+                query='UNINIT(EVAL(make(queues)[pick()])[2])', finish='',
+                imports='ROUTINE make(data:bank_t):bank_t FROM LIB',
+            ),
+        }
+
+        def run(case, *, invalid=False):
+            detached = case == 'returned-queue-row'
+            pauses = int(detached) + (1 if invalid else 4)
+            handoffs = '\n  '.join(["WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)"] * pauses)
+            body = child.format(offset=2 if invalid else 1, **cases[case])
+            sources = [('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)]
+            if detached:
+                sources.append(('LIB', library))
+            report, result = self.prepare(sources, variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=1),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=83),
+            ], files=files if case == 'file-row' else None)
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            if invalid:
+                self.assertIn('Array index 3 outside 1..2', result['error']['message'])
+                self.assertEqual((values['TOTAL'], values['PICKS'], values['MARKS'], values['GATES']), (1, 1, 0, 0))
+                return
+            self.assertEqual(result['text_output'], ' 83')
+            self.assertEqual((values['TOTAL'], values['PICKS'], values['MARKS'], values['GATES']), (2, 1, 1, 2))
+            if case == 'path':
+                self.assertEqual([len(route['nodes']) for route in values['ROUTES']], [3, 3])
+            elif case.endswith('queue-row'):
+                self.assertTrue(all(row[1]['initialized'] for row in values['QUEUES']))
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case in cases:
+            with self.subTest(case=case):
+                run(case)
+        for case in ('file-row', 'returned-queue-row'):
+            with self.subTest(case=case, invalid=True):
+                run(case, invalid=True)
+
     def test_repeat_keeps_record_capture_across_live_test_pauses_and_iterations(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

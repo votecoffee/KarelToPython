@@ -291,7 +291,9 @@ returned from separate pauses when intervening writes leave those relationships 
 Bounded array reads and `UNINIT` can feed live loop tests. `REPEAT` can also
 capture ordinary records and array rows through pausing selectors or
 pinned routine results. Later captures and live tests see the private
-snapshots, including missing fields.
+snapshots, including missing fields. Bounded resource-array selectors can
+also pause while capturing live FILE descriptors or private PATH and queue
+contents.
 Procedure calls, scalar expressions, and ordinary aggregate
 arguments can retain nested frames across pauses, including calls to pinned
 linked modules. Ordinary aggregate results can feed another call, console

@@ -3,7 +3,7 @@
 <img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current source build is **26.1222.160211**.
+offline inspection and execution. The current source build is **26.1222.160822**.
 
 [Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
 
@@ -120,9 +120,10 @@ the record, and a forwarded whole-record formal keeps its slot. Saved runs
 can discover and edit multidimensional ARRAY cells, rows, and planes inside
 PATH headers and nodes. Scalar reads, assignments, and `UNINIT` follow bounded
 subscripts in ordinary arrays across pauses. Pythonic `EVAL` snapshots PATH and
-queue contents in `WAIT FOR` and `REPEAT UNTIL`. It also captures live FILE
-descriptors, banks, and selected rows. Linked discovery follows these `REPEAT` captures across pauses and
-iterations when it can track the FILE state in memory.
+queue contents in `WAIT FOR` and `REPEAT UNTIL`. In linked `REPEAT` loops,
+bounded selectors into FILE, PATH, and queue arrays can pause before capture.
+FILE captures keep a live descriptor address. PATH and queue captures
+keep private snapshots.
 Linked discovery follows edits and copies of queues initialized in the
 source or restored from the saved context of a pinned program. An editable
 INTEGER payload can flow through append, insert, modify, copy, and retrieval

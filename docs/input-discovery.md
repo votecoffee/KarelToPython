@@ -431,8 +431,11 @@ and node selections use the captured records even when the live PATH changes
 while a later operand pauses. Queue snapshots retain initialization state,
 entry IDs, and sequence numbers. Queue ARRAY shape and cell initialization
 queries use the capture, and a pinned value call can bind a new backing ARRAY
-to its own copy. FILE captures retain the selected descriptor, bank, or row,
-and discovery follows open, close, and cursor changes for checked memory FILEs.
+to its own copy. A bounded selector can pause while choosing a PATH or
+queue cell, or a row from a queue bank, including a returned bank. FILE
+captures retain the selected descriptor, bank, or row even when a bounded
+subscript pauses. Later FILE queries follow open, close, and cursor changes
+at that captured address for checked memory FILEs.
 FILE `UNINIT`, `GET_FILE_POS`, `IO_STATUS`, `BYTES_LEFT`, and ARRAY shape
 queries can use those captures. A fresh loop activation takes fresh samples.
 Re-translate earlier modules to add the capture schemas. Calls can nest within the

@@ -10968,10 +10968,10 @@ class _Analyzer(TeachDiscovery):
             )
             data_assignment = isinstance(target, _TaskAssignment) and self.task_checked_data_assignment(target)
             data_write = isinstance(target, _TaskWrite) and target.capturing_ordinary_aggregate
-            data_capture = isinstance(target, _TaskRepeatCapture) and self.resumable_task_repeat_capture(target)
+            repeat_capture = isinstance(target, _TaskRepeatCapture) and self.resumable_task_repeat_capture(target)
             data_target = (isinstance(target, (_TaskArrayLength, _TaskDataUninit, TaskUsingFrame))
                            or path_operand == ('i', 'PATH_NODE') or data_argument or data_assignment
-                           or data_write or data_capture or self.resumable_scalar_result(target))
+                           or data_write or repeat_capture or self.resumable_scalar_result(target))
             collection_target = (isinstance(target, (_TaskCollectionWrite, _TaskPathAssignment,
                                                      _TaskQueueAssignment, _TaskPathQuery, _TaskQueueUninit))
                                  or path_operand == ('i', 'PATH')
@@ -11012,7 +11012,8 @@ class _Analyzer(TeachDiscovery):
                 return (consumer.reading and whole_storage and location.spec[0] == 'ARRAY'
                         and (task_data_storage(location.spec) or task_resource_storage(location.spec))
                         and self.resumable_task_operand(target))
-            if self.task_bounded_path_field_operand(consumer) or self.task_bounded_array_operand(consumer):
+            if (self.task_bounded_path_field_operand(consumer) or self.task_bounded_array_operand(consumer)
+                    or self.task_bounded_repeat_resource_operand(consumer)):
                 return True
             if self.task_bounded_path_record_operand(consumer):
                 return not isinstance(target, _TaskArguments) or self.resumable_task_arguments(target)
@@ -11128,17 +11129,39 @@ class _Analyzer(TeachDiscovery):
             return False
         term = capture.terms[index]
         kind = term.get('capture_type')
-        eligible = SCALARS if scalar or capture.check_scalar else TASK_ROUTINE_VALUES
-        if kind not in eligible or term.get('capture_collection') or term.get('capture_file'):
+        scalar_only = scalar or capture.check_scalar
+        collection = term.get('capture_collection')
+        if term.get('capture_file'):
+            if scalar_only or (result_spec and not file_task_storage(result_spec)):
+                return False
+        elif kind == 'PATH':
+            if scalar_only or (result_spec and result_spec[0] != 'PATH'):
+                return False
+        elif collection:
+            storage = queue_task_storage if queue_task_storage(collection) else path_task_storage
+            if scalar_only or (result_spec and not storage(result_spec)):
+                return False
+        else:
+            eligible = SCALARS if scalar_only else TASK_ROUTINE_VALUES
+            if kind not in eligible:
+                return False
+            if result_spec and (not task_data_storage(result_spec)
+                                or (result_spec[0] != kind and not (result_spec[0] in SCALARS and kind in SCALARS))):
+                return False
+        return all(self.resumable_task_repeat_sample(sample) for sample in capture.samples)
+
+    def resumable_task_repeat_sample(self, sample):
+        if isinstance(sample, _Location):
+            # FILE captures keep a live descriptor address across the handoff.
+            return (sample.kind in ('local', 'variable', 'predefined-file')
+                    and not sample.named_data and file_task_storage(sample.spec))
+        if isinstance(sample, _TaskQueueValue):
+            return queue_task_storage(sample.spec)
+        if not isinstance(sample, _Value):
             return False
-        if result_spec and (not task_data_storage(result_spec)
-                            or (result_spec[0] != kind and not (result_spec[0] in SCALARS and kind in SCALARS))):
-            return False
-        # Prior ordinary snapshots stay private on every branch, including missing fields.
-        return all(isinstance(sample, _Value) and (
-            sample.facts is not None and task_data_storage(sample.spec)
-            or sample.complete and not sample.uninitialized and (not sample.spec or sample.spec[0] in SCALARS)
-        ) for sample in capture.samples)
+        return (path_task_storage(sample.spec) and self.has_path_snapshot(sample)
+                or sample.facts is not None and task_data_storage(sample.spec)
+                or sample.complete and not sample.uninitialized and (not sample.spec or sample.spec[0] in SCALARS))
 
     def resumable_task_arguments(self, arguments):
         detached = arguments.detached_value_interface
@@ -13603,13 +13626,14 @@ class _Analyzer(TeachDiscovery):
                 selection = replace(selection, path_generation=generation)
                 blocks[-1] = selection
             path_field_operand = self.checked_child_segment and self.task_bounded_path_field_operand(selection)
+            repeat_resource_operand = self.checked_child_segment and self.task_bounded_repeat_resource_operand(selection)
             bounded_operand = self.checked_child_segment and (
-                path_field_operand or self.task_bounded_reference_operand(selection)
+                path_field_operand or repeat_resource_operand or self.task_bounded_reference_operand(selection)
             )
             frame_count = selection.bounded_frame_count
             first_frame = len(blocks) - frame_count
             split_selection = (bounded_operand and rules is not None and first_frame >= stop_depth
-                               and (not tail or path_field_operand
+                               and (not tail or path_field_operand or repeat_resource_operand
                                     or location.spec[0] == 'ARRAY' and task_data_storage(location.spec)))
             if (split_selection and any(value.constant is UNKNOWN for value in selection.indices)
                     and self.resumable_task_path(blocks[:first_frame])):
@@ -13843,6 +13867,22 @@ class _Analyzer(TeachDiscovery):
         return (isinstance(consumer, _TaskArguments) and consumer.scalar_interface
                 and self.resumable_task_arguments(consumer))
 
+    def task_bounded_repeat_resource_operand(self, selection):
+        if selection.reading or not selection.selectors:
+            return False
+        node = selection.selectors[0]
+        if node['kind'] != 'index':
+            return False
+        consumer, location = selection.consumer, selection.location
+        collection = isinstance(consumer, _TaskCollectionValue)
+        capture = consumer.consumer if collection else consumer
+        if not isinstance(capture, _TaskRepeatCapture):
+            return False
+        resource = self.task_collection_bank_storage if collection else file_task_storage
+        return (resource(location.spec)
+                and self.array_selection_shape(location, len(node['args']) - 1, allow_aggregate=True) is not None
+                and self.resumable_task_repeat_capture(capture))
+
     def task_bounded_reference_operand(self, selection):
         consumer = selection.consumer
         if isinstance(consumer, (_TaskPathQuery, _TaskQueueUninit, _TaskArrayLength)):
@@ -13947,11 +13987,11 @@ class _Analyzer(TeachDiscovery):
     def stage_task_reference_selection(selection, pending):
         if pending is None:
             return selection, None
+        if isinstance(selection.consumer, _TaskCollectionValue):
+            # Keep the copy while advancing the pending argument or capture.
+            captured = replace(selection.consumer, consumer=pending)
+            return replace(selection, consumer=captured), pending
         if isinstance(pending, _TaskArguments):
-            if isinstance(selection.consumer, _TaskCollectionValue):
-                # The caller owns the argument frame. The selection still makes a private copy.
-                captured = replace(selection.consumer, consumer=pending)
-                return replace(selection, consumer=captured), pending
             pending = replace(pending, checked_reference_selection=True)
         return replace(selection, consumer=pending), pending
 
