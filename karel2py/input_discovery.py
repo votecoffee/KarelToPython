@@ -578,6 +578,13 @@ class _TaskWrite:
     rendered_length: int = 0
     file_pieces: tuple[str | bytes | UnknownFileBytes, ...] = ()
 
+    @property
+    def capturing_ordinary_aggregate(self):
+        if self.aggregate is not None or self.index >= len(self.items):
+            return False
+        capture = self.items[self.index].capture
+        return capture.collection is None and capture.data_type in TASK_DATA_AGGREGATES
+
 
 @dataclass(frozen=True)
 class _TaskQueue:
@@ -10921,6 +10928,9 @@ class _Analyzer(TeachDiscovery):
             return not needs_value_operand
         if isinstance(consumer, _TaskAssignment):
             return bool(task_data_storage(result_spec) and self.task_checked_data_assignment(consumer))
+        if isinstance(consumer, _TaskWrite) and result_kind in TASK_DATA_AGGREGATES:
+            return (consumer.capturing_ordinary_aggregate and task_data_storage(result_spec)
+                    and consumer.items[consumer.index].capture.data_type == result_kind)
         if isinstance(consumer, dict) and consumer['kind'] == 'return' and result_kind in TASK_DATA_AGGREGATES:
             return task_data_storage(result_spec)
         if isinstance(consumer, TaskUsingFrame):
@@ -10951,9 +10961,10 @@ class _Analyzer(TeachDiscovery):
                     and self.resumable_task_arguments(target))
             )
             data_assignment = isinstance(target, _TaskAssignment) and self.task_checked_data_assignment(target)
+            data_write = isinstance(target, _TaskWrite) and target.capturing_ordinary_aggregate
             data_target = (isinstance(target, (_TaskArrayLength, _TaskDataUninit, TaskUsingFrame))
                            or path_operand == ('i', 'PATH_NODE') or data_argument or data_assignment
-                           or self.resumable_scalar_result(target))
+                           or data_write or self.resumable_scalar_result(target))
             collection_target = (isinstance(target, (_TaskCollectionWrite, _TaskPathAssignment,
                                                      _TaskQueueAssignment, _TaskPathQuery, _TaskQueueUninit))
                                  or path_operand == ('i', 'PATH')
@@ -13732,15 +13743,16 @@ class _Analyzer(TeachDiscovery):
         argument = isinstance(consumer, _TaskArguments) and consumer.ordinary_data_interface
         assignment = isinstance(consumer, _TaskAssignment) and self.task_checked_data_assignment(consumer)
         returning = selection.reading and isinstance(consumer, dict) and consumer['kind'] == 'return'
+        writing = selection.reading and isinstance(consumer, _TaskWrite) and consumer.capturing_ordinary_aggregate
         allow_aggregate = (using or bool(tail) or isinstance(consumer, _TaskDataUninit)
-                           or assignment or returning or (argument and not consumer.scalar_interface))
+                           or assignment or returning or writing or (argument and not consumer.scalar_interface))
         rank = len(index['args']) - 1
         if self.array_selection_shape(location, rank, allow_aggregate=allow_aggregate) is None:
             return False
         if argument:
             return task_data_storage(location.spec) and self.resumable_task_arguments(consumer)
-        if assignment or returning:
-            # The copy is captured before any destination subscripts run.
+        if assignment or returning or writing:
+            # Capture the data before any destination subscripts or formats run.
             value = selection.assignment
             return task_data_storage(location.spec) and (
                 selection.reading or isinstance(value, _Value) and value.facts is not None

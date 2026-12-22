@@ -293,8 +293,10 @@ linked modules. Ordinary aggregate results can feed another call, console
 `WRITE`, an assignment, or a field or array selection. Checked data conversions
 follow the declared argument, return, or concrete ARRAY receiver schema.
 Ordinary ARRAY subscripts, pure scalar built-ins, `ARRAY_LEN`, and console
-`WRITE` keep evaluated operands across a pause. Console output includes
-bounded PATH transfers and source-initialized queue entries. PATH and queue
+`WRITE` keep evaluated operands across a pause. Bounded ordinary record and
+row selectors can supply console, text-file, and binary-file output. A
+selected aggregate is captured before any later format pauses. Console output
+includes bounded PATH transfers and source-initialized queue entries. PATH and queue
 ARRAY selectors and PATH bounds can pause before the output captures its
 records or entries. Queue calls retain evaluated operands through pauses and
 track edits, removals, and copies, including entry IDs and partial output writes.

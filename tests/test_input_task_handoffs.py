@@ -5195,6 +5195,130 @@ END CHILD
         self.assertEqual(result['status'],'completed')
         self.assertEqual(result['text_output'],'  7  9| 1.0 2.0 3.0')
 
+    def test_bounded_ordinary_write_captures_aggregate_before_pausing_formats(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        types = "TYPE row_t=STRUCTURE first:INTEGER rest:ARRAY[1] OF INTEGER ENDSTRUCTURE"
+        child = """PROGRAM CHILD
+{types}
+VAR source:{storage}
+    supplied,selected,width_hits,base_hits,reached,unused:INTEGER
+{imports}
+ROUTINE pick:INTEGER VAR saved:INTEGER BEGIN
+  saved=selected
+  PAUSE
+  {first}=10 {second}=11
+  RETURN saved
+END pick
+ROUTINE field_width:INTEGER BEGIN
+  width_hits=width_hits+1 selected=99
+  {first}=88 {second}=99
+  PAUSE
+  RETURN {width}
+END field_width
+ROUTINE field_base:INTEGER BEGIN
+  base_hits=base_hits+1
+  {first_rest}=77 {second_rest}=78
+  PAUSE
+  RETURN 16
+END field_base
+BEGIN
+  {first}=1 {first_rest}=15 {second}=2 {second_rest}=16
+  {missing}
+  selected=(supplied AND 1)+{offset} width_hits=0 base_hits=0
+  {operation}
+  {close}
+  IF (width_hits=1) AND (base_hits={base_count}) THEN WRITE(reached) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        library = """PROGRAM LIB
+{types}
+ROUTINE capture(data:ARRAY[2] OF row_t; selected:INTEGER):row_t
+VAR saved:INTEGER
+BEGIN
+  saved=selected
+  PAUSE
+  data[1].first=10 data[2].first=11
+  RETURN data[saved]
+END capture
+ROUTINE make(data:ARRAY[2] OF row_t):ARRAY OF row_t BEGIN
+  PAUSE
+  RETURN data
+END make
+BEGIN
+END LIB"""
+        cases = {
+            'console-row': ('source[pick()]', 'ARRAY[2,2] OF INTEGER', None, False),
+            'console-result': ('capture(source,selected)', 'ARRAY[2] OF row_t', None, False),
+            'file-detached': ('make(source)[pick()]', 'ARRAY[2] OF row_t', 'WO', True),
+            'file-binary': ('source[pick()]', 'ARRAY[2] OF row_t', 'WB', False),
+        }
+
+        def run(case, supplied, *, invalid=None):
+            operand, storage, mode, detached = cases[case]
+            if case == 'console-row':
+                first, second, first_rest, second_rest = ('source[1,1]', 'source[2,1]', 'source[1,2]', 'source[2,2]')
+            else:
+                first, second, first_rest, second_rest = (
+                    'source[1].first', 'source[2].first', 'source[1].rest[1]', 'source[2].rest[1]',
+                )
+            if mode == 'WB':
+                operation = f'WRITE OUTPUT({operand}::field_width())'
+                width, base_count = 2, 0
+            else:
+                stream = ' OUTPUT' if mode else ''
+                operation = f"WRITE{stream}('V=',{operand}::field_width()::field_base(),CR)"
+                width, base_count = 4, 1
+            imports = ''
+            if case == 'console-result':
+                imports = 'ROUTINE capture(data:ARRAY[2] OF row_t; selected:INTEGER):row_t FROM LIB'
+            elif detached:
+                imports = 'ROUTINE make(data:ARRAY[2] OF row_t):ARRAY OF row_t FROM LIB'
+            missing = f'FOR {second_rest}=2 TO 1 DO ENDFOR' if invalid == 'missing' else ''
+            pauses = 1 + int(detached)
+            if not invalid:
+                pauses += 1 + base_count
+            handoffs = '\n  '.join(["WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)"] * pauses)
+            body = child.format(types=types, storage=storage, imports=imports, first=first, second=second,
+                                first_rest=first_rest, second_rest=second_rest, missing=missing, width=width,
+                                offset=2 if invalid == 'index' else 1, operation=operation, base_count=base_count,
+                                close='CLOSE FILE OUTPUT' if mode else '')
+            sources = [('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)]
+            if imports:
+                sources.append(('LIB', library.format(types=types)))
+            report, result = self.prepare(sources, variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=80),
+            ], predefined_files={'OUTPUT': {'name': 'out', 'mode': mode}} if mode else None,
+                files={} if mode else None)
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            if invalid:
+                self.assertIn('Array index 3' if invalid == 'index' else 'uninitialized', result['error']['message'])
+                self.assertEqual((values['WIDTH_HITS'], values['BASE_HITS']), (0, 0))
+                self.assertEqual(result['text_output'], '')
+                return
+            self.assertEqual((values['SELECTED'], values['WIDTH_HITS'], values['BASE_HITS']), (99, 1, base_count))
+            prefix = 1 if detached else 10
+            rendered = f'V= {prefix + supplied:03X} {15 + supplied:03X}\n'
+            if mode:
+                self.assertEqual(result['text_output'], ' 80')
+                expected = (bytes((10 + supplied, 0, 15 + supplied, 0)) if mode == 'WB' else rendered.encode('ascii'))
+                self.assertEqual(bytes.fromhex(result['context']['files']['out']['hex']), expected)
+            else:
+                self.assertEqual(result['text_output'], rendered + ' 80')
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case, invalid in (('console-row', 'missing'), ('console-result', 'missing'), ('file-detached', 'index')):
+            with self.subTest(case=case, invalid=invalid):
+                run(case, 1, invalid=invalid)
+
     def test_missing_aggregate_field_prevents_a_pause_in_the_format(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

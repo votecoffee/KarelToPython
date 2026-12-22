@@ -3,7 +3,7 @@
 <img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current source build is **26.1222.154009**.
+offline inspection and execution. The current source build is **26.1222.154719**.
 
 [Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
 
@@ -107,8 +107,9 @@ child pause handoffs in entry programs and synchronous routines. Known
 branches, bounded loops, and routine calls can pause and resume across a
 pinned task wait. Discovery keeps scalar and ordinary aggregate routine
 arguments across pauses, including private copies and references. Ordinary
-aggregate results can feed another call, console `WRITE`, an assignment, or a
-field or array selection. Discovery follows checked data schema conversions
+aggregate results can feed another call, `WRITE`, an assignment, or a field
+or array selection. Console and memory-file output keep the selected data
+while a format expression pauses. Discovery follows checked data schema conversions
 across those calls and assignments. It preserves evaluation order in built-in
 arguments, `ARRAY_LEN` selectors, and loop bounds and tests. `FOR` retains
 selected counters in ordinary arrays and PATH fields across pauses. `USING`

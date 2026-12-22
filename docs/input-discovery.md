@@ -331,10 +331,13 @@ fields, discovery can also retain bounded numeric fields, compatible STRING
 fields, and known missing leaves if every checked conversion can succeed.
 Numeric guards use the resulting bounds to settle a branch or keep both paths.
 A conversion whose bounds admit an overflow stays unresolved. Re-translate
-older modules to add the conversion metadata. Console `WRITE` retains each scalar value while width, base, precision,
-or alignment expressions run. For ordinary arrays, data records, and joint
-positions, discovery captures known scalar leaves after any supported
-subscripts finish and before evaluating formats. This also covers checked
+older modules to add the conversion metadata. Console `WRITE` retains each
+scalar value while width, base, precision, or alignment expressions run.
+For ordinary arrays, data records, and joint positions, discovery captures
+known scalar leaves after any supported subscripts finish and before evaluating
+formats. Bounded selectors can pause while choosing live or returned data for
+console or memory-file output. A selected item with an invalid index or a
+missing field fails before that item's formats run. This also covers checked
 values from pure constructors such as `VEC`. Items format left to right. The
 expanded piece count and combined length are checked after the last item.
 Console `WRITE` also captures known PATH and queue contents before formats
