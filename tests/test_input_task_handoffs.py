@@ -11702,6 +11702,119 @@ END CHILD
                 actual = result['programs']['MAIN']['values']
                 self.assertEqual((actual['WANTED'], actual['BEFORE'], actual['AFTER']), (2, 21, 42))
 
+    def test_repeat_private_data_snapshots_prepare_numbered_pause_wait(self):
+        main = """PROGRAM MAIN
+TYPE row_t=STRUCTURE limit:INTEGER spare:INTEGER ENDSTRUCTURE
+VAR source:{schema}
+    supplied,slot,axis,turns,wanted,published,seen,unused,s:INTEGER
+BEGIN
+  slot=(supplied AND 1)+{offset}
+  axis=2-(supplied AND 1)
+  {seed}
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  turns=0
+  REPEAT
+    turns=turns+1
+    IF turns=2 THEN
+      slot=99
+      {overwrite}
+    ENDIF
+  UNTIL (turns>=2) AND ({condition})
+  wanted=turns
+  WAIT FOR PAUSE PROGRAM[wanted]
+  seen=published
+  IF seen<>21 THEN WRITE(unused) ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        seed_records = """source[1].limit=1 source[2].limit=2
+  FOR source[1].spare=2 TO 1 DO ENDFOR
+  FOR source[2].spare=2 TO 1 DO ENDFOR"""
+        cases = (
+            ('record', 'ARRAY[2] OF row_t', seed_records,
+             'source[1].limit=99 source[2].limit=99',
+             '(EVAL(source[slot]).limit<=turns) OR (EVAL(source[slot]).spare=0)'),
+            ('row', 'ARRAY[2,2] OF INTEGER',
+             'source[1,1]=1 source[1,2]=2 source[2,1]=2 source[2,2]=1',
+             'source[1,2]=99 source[2,1]=99',
+             '(EVAL(source[slot])[axis]<=turns) OR (EVAL(source[slot])[99]=0)'),
+            ('nested', 'ARRAY[2] OF row_t', seed_records,
+             'source[1].limit=99 source[2].limit=99',
+             'EVAL(EVAL(source)[slot]).limit<=turns'),
+        )
+        for name, schema, seed, overwrite, condition in cases:
+            for supplied, offset in ((0, 1), (1, 1), (1, 2)):
+                with self.subTest(name=name, supplied=supplied, offset=offset):
+                    source = main.format(schema=schema, seed=seed, overwrite=overwrite,
+                                         offset=offset, condition=condition)
+                    variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=supplied)]
+                    report, result = self.prepare([('MAIN', source), ('CHILD', child)], variables=variables)
+                    actual = result['programs']['MAIN']['values']
+                    if offset == 2:
+                        self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                        self.assertEqual(result['status'], 'failed')
+                        self.assertEqual(actual['TURNS'], 1)
+                        continue
+                    self.assertEqual(result['status'], 'completed', result['error'])
+                    self.assertEqual((actual['TURNS'], actual['WANTED'], actual['SEEN']), (2, 2, 21))
+                    self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-continuation'])
+
+    def test_numbered_pause_wait_reads_private_data_snapshots(self):
+        main = """PROGRAM MAIN
+TYPE row_t=STRUCTURE number:INTEGER spare:INTEGER ENDSTRUCTURE
+VAR records:ARRAY[2] OF row_t grid:ARRAY[2,2] OF INTEGER
+    supplied,slot,axis,published,seen,unused,s:INTEGER
+BEGIN
+  slot=(supplied AND 1)+1
+  axis=3-slot
+  records[1].number=2 records[1].spare=0
+  records[2].number=2 records[2].spare=0
+  grid[1,1]=2 grid[1,2]=2 grid[2,1]=2 grid[2,2]=2
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  WAIT FOR PAUSE PROGRAM[{selector}]
+  WAIT FOR PAUSE PROGRAM[{selector}]
+  seen=published
+  IF seen<>21 THEN WRITE(unused) ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER
+BEGIN
+  {shared_write}
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        cases = (
+            ('record', 'EVAL(records[slot]).number', ''),
+            ('nested-row', 'EVAL(EVAL(grid)[slot])[axis]', ''),
+            ('shared-member', 'EVAL(records[slot]).number', "SET_VAR(entry,'MAIN','records[1].spare',17,s)"),
+        )
+        for name, selector, shared_write in cases:
+            with self.subTest(name=name):
+                source = main.format(selector=selector)
+                target = child.format(shared_write=shared_write)
+                variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=0)]
+                report, result = self.prepare([('MAIN', source), ('CHILD', target)], variables=variables)
+                self.assertEqual(result['status'], 'completed', result['error'])
+                actual = result['programs']['MAIN']['values']
+                self.assertEqual(actual['SEEN'], 21)
+                if shared_write:
+                    self.assertEqual(actual['RECORDS'][0]['SPARE'], 17)
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                else:
+                    self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                    self.assert_task_gaps(report, ['task-scheduling', 'task-wait', 'task-wait', 'task-continuation'])
+
     def test_bounded_case_labels_prepare_common_pause_wait(self):
         child = """PROGRAM CHILD
 VAR entry,s:INTEGER

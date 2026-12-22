@@ -193,8 +193,8 @@ def build(program, emitter):
                         row['write_collection'] = encode(capture.collection, depth + 1)
                     if capture.path_selected is not None:
                         row['write_path_selected'] = capture.path_selected
-                if value.kind == 'repeat_eval' and id(value) in emitter.repeat_capture_types:
-                    capture_type, collection, file_reference = emitter.repeat_capture_types[id(value)]
+                if value.kind in ('repeat_eval', 'wait_eval') and id(value) in emitter.condition_capture_types:
+                    capture_type, collection, file_reference = emitter.condition_capture_types[id(value)]
                     row['capture_type'] = capture_type
                     if collection is not None:
                         row['capture_collection'] = encode(collection, depth + 1)

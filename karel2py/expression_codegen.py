@@ -99,8 +99,7 @@ class ExpressionLowering:
             capture = code
         else:
             capture = f'_rt.assignment_value({code}, {line})'
-        if term.kind == 'repeat_eval':
-            self.repeat_capture_types[id(term)] = spec[0], spec if helper else None, spec if file_reference else None
+        self.condition_capture_types[id(term)] = spec[0], spec if helper else None, spec if file_reference else None
         temporary = self.fresh()
         self.line(f'{temporary} = {capture}', term.token)
         self.bind_condition_temporary(term, temporary, spec, originals)

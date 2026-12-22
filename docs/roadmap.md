@@ -408,6 +408,8 @@ Detached queue and queue-bank results feed assignments, value arguments,
 selectors, shape queries, and bounded output across pauses.
 Scalar, ordinary aggregate, PATH, and queue `REPEAT UNTIL` captures run
 once before the live test and carry their values across pauses and iterations.
+Caller preparation and numbered pause waits share one evaluator for bounded
+private record and array snapshots, including selections from earlier captures.
 PATH and queue ARRAY captures retain their shape and cell contents.
 FILE descriptors and selected FILE ARRAY rows retain their identities across
 pauses. Discovery tracks their live memory FILE state when it can verify the

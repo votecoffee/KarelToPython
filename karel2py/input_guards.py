@@ -104,14 +104,15 @@ def guard_integer_index_key(node, tick, depth):
     return (kind, value, children) if None not in children else None
 
 
-def storage_projection(node, tick, max_depth, subscript_reads, *, allow_using=False):
+def storage_projection(node, tick, max_depth, subscript_reads, *, allow_using=False, allow_samples=False):
     # Keep the subscript expressions so their checks run only on reached paths.
     selectors = []
     while max_depth > 0:
         tick()
         max_depth -= 1
         kind = node['kind']
-        if kind == 'name' or allow_using and kind == 'using_ref':
+        if (kind == 'name' or allow_using and kind == 'using_ref'
+                or allow_samples and kind == 'wait_sample'):
             return node, tuple(reversed(selectors))
         if kind == 'field':
             selectors.append(('field', node['value']))
