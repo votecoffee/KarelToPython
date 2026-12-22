@@ -230,6 +230,10 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
             if (step.get('geometry_assignment') or step.get('path_assignment_type')
                     or step['args'][0]['kind'] not in ('name', 'field', 'index', 'group')):
                 return branch_window
+        elif kind == 'call':
+            call, = step['args']
+            if call['kind'] != 'call' or call['value'] != 'INIT_QUEUE':
+                return branch_window
         elif (kind is not None and kind not in ('if', 'select') and kind not in STRUCTURED_LOOPS
               and not (allow_branch_waits and kind == 'using')):
             return branch_window
@@ -873,15 +877,20 @@ def selector_unpos(scope, call):
                for arg, (_, spec) in zip(outputs, unpos_output_fields(len(outputs) == 10), strict=True))
 
 
-def checked_record_capture_rules(plan, linked_plans, expression, tick, *, routine=None):
+def checked_record_capture_rules(plan, linked_plans, expression, tick, *, routine=None, private_queues=False):
     rules = _SegmentRules(plan, tick, structured=True)
     scope = rules.routine_scope(plan, routine) if routine is not None else rules
-    if _checked_selector_expression(scope, linked_plans, expression, tick, private_record=True):
+    if _checked_selector_expression(scope, linked_plans, expression, tick, private_record=True,
+                                    private_queues=private_queues):
         return rules, scope
     return None
 
 
-def _checked_selector_expression(entry, linked_plans, expression, tick, *, named_variables=False, private_record=False):
+def _checked_selector_expression(entry, linked_plans, expression, tick, *, named_variables=False, private_record=False,
+                                 private_queues=False):
+    def private_storage(spec):
+        return task_data_storage(spec) or path_task_storage(spec) or private_queues and queue_task_storage(spec)
+
     pending = [(entry, expression, False, frozenset())]
     while pending:
         tick()
@@ -892,13 +901,15 @@ def _checked_selector_expression(entry, linked_plans, expression, tick, *, named
             if kind in ('name', 'literal', 'real_literal', 'predefined'):
                 if private_record and kind == 'name' and node['value'] in scope.types:
                     spec = scope.types[node['value']]
-                    if not (task_data_storage(spec) or path_task_storage(spec)):
+                    if not private_storage(spec):
                         return False
                 continue
             if private_record and scope.port_operand(node) is not None:
                 return False
             if private_record and kind == 'wait_sample':
                 value = node['value']
+                if private_queues and queue_task_storage(getattr(value, 'spec', None)):
+                    continue
                 if not isinstance(value, Value) or value.spec is not None and not task_data_storage(value.spec):
                     return False
                 continue
@@ -924,7 +935,8 @@ def _checked_selector_expression(entry, linked_plans, expression, tick, *, named
             if private_record:
                 if procedure:
                     if not (selector_path_edit(scope, node) or _selector_path_copy(scope, node)
-                            or selector_unpos(scope, node)):
+                            or selector_unpos(scope, node)
+                            or private_queues and name == 'INIT_QUEUE' and _selector_queue_call(scope, node)):
                         return False
                 elif name not in CONSTANT_BUILTINS and name not in POSE_CONSTRUCTORS and not _selector_path_query(scope, node):
                     return False
@@ -948,8 +960,7 @@ def _checked_selector_expression(entry, linked_plans, expression, tick, *, named
             return False
         formals, passing = routine['parameters'], node.get('passing', ())
         if private_record and (procedure or any(
-                not (task_data_storage(spec) or path_task_storage(spec))
-                for spec in (result, *routine['types'].values()))):
+                not private_storage(spec) for spec in (result, *routine['types'].values()))):
             return False
         if len(formals) != len(passing) or any(
                 not (file_selector_result(spec) or mode == 'reference' and file_task_storage(spec))

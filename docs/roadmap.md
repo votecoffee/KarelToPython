@@ -421,6 +421,10 @@ Numbered pause handoffs follow private PATH and PATH ARRAY captures in caller
 preparation and wait selectors. Captured topology supplies node and header
 reads, `PATH_LEN`, and `NODE_SIZE`, including when a checked routine returns
 the PATH.
+Caller preparation and numbered pause waits also follow private queue and
+queue array snapshots from declared storage, restored bindings, and checked
+builders. `INIT_QUEUE` in the caller acts on the live queue. Earlier
+snapshots retain their initialization state.
 PATH and queue ARRAY captures retain their shape and cell contents.
 FILE descriptors and selected FILE ARRAY rows retain their identities across
 pauses. Discovery tracks their live memory FILE state when it can verify the

@@ -12076,6 +12076,111 @@ END CHILD
                         self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * (1 if condition else 2)
                                               + ['task-continuation'])
 
+    def test_queue_snapshots_at_numbered_task_handoffs(self):
+        main = """PROGRAM MAIN
+TYPE row_t=ARRAY[2] OF QUEUE_TYPE
+     bank_t=ARRAY[2,2] OF QUEUE_TYPE
+VAR bank:bank_t single:QUEUE_TYPE
+    supplied,slot,turns,published,seen,unused,s:INTEGER
+ROUTINE make_row:row_t
+VAR row_data:row_t
+BEGIN
+  INIT_QUEUE(row_data[1])
+  RETURN row_data
+END make_row
+ROUTINE forward_bank(items:bank_t):bank_t
+BEGIN
+  RETURN items
+END forward_bank
+ROUTINE reset(q:QUEUE_TYPE):QUEUE_TYPE
+BEGIN
+  INIT_QUEUE(q)
+  RETURN q
+END reset
+BEGIN
+  slot=(supplied AND 1)+1
+  {seed}
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {preparation}
+  {waits}
+  seen=published
+  IF seen<>21 THEN WRITE(unused) ENDIF
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR entry,s:INTEGER replacement:QUEUE_TYPE
+BEGIN
+  {shared_write}
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        cases = (
+            ('selected-row', '(NOT UNINIT(EVAL(bank[slot])[1])) AND '
+             '(UNINIT(EVAL(bank[slot])[2]) OR UNINIT(EVAL(bank[slot])[99]))', '2'),
+            ('nested-row', 'UNINIT(EVAL(EVAL(bank)[slot])[2])', '2'),
+            ('scalar', 'EVAL(UNINIT(EVAL(single)))', '2'),
+            ('restored', '(NOT UNINIT(EVAL(bank[slot,1]))) AND UNINIT(EVAL(bank[slot,2]))', '2'),
+            ('built', '(NOT UNINIT(EVAL(make_row())[1])) AND UNINIT(EVAL(make_row())[2])', '2'),
+            ('private-copy', 'NOT UNINIT(EVAL(reset((single))))', '2'),
+            ('live-init', 'UNINIT(EVAL(bank[slot,2]))', '2'),
+            ('row-length', None, 'ARRAY_LEN(EVAL(bank)[slot])'),
+            ('prepare-init', None, 'ARRAY_LEN(EVAL(bank)[slot])'),
+            ('forwarded', None, 'ARRAY_LEN(EVAL(forward_bank(EVAL(bank))),slot)'),
+            ('shared-cell', None, 'ARRAY_LEN(EVAL(bank))'),
+            ('shared-init', None, '2'),
+            ('caller-write', 'NOT UNINIT(EVAL(reset(single)))', '2'),
+            ('invalid-axis', None, 'ARRAY_LEN(EVAL(bank),slot+1)'),
+        )
+        for name, condition, selector in cases:
+            with self.subTest(name=name):
+                seed = 'INIT_QUEUE(bank[1,1]) INIT_QUEUE(bank[2,1])' if name != 'restored' else ''
+                reinitialize = 'INIT_QUEUE(bank[slot,2]) ' if name == 'live-init' else ''
+                preparation = ('turns=0 REPEAT turns=turns+1 '
+                               f'IF turns=2 THEN {reinitialize}slot=99 ENDIF '
+                               f'UNTIL (turns>=2) AND ({condition})') if condition else ''
+                if name in ('prepare-init', 'shared-init'):
+                    preparation = 'INIT_QUEUE(bank[slot,2])'
+                wait = f'WAIT FOR PAUSE PROGRAM[{selector}]'
+                source = main.format(seed=seed, preparation=preparation, waits=wait if condition else f'{wait} {wait}')
+                shared_write = ("INIT_QUEUE(replacement) SET_VAR(entry,'MAIN','bank[1][2]',replacement,s)"
+                                if name in ('shared-cell', 'shared-init') else '')
+                variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=1)]
+                if name == 'restored':
+                    empty = dict(initialized=False, sequence=0, entries=[])
+                    occupied = dict(initialized=True, sequence=4, entries=[[4, 8]])
+                    variables.append(dict(program='MAIN', path='BANK', type=['ARRAY', [2, 2], ['QUEUE_TYPE'], 'BANK_T'],
+                                          value=[[occupied, empty], [occupied, empty]]))
+                report, result = self.prepare(
+                    [('MAIN', source), ('CHILD', child.format(shared_write=shared_write))], variables=variables)
+                unresolved = name in ('invalid-axis', 'shared-cell', 'shared-init', 'caller-write')
+                if unresolved:
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                if name == 'invalid-axis':
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('ARRAY_LEN dimension 3 outside 1..2', result['error']['message'])
+                    continue
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual(values['SEEN'], 21)
+                if condition:
+                    self.assertEqual((values['TURNS'], values['SLOT']), (2, 99))
+                if name in ('shared-cell', 'shared-init'):
+                    self.assertTrue(values['BANK'][0][1]['initialized'])
+                elif name == 'caller-write':
+                    self.assertTrue(values['SINGLE']['initialized'])
+                else:
+                    self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                    self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * (1 if condition else 2)
+                                          + ['task-continuation'])
+                if name == 'restored':
+                    self.assertEqual(values['BANK'][1][0]['entries'], [[4, 8]])
+                elif name == 'private-copy':
+                    self.assertFalse(values['SINGLE']['initialized'])
+                elif name in ('live-init', 'prepare-init'):
+                    self.assertTrue(values['BANK'][1][1]['initialized'])
+
     def test_bounded_case_labels_prepare_common_pause_wait(self):
         child = """PROGRAM CHILD
 VAR entry,s:INTEGER

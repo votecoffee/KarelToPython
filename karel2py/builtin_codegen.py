@@ -36,8 +36,9 @@ class BuiltinFunctionLowering:
         if self.mode == 'pythonic':
             while argument.kind == 'group':
                 argument = argument.args[0]
-        captured_file = self.mode == 'pythonic' and argument.kind == 'captured' and argument.value[1] == ('FILE',)
-        if argument.kind not in ('name', 'index', 'field') and not captured_file:
+        captured_resource = (self.mode == 'pythonic' and argument.kind == 'captured'
+                             and argument.value[1] in (('FILE',), ('QUEUE_TYPE',)))
+        if argument.kind not in ('name', 'index', 'field') and not captured_resource:
             self.error('E_ARGUMENTS', 'UNINIT requires variable, field or array-element storage', expr.token)
         code, spec = self.expression(argument, raw=True)
         if spec[0] == 'BYTE':
