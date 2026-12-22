@@ -3,7 +3,7 @@
 <img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current source build is **26.1222.151747**.
+offline inspection and execution. The current source build is **26.1222.152637**.
 
 [Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
 
@@ -114,9 +114,10 @@ arguments, `ARRAY_LEN` selectors, and loop bounds and tests. `FOR` retains
 selected counters in ordinary arrays and PATH fields across pauses. `USING`
 retains borrowed and private records, including nested records selected from
 ordinary arrays, PATH headers, and PATH nodes. A direct PATH selector binds
-the record, and a forwarded whole-record formal keeps its slot. Saved runs can discover and edit multidimensional ARRAY cells, rows, and
-planes inside PATH headers and nodes. Scalar `UNINIT` follows pausing field
-selectors without reading a missing value. Pythonic `EVAL` snapshots PATH and
+the record, and a forwarded whole-record formal keeps its slot. Saved runs
+can discover and edit multidimensional ARRAY cells, rows, and planes inside
+PATH headers and nodes. Scalar reads, assignments, and `UNINIT` follow bounded
+subscripts in ordinary arrays across pauses. Pythonic `EVAL` snapshots PATH and
 queue contents in `WAIT FOR` and `REPEAT UNTIL`. It also captures live FILE
 descriptors, banks, and selected rows. Linked discovery follows these `REPEAT` captures across pauses and
 iterations when it can track the FILE state in memory.

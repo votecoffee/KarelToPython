@@ -402,8 +402,13 @@ selected field still belong to the live owned PATH.
 the receiver selected before the subscript ran. A selected scalar can be
 checked without loading its value, and a built-in record can be checked
 when its editable fields have proven initialization and valid contents.
-An uncertain initialization state or a possibly invalid CONFIG turn keeps
-the query unresolved.
+Bounded subscripts in fixed ordinary arrays can pause during scalar reads,
+assignments, and `UNINIT`. This includes multidimensional arrays of records
+and arrays nested inside record fields. Assignments keep the evaluated
+right-hand side while the destination subscripts run. Discovery stays
+partial when a candidate index can fail or the paused paths exceed the
+analysis budget. An uncertain initialization state or a possibly invalid
+CONFIG turn keeps the query unresolved.
 
 A pausing test runs before each `WHILE` body or after each `REPEAT` body.
 At the first `REPEAT` test, scalar, ordinary aggregate, PATH, and queue `EVAL`

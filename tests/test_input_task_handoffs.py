@@ -2965,6 +2965,89 @@ END CHILD"""
             with self.subTest(case=case, invalid=True):
                 run(case, 1, invalid=True)
 
+    def test_bounded_ordinary_array_scalar_accesses_keep_selector_order(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE row_t=STRUCTURE amount:SHORT cells:ARRAY[2] OF INTEGER ENDSTRUCTURE
+VAR slots:ARRAY[2] OF INTEGER grid:ARRAY[2,2] OF row_t rows:ARRAY[2] OF row_t
+    supplied,column,row_index,col_index,visits,prepared,observed,reached,unused:INTEGER
+ROUTINE pick(axis:INTEGER):INTEGER VAR saved:INTEGER BEGIN
+  IF axis=1 THEN saved=row_index ELSE saved=col_index ENDIF
+  visits=visits+1 prepared=99
+  PAUSE
+  RETURN saved
+END pick
+BEGIN
+  {initialize}
+  row_index=(supplied AND 1)+1 col_index=(column AND 1)+{offset}
+  visits=0 prepared=0 observed=0
+  IF UNINIT({probe}) THEN prepared=30 ELSE prepared=40 ENDIF
+  {fill}
+  {receiver}=prepared
+  observed={readback}+1
+  IF (observed=22) OR (observed=31) OR (observed=41) THEN WRITE(reached) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        cases = {
+            'scalar': ('slots[pick(2)]', ('slots[1]', 'slots[2]')),
+            'matrix': ('grid[pick(1),pick(2)].amount',
+                       tuple(f'grid[{row},{col}].amount' for row, col in product((1, 2), repeat=2))),
+            'nested': ('rows[pick(1)].cells[pick(2)]',
+                       tuple(f'rows[{row}].cells[{col}]' for row, col in product((1, 2), repeat=2))),
+        }
+
+        def run(case, supplied, *, invalid=False):
+            selected, cells = cases[case]
+            probe_pauses = 2 if case == 'matrix' else 1
+            write_pauses = 2 if case == 'nested' else 1
+            pauses = probe_pauses if invalid else probe_pauses + write_pauses + 1
+            handoffs = '\n  '.join(["WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)"] * pauses)
+            initialize = f'{cells[0]}=21 ' + ' '.join(f'FOR {cell}=2 TO 1 DO ENDFOR' for cell in cells[1:])
+            fill = ' '.join(f'{cell}=21' for cell in cells)
+            fixed_row = selected.replace('pick(1)', '1')
+            probe = selected if case == 'matrix' else fixed_row
+            receiver = selected if case == 'nested' else fixed_row
+            body = child.format(probe=probe, receiver=receiver, readback=fixed_row,
+                                initialize=initialize, fill=fill, offset=2 if invalid else 1)
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='COLUMN', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=76),
+            ])
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual((values['VISITS'], values['PREPARED']), (pauses, 99))
+            if invalid:
+                self.assertIn('Array index 3 outside 1..2', result['error']['message'])
+                self.assertEqual(values['OBSERVED'], 0)
+                return
+            stored = 30 if supplied else 40
+            self.assertEqual(values['OBSERVED'], 22 if case == 'nested' and supplied else stored + 1)
+            self.assertEqual(result['text_output'], ' 76')
+            if case == 'matrix':
+                observed = [item['AMOUNT'] for row in values['GRID'] for item in row]
+            elif case == 'nested':
+                observed = [item for row in values['ROWS'] for item in row['CELLS']]
+            else:
+                observed = values['SLOTS']
+            expected = [21] * len(cells)
+            destination = supplied * (3 if case == 'nested' else 1)
+            expected[destination] = stored
+            self.assertEqual(observed, expected)
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'COLUMN', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case in ('scalar', 'nested'):
+            with self.subTest(case=case, invalid=True):
+                run(case, 1, invalid=True)
+
     def test_repeat_file_capture_keeps_selected_descriptor_across_close_reopen_and_seek(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER

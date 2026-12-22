@@ -277,8 +277,11 @@ records across pauses and nested scopes. Bounded pausing selectors can bind
 nested records reached through ordinary multidimensional arrays or array
 fields, and records from live and returned PATHs. Direct PATH selections
 keep their records through known edits and `COPY_PATH` replacement. Bindings from forwarded
-whole-record formals follow the captured slot. Scalar `UNINIT` supports
-pausing selectors on these fields.
+whole-record formals follow the captured slot. Scalar reads, assignment
+targets, and `UNINIT` share bounded ordinary array selection, including
+multidimensional record arrays and nested array fields.
+Remaining discovery work includes preserving relationships between subscripts
+returned from separate pauses when intervening writes leave those relationships intact.
 Procedure calls, scalar expressions, and ordinary aggregate
 arguments can retain nested frames across pauses, including calls to pinned
 linked modules. Ordinary aggregate results can feed another call, console

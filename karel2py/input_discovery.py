@@ -10987,7 +10987,7 @@ class _Analyzer(TeachDiscovery):
                 return (consumer.reading and whole_storage and location.spec[0] == 'ARRAY'
                         and (task_data_storage(location.spec) or task_resource_storage(location.spec))
                         and self.resumable_task_operand(target))
-            if self.task_bounded_path_field_operand(consumer) or self.task_bounded_array_capture_operand(consumer):
+            if self.task_bounded_path_field_operand(consumer) or self.task_bounded_array_operand(consumer):
                 return True
             if self.task_bounded_path_record_operand(consumer):
                 return not isinstance(target, _TaskArguments) or self.resumable_task_arguments(target)
@@ -13699,24 +13699,38 @@ class _Analyzer(TeachDiscovery):
         passing = 'value' if selection.reading else 'reference'
         return consumer.call['passing'][len(consumer.actuals)] == passing
 
-    def task_bounded_array_capture_operand(self, selection):
-        using = isinstance(selection.consumer, TaskUsingFrame)
-        if not (using or selection.captures_for_counter) or selection.reading or not selection.selectors:
+    def task_bounded_array_operand(self, selection):
+        if not selection.selectors:
             return False
         index, *tail = selection.selectors
         if index['kind'] != 'index':
             return False
-        location = selection.location
+        consumer, location = selection.consumer, selection.location
+        using = isinstance(consumer, TaskUsingFrame)
+        allow_aggregate = using or bool(tail) or isinstance(consumer, _TaskDataUninit)
         rank = len(index['args']) - 1
-        shape = self.array_selection_shape(location, rank, allow_aggregate=using or bool(tail))
-        if shape is None:
+        if self.array_selection_shape(location, rank, allow_aggregate=allow_aggregate) is None:
             return False
-        if selection.captures_for_counter or tail:
+        if selection.reading or isinstance(consumer, _TaskAssignment):
+            return (task_data_storage(location.spec) and self.resumable_task_data_access(selection))
+        if selection.captures_for_counter or using and tail:
             # A fixed ordinary array can select a row or record before the final field is known.
             return task_data_storage(location.spec)
+        if not using:
+            return False
         dimensions, member = _array_dimensions(location.spec)
         return rank == len(dimensions) and ((member[0] == 'PATH' and member[2] is not None)
                                             or (member[0] in rt.RECORD_TYPES and task_data_storage(member)))
+
+    def resumable_task_data_access(self, selection):
+        consumer = selection.consumer
+        if selection.reading:
+            if isinstance(consumer, _TaskDataUninit):
+                consumer = consumer.consumer
+            return self.resumable_scalar_result(consumer)
+        value = selection.assignment
+        return (consumer.port is None and consumer.spec[0] in SCALARS
+                and isinstance(value, _Value) and value.complete and not value.uninitialized)
 
     def task_bounded_path_field_operand(self, selection):
         location = selection.location
@@ -13741,14 +13755,8 @@ class _Analyzer(TeachDiscovery):
             if not fields or any(field['kind'] != 'field' for field in fields):
                 return False
         consumer = selection.consumer
-        if selection.reading:
-            if isinstance(consumer, _TaskDataUninit):
-                consumer = consumer.consumer
-            return self.resumable_scalar_result(consumer)
-        if isinstance(consumer, _TaskAssignment):
-            value = selection.assignment
-            return (consumer.port is None and consumer.spec[0] in SCALARS
-                    and isinstance(value, _Value) and value.complete and not value.uninitialized)
+        if selection.reading or isinstance(consumer, _TaskAssignment):
+            return self.resumable_task_data_access(selection)
         if isinstance(consumer, _TaskPathService):
             return consumer.signature[len(consumer.values)] == ('o', 'INTEGER')
         if isinstance(consumer, TaskUsingFrame) or selection.captures_for_counter:
@@ -13762,7 +13770,7 @@ class _Analyzer(TeachDiscovery):
             return self.resumable_task_operand(selection)
         if self.task_bounded_path_record_operand(selection):
             return self.resumable_task_operand(selection)
-        if self.task_bounded_array_capture_operand(selection):
+        if self.task_bounded_array_operand(selection):
             return True
         if selection.reading:
             return False
