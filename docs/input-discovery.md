@@ -420,12 +420,13 @@ without reading array elements.
 At the first `REPEAT` test, scalar, ordinary aggregate, PATH, and queue `EVAL`
 operands run in source order, with nested captures evaluated before their
 enclosing capture. Captures include PATH and queue banks, selected rows,
-and checked routine results. They finish before the live test, including captures on a
-side of a Boolean expression the live test later skips. A bounded scalar
-sample can pause and keeps its value for the rest of the loop activation.
-Captured records and arrays retain their fields, shape, and missing values across pauses and
-subsequent iterations. Field, subscript, and shape queries see the captured
-value. A PATH can come from storage or a pinned routine. Its `PATH_LEN`, header,
+and checked routine results. They finish before the live test, including
+captures on a side of a Boolean expression the live test later skips.
+In synchronized children, bounded selectors can pause while sampling live
+ordinary storage or a detached routine result. The captured scalars,
+records, and rows retain their values, shape, and missing fields during
+later captures and loop iterations. Field, subscript, shape, and `UNINIT`
+queries see the snapshot. A PATH can come from storage or a pinned routine. Its `PATH_LEN`, header,
 and node selections use the captured records even when the live PATH changes
 while a later operand pauses. Queue snapshots retain initialization state,
 entry IDs, and sequence numbers. Queue ARRAY shape and cell initialization

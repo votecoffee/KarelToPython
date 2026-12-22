@@ -288,8 +288,10 @@ multidimensional record arrays and nested array fields.
 Remaining discovery work includes preserving relationships between subscripts
 returned from separate pauses when intervening writes leave those relationships intact.
 `ARRAY_LEN` can feed a `FOR` bound while selectors or dimensions pause.
-Bounded array reads and `UNINIT` can feed live loop tests, and scalar `EVAL`
-captures retain their sampled values across later iterations.
+Bounded array reads and `UNINIT` can feed live loop tests. `REPEAT` can also
+capture ordinary records and array rows through pausing selectors or
+pinned routine results. Later captures and live tests see the private
+snapshots, including missing fields.
 Procedure calls, scalar expressions, and ordinary aggregate
 arguments can retain nested frames across pauses, including calls to pinned
 linked modules. Ordinary aggregate results can feed another call, console

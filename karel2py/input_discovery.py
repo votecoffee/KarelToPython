@@ -10916,9 +10916,10 @@ class _Analyzer(TeachDiscovery):
 
     def resumable_task_operand(self, consumer, *, result_spec=None):
         result_kind = result_spec[0] if result_spec else None
+        if isinstance(consumer, _TaskRepeatCapture):
+            return self.resumable_task_repeat_capture(consumer, result_spec=result_spec)
         if (not isinstance(consumer, (_TaskForHeader, TaskLoopFrame))
-                and (result_kind in SCALARS or result_kind is None and isinstance(
-                    consumer, (_TaskExpression, _TaskSelect, _TaskRepeatCapture)))
+                and (result_kind in SCALARS or result_kind is None and isinstance(consumer, (_TaskExpression, _TaskSelect)))
                 and self.resumable_scalar_result(consumer)):
             return True
         while isinstance(consumer, _TaskExpression):
@@ -10967,9 +10968,10 @@ class _Analyzer(TeachDiscovery):
             )
             data_assignment = isinstance(target, _TaskAssignment) and self.task_checked_data_assignment(target)
             data_write = isinstance(target, _TaskWrite) and target.capturing_ordinary_aggregate
+            data_capture = isinstance(target, _TaskRepeatCapture) and self.resumable_task_repeat_capture(target)
             data_target = (isinstance(target, (_TaskArrayLength, _TaskDataUninit, TaskUsingFrame))
                            or path_operand == ('i', 'PATH_NODE') or data_argument or data_assignment
-                           or data_write or self.resumable_scalar_result(target))
+                           or data_write or data_capture or self.resumable_scalar_result(target))
             collection_target = (isinstance(target, (_TaskCollectionWrite, _TaskPathAssignment,
                                                      _TaskQueueAssignment, _TaskPathQuery, _TaskQueueUninit))
                                  or path_operand == ('i', 'PATH')
@@ -11092,10 +11094,7 @@ class _Analyzer(TeachDiscovery):
         if isinstance(consumer, TaskLoopFrame):
             return consumer.node['kind'] in ('while', 'repeat')
         if isinstance(consumer, _TaskRepeatCapture):
-            index = len(consumer.samples)
-            return (index < len(consumer.terms) and consumer.terms[index].get('capture_type') in SCALARS
-                    and all(isinstance(sample, _Value) and sample.complete and not sample.uninitialized
-                            and (not sample.spec or sample.spec[0] in SCALARS) for sample in consumer.samples))
+            return self.resumable_task_repeat_capture(consumer, scalar=True)
         if isinstance(consumer, _TaskAssignment):
             return (consumer.port is None and consumer.spec[0] in SCALARS
                     and consumer.node['args'][0]['kind'] == 'name')
@@ -11122,6 +11121,24 @@ class _Analyzer(TeachDiscovery):
             return (consumer.source_capture is None and selected.complete and not selected.uninitialized
                     and type(selected.constant) in (bool, int, float, str))
         return isinstance(consumer, dict) and consumer['kind'] in ('if', 'select', 'return')
+
+    def resumable_task_repeat_capture(self, capture, *, result_spec=None, scalar=False):
+        index = len(capture.samples)
+        if index >= len(capture.terms):
+            return False
+        term = capture.terms[index]
+        kind = term.get('capture_type')
+        eligible = SCALARS if scalar or capture.check_scalar else TASK_ROUTINE_VALUES
+        if kind not in eligible or term.get('capture_collection') or term.get('capture_file'):
+            return False
+        if result_spec and (not task_data_storage(result_spec)
+                            or (result_spec[0] != kind and not (result_spec[0] in SCALARS and kind in SCALARS))):
+            return False
+        # Prior ordinary snapshots stay private on every branch, including missing fields.
+        return all(isinstance(sample, _Value) and (
+            sample.facts is not None and task_data_storage(sample.spec)
+            or sample.complete and not sample.uninitialized and (not sample.spec or sample.spec[0] in SCALARS)
+        ) for sample in capture.samples)
 
     def resumable_task_arguments(self, arguments):
         detached = arguments.detached_value_interface
@@ -13758,15 +13775,17 @@ class _Analyzer(TeachDiscovery):
         assignment = isinstance(consumer, _TaskAssignment) and self.task_checked_data_assignment(consumer)
         returning = selection.reading and isinstance(consumer, dict) and consumer['kind'] == 'return'
         writing = selection.reading and isinstance(consumer, _TaskWrite) and consumer.capturing_ordinary_aggregate
+        capturing = (selection.reading and isinstance(consumer, _TaskRepeatCapture)
+                     and self.resumable_task_repeat_capture(consumer))
         allow_aggregate = (using or bool(tail) or isinstance(consumer, _TaskDataUninit)
-                           or assignment or returning or writing or (argument and not consumer.scalar_interface))
+                           or assignment or returning or writing or capturing or (argument and not consumer.scalar_interface))
         rank = len(index['args']) - 1
         if self.array_selection_shape(location, rank, allow_aggregate=allow_aggregate) is None:
             return False
         if argument:
             return task_data_storage(location.spec) and self.resumable_task_arguments(consumer)
-        if assignment or returning or writing:
-            # Capture the data before any destination subscripts or formats run.
+        if assignment or returning or writing or capturing:
+            # Capture the data before subsequent operands run.
             value = selection.assignment
             return task_data_storage(location.spec) and (
                 selection.reading or isinstance(value, _Value) and value.facts is not None

@@ -3,7 +3,7 @@
 <img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current source build is **26.1222.155604**.
+offline inspection and execution. The current source build is **26.1222.160211**.
 
 [Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
 
@@ -111,9 +111,9 @@ aggregate results can feed another call, `WRITE`, an assignment, or a field
 or array selection. Console and memory-file output keep the selected data
 while a format expression pauses. Discovery follows checked data schema
 conversions across calls and assignments. Bounded array selectors can pause in
-`ARRAY_LEN` loop bounds, live `WHILE` and `REPEAT` tests, and scalar `EVAL`
-samples. `FOR` retains
-selected counters in ordinary arrays and PATH fields across pauses. `USING`
+`ARRAY_LEN` loop bounds, live `WHILE` and `REPEAT` tests, and `EVAL` captures
+of scalars, records, or array rows. `FOR` retains selected counters in ordinary
+arrays and PATH fields across pauses. `USING`
 retains borrowed and private records, including nested records selected from
 ordinary arrays, PATH headers, and PATH nodes. A direct PATH selector binds
 the record, and a forwarded whole-record formal keeps its slot. Saved runs

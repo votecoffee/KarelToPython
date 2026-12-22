@@ -3465,6 +3465,120 @@ END CHILD
         self.assertEqual(result['text_output'],' 2')
         self.assertEqual(result['programs']['CHILD']['values']['DATA'],{'LIMIT':99})
 
+    def test_bounded_repeat_data_captures_keep_private_snapshots_and_capture_order(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        types = "TYPE row_t=STRUCTURE limit:INTEGER spare:INTEGER ENDSTRUCTURE"
+        child = """PROGRAM CHILD
+{types}
+VAR source:{storage}
+    supplied,chosen,picks,stamps,gates,sequence,total,reached,unused:INTEGER
+{imports}
+ROUTINE pick:INTEGER VAR saved:INTEGER BEGIN
+  saved=chosen picks=picks+1 sequence=sequence*10+1
+  PAUSE
+  {during_pick}
+  RETURN saved
+END pick
+ROUTINE stamp:INTEGER BEGIN
+  stamps=stamps+1 sequence=sequence*10+2
+  PAUSE
+  RETURN 7
+END stamp
+ROUTINE gate:BOOLEAN BEGIN
+  gates=gates+1 sequence=sequence*10+3 chosen=99
+  {first}=99 {second}=100
+  {fill_live}
+  PAUSE
+  RETURN TRUE
+END gate
+BEGIN
+  {first}=1 {second}=2
+  FOR {first_spare}=2 TO 1 DO ENDFOR
+  FOR {second_spare}=2 TO 1 DO ENDFOR
+  chosen=(supplied AND 1)+{offset}
+  picks=0 stamps=0 gates=0 sequence=0 total=0
+  REPEAT total=total+1 UNTIL gate() AND (total>=2) AND ({condition})
+  IF (total=2) AND (sequence={expected}) THEN WRITE(reached) ELSE WRITE(unused) ENDIF
+END CHILD"""
+        library = """PROGRAM LIB
+{types}
+ROUTINE make(data:ARRAY[2] OF row_t):ARRAY OF row_t BEGIN
+  PAUSE
+  RETURN data
+END make
+ROUTINE grab(data:ARRAY[2] OF row_t; slot,picks,sequence:INTEGER):row_t
+VAR saved:INTEGER
+BEGIN
+  saved=slot picks=picks+1 sequence=sequence*10+1
+  PAUSE
+  RETURN data[saved]
+END grab
+BEGIN
+END LIB"""
+        cases = {
+            'live-record': ('source[pick()]', '', 0, False),
+            'live-row': ('source[pick()]', '', 0, True),
+            'detached': ('make(source)[pick()]', 'ROUTINE make(data:ARRAY[2] OF row_t):ARRAY OF row_t FROM LIB', 1, False),
+            'pinned-record': ('grab(source,chosen,picks,sequence)',
+                              'ROUTINE grab(data:ARRAY[2] OF row_t; slot,picks,sequence:INTEGER):row_t FROM LIB', 0, False),
+        }
+
+        def run(case, *, invalid=False):
+            capture, imports, extra_pause, row = cases[case]
+            if row:
+                storage = 'ARRAY[2,2] OF INTEGER'
+                first, second, first_spare, second_spare = ('source[1,1]', 'source[2,1]', 'source[1,2]', 'source[2,2]')
+                condition = (f'(EVAL(stamp())=7) AND (total>=EVAL({capture})[1]) '
+                             f'AND UNINIT(EVAL({capture})[2])')
+            else:
+                storage = 'ARRAY[2] OF row_t'
+                first, second = 'source[1].limit', 'source[2].limit'
+                first_spare, second_spare = 'source[1].spare', 'source[2].spare'
+                condition = f'(total>=EVAL({capture}).limit) AND (EVAL(stamp())=7)'
+            pauses = extra_pause + (1 if invalid else 4 + int(row))
+            handoffs = '\n  '.join(["WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)"] * pauses)
+            expected = 21133 if row else 1233
+            during_pick = f'{first}=70 {second}=71' if case == 'detached' else ''
+            body = child.format(types=types, storage=storage, imports=imports, first=first, second=second,
+                                first_spare=first_spare, second_spare=second_spare, condition=condition,
+                                expected=expected, during_pick=during_pick, offset=2 if invalid else 1,
+                                fill_live=f'{first_spare}=41 {second_spare}=42' if row else '')
+            sources = [('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)]
+            if imports:
+                sources.append(('LIB', library.format(types=types)))
+            report, result = self.prepare(sources, variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=1),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=82),
+            ])
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            values = result['programs']['CHILD']['values']
+            if invalid:
+                self.assertIn('Array index 3 outside 1..2', result['error']['message'])
+                self.assertEqual((values['TOTAL'], values['PICKS'], values['STAMPS'], values['GATES']), (1, 1, 0, 0))
+                return
+            self.assertEqual(result['text_output'], ' 82')
+            self.assertEqual((values['TOTAL'], values['PICKS'], values['STAMPS'], values['GATES']), (2, 1 + int(row), 1, 2))
+            self.assertEqual(values['SEQUENCE'], expected)
+            self.assertEqual(values['CHOSEN'], 99)
+            missing = {'uninitialized': True}
+            if row:
+                self.assertEqual(values['SOURCE'], [[99, 41], [100, 42]])
+            else:
+                self.assertEqual(values['SOURCE'], [{'LIMIT': 99, 'SPARE': missing}, {'LIMIT': 100, 'SPARE': missing}])
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case in cases:
+            with self.subTest(case=case):
+                run(case)
+        for case in ('live-record', 'detached'):
+            with self.subTest(case=case, invalid=True):
+                run(case, invalid=True)
+
     def test_nested_array_capture_and_length_survive_pauses_without_reading_missing_leaves(self):
         main="""PROGRAM MAIN
 VAR s:INTEGER
