@@ -148,6 +148,12 @@ class _TaskOrderUnknown(Exception):
     pass
 
 
+@dataclass
+class _DivergentTaskWaits(_TaskOrderUnknown):
+    origin: dict | TaskHandoffReturn
+    outcomes: list[tuple]
+
+
 class _GuardPredicateUnmapped(_TaskOrderUnknown):
     """A checked scalar expression lacks a proof that partitions its truth values."""
 
@@ -6404,13 +6410,14 @@ class _Analyzer(TeachDiscovery):
         for _, _, position in outcomes[1:]:
             other = TaskHandoffBranchWait(origin, position) if position else None
             if (wait is None and other is not None) or (wait is not None and not wait.same_site(other)):
-                raise _TaskOrderUnknown()
+                raise _DivergentTaskWaits(origin, outcomes)
         return [(branch, observed) for branch, observed, _ in outcomes], wait
 
-    def task_handoff_arm_wait_paths(self, body, cases, *, depth):
+    def task_handoff_arm_wait_paths(self, body, cases, *, depth, start=0):
         if depth >= MAX_CALL_DEPTH:
             raise _TaskOrderUnknown()
-        for position, step in enumerate(body, 1):
+        for index in range(start, len(body)):
+            position, step = index + 1, body[index]
             self.tick()
             if step['kind'] == 'wait':
                 if task_pause_wait_target(step) is None:
@@ -7620,11 +7627,12 @@ class _Analyzer(TeachDiscovery):
             if handoff is None:
                 break
             try:
-                cases, waiter, continuation = self.task_handoff_followup_cases(blocks, cases, handoff, body, start)
+                cases, waiters, continuation = self.task_handoff_followup_cases(blocks, cases, handoff, body, start)
             except _TaskOrderUnknown:
                 break
             blocks[-1:] = continuation
-            self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', waiter)
+            for waiter in waiters:
+                self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', waiter)
         return cases
 
     def task_handoff_followup_cases(self, blocks, cases, handoff, body, start):
@@ -7632,8 +7640,15 @@ class _Analyzer(TeachDiscovery):
         self.task_handoff = handoff
         try:
             projected = [(branch.copy(), required.copy()) for branch, required in cases]
-            projected, branch_wait = self.task_handoff_preparation_window(
-                handoff.preparation, projected, handoff.check_branch_waits)
+            try:
+                projected, branch_wait = self.task_handoff_preparation_window(
+                    handoff.preparation, projected, handoff.check_branch_waits)
+            except _DivergentTaskWaits as divergence:
+                position = self.task_handoff_followup_position(handoff, start, divergence.origin)
+                continuation = ((body, position),)
+                base = (*blocks[:-1], *continuation)
+                completed, waiters = self.task_handoff_join_followup_arms(divergence.outcomes, base)
+                return completed, waiters, continuation
             if branch_wait is None:
                 waiter = handoff.waiter
                 if waiter is None:
@@ -7641,22 +7656,68 @@ class _Analyzer(TeachDiscovery):
                 continuation = ((body, start + len(handoff.preparation) + 1),)
             else:
                 waiter = branch_wait.waiter
-                position = next((index for index, step in enumerate(handoff.preparation, start + 1)
-                                 if step is branch_wait.origin), None)
-                if position is None:
-                    raise _TaskOrderUnknown()
+                position = self.task_handoff_followup_position(handoff, start, branch_wait.origin)
                 continuation = ((body, position), *branch_wait.continuation)
             self.task_blocks = (*blocks[:-1], *continuation)
-            target = task_pause_wait_target(waiter)
-            terms, selector = split_condition_captures(target, self.tick, capture_kind='wait_eval')
-            sampled = [((), branch, required) for branch, required in projected]
-            paths = self.task_handoff_sampled_pause_paths(selector, terms, sampled, private_reads=True)
-            checked = self.task_handoff_bounded_paths(paths)
-            if not all(self.task_has_current_pause(number, branch) for number, branch, _ in checked):
-                raise _TaskOrderUnknown()
-            return [(branch, required) for _, branch, required in checked], waiter, continuation
+            return self.task_handoff_proven_wait_cases(waiter, projected), (waiter,), continuation
         finally:
             self.task_blocks, self.task_handoff = active, previous
+
+    def task_handoff_followup_position(self, handoff, start, origin):
+        for position, step in enumerate(handoff.preparation, start + 1):
+            self.tick()
+            if step is origin:
+                return position
+        raise _TaskOrderUnknown()
+
+    def task_handoff_proven_wait_cases(self, waiter, cases):
+        target = task_pause_wait_target(waiter)
+        terms, selector = split_condition_captures(target, self.tick, capture_kind='wait_eval')
+        sampled = [((), branch, required) for branch, required in cases]
+        paths = self.task_handoff_sampled_pause_paths(selector, terms, sampled, private_reads=True)
+        checked = self.task_handoff_bounded_paths(paths)
+        if not all(self.task_has_current_pause(number, branch) for number, branch, _ in checked):
+            raise _TaskOrderUnknown()
+        return [(branch, required) for _, branch, required in checked]
+
+    def task_handoff_join_followup_arms(self, outcomes, base):
+        # Stage only ordinary statement frames until every arm rejoins the enclosing body.
+        pending = list(reversed(outcomes))
+        completed, waiters = [], []
+        while pending:
+            self.tick()
+            branch, required, frames = pending.pop()
+            if not frames:
+                completed.append((branch, required))
+                continue
+            if any(not isinstance(frame, tuple) for frame in frames):
+                raise _TaskOrderUnknown()
+            body, position = frames[-1]
+            waiter = body[position - 1]
+            self.task_blocks = (*base, *frames)
+            cases = self.task_handoff_proven_wait_cases(waiter, [(branch, required)])
+            waiters.append(waiter)
+            tails = self.task_handoff_bounded_paths(self.task_handoff_followup_arm_tails(base, frames, cases))
+            if len(pending) + len(completed) + len(tails) > MAX_SERVICE_CASES:
+                raise _TaskOrderUnknown()
+            pending.extend(reversed(tails))
+        return completed, waiters
+
+    def task_handoff_followup_arm_tails(self, base, frames, cases):
+        for index in range(len(frames) - 1, -1, -1):
+            self.task_blocks = (*base, *frames[:index + 1])
+            body, start = frames[index]
+            outcomes = self.task_handoff_arm_wait_paths(body, cases, depth=index + 1, start=start)
+            cases = []
+            for branch, required, continuation in self.task_handoff_bounded_paths(outcomes):
+                if continuation:
+                    yield branch, required, (*frames[:index], *continuation)
+                else:
+                    cases.append((branch, required))
+            if not cases:
+                return
+        for branch, required in cases:
+            yield branch, required, ()
 
     def scheduled_segment(self, blocks, child, rules, *, stop_depth=0):
         while len(blocks) > stop_depth and not (child.stopped and not child.opaque):

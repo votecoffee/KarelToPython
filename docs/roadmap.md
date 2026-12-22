@@ -430,8 +430,11 @@ bounded array selection and `SET_FILE_POS`. Discovery checks the live cursor
 for each path reaching a numbered wait. Follow-up waits reuse the same
 preparation checks for assignments, seeks, branches, bounded loops, and
 `USING` scopes. Discovery preserves path facts through confirmed follow-up
-waits and exhausted branch blocks. Different wait sites or an unchecked
-continuation can still require joining the paths before a later wait.
+waits and exhausted branch blocks. Ordinary branch arms can reach different
+waits or skip a wait, then rejoin with their FILE facts. Each reachable wait
+must select a current pause, and the rest of each arm must be verifiable.
+Divergent continuations that still need loop or `USING` cleanup remain
+unresolved.
 PATH and queue ARRAY captures retain their shape and cell contents.
 FILE descriptors and selected FILE ARRAY rows retain their identities across
 pauses. Discovery tracks their live memory FILE state when it can verify the

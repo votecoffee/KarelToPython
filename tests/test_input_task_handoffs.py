@@ -12288,10 +12288,16 @@ END CHILD
     def test_structured_followup_waits_keep_selected_file_cursors(self):
         main = """PROGRAM MAIN
 TYPE slot_t=STRUCTURE held_slot:INTEGER ENDSTRUCTURE
-VAR bank:ARRAY[2] OF FILE supplied,slot,next_slot,turn,published,seen,unused,s:INTEGER
+VAR bank:ARRAY[2] OF FILE supplied,slot,next_slot,turn,published,seen,unused,visits,s:INTEGER
     holder:slot_t
+ROUTINE counted:INTEGER
+BEGIN
+  visits=visits+1
+  RETURN visits
+END counted
 BEGIN
   slot=(supplied AND 1)+1
+  visits=0
   OPEN FILE bank[1]('RB','first')
   OPEN FILE bank[2]('RB','second')
   SET_FILE_POS(bank[1],2,s)
@@ -12325,7 +12331,19 @@ END CHILD
             ('after-branch', f'IF slot>0 THEN next_slot=slot {wait} ENDIF {wait}', 2),
             ('nested-loop', f'FOR turn=1 TO 1 DO next_slot=slot {wait} {wait} ENDFOR', 2),
             ('using', f'holder.held_slot=slot USING holder DO next_slot=held_slot {wait} {wait} ENDUSING', 2),
-            ('different-sites', f'next_slot=slot IF slot=1 THEN {wait} ELSE {wait} ENDIF', 1),
+            ('different-sites', f'next_slot=slot IF slot=1 THEN {wait} ELSE {wait} ENDIF {wait}', 3),
+            ('select-sites', f'next_slot=slot SELECT slot OF CASE(1): {wait} ELSE: {wait} ENDSELECT {wait}', 3),
+            ('optional-arm-wait', f'next_slot=slot IF slot=1 THEN {wait} ENDIF {wait}', 2),
+            ('longer-arm', f'next_slot=slot IF slot=1 THEN {wait} ELSE {wait} '
+             f'IF next_slot>0 THEN {wait} ENDIF ENDIF {wait}', 4),
+            ('seek-after-arm-wait', f'next_slot=slot IF slot=1 THEN {wait} SET_FILE_POS(bank[1],2,s) '
+             f'ELSE {wait} SET_FILE_POS(bank[2],2,s) ENDIF '
+             'WAIT FOR PAUSE PROGRAM[GET_FILE_POS(EVAL(bank[next_slot]))]', 3),
+            ('invalid-arm', f'next_slot=slot IF slot=1 THEN {wait} ELSE '
+             'WAIT FOR PAUSE PROGRAM[GET_FILE_POS(EVAL(bank)[3])] ENDIF', 0),
+            ('effectful-arm-tail', f'next_slot=slot IF slot=1 THEN {wait} ELSE {wait} turn=counted() ENDIF {wait}', 0),
+            ('loop-arm-cleanup', f'next_slot=slot IF slot=1 THEN FOR turn=1 TO 1 DO {wait} '
+             f'ENDFOR ELSE {wait} ENDIF', 0),
         )
         for name, followups, wait_count in cases:
             with self.subTest(name=name):
@@ -12333,10 +12351,17 @@ END CHILD
                 variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=1)]
                 report, result = self.prepare([('MAIN', main.format(followups=followups)), ('CHILD', child)],
                                               files=files, variables=variables)
+                if name == 'invalid-arm':
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn('Array index 3 outside 1..2', result['error']['message'])
+                    self.assertEqual(result['programs']['MAIN']['values']['PUBLISHED'], 21)
+                    continue
                 self.assertEqual(result['status'], 'completed', result['error'])
                 values = result['programs']['MAIN']['values']
                 self.assertEqual((values['NEXT_SLOT'], values['SEEN']), (2, 21))
-                if name == 'different-sites':
+                self.assertEqual(values['VISITS'], int(name == 'effectful-arm-tail'))
+                if name in ('loop-arm-cleanup', 'effectful-arm-tail'):
                     self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
                 else:
                     self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
