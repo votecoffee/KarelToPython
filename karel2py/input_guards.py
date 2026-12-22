@@ -5,11 +5,14 @@ import math
 
 from .compiler_language import INTEGRAL_TYPES
 from .input_guard_ranges import round_trunc_cell, round_trunc_difference_range, rounded_index_range
-from .input_task_segments import resolve_routine, select_case_labels
+from .input_task_segments import FILE_TASK_QUERIES, resolve_routine, select_case_labels
 
 
 INDEX_SCALAR_TYPES = (*INTEGRAL_TYPES, 'REAL', 'STRING', 'BOOLEAN')
-SAMPLE_METADATA_ARITIES = {'UNINIT': (1,), 'ARRAY_LEN': (1, 2), 'PATH_LEN': (1,), 'NODE_SIZE': (1,)}
+SAMPLE_METADATA_ARITIES = {
+    'UNINIT': (1,), 'ARRAY_LEN': (1, 2), 'PATH_LEN': (1,), 'NODE_SIZE': (1,),
+    **dict.fromkeys(FILE_TASK_QUERIES, (1,)),
+}
 REVERSED_COMPARISONS = {'<': '>', '<=': '>=', '>': '<', '>=': '<=', '=': '=', '<>': '<>'}
 NEGATED_COMPARISONS = {'<': '>=', '<=': '>', '>': '<=', '>=': '<', '=': '<>', '<>': '='}
 

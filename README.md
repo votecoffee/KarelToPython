@@ -3,7 +3,7 @@
 <img src="docs/media/project-logo.png" alt="KarelToPython project logo" width="344">
 
 KarelToPython translates a supported subset of FANUC KAREL into Python for
-offline inspection and execution. The current source build is **26.1222.184529**.
+offline inspection and execution. The current source build is **26.1222.185403**.
 
 [Download for Windows x64](https://github.com/votecoffee/KarelToPython/releases/latest/download/KarelToPython-Windows-x64.exe) · [Release files and checksums](https://github.com/votecoffee/KarelToPython/releases/latest)
 
@@ -138,6 +138,10 @@ including saved queue state and checked routine results. `UNINIT` checks
 the captured queue, and `ARRAY_LEN` reads the shape of a captured queue array.
 Caller preparation can initialize a private live queue while a snapshot
 continues to reflect its earlier state.
+For declared memory FILE variables and arrays, handoff discovery preserves
+the captured descriptor address. `UNINIT`, `GET_FILE_POS`, `BYTES_LEFT`,
+and `IO_STATUS` query the live handle, including after a checked caller seek.
+`ARRAY_LEN` reads the shape of a captured FILE array or row.
 Linked discovery follows edits and copies of queues initialized in the
 source or restored from the saved context of a pinned program. An editable
 INTEGER payload can flow through append, insert, modify, copy, and retrieval

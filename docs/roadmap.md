@@ -425,6 +425,11 @@ Caller preparation and numbered pause waits also follow private queue and
 queue array snapshots from declared storage, restored bindings, and checked
 builders. `INIT_QUEUE` in the caller acts on the live queue. Earlier
 snapshots retain their initialization state.
+Caller FILE captures keep a declared memory descriptor address through
+bounded array selection and `SET_FILE_POS`. Discovery checks the live cursor
+for each path reaching the numbered wait. A later wait stays unresolved if
+joining the earlier paths loses the relationship between the selector and
+the cursor position.
 PATH and queue ARRAY captures retain their shape and cell contents.
 FILE descriptors and selected FILE ARRAY rows retain their identities across
 pauses. Discovery tracks their live memory FILE state when it can verify the

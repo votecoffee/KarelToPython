@@ -6128,19 +6128,21 @@ class _Analyzer(TeachDiscovery):
     def task_handoff_sample_paths(self, term, paths, *, private_reads):
         operand, = term['args']
         capture_type = term.get('capture_type')
-        collection = term.get('capture_collection')
+        collection = term.get('capture_file') or term.get('capture_collection')
         _, cell = _array_dimensions(collection)
         collection_kind = (cell or (capture_type,))[0]
-        if collection_kind not in ('PATH', 'QUEUE_TYPE'):
+        if collection_kind not in ('PATH', 'QUEUE_TYPE', 'FILE'):
             collection_kind = None
-        if term.get('capture_file') or collection and collection_kind is None:
+        if collection and collection_kind is None:
             raise _TaskOrderUnknown()
         for samples, branch, required in paths:
             source = bind_condition_samples(operand, samples, self.tick)
             if collection_kind or capture_type in TASK_DATA_AGGREGATES:
                 for value, outcome, observed in self.task_handoff_data_sample_paths(
                         source, branch, required, private_reads=private_reads, collection_kind=collection_kind):
-                    if collection_kind:
+                    if collection_kind == 'FILE':
+                        self.checked_task_file_capture(collection or ['FILE'], value)
+                    elif collection_kind:
                         if (not isinstance(value, (_Value, _TaskQueueValue)) or not value.spec
                                 or value.spec[0] != capture_type):
                             raise _TaskOrderUnknown()
@@ -6194,7 +6196,8 @@ class _Analyzer(TeachDiscovery):
                     projection, calls, projections, flow, required, private_reads=private_reads):
                 yield value, branch, observed
             return
-        storage = {'PATH': path_task_storage, 'QUEUE_TYPE': queue_task_storage}.get(collection_kind, task_data_storage)
+        storage = {'PATH': path_task_storage, 'QUEUE_TYPE': queue_task_storage, 'FILE': file_task_storage}.get(
+            collection_kind, task_data_storage)
         for location, branch, observed, _ in self.task_guard_operand_locations(
                 key, source, calls, projections, flow, required, private_reads=private_reads):
             if (location is None or location.kind not in ('local', 'variable') or location.named_data
@@ -6203,6 +6206,11 @@ class _Analyzer(TeachDiscovery):
                     or collection_kind is None and location.spec[0] not in TASK_DATA_AGGREGATES
                     or branch.stopped or branch.opaque or branch.task_order_unknown):
                 raise _TaskOrderUnknown()
+            if collection_kind == 'FILE':
+                if self.shared_named_storage().shares_cell(location.key):
+                    raise _TaskOrderUnknown()
+                yield location, branch, observed
+                continue
             inputs = observed.copy()
             prior_owners, prior_observer = self.private_record_owners, self.required_input_observer
             if private_reads and prior_owners is None:
@@ -6240,7 +6248,9 @@ class _Analyzer(TeachDiscovery):
             elif step['kind'] == 'assign':
                 paths = self.task_handoff_assignment_paths(step, cases)
             elif step['kind'] == 'call':
-                paths = self.task_handoff_queue_init_paths(step['args'][0], cases)
+                call, = step['args']
+                paths = (self.task_handoff_file_seek_paths(call, cases) if call['value'] == 'SET_FILE_POS'
+                         else self.task_handoff_queue_init_paths(call, cases))
             elif step['kind'] in ('if', 'select'):
                 paths = self.task_handoff_branch_paths(step, cases, depth)
             elif step['kind'] == 'using':
@@ -6308,6 +6318,33 @@ class _Analyzer(TeachDiscovery):
         if call['value'] != 'INIT_QUEUE' or queue_task_signature(self.plan, call) is None:
             raise _TaskOrderUnknown()
         target, = call['args']
+        for location, selected, inputs in self.task_handoff_resource_paths(target, cases, 'QUEUE_TYPE'):
+            outcome = selected.copy()
+            self.apply_task_queue_call(call, (location,), outcome)
+            yield outcome, inputs
+
+    def task_handoff_file_seek_paths(self, call, cases):
+        signature = file_task_signature(self.plan, call)
+        if signature is None:
+            raise _TaskOrderUnknown()
+        target, offset, status = call['args']
+        expressions = (offset,)
+        checked = self.task_handoff_guard_indices(expressions)
+        destination = self.task_handoff_destination(status)
+        for location, selected, inputs in self.task_handoff_resource_paths(target, cases, 'FILE'):
+            for (position,), candidate, observed in self.task_handoff_expression_paths(
+                    expressions, checked, [(selected, inputs)]):
+                if type(position.constant) is not int:
+                    raise _TaskOrderUnknown()
+                for output, branch, required in self.task_handoff_destination_paths(destination, candidate, observed):
+                    if branch.task_file_outputs is None or output.spec != ['INTEGER']:
+                        raise _TaskOrderUnknown()
+                    outcome = branch.copy()
+                    pending = _TaskFile(call, key=location.key, signature=signature, values=(position.constant, output))
+                    self.apply_task_file_procedure(outcome, pending, branch.task_file_outputs)
+                    yield outcome, required
+
+    def task_handoff_resource_paths(self, target, cases, kind):
         while target['kind'] == 'group':
             target = target['args'][0]
         if target['kind'] not in ('name', 'index'):
@@ -6318,16 +6355,15 @@ class _Analyzer(TeachDiscovery):
         _, calls, projections = checked
         key = target['value'] if target['kind'] == 'name' else id(target)
         shared = self.shared_named_storage()
+        storage = file_task_storage if kind == 'FILE' else queue_task_storage
         for branch, required in cases:
             for location, selected, inputs, _ in self.task_guard_operand_locations(
                     key, target, calls, projections, branch, required, private_reads=True):
                 if (location is None or location.kind not in ('local', 'variable') or location.named_data
-                        or location.spec != ['QUEUE_TYPE'] or not queue_task_storage(location.root_spec)
-                        or shared.shares_cell(location.key) or selected.task_order_unknown):
+                        or location.spec != [kind] or not storage(location.root_spec) or shared.shares_cell(location.key)
+                        or selected.stopped or selected.opaque or selected.task_order_unknown):
                     raise _TaskOrderUnknown()
-                outcome = selected.copy()
-                self.apply_task_queue_call(call, (location,), outcome)
-                yield outcome, inputs
+                yield location, selected, inputs
 
     def task_handoff_expression_paths(self, expressions, checked, cases, *, private_reads=True,
                                       keep_numeric_bounds=True):
@@ -6847,7 +6883,8 @@ class _Analyzer(TeachDiscovery):
         # EVAL operands run after the first body, before the live Boolean test.
         for capture in captures:
             kind = capture.get('capture_type')
-            if kind not in INDEX_SCALAR_TYPES and kind not in TASK_DATA_AGGREGATES and kind not in ('PATH', 'QUEUE_TYPE'):
+            if (kind not in INDEX_SCALAR_TYPES and kind not in TASK_DATA_AGGREGATES
+                    and kind not in ('PATH', 'QUEUE_TYPE', 'FILE')):
                 raise _TaskOrderUnknown()
             sampled = self.task_handoff_bounded_paths(
                 self.task_handoff_sample_paths(capture, sampled, private_reads=True))
@@ -7521,7 +7558,11 @@ class _Analyzer(TeachDiscovery):
             elif not branch_wait.same_site(expected) or numbers != {expected.number}:
                 raise _TaskOrderUnknown()
             self.require_task_branch_inputs(set.intersection(*(required for _, required in cases)))
-            flow.take(_merge([branch for branch, _ in cases]))
+            outcomes = [branch for branch, _ in cases]
+            joined = _merge(outcomes)
+            if joined.task_file_outputs is None:
+                joined.task_file_outputs = self.join_task_file_outputs(outcomes)
+            flow.take(joined)
             if numbers is not None and not all(self.task_has_current_pause(number, flow) for number in numbers):
                 raise _TaskOrderUnknown()
             if branch_wait is not None:
@@ -8088,7 +8129,9 @@ class _Analyzer(TeachDiscovery):
                                            private_reads, staged_ranges=None):
         root, selectors = projection
         sample = root['value']
-        if isinstance(sample, _TaskQueueValue):
+        if isinstance(sample, _Location):
+            self.checked_task_file_capture(sample.spec, sample)
+        elif isinstance(sample, _TaskQueueValue):
             self.checked_task_queue_value(sample.spec, sample)
         elif path_task_storage(sample.spec):
             self.checked_task_path_value(sample.spec, sample)
@@ -8166,7 +8209,15 @@ class _Analyzer(TeachDiscovery):
                 query.projection, calls, projections, flow, required,
                 private_reads=private_reads, staged_ranges=staged_ranges):
             name = source['value']
-            if name in ('PATH_LEN', 'NODE_SIZE'):
+            if isinstance(value, _Location) and name != 'ARRAY_LEN':
+                if (value.kind not in ('local', 'variable') or value.spec != ['FILE']
+                        or name not in FILE_TASK_QUERIES and name != 'UNINIT'
+                        or branch.task_file_outputs is None):
+                    raise _TaskOrderUnknown()
+                # An open memory endpoint is locked to this declared descriptor.
+                result = self.checked_task_file_query(branch.task_file_outputs, value.key, name)
+                yield result, branch, observed, ranges
+            elif name in ('PATH_LEN', 'NODE_SIZE'):
                 result = self.task_path_snapshot_query(value, node_size=name == 'NODE_SIZE')
                 yield result, branch, observed, ranges
             elif name == 'UNINIT':
@@ -10436,17 +10487,19 @@ class _Analyzer(TeachDiscovery):
         joined = self.merge_task_path_outcomes(outcomes) if statement_boundary else _merge(outcomes)
         self.merge_task_branch_queues(outcomes, joined, summarize_shared=statement_boundary)
         if joined.task_file_outputs is None:
-            backend = getattr(self.saved_bindings, 'memory_files', None)
-            outputs = outcomes[0].task_file_outputs
-            for outcome in outcomes[1:]:
-                if outputs is None or outcome.task_file_outputs is None:
-                    outputs = None
-                    break
-                outputs = outputs.join(outcome.task_file_outputs, backend, tick=self.tick)
-            joined.task_file_outputs = outputs
+            joined.task_file_outputs = self.join_task_file_outputs(outcomes)
         self.require_task_branch_inputs(set.intersection(*required))
         flow.take(joined)
         return tuple(outcomes)
+
+    def join_task_file_outputs(self, outcomes):
+        backend = getattr(self.saved_bindings, 'memory_files', None)
+        outputs = outcomes[0].task_file_outputs
+        for outcome in outcomes[1:]:
+            if outputs is None or outcome.task_file_outputs is None:
+                return None
+            outputs = outputs.join(outcome.task_file_outputs, backend, tick=self.tick)
+        return outputs
 
     def merge_task_path_outcomes(self, outcomes):
         """Join whole-PATH replacements at a synchronized statement boundary."""
@@ -10591,7 +10644,7 @@ class _Analyzer(TeachDiscovery):
         self.tick()
         index = len(capture.samples)
         aggregate_capture = not index and any(
-            term.get('capture_type') in TASK_DATA_AGGREGATES or term.get('capture_type') in ('PATH', 'QUEUE_TYPE')
+            term.get('capture_type') in TASK_DATA_AGGREGATES or term.get('capture_type') in ('PATH', 'QUEUE_TYPE', 'FILE')
             for term in capture.terms)
         if index < len(capture.terms) and not aggregate_capture:
             operand, = capture.terms[index]['args']
@@ -10838,12 +10891,7 @@ class _Analyzer(TeachDiscovery):
                 self.apply_task_file_procedure(flow, pending, outputs)
                 self.finish_task_file(blocks, flow, pending)
                 return
-            if node['value'] == 'UNINIT':
-                result = outputs.uninit(key)
-            else:
-                result = outputs.query(key, node['value'])
-                if result is None:
-                    raise _TaskOrderUnknown()
+            result = self.checked_task_file_query(outputs, key, node['value'])
             self.finish_task_file(blocks, flow, pending, result)
             return
         if kind == 'file_cancel':
@@ -10869,6 +10917,13 @@ class _Analyzer(TeachDiscovery):
             raise _TaskOrderUnknown()
         flow.task_file_outputs = outputs
         self.finish_task_file(blocks, flow, pending)
+
+    @staticmethod
+    def checked_task_file_query(outputs, key, name):
+        result = outputs.uninit(key) if name == 'UNINIT' else outputs.query(key, name)
+        if result is None:
+            raise _TaskOrderUnknown()
+        return result
 
     def finish_task_file(self, blocks, flow, pending, value=None):
         if pending.result_cases is not None:
@@ -14537,7 +14592,10 @@ class _Analyzer(TeachDiscovery):
         if isinstance(value, _Location):
             if kind != 'index' or value.spec[0] != 'ARRAY' or not rt.file_storage_type(tuple_spec(value.spec)):
                 raise _TaskOrderUnknown()
-            return self.checked_task_selection(self.child(value, kind, selector, node))
+            member = self.child(value, kind, selector, node)
+            if member is None:
+                raise _TaskOrderUnknown()
+            return member
         if isinstance(value, _TaskQueueValue):
             if kind != 'index' or value.spec[0] != 'ARRAY':
                 raise _TaskOrderUnknown()
@@ -15036,11 +15094,7 @@ class _Analyzer(TeachDiscovery):
             if consumer.check_scalar:
                 self.checked_handoff_scalar(value)
             if isinstance(value, _Location):
-                expected = tuple_spec(term.get('capture_file', ['FILE']))
-                actual = tuple_spec(value.spec)
-                if not rt.file_storage_type(actual) or not rt.parameter_accepts(expected, actual):
-                    raise _TaskOrderUnknown()
-                self.checked_task_resource_schema(value.spec)
+                self.checked_task_file_capture(term.get('capture_file', ['FILE']), value)
                 if value.kind == 'predefined-file':
                     flow.task_file_outputs = self.capture_task_file(flow, value.root, term)
             elif term.get('capture_collection') is not None:
@@ -15182,6 +15236,13 @@ class _Analyzer(TeachDiscovery):
         declared = tuple_spec(expected)
         if None not in rt.array_dimensions(declared) and tuple_spec(value.spec) != declared:
             raise _TaskOrderUnknown()
+
+    def checked_task_file_capture(self, expected, value):
+        if not isinstance(value, _Location) or not file_task_storage(value.spec):
+            raise _TaskOrderUnknown()
+        if not rt.parameter_accepts(tuple_spec(expected), tuple_spec(value.spec)):
+            raise _TaskOrderUnknown()
+        self.checked_task_resource_schema(value.spec)
 
     def checked_task_data_capture(self, value):
         source = self.task_data_schema(value.spec)

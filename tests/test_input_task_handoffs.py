@@ -12181,6 +12181,83 @@ END CHILD
                 elif name in ('live-init', 'prepare-init'):
                     self.assertTrue(values['BANK'][1][1]['initialized'])
 
+    def test_file_captures_at_numbered_task_handoffs(self):
+        main = """PROGRAM MAIN
+VAR bank:ARRAY[2,2] OF FILE supplied,slot,turns,published,seen,unused,s:INTEGER
+BEGIN
+  slot=(supplied AND 1)+1
+  OPEN FILE bank[1,1]('RB','first')
+  OPEN FILE bank[2,1]('RB','second')
+  SET_FILE_POS(bank[1,1],2,s)
+  SET_FILE_POS(bank[2,1],2,s)
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,s)
+  {preparation}
+  {waits}
+  seen=published
+  IF seen<>21 THEN WRITE(unused) ENDIF
+  CLOSE FILE bank[1,1]
+  CLOSE FILE bank[2,1]
+  CONT_TASK('CHILD',s)
+END MAIN
+"""
+        child = """PROGRAM CHILD
+VAR stream:FILE entry,s:INTEGER
+BEGIN
+  OPEN FILE stream('RB','{name}')
+  CLOSE FILE stream
+  SET_VAR(entry,'MAIN','published',21,s)
+  PAUSE
+END CHILD
+"""
+        cases = (
+            ('selected-handle', 'GET_FILE_POS(EVAL(bank[slot,1]))=2', '2'),
+            ('live-seek', 'GET_FILE_POS(EVAL(bank[slot,1]))=3', '2'),
+            ('closed-handle', 'UNINIT(EVAL(bank[slot,2])) OR (GET_FILE_POS(EVAL(bank[slot,2]))=0)', '2'),
+            ('row-length', None, 'ARRAY_LEN(EVAL(bank[slot]))'),
+            ('nested-row', None, 'BYTES_LEFT(EVAL(EVAL(bank)[slot])[1])'),
+            ('prepare-seek', None, 'BYTES_LEFT(EVAL(bank[slot,1]))-1'),
+            ('prepare-seek-fixed', None, 'BYTES_LEFT(EVAL(bank[2,1]))-1'),
+            ('prepare-seek-repeated', None, 'BYTES_LEFT(EVAL(bank[slot,1]))-1'),
+            ('status', None, 'GET_FILE_POS(EVAL(bank)[slot,1])+IO_STATUS(EVAL(bank[slot,2]))'),
+            ('out-of-bounds', None, 'GET_FILE_POS(EVAL(bank)[slot,3])'),
+            ('same-endpoint', None, 'GET_FILE_POS(EVAL(bank[slot,1]))'),
+        )
+        files = {'first': 'abcd', 'second': 'efgh', 'other': 'ijkl'}
+        for name, condition, selector in cases:
+            with self.subTest(name=name):
+                seek = 'SET_FILE_POS(bank[slot,1],3,s) ' if name == 'live-seek' else ''
+                preparation = ('turns=0 REPEAT turns=turns+1 '
+                               f'IF turns=2 THEN {seek}slot=99 ENDIF '
+                               f'UNTIL (turns>=2) AND ({condition})') if condition else ''
+                if name in ('prepare-seek', 'prepare-seek-repeated'):
+                    preparation = 'SET_FILE_POS(bank[slot,1],1,s)'
+                elif name == 'prepare-seek-fixed':
+                    preparation = 'SET_FILE_POS(bank[2,1],1,s)'
+                wait = f'WAIT FOR PAUSE PROGRAM[{selector}]'
+                wait_count = 1 if condition or name == 'prepare-seek' else 2
+                source = main.format(preparation=preparation, waits=' '.join([wait] * wait_count))
+                child_name = 'first' if name == 'same-endpoint' else 'other'
+                variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=1)]
+                report, result = self.prepare(
+                    [('MAIN', source), ('CHILD', child.format(name=child_name))], files=files, variables=variables)
+                if name in ('out-of-bounds', 'same-endpoint'):
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                    self.assertEqual(result['status'], 'failed')
+                    message = 'Array index 3 outside 1..2' if name == 'out-of-bounds' else 'already open'
+                    self.assertIn(message, result['error']['message'])
+                    continue
+                self.assertEqual(result['status'], 'completed', result['error'])
+                values = result['programs']['MAIN']['values']
+                self.assertEqual(values['SEEN'], 21)
+                if condition:
+                    self.assertEqual((values['TURNS'], values['SLOT']), (2, 99))
+                if name == 'prepare-seek-repeated':
+                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
+                    continue
+                self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
+                self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * wait_count
+                                      + ['task-continuation'])
+
     def test_bounded_case_labels_prepare_common_pause_wait(self):
         child = """PROGRAM CHILD
 VAR entry,s:INTEGER

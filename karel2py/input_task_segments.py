@@ -232,7 +232,7 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
                 return branch_window
         elif kind == 'call':
             call, = step['args']
-            if call['kind'] != 'call' or call['value'] != 'INIT_QUEUE':
+            if call['kind'] != 'call' or call['value'] not in ('INIT_QUEUE', 'SET_FILE_POS'):
                 return branch_window
         elif (kind is not None and kind not in ('if', 'select') and kind not in STRUCTURED_LOOPS
               and not (allow_branch_waits and kind == 'using')):
