@@ -339,8 +339,10 @@ Pinned calls preserve borrowed PATHs and bank components. Whole node and
 header arguments retain their slots through pausing calls and later operands,
 including bounded direct and bank record indexes. Field arguments retain
 the selected records. A forwarded vacant node slot can be used again when
-its original list grows. Grouped storage and
-flat slices keep private snapshots for matching schemas. PATH count and
+its original list grows. Bounded node and header value arguments preserve
+private record snapshots, including uninitialized fields, through later
+pauses and in calls that mix values with live references. Grouped storage
+and flat slices keep private snapshots for matching schemas. PATH count and
 bank shape queries use the selected storage.
 Bounded selectors bind live PATH and queue cells and declared rows in pinned
 calls, retaining those references across pauses in selectors and later arguments.

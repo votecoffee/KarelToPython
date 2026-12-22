@@ -395,7 +395,7 @@ class _TaskArguments:
     consumer: '_TaskValueConsumer | None'
     actuals: 'tuple[_Location | _Value | _TaskQueueValue, ...]' = ()
     result_cases: list | None = None
-    # A bounded index can be captured before the reference is bound.
+    # A bounded storage selector can suspend before producing a reference or value.
     checked_reference_selection: bool = False
     scalar_interface: bool = False
     detached_value_interface: bool = False
@@ -11081,7 +11081,7 @@ class _Analyzer(TeachDiscovery):
             return False
         resource_storage = (task_resource_storage if detached or arguments.checked_reference_selection
                             else file_task_storage)
-        for actual in arguments.actuals:
+        for index, actual in enumerate(arguments.actuals):
             if isinstance(actual, _Location):
                 if actual.kind not in ('local', 'variable', 'predefined-file') or actual.named_data or not actual.spec:
                     return False
@@ -11103,8 +11103,11 @@ class _Analyzer(TeachDiscovery):
             elif not isinstance(actual, _Value) or not actual.spec:
                 return False
             elif actual.spec[0] not in SCALARS:
-                if not detached or not (task_data_storage(actual.spec) and actual.facts is not None
-                                        or path_task_storage(actual.spec) and self.has_path_snapshot(actual)):
+                data_value = detached or (arguments.checked_reference_selection
+                                          and arguments.call['passing'][index] == 'value')
+                private_data = data_value and task_data_storage(actual.spec) and actual.facts is not None
+                private_path = detached and path_task_storage(actual.spec) and self.has_path_snapshot(actual)
+                if not (private_data or private_path):
                     return False
         return True
 
@@ -13480,8 +13483,9 @@ class _Analyzer(TeachDiscovery):
         )
         selection = _TaskSelection(node, loc, tuple(reversed(selectors)), consumer,
                                    reading=reading, assignment=assignment, checked_file_receiver=checked_file_receiver)
-        if (self.checked_child_segment and selectors and not reading and isinstance(consumer, _TaskArguments)
-                and (self.task_collection_bank_storage(loc.spec) or self.task_bounded_path_record_argument(selection))):
+        if (self.checked_child_segment and selectors and isinstance(consumer, _TaskArguments)
+                and (self.task_bounded_path_record_argument(selection)
+                     or not reading and self.task_collection_bank_storage(loc.spec))):
             # Earlier arguments must remain resumable while the index routine runs.
             selection, pending = self.stage_task_reference_selection(selection, consumer)
             blocks[-1] = pending
@@ -13646,11 +13650,12 @@ class _Analyzer(TeachDiscovery):
 
     def task_bounded_path_record_argument(self, selection):
         location, arguments = selection.location, selection.consumer
-        if (selection.reading or not isinstance(arguments, _TaskArguments) or len(selection.selectors) != 1
+        if (not isinstance(arguments, _TaskArguments) or len(selection.selectors) != 1
                 or location.path_slot is not None or location.retains_path_record):
             return False
         index, = selection.selectors
-        return (index['kind'] == 'index' and arguments.call['passing'][len(arguments.actuals)] == 'reference'
+        passing = 'value' if selection.reading else 'reference'
+        return (index['kind'] == 'index' and arguments.call['passing'][len(arguments.actuals)] == passing
                 and self.task_path_record_subscript(location, len(index['args']) - 1))
 
     def task_bounded_path_field_operand(self, selection):
@@ -13691,6 +13696,8 @@ class _Analyzer(TeachDiscovery):
         consumer = selection.consumer
         if isinstance(consumer, (_TaskPathQuery, _TaskQueueUninit, _TaskArrayLength)):
             return self.resumable_task_operand(selection)
+        if self.task_bounded_path_record_argument(selection):
+            return self.resumable_task_arguments(consumer)
         if selection.reading:
             return False
         if isinstance(consumer, _TaskRead):
@@ -13728,8 +13735,6 @@ class _Analyzer(TeachDiscovery):
             if name in NAMED_VARIABLE_CALLS or (consumer.bank_inputs is not None and passing == 'o'):
                 return task_data_storage(spec)
         if isinstance(consumer, _TaskArguments):
-            if self.task_bounded_path_record_argument(selection):
-                return self.resumable_task_arguments(consumer)
             routine = self.plan['routines'][consumer.call['value']]
             _, spec = routine['parameters'][len(consumer.actuals)]
             return (rt.file_storage_type(tuple_spec(spec))

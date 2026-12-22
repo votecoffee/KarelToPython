@@ -18670,6 +18670,130 @@ BEGIN END LIB"""
                 run(case, 1, invalid=True)
 
 
+    def test_bounded_path_value_arguments_keep_private_records_during_later_edits(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE row_t=STRUCTURE amount:INTEGER probe:SHORT ENDSTRUCTURE
+     route_t=PATH NODEDATA=row_t PATHHEADER=row_t
+VAR source,replacement,last:route_t bank:ARRAY[2] OF route_t seed:row_t
+    supplied,bank_index,node_index,visits,late_visits,answer,status,reached,unused:INTEGER
+ROUTINE inspect(sample:row_t; extra,answer:INTEGER) FROM LIB
+ROUTINE ref_first(live,sample:row_t; extra,answer:INTEGER) FROM LIB
+ROUTINE value_first(sample,live:row_t; extra,answer:INTEGER) FROM LIB
+ROUTINE choose_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=bank_index bank_index=99
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END choose_bank
+ROUTINE choose_node:INTEGER VAR saved:INTEGER BEGIN
+  saved=node_index node_index=99
+  {first_edit}
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END choose_node
+ROUTINE later:INTEGER BEGIN
+  late_visits=late_visits+1 visits=visits+1
+  {before_pause}
+  PAUSE
+  {after_pause}
+  RETURN 5
+END later
+BEGIN
+  source.amount=7 source.probe=32767
+  replacement.amount=70 replacement.probe=3 last.amount=90 last.probe=3
+  APPEND_NODE(source,status) source[1].amount=11
+  seed.amount=12 seed.probe=3 APPEND_NODE(source,seed,status)
+  seed.amount=31 APPEND_NODE(bank[1],seed,status)
+  seed.amount=32 APPEND_NODE(bank[1],seed,status)
+  seed.amount=41 APPEND_NODE(bank[2],seed,status)
+  seed.amount=42 APPEND_NODE(bank[2],seed,status)
+  seed.amount=71 APPEND_NODE(replacement,seed,status)
+  seed.amount=72 APPEND_NODE(replacement,seed,status)
+  seed.amount=91 APPEND_NODE(last,seed,status)
+  bank_index=(supplied AND 1)+1 node_index=(supplied AND 1)+{offset}
+  visits=0 late_visits=0 answer=99
+  {operation}
+  IF (visits<>{pauses}) OR ({bad_answer}) THEN WRITE(unused) ELSE WRITE(reached) ENDIF
+END CHILD"""
+        library = """PROGRAM LIB
+TYPE row_t=STRUCTURE amount:INTEGER probe:SHORT ENDSTRUCTURE
+ROUTINE inspect(sample:row_t; extra,answer:INTEGER) BEGIN
+  sample.amount=sample.amount+extra
+  answer=sample.amount
+  IF UNINIT(sample.probe) THEN answer=answer+100 ENDIF
+END inspect
+ROUTINE ref_first(live,sample:row_t; extra,answer:INTEGER) BEGIN
+  live.amount=live.amount+extra
+  sample.amount=sample.amount+1
+  answer=live.amount*100+sample.amount
+END ref_first
+ROUTINE value_first(sample,live:row_t; extra,answer:INTEGER) BEGIN
+  ref_first(live,sample,extra,answer)
+END value_first
+BEGIN END LIB"""
+        cases = {
+            'direct-node': ('inspect((source[choose_node()]),later(),answer)', 2, 1, (116, 17), (116, 17)),
+            'direct-header': ('inspect((source[choose_node()]),later(),answer)', 2, 0, (112, 116), (112, 116)),
+            'ref-first': ('ref_first(source[1],(source[choose_node()]),later(),answer)', 2, 1, (4612, 4613), (4612, 4613)),
+            'value-first': ('value_first((source[choose_node()]),source[1],later(),answer)', 2, 1,
+                            (4612, 4613), (4612, 4613)),
+            'bank-value': ('inspect((bank[choose_bank(),choose_node()]),later(),answer)', 3, 1,
+                           (36, 77), (36, 37, 76, 77)),
+        }
+
+        def run(case, supplied, *, invalid=False):
+            operation, total, offset, expected, possible = cases[case]
+            first_edit = 'COPY_PATH(replacement,0,0,source,status)'
+            before_pause = ''
+            after_pause = 'COPY_PATH(last,0,0,source,status)'
+            if case in ('ref-first', 'value-first'):
+                first_edit = ''
+                before_pause = 'source[1].amount=41 source[2].amount=42 source[1].probe=3'
+            elif case == 'bank-value':
+                first_edit = 'COPY_PATH(replacement,0,0,bank[2],status)'
+                before_pause = 'bank[1,1].amount=65 bank[2,2].amount=66'
+                after_pause = 'COPY_PATH(last,0,0,bank[1],status) COPY_PATH(last,0,0,bank[2],status)'
+            source = child.format(operation=operation, offset=2 if invalid else offset, first_edit=first_edit,
+                                  before_pause=before_pause, after_pause=after_pause, pauses=total,
+                                  bad_answer=' AND '.join(f'(answer<>{value})' for value in possible))
+            pauses = total - int(invalid)
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', source),
+                                           ('LIB', library)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=73),
+            ])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual(result['status'], 'failed' if invalid else 'completed', result['error'])
+            self.assertEqual((values['VISITS'], values['LATE_VISITS'], values['NODE_INDEX']), (pauses, int(not invalid), 99))
+            if invalid:
+                self.assertIn('PATH node index out of range', result['error']['message'])
+                self.assertEqual(values['ANSWER'], 99)
+                return
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual(values['ANSWER'], expected[supplied])
+            last = {'data': {'AMOUNT': 90, 'PROBE': 3}, 'nodes': [{'AMOUNT': 91, 'PROBE': 3}]}
+            if case == 'bank-value':
+                self.assertEqual(values['BANK'], [last, last])
+            else:
+                self.assertEqual(values['SOURCE'], last)
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case in ('direct-node', 'bank-value'):
+            with self.subTest(case=case, invalid=True):
+                run(case, 1, invalid=True)
+
+
     def test_bounded_path_array_field_destinations_keep_the_selected_record(self):
         main = """PROGRAM MAIN VAR status:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
