@@ -1203,7 +1203,9 @@ list, select the PATH cell after all their index expressions run. For
 scalar field assignments, discovery keeps the value evaluated before the
 destination indexes run. A routine with scalar parameters can keep a
 bounded PATH field as a writable argument across later pauses and known
-descriptor replacements.
+descriptor replacements. This includes scalar elements of an ordinary
+ARRAY field. `UNINIT` can follow the same saved record through bounded
+subscripts and check the selected element without reading its value.
 
 Checked routines can return detached PATHs and PATH ARRAYs with matching
 schemas. The return captures records before the routine's local storage is

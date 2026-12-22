@@ -18551,6 +18551,120 @@ END CHILD"""
                 run(case, 1, invalid=True)
 
 
+    def test_bounded_path_array_field_destinations_keep_the_selected_record(self):
+        main = """PROGRAM MAIN VAR status:INTEGER BEGIN
+  RUN_TASK('CHILD',0,FALSE,FALSE,0,status)
+  {handoffs}
+END MAIN"""
+        child = """PROGRAM CHILD
+TYPE row_t=STRUCTURE samples:ARRAY[2,2] OF INTEGER ENDSTRUCTURE
+     route_t=PATH NODEDATA=row_t
+VAR source,replacement:route_t bank:ARRAY[2] OF route_t seed:row_t
+    supplied,bank_index,row_index,payload,visits,answer,status,reached,unused:INTEGER
+ROUTINE select_bank:INTEGER VAR saved:INTEGER BEGIN
+  saved=bank_index bank_index=99
+  COPY_PATH(replacement,0,0,bank[2],status)
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END select_bank
+ROUTINE select_row:INTEGER VAR saved:INTEGER BEGIN
+  saved=row_index row_index=99 payload=99
+  DELETE_NODE(source,1,status)
+  DELETE_NODE(bank[1],1,status)
+  DELETE_NODE(bank[2],1,status)
+  visits=visits+1
+  PAUSE
+  RETURN saved
+END select_row
+ROUTINE col:INTEGER BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN 1
+END col
+ROUTINE rhs:INTEGER BEGIN
+  visits=visits+1
+  PAUSE
+  RETURN payload
+END rhs
+ROUTINE late:INTEGER BEGIN
+  COPY_PATH(replacement,0,0,bank[1],status)
+  COPY_PATH(replacement,0,0,bank[2],status)
+  visits=visits+1
+  PAUSE
+  RETURN 50
+END late
+ROUTINE edit(cell,delta,result:INTEGER) BEGIN
+  cell=cell+delta
+  result=cell
+END edit
+ROUTINE assign_direct(first,second:INTEGER) BEGIN
+  source[1].samples[select_row(),col()]=rhs()
+  answer=first+second
+END assign_direct
+BEGIN
+  seed.samples[1,2]=1 seed.samples[2,2]=2
+  seed.samples[1,1]=11 seed.samples[2,1]=12 APPEND_NODE(source,seed,status)
+  seed.samples[1,1]=71 seed.samples[2,1]=72 APPEND_NODE(source,seed,status)
+  seed.samples[1,1]=21 seed.samples[2,1]=22
+  {first_bank}
+  seed.samples[1,1]=31 seed.samples[2,1]=32 APPEND_NODE(bank[2],seed,status)
+  seed.samples[1,1]=91 seed.samples[2,1]=92 APPEND_NODE(replacement,seed,status)
+  bank_index=(supplied AND 1)+1
+  row_index=(supplied AND 1)+{offset}
+  payload=50 visits=0 answer=90
+  {operation}
+  IF (visits<>{normal_pauses}) OR ({bad_answer}) THEN WRITE(unused) ELSE WRITE(reached) ENDIF
+END CHILD"""
+        cases = {
+            'direct-assignment': ('assign_direct(source[1].samples[1,1],source[1].samples[2,1])',
+                                  3, (62, 61), (61, 62)),
+            'bank-argument': ('edit(bank[select_bank(),1].samples[select_row(),col()],late(),answer)',
+                              4, (71, 142), (71, 72, 141, 142)),
+            'bank-uninit': ('IF UNINIT(bank[select_bank(),1].samples[select_row(),col()]) THEN answer=1 ELSE answer=0 ENDIF',
+                            3, (1, 0), (0, 1)),
+        }
+
+        def run(case, supplied, *, invalid=False):
+            operation, normal_pauses, expected, possible = cases[case]
+            bad_answer = ' AND '.join(f'(answer<>{value})' for value in possible)
+            first_bank = ('APPEND_NODE(bank[1],status) bank[1,1].samples[2,1]=22' if case == 'bank-uninit'
+                          else 'APPEND_NODE(bank[1],seed,status)')
+            body = child.format(operation=operation, offset=2 if invalid else 1, first_bank=first_bank,
+                                normal_pauses=normal_pauses, bad_answer=bad_answer)
+            pauses = 3 if invalid else normal_pauses
+            handoffs = '\n  '.join("WAIT FOR PAUSE PROGRAM[2] CONT_TASK('CHILD',status)" for _ in range(pauses))
+            report, result = self.prepare([('MAIN', main.format(handoffs=handoffs)), ('CHILD', body)], variables=[
+                dict(program='CHILD', path='SUPPLIED', type='INTEGER', value=supplied),
+                dict(program='CHILD', path='REACHED', type='INTEGER', value=73),
+            ])
+            values = result['programs']['CHILD']['values']
+            self.assertEqual((values['ROW_INDEX'], values['PAYLOAD'], values['VISITS']), (99, 99, pauses))
+            self.assertEqual(values['SOURCE']['nodes'], [{'SAMPLES': [[71, 1], [72, 2]]}])
+            if invalid:
+                self.assertEqual(result['status'], 'failed', result['error'])
+                self.assertIn('Array index 3', result['error']['message'])
+                self.assertEqual(values['ANSWER'], 90)
+                self.assertEqual([path['nodes'] for path in values['BANK']], [[], []])
+                return
+            self.assertEqual(result['status'], 'completed', result['error'])
+            self.assertEqual(result['text_output'], ' 73')
+            self.assertEqual(values['ANSWER'], expected[supplied])
+            if case == 'bank-argument':
+                self.assertEqual([path['nodes'] for path in values['BANK']],
+                                 [[{'SAMPLES': [[91, 1], [92, 2]]}]] * 2)
+            self.assert_inputs(report, [('variable', 'CHILD', 'SUPPLIED', 'conditional'),
+                                        ('variable', 'CHILD', 'REACHED', 'conditional')])
+            self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait', 'task-continuation'] * pauses)
+
+        for case, supplied in product(cases, (0, 1)):
+            with self.subTest(case=case, supplied=supplied):
+                run(case, supplied)
+        for case in cases:
+            with self.subTest(case=case, invalid=True):
+                run(case, 1, invalid=True)
+
+
     def test_bounded_direct_path_indexes_follow_the_loaded_descriptor(self):
         main = """PROGRAM MAIN VAR status:INTEGER BEGIN
   RUN_TASK('CHILD',0,FALSE,FALSE,0,status)

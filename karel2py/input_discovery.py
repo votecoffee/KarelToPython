@@ -13644,8 +13644,7 @@ class _Analyzer(TeachDiscovery):
         kind = location.spec[0]
         if location.retains_path_record:
             # Ordinary ARRAY coordinates extend the captured record's key.
-            if (not selection.reading or tail
-                    or self.array_selection_shape(location, rank, allow_retained_record=True) is None):
+            if tail or self.array_selection_shape(location, rank, allow_retained_record=True) is None:
                 return False
         else:
             if not path_task_storage(location.spec) or (kind == 'ARRAY' and selection.path_generation is not None):
@@ -13653,12 +13652,12 @@ class _Analyzer(TeachDiscovery):
             bank_rank = len(_array_dimensions(location.spec)[0])
             if not max(1, bank_rank) <= rank <= bank_rank + 1:
                 return False
-            fields = tail[:-1] if selection.reading and tail and tail[-1]['kind'] == 'index' else tail
+            fields = tail[:-1] if tail and tail[-1]['kind'] == 'index' else tail
             if not fields or any(field['kind'] != 'field' for field in fields):
                 return False
         consumer = selection.consumer
         if selection.reading:
-            if kind == 'PATH' and isinstance(consumer, _TaskDataUninit):
+            if isinstance(consumer, _TaskDataUninit):
                 consumer = consumer.consumer
             return self.resumable_scalar_result(consumer)
         if isinstance(consumer, _TaskAssignment):
@@ -13778,9 +13777,10 @@ class _Analyzer(TeachDiscovery):
 
     def run_task_reference_selection_paths(self, blocks, flow, rules, selection, node, checked, prefix):
         rank = len(selection.indices)
+        retained_field = selection.location.retains_path_record and self.task_bounded_path_field_operand(selection)
         paths = self.task_guard_array_paths(
             selection.location, node, flow, set(), checked=checked, captured=prefix, rank=rank,
-            allow_retained_record=selection.reading,
+            allow_retained_record=retained_field,
         )
         return self.run_task_reference_selection_cases(blocks, flow, rules, selection, node, paths, rank, prefix)
 
@@ -13792,8 +13792,9 @@ class _Analyzer(TeachDiscovery):
             # descriptor generation and checks the live or archived bounds.
             pending = replace(selection, indices=prefix)
             return self.run_task_index_value_cases(blocks, flow, rules, pending, cases, stop_depth=stop_depth)
+        retained_field = root.retains_path_record and self.task_bounded_path_field_operand(selection)
         shape = self.array_selection_shape(
-            root, rank, allow_aggregate=True, allow_retained_record=selection.reading,
+            root, rank, allow_aggregate=True, allow_retained_record=retained_field,
         )
         if shape is None:
             raise _TaskOrderUnknown()
