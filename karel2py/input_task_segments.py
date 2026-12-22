@@ -191,6 +191,17 @@ def task_pause_wait_target(node):
     return condition['args'][0] if condition['kind'] == 'wait_pause' else None
 
 
+def task_handoff_straight_line_step(node):
+    kind, args = node['kind'], node['args']
+    if kind == 'assign':
+        return (not (node.get('geometry_assignment') or node.get('path_assignment_type'))
+                and args[0]['kind'] in ('name', 'field', 'index', 'group'))
+    if kind == 'call':
+        call, = args
+        return call['kind'] == 'call' and call['value'] in ('INIT_QUEUE', 'SET_FILE_POS')
+    return False
+
+
 def _has_branch_pause_wait(node, tick):
     pending = [node]
     while pending:
@@ -226,13 +237,8 @@ def task_handoff_window(node, following, *, terminal_entry, tick, binding_depth=
             scoped = (*depths, depth) if depth != binding_depth else ()
             return TaskHandoff(request, step, tuple(preparation), selector, binding_depths=scoped,
                                check_branch_waits=branch_window is not None)
-        if kind == 'assign':
-            if (step.get('geometry_assignment') or step.get('path_assignment_type')
-                    or step['args'][0]['kind'] not in ('name', 'field', 'index', 'group')):
-                return branch_window
-        elif kind == 'call':
-            call, = step['args']
-            if call['kind'] != 'call' or call['value'] not in ('INIT_QUEUE', 'SET_FILE_POS'):
+        if kind in ('assign', 'call'):
+            if not task_handoff_straight_line_step(step):
                 return branch_window
         elif (kind is not None and kind not in ('if', 'select') and kind not in STRUCTURED_LOOPS
               and not (allow_branch_waits and kind == 'using')):

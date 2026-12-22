@@ -12183,9 +12183,15 @@ END CHILD
 
     def test_file_captures_at_numbered_task_handoffs(self):
         main = """PROGRAM MAIN
-VAR bank:ARRAY[2,2] OF FILE supplied,slot,turns,published,seen,unused,s:INTEGER
+VAR bank:ARRAY[2,2] OF FILE supplied,slot,next_slot,turns,touches,published,seen,unused,s:INTEGER
+ROUTINE counted:INTEGER
+BEGIN
+  touches=touches+1
+  RETURN 2
+END counted
 BEGIN
   slot=(supplied AND 1)+1
+  touches=0
   OPEN FILE bank[1,1]('RB','first')
   OPEN FILE bank[2,1]('RB','second')
   SET_FILE_POS(bank[1,1],2,s)
@@ -12218,6 +12224,11 @@ END CHILD
             ('prepare-seek', None, 'BYTES_LEFT(EVAL(bank[slot,1]))-1'),
             ('prepare-seek-fixed', None, 'BYTES_LEFT(EVAL(bank[2,1]))-1'),
             ('prepare-seek-repeated', None, 'BYTES_LEFT(EVAL(bank[slot,1]))-1'),
+            ('prepare-seek-between-waits', None, 'BYTES_LEFT(EVAL(bank[slot,1]))-1'),
+            ('prepare-seek-nested', None, 'BYTES_LEFT(EVAL(bank[slot,1]))-1'),
+            ('prepare-seek-invalid-later', None, 'BYTES_LEFT(EVAL(bank[slot,1]))-1'),
+            ('prepare-seek-effectful-later', None, 'BYTES_LEFT(EVAL(bank[slot,1]))-1'),
+            ('prepare-seek-unpaused-later', None, 'BYTES_LEFT(EVAL(bank[slot,1]))-1'),
             ('status', None, 'GET_FILE_POS(EVAL(bank)[slot,1])+IO_STATUS(EVAL(bank[slot,2]))'),
             ('out-of-bounds', None, 'GET_FILE_POS(EVAL(bank)[slot,3])'),
             ('same-endpoint', None, 'GET_FILE_POS(EVAL(bank[slot,1]))'),
@@ -12229,31 +12240,47 @@ END CHILD
                 preparation = ('turns=0 REPEAT turns=turns+1 '
                                f'IF turns=2 THEN {seek}slot=99 ENDIF '
                                f'UNTIL (turns>=2) AND ({condition})') if condition else ''
-                if name in ('prepare-seek', 'prepare-seek-repeated'):
+                if name.startswith('prepare-seek') and name != 'prepare-seek-fixed':
                     preparation = 'SET_FILE_POS(bank[slot,1],1,s)'
                 elif name == 'prepare-seek-fixed':
                     preparation = 'SET_FILE_POS(bank[2,1],1,s)'
                 wait = f'WAIT FOR PAUSE PROGRAM[{selector}]'
                 wait_count = 1 if condition or name == 'prepare-seek' else 2
-                source = main.format(preparation=preparation, waits=' '.join([wait] * wait_count))
+                waits = ' '.join([wait] * wait_count)
+                if name == 'prepare-seek-between-waits':
+                    waits = (f'{wait} next_slot=slot SET_FILE_POS(bank[next_slot,1],2,s) '
+                             'WAIT FOR PAUSE PROGRAM[GET_FILE_POS(EVAL(bank[next_slot,1]))] '
+                             'WAIT FOR PAUSE PROGRAM[BYTES_LEFT(EVAL(bank[slot,1]))]')
+                    wait_count = 3
+                elif name == 'prepare-seek-nested':
+                    preparation, waits = '', f'IF slot>0 THEN {preparation} {waits} ENDIF'
+                elif name == 'prepare-seek-invalid-later':
+                    waits = f'{wait} WAIT FOR PAUSE PROGRAM[GET_FILE_POS(EVAL(bank)[slot,3])]'
+                elif name == 'prepare-seek-effectful-later':
+                    waits = f'{wait} WAIT FOR PAUSE PROGRAM[EVAL(counted())]'
+                elif name == 'prepare-seek-unpaused-later':
+                    waits = f'{wait} WAIT FOR PAUSE PROGRAM[3]'
+                source = main.format(preparation=preparation, waits=waits)
                 child_name = 'first' if name == 'same-endpoint' else 'other'
                 variables = [dict(program='MAIN', path='SUPPLIED', type='INTEGER', value=1)]
                 report, result = self.prepare(
                     [('MAIN', source), ('CHILD', child.format(name=child_name))], files=files, variables=variables)
-                if name in ('out-of-bounds', 'same-endpoint'):
+                if name in ('out-of-bounds', 'same-endpoint', 'prepare-seek-invalid-later', 'prepare-seek-unpaused-later'):
                     self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
                     self.assertEqual(result['status'], 'failed')
-                    message = 'Array index 3 outside 1..2' if name == 'out-of-bounds' else 'already open'
+                    message = {'same-endpoint': 'already open',
+                               'prepare-seek-unpaused-later': 'Task number is not registered'}.get(
+                                   name, 'Array index 3 outside 1..2')
                     self.assertIn(message, result['error']['message'])
+                    if name.startswith('prepare-seek-'):
+                        self.assertEqual(result['programs']['MAIN']['values']['PUBLISHED'], 21)
                     continue
                 self.assertEqual(result['status'], 'completed', result['error'])
                 values = result['programs']['MAIN']['values']
                 self.assertEqual(values['SEEN'], 21)
                 if condition:
                     self.assertEqual((values['TURNS'], values['SLOT']), (2, 99))
-                if name == 'prepare-seek-repeated':
-                    self.assertIn('condition-source', [row['code'] for row in report['unresolved']])
-                    continue
+                self.assertEqual(values['TOUCHES'], int(name == 'prepare-seek-effectful-later'))
                 self.assert_inputs(report, [('variable', 'MAIN', 'SUPPLIED', 'required')])
                 self.assert_task_gaps(report, ['task-scheduling'] + ['task-wait'] * wait_count
                                       + ['task-continuation'])

@@ -55,7 +55,8 @@ from .input_task_segments import (
     resolve_routine, split_condition_captures,
     scalar_task_operator,
     select_case_labels, selector_path_edit, selector_unpos, source_task_pause,
-    structured_child, task_data_storage, task_handoff_window, task_pause_wait_target, task_resource_storage,
+    structured_child, task_data_storage, task_handoff_straight_line_step, task_handoff_window,
+    task_pause_wait_target, task_resource_storage,
     task_scalar_operand,
     variable_task_signature,
 )
@@ -7543,6 +7544,7 @@ class _Analyzer(TeachDiscovery):
         if not handoff.reached:
             raise _TaskOrderUnknown()
         computed_preparation = handoff.computed_preparation
+        cases = None
         if computed_preparation:
             active_blocks = self.task_blocks
             self.task_handoff = handoff
@@ -7557,13 +7559,8 @@ class _Analyzer(TeachDiscovery):
                     raise _TaskOrderUnknown()
             elif not branch_wait.same_site(expected) or numbers != {expected.number}:
                 raise _TaskOrderUnknown()
-            self.require_task_branch_inputs(set.intersection(*(required for _, required in cases)))
-            outcomes = [branch for branch, _ in cases]
-            joined = _merge(outcomes)
-            if joined.task_file_outputs is None:
-                joined.task_file_outputs = self.join_task_file_outputs(outcomes)
-            flow.take(joined)
-            if numbers is not None and not all(self.task_has_current_pause(number, flow) for number in numbers):
+            if numbers is not None and not all(
+                    self.task_has_current_pause(number, branch) for branch, _ in cases for number in numbers):
                 raise _TaskOrderUnknown()
             if branch_wait is not None:
                 for depth, position, _, step in continuation:
@@ -7577,23 +7574,64 @@ class _Analyzer(TeachDiscovery):
                     else:
                         body, _ = blocks[depth]
                         blocks[depth:] = [(body, position + 1), *branch_wait.continuation]
-                    self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', branch_wait.waiter)
-                    return True
+                    return self.finish_staged_entry_handoff(blocks, flow, branch_wait.waiter, cases,
+                                                            stop_depth=stop_depth)
                 raise _TaskOrderUnknown()
         for depth, position, _, step in continuation:
             if step is handoff.waiter:
                 self.tick()
-                self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', step)
                 if position is None:
                     del blocks[depth:]
                 else:
                     blocks[depth:] = [(blocks[depth][0], position + 1)]
-                return True
+                return self.finish_staged_entry_handoff(blocks, flow, step, cases, stop_depth=stop_depth)
             if not computed_preparation:
                 self.statement(step, flow, False)
                 if flow.opaque or flow.stopped or flow.task_order_unknown:
                     raise _TaskOrderUnknown()
         raise _TaskOrderUnknown()
+
+    def finish_staged_entry_handoff(self, blocks, flow, waiter, cases, *, stop_depth):
+        self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', waiter)
+        if cases is not None:
+            if len(cases) > 1 and len(blocks) > stop_depth and isinstance(blocks[-1], tuple):
+                cases = self.task_handoff_followup_waits(blocks, cases)
+            self.require_task_branch_inputs(set.intersection(*(required for _, required in cases)))
+            outcomes = [branch for branch, _ in cases]
+            joined = _merge(outcomes)
+            if joined.task_file_outputs is None:
+                joined.task_file_outputs = self.join_task_file_outputs(outcomes)
+            flow.take(joined)
+        return True
+
+    def task_handoff_followup_waits(self, blocks, cases):
+        # Keep a cursor and the selector that chose it together until the last proven wait.
+        body, start = blocks[-1]
+        for index in range(start, len(body)):
+            self.tick()
+            node = body[index]
+            if task_handoff_straight_line_step(node):
+                continue
+            target = task_pause_wait_target(node)
+            if target is None:
+                break
+            try:
+                projected = [(branch.copy(), required.copy()) for branch, required in cases]
+                if index != start:
+                    projected = self.task_handoff_preparation_cases(body[start:index], projected)
+                terms, selector = split_condition_captures(target, self.tick, capture_kind='wait_eval')
+                sampled = [((), branch, required) for branch, required in projected]
+                paths = self.task_handoff_sampled_pause_paths(selector, terms, sampled, private_reads=True)
+                checked = self.task_handoff_bounded_paths(paths)
+                if not all(self.task_has_current_pause(number, branch) for number, branch, _ in checked):
+                    break
+            except _TaskOrderUnknown:
+                break
+            cases = [(branch, required) for _, branch, required in checked]
+            start = index + 1
+            blocks[-1] = (body, start)
+            self.unresolved_at('task-wait', 'The child pause depends on scheduler admission', node)
+        return cases
 
     def scheduled_segment(self, blocks, child, rules, *, stop_depth=0):
         while len(blocks) > stop_depth and not (child.stopped and not child.opaque):
